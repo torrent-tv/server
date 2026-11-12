@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.5
+
+### Patch Changes
+
+- The page now tells the proxy how long each buffer append itself took, apart from the time it waited, so the proxy can count the browser's own work when it decides that a film can start.
+
 ## 0.67.4
 
 ### Patch Changes
