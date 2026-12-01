@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.85
+
+### Patch Changes
+
+- Update dependencies: @fastify/websocket 11.3.7 -> 11.3.8; 4 package(s) changed in the lock file.
+
 ## 0.66.84
 
 ### Patch Changes
