@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.87
+
+### Patch Changes
+
+- Update dependencies: @biomejs/biome 2.6.9 -> 2.6.10, knip 6.50.0 -> 6.51.0; 33 package(s) changed in the lock file.
+
 ## 0.66.86
 
 ### Patch Changes
