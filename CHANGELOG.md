@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.88
+
+### Patch Changes
+
+- Update dependencies: @fastify/helmet 13.2.0 -> 13.2.1, knip 6.51.0 -> 6.51.1; 4 package(s) changed in the lock file.
+
 ## 0.66.87
 
 ### Patch Changes
