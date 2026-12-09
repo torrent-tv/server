@@ -1,6 +1,6 @@
 {
   "name": "@torrent-tv/server",
-  "version": "0.66.91",
+  "version": "0.66.92",
   "private": true,
   "license": "UNLICENSED",
   "repository": {
@@ -28,14 +28,14 @@
     "fastify": "5.12.8",
     "get-port": "7.2.0",
     "guessit-js": "4.11.0",
-    "hls.js": "1.7.4",
+    "hls.js": "1.7.5",
     "media-chrome": "4.19.5",
     "ws": "8.23.1"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@changesets/cli": "3.1.0",
-    "knip": "6.53.0",
+    "knip": "6.55.0",
     "npm-check-updates": "23.1.1",
     "semver": "7.8.6"
   }

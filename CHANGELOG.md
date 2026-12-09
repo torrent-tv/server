@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.92
+
+### Patch Changes
+
+- Update dependencies: hls.js 1.7.4 -> 1.7.5, knip 6.53.0 -> 6.55.0; 6 package(s) changed in the lock file.
+
 ## 0.66.91
 
 ### Patch Changes
