@@ -1,6 +1,6 @@
 {
   "name": "@torrent-tv/server",
-  "version": "0.66.92",
+  "version": "0.66.93",
   "private": true,
   "license": "UNLICENSED",
   "repository": {
@@ -30,7 +30,7 @@
     "guessit-js": "4.11.0",
     "hls.js": "1.7.5",
     "media-chrome": "4.19.5",
-    "ws": "8.23.1"
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
