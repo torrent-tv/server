@@ -1,6 +1,6 @@
 {
   "name": "@torrent-tv/server",
-  "version": "0.66.93",
+  "version": "0.66.94",
   "private": true,
   "license": "UNLICENSED",
   "repository": {
@@ -25,7 +25,7 @@
     "@fastify/static": "10.1.12",
     "@fastify/websocket": "11.3.8",
     "anitomy": "0.0.35",
-    "fastify": "5.12.8",
+    "fastify": "5.12.9",
     "get-port": "7.2.0",
     "guessit-js": "4.11.0",
     "hls.js": "1.7.5",
