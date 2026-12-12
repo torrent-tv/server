@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.95
+
+### Patch Changes
+
+- Update dependencies: @biomejs/biome 2.6.10 -> 2.6.11, @changesets/cli 3.1.0 -> 3.2.0; 13 package(s) changed in the lock file.
+
 ## 0.66.94
 
 ### Patch Changes
