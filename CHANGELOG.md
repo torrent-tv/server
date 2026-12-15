@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.66.98
+
+### Patch Changes
+
+- Update dependencies: fastify 5.12.9 -> 5.12.10; 2 package(s) changed in the lock file.
+
 ## 0.66.97
 
 ### Patch Changes
