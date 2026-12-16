@@ -55,9 +55,14 @@ function fakeSocket() {
 }
 
 /** A tunnel server, a client store and a way to open a tunnel as a proxy would. */
-function setup(t) {
+function setup(t, options = {}) {
+  const publicHost = "publicHost" in options ? options.publicHost : HOST;
   mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => mock.timers.reset());
+  const logs = [];
+  for (const level of ["log", "warn"]) {
+    t.mock.method(console, level, (...args) => { logs.push({ level, line: args.join(" ") }); });
+  }
   const tunnelServer = createProxyTunnelServer();
   const clientsStore = createProxyClientsStore();
   const signals = [];
@@ -65,7 +70,7 @@ function setup(t) {
   const connect = ({ id, host = HOST, name = "Living room" }) => {
     const socket = fakeSocket();
     const headers = { ...(host === null ? {} : { host }), "x-proxy-id": id, "x-proxy-name": name, "x-proxy-base-url": "http://192.168.1.5:3000" };
-    handleWsProxyTunnel(socket, { headers }, { tunnelServer, clientsStore, serverToken: "" });
+    handleWsProxyTunnel(socket, { headers }, { tunnelServer, clientsStore, serverToken: "", publicHost });
     return socket;
   };
   const listed = async () => {
@@ -73,7 +78,7 @@ function setup(t) {
     await handleApiProxyClientsGet({}, reply, { clientsStore, tunnelServer });
     return reply.body.clients.map((client) => client.id);
   };
-  return { tunnelServer, clientsStore, signals, connect, listed };
+  return { tunnelServer, clientsStore, signals, connect, listed, logs };
 }
 
 /** The nonce the server sent as its challenge. */
@@ -215,29 +220,109 @@ test("a proof made for the nonce of another connection is refused", BOUND, (t) =
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("the Host header is read in lower case: a proof over the lower-case host is accepted for a mixed-case header", BOUND, async (t) => {
-  const { connect, listed } = setup(t);
+test("a proof signed over the request's own Host is refused when it is not the configured host, and the verified connection stays", { todo: "AC-4", ...BOUND }, async (t) => {
+  const { tunnelServer, clientsStore, connect, listed } = setup(t, { publicHost: "webauth.courses" });
+  const victim = makeIdentity();
+  const verified = connect({ id: victim.id, host: "webauth.courses" });
+  verified.receive(victim.proof(nonceOf(verified), "webauth.courses"));
+  // The attacker reaches the server as evil.example, relays the challenge to the victim, who signs over the host it connected to.
+  const attack = connect({ id: victim.id, host: "evil.example" });
+  attack.receive(victim.proof(nonceOf(attack), "evil.example"));
+  assert.deepEqual(attack.closes, [{ code: 1008, reason: "identity proof failed" }]);
+  assert.deepEqual(verified.closes, []);
+  assert.equal(tunnelServer.isConnected(victim.id), true);
+  assert.deepEqual(await listed(), [victim.id]);
+  assert.equal(clientsStore.listClients().length, 1);
+});
+
+test("the configured host is compared in lower case: a proof over the lower-case host is accepted for a mixed-case setting, whatever the request's Host", { todo: "AC-4", ...BOUND }, async (t) => {
+  const { connect, listed } = setup(t, { publicHost: "WebAuth.Courses:8443" });
   const identity = makeIdentity();
-  const socket = connect({ id: identity.id, host: "WebAuth.Courses:8443" });
+  const socket = connect({ id: identity.id, host: "other.example" });
   socket.receive(identity.proof(nonceOf(socket), "webauth.courses:8443"));
   assert.deepEqual(socket.closes, []);
   assert.deepEqual(await listed(), [identity.id]);
 });
 
-test("a proof over the host without its port is refused when the Host header carries a port", BOUND, (t) => {
-  const { connect } = setup(t);
+test("a proof over the host without its port is refused when the configured host has a port", { todo: "AC-4", ...BOUND }, (t) => {
+  const { connect } = setup(t, { publicHost: "webauth.courses:8443" });
   const identity = makeIdentity();
-  const socket = connect({ id: identity.id, host: "webauth.courses:8443" });
+  const socket = connect({ id: identity.id, host: "webauth.courses" });
   socket.receive(identity.proof(nonceOf(socket), "webauth.courses"));
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("a request with no Host header cannot pass a proof", BOUND, (t) => {
-  const { connect } = setup(t);
+test("a request with no Host header passes a proof signed over the configured host", { todo: "AC-4", ...BOUND }, async (t) => {
+  const { connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: null });
-  socket.receive(identity.proof(nonceOf(socket), ""));
-  assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+  socket.receive(identity.proof(nonceOf(socket)));
+  assert.deepEqual(socket.closes, []);
+  assert.deepEqual(await listed(), [identity.id]);
+});
+
+for (const publicHost of ["", undefined]) {
+  test(`a valid k1 proof is refused with 1008 when the configured host is ${publicHost === undefined ? "absent" : "empty"}, and the refusal is logged with the variable name`, { todo: "AC-4", ...BOUND }, async (t) => {
+    const { tunnelServer, clientsStore, connect, listed, logs } = setup(t, { publicHost });
+    const identity = makeIdentity();
+    const socket = connect({ id: identity.id });
+    socket.receive(identity.proof(nonceOf(socket)));
+    assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+    assert.equal(tunnelServer.isConnected(identity.id), false);
+    assert.deepEqual(clientsStore.listClients(), []);
+    assert.deepEqual(await listed(), []);
+    assert.equal(logs.filter((entry) => entry.level === "warn" && entry.line.includes("SERVER_PUBLIC_HOST")).length, 1);
+  });
+
+  test(`a legacy id is still accepted when the configured host is ${publicHost === undefined ? "absent" : "empty"}`, BOUND, async (t) => {
+    const { tunnelServer, connect, listed } = setup(t, { publicHost });
+    const socket = connect({ id: "5b0c8f0e-6c60-4f2e-9d3a-0f6f3f0a7d11" });
+    assert.deepEqual(await listed(), ["5b0c8f0e-6c60-4f2e-9d3a-0f6f3f0a7d11"]);
+    assert.equal(tunnelServer.isConnected("5b0c8f0e-6c60-4f2e-9d3a-0f6f3f0a7d11"), true);
+    assert.deepEqual(socket.closes, []);
+  });
+}
+
+test("a socket that closes before its proof logs no connected and no disconnected line for its id", { todo: "AC-2", ...BOUND }, (t) => {
+  const { connect, logs } = setup(t);
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id });
+  nonceOf(socket);
+  socket.close(1001, "going away");
+  assert.deepEqual(logs.filter((entry) => /Proxy (dis)?connected/.test(entry.line)), []);
+});
+
+test("a refused proof logs no connected and no disconnected line for its id", { todo: "AC-2", ...BOUND }, (t) => {
+  const { connect, logs } = setup(t);
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id });
+  socket.receive(identity.proof(nonceOf(socket), "evil.example"));
+  assert.deepEqual(logs.filter((entry) => /Proxy (dis)?connected/.test(entry.line)), []);
+});
+
+test("a verified connection logs connected after its proof and disconnected when it closes", BOUND, (t) => {
+  const { connect, logs } = setup(t);
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id });
+  socket.receive(identity.proof(nonceOf(socket)));
+  socket.close(1001, "going away");
+  const lines = logs.map((entry) => entry.line).filter((line) => /Proxy (dis)?connected/.test(line));
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /Proxy connected/);
+  assert.match(lines[1], /Proxy disconnected/);
+});
+
+test("a value from the request is written to the log line with JSON.stringify", { todo: "AC-2", ...BOUND }, (t) => {
+  const { connect, logs } = setup(t);
+  const id = "legacy\n[tunnel] Proxy connected: forged";
+  const socket = connect({ id });
+  socket.close(1001, "going away");
+  const lines = logs.map((entry) => entry.line).filter((line) => line.includes("legacy"));
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    assert.equal(line.includes("\n"), false);
+    assert.ok(line.includes(JSON.stringify(id)));
+  }
 });
 
 for (const [label, mutate] of [
