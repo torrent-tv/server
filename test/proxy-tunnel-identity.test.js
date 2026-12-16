@@ -477,3 +477,134 @@ test("registerConnection lets an unverified connection take the id of a verified
   assert.deepEqual(second.closes, []);
   assert.equal(tunnelServer.isConnected("k1-abc"), true);
 });
+
+/** Every log line of both levels, as the tests capture them. */
+function captureLogs(t) {
+  const lines = [];
+  for (const level of ["log", "warn"]) {
+    t.mock.method(console, level, (...args) => { lines.push(args.join(" ")); });
+  }
+  return lines;
+}
+
+const REPLACED = (id, previous, next) => `[tunnel] Proxy ${JSON.stringify(id)} replaced its connection (previous: ${previous}, new: ${next})`;
+
+for (const [previousVerified, newVerified, previous, next] of [
+  [true, true, "key proved", "key proved"],
+  [false, true, "no proof", "key proved"],
+  [false, false, "no proof", "no proof"]
+]) {
+  test(`registerConnection logs one replaced line when ${previous} is replaced by ${next}`, { ...BOUND, todo: "AC-3" }, (t) => {
+    const lines = captureLogs(t);
+    const tunnelServer = createProxyTunnelServer();
+    tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: previousVerified });
+    tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: newVerified });
+    assert.deepEqual(lines.filter((line) => line.includes("replaced")), [REPLACED("k1-abc", previous, next)]);
+  });
+}
+
+test("registerConnection writes the id of the replaced line with JSON.stringify", { ...BOUND, todo: "AC-3" }, (t) => {
+  const lines = captureLogs(t);
+  const tunnelServer = createProxyTunnelServer();
+  const id = 'k1-"x\nforged line';
+  tunnelServer.registerConnection(id, fakeSocket(), { verified: true });
+  tunnelServer.registerConnection(id, fakeSocket(), { verified: true });
+  assert.deepEqual(lines.filter((line) => line.includes("replaced")), [REPLACED(id, "key proved", "key proved")]);
+  assert.equal(lines.some((line) => line.includes("\n")), false);
+});
+
+test("registerConnection logs no replaced line for a first connection, a closed previous one or a refused unverified newcomer", BOUND, (t) => {
+  const lines = captureLogs(t);
+  const tunnelServer = createProxyTunnelServer();
+  const first = fakeSocket();
+  tunnelServer.registerConnection("k1-abc", first, { verified: true });
+  tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: false });
+  first.close(1000, "gone");
+  tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: true });
+  const closedUnregistered = fakeSocket();
+  closedUnregistered.readyState = 3;
+  tunnelServer.registerConnection("k1-other", closedUnregistered, { verified: true });
+  tunnelServer.registerConnection("k1-other", fakeSocket(), { verified: true });
+  assert.deepEqual(lines.filter((line) => line.includes("replaced")), []);
+});
+
+test("a valid proof of the same key logs the replaced line once through the route", { ...BOUND, todo: "AC-3" }, (t) => {
+  const { connect, logs } = setup(t);
+  const identity = makeIdentity();
+  const first = connect({ id: identity.id });
+  first.receive(identity.proof(nonceOf(first)));
+  const second = connect({ id: identity.id });
+  second.receive(identity.proof(nonceOf(second)));
+  assert.deepEqual(logs.map((entry) => entry.line).filter((line) => line.includes("replaced its connection")), [REPLACED(identity.id, "key proved", "key proved")]);
+});
+
+test("a proof from an unverified newcomer against a verified connection logs no replaced line through the route", BOUND, (t) => {
+  const { connect, logs } = setup(t);
+  const real = makeIdentity();
+  const attacker = makeIdentity();
+  const first = connect({ id: real.id });
+  first.receive(real.proof(nonceOf(first)));
+  const second = connect({ id: real.id });
+  second.receive(attacker.proof(nonceOf(second)));
+  assert.deepEqual(logs.filter((entry) => entry.line.includes("replaced")), []);
+});
+
+for (const value of [
+  "webauth.courses/path",
+  "user:pw@webauth.courses",
+  "https://webauth.courses",
+  "web auth.courses",
+  "web\tauth.courses",
+  "web\nauth.courses",
+  "webauth.courses\nforged line",
+  "webauth.courses?x=1",
+  "webauth.courses#top",
+  "webauth.courses\\path",
+  "["
+]) {
+  test(`SERVER_PUBLIC_HOST ${JSON.stringify(value)} is reported as invalid, quoted, and every k1 proof is refused`, { ...BOUND, todo: "AC-4" }, async (t) => {
+    const { tunnelServer, clientsStore, connect, listed, logs } = setup(t, { publicHost: value });
+    const identity = makeIdentity();
+    const socket = connect({ id: identity.id });
+    // Signed over the host part, so only the value's validity can refuse it.
+    socket.receive(identity.proof(nonceOf(socket), HOST));
+    assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+    assert.equal(tunnelServer.isConnected(identity.id), false);
+    assert.deepEqual(clientsStore.listClients(), []);
+    assert.deepEqual(await listed(), []);
+    const warnings = logs.filter((entry) => entry.level === "warn" && entry.line.includes("SERVER_PUBLIC_HOST"));
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].line.includes(`SERVER_PUBLIC_HOST is invalid: ${JSON.stringify(value)}`), warnings[0].line);
+    assert.equal(warnings[0].line.includes("not set"), false);
+    assert.equal(warnings[0].line.includes("\n"), false);
+  });
+}
+
+test("a legacy id is still accepted when SERVER_PUBLIC_HOST is invalid", BOUND, async (t) => {
+  const { tunnelServer, connect, listed } = setup(t, { publicHost: "webauth.courses/path" });
+  const legacyId = "5b0c8f0e-6c60-4f2e-9d3a-0f6f3f0a7d11";
+  const socket = connect({ id: legacyId });
+  assert.deepEqual(await listed(), [legacyId]);
+  assert.equal(tunnelServer.isConnected(legacyId), true);
+  assert.deepEqual(socket.closes, []);
+});
+
+test("an unset SERVER_PUBLIC_HOST is still reported as not set, not as invalid", BOUND, (t) => {
+  const { connect, logs } = setup(t, { publicHost: "   " });
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id });
+  socket.receive(identity.proof(nonceOf(socket)));
+  const warnings = logs.filter((entry) => entry.level === "warn" && entry.line.includes("SERVER_PUBLIC_HOST"));
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].line.includes("SERVER_PUBLIC_HOST is not set"), warnings[0].line);
+  assert.equal(warnings[0].line.includes("invalid"), false);
+});
+
+test("a SERVER_PUBLIC_HOST with surrounding whitespace is a valid host", BOUND, async (t) => {
+  const { connect, listed } = setup(t, { publicHost: "  webauth.courses \n" });
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id });
+  socket.receive(identity.proof(nonceOf(socket)));
+  assert.deepEqual(socket.closes, []);
+  assert.deepEqual(await listed(), [identity.id]);
+});
