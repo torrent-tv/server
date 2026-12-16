@@ -37,21 +37,21 @@ async function appWith(t, { connectedIds = [] } = {}) {
 
 const register = (app, body) => app.inject({ method: "POST", url: "/api/proxy-clients/register", payload: body });
 
-test("the register route answers 200 with the id and name of the request, and nothing else", { todo: "AC-7", ...BOUND }, async (t) => {
+test("the register route answers 200 with the id and name of the request, and nothing else", BOUND, async (t) => {
   const { app } = await appWith(t);
   const response = await register(app, { id: "legacy-1", name: "Kitchen", baseUrl: "http://192.168.1.9:3000" });
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.json(), { client: { id: "legacy-1", name: "Kitchen" } });
 });
 
-test("the register route stores no record for a new id and does not call upsertClient", { todo: "AC-7", ...BOUND }, async (t) => {
+test("the register route stores no record for a new id and does not call upsertClient", BOUND, async (t) => {
   const { app, clientsStore, upserts } = await appWith(t);
   await register(app, { id: "legacy-1", name: "Kitchen", baseUrl: "http://192.168.1.9:3000" });
   assert.deepEqual(clientsStore.listClients(), []);
   assert.equal(upserts(), 0);
 });
 
-test("the register route leaves the record of a connected proxy with the same id as it was", { todo: "AC-7", ...BOUND }, async (t) => {
+test("the register route leaves the record of a connected proxy with the same id as it was", BOUND, async (t) => {
   const { app, clientsStore } = await appWith(t, { connectedIds: ["legacy-1"] });
   clientsStore.upsertClient({ id: "legacy-1", name: "Real", baseUrl: "http://10.0.0.2:3000" });
   const before = structuredClone(clientsStore.listClients());
@@ -62,7 +62,7 @@ test("the register route leaves the record of a connected proxy with the same id
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/proxy-clients" })).json(), listBefore);
 });
 
-test("GET /api/proxy-clients is the same after a register call", { todo: "AC-7", ...BOUND }, async (t) => {
+test("GET /api/proxy-clients is the same after a register call", BOUND, async (t) => {
   const { app } = await appWith(t, { connectedIds: ["legacy-1"] });
   const before = (await app.inject({ method: "GET", url: "/api/proxy-clients" })).json();
   await register(app, { id: "legacy-1", name: "Kitchen", baseUrl: "http://192.168.1.9:3000" });

@@ -193,7 +193,7 @@ app.get("/ws/browser-signal", { websocket: true }, (socket, req) =>
 );
 
 app.post("/api/proxy-clients/register", async (req, reply) =>
-  handleApiProxyClientsRegisterPost(req, reply, { clientsStore, serverToken })
+  handleApiProxyClientsRegisterPost(req, reply)
 );
 app.get("/api/proxy-clients", async (req, reply) =>
   handleApiProxyClientsGet(req, reply, { clientsStore, tunnelServer })
