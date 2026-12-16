@@ -29,19 +29,21 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    connection is ignored.
 3. `k1-` id: send `{ type: "identity-challenge", nonce }`, start a timer of
    `IDENTITY_PROOF_TIMEOUT_MS = 10_000` (owner's figure in the issue, "How" 2).
-   Listen for the first message. `host` is the request's `Host` header, lower
-   case; empty or missing is a failed proof.
-   - the first message is not a valid `identity-proof` or fails `verifyProof`:
-     clear the timer, close 1008 `identity proof failed`, log the reason class
-     (bad shape, id mismatch, signature) and the expected host, never the nonce
-     or signature;
-   - valid: clear the timer, then do what the code does today after the checks:
-     `upsertClient` (name and base URL from the headers, only now),
-     `registerConnection(id, socket, { followsMoves, verified: true })`.
-   - the timer fires first: close 1008 `identity proof required`.
+   Listen to every message until a valid proof. `host` is the request's `Host`
+   header, lower case; empty or missing is a failed proof.
+   - a message whose type is not `identity-proof` (a proxy sends `proxy-state`
+     and `proxy-endpoint` at `open`, before it has the challenge): discarded,
+     neither stored nor relayed; the connection stays open and the timer runs;
+   - an `identity-proof` that fails `verifyProof`: clear the timer, close 1008
+     `identity proof failed`, log the reason class (bad shape, id mismatch,
+     signature) and the expected host, never the nonce or signature;
+   - a valid `identity-proof`: clear the timer, then do what the code does today
+     after the checks: `upsertClient` (name and base URL from the headers, only
+     now), `registerConnection(id, socket, { followsMoves, verified: true })`.
+   - no valid proof within the timer: close 1008 `identity proof required`.
    - the socket closes first: clear the timer.
-   Messages that arrive before the proof are discarded: none of them reaches
-   `onMessage`, so no signal is relayed and nothing is stored.
+   Messages that arrive before the valid proof never reach `onMessage`, so no
+   signal is relayed and nothing is stored.
 4. The challenge state is per connection (closure); nothing is stored, so a
    restarted server or the other server slot verifies the same way.
 
@@ -61,8 +63,9 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
 ## 4. Registration route: `routes/api/proxy-clients/register/post.js`
 
 The route stops calling `upsertClient`. It answers `200 { client: { id, name } }`
-with the `id` and `name` of the body for a body that has a non-empty string `id`
-(400 as today otherwise); the token check, `buildReachableBaseUrl`,
+with the `id` and `name` of the body. The request validation stays unchanged
+(`routes/api/proxy-clients/register/post.js:125-130`: 400 for a missing or empty
+`id`, 400 for a missing or empty `baseUrl`); the token check, `buildReachableBaseUrl`,
 `normalizeRemoteIp` and `toClientSummary` are deleted. It stays so that proxies
 released earlier, which register over HTTP, get an answer and keep running;
 deleting it belongs to ending legacy acceptance. `server.js:196` no longer
@@ -72,7 +75,7 @@ passes `clientsStore` and `serverToken`.
 
 1. Messages sent by the proxy at `open` (`proxy-state`, `proxy-endpoint`, sent by
    `onConnect` in the proxy's `bin/cli.js`) arrive before its proof and are
-   discarded; the new proxy repeats them after the proof (proxy design 2.3).
+   discarded (the connection stays open); the new proxy repeats them after the proof (proxy design 2.3).
 2. Host: the server reads the `Host` header; the proxy signs the host of
    `--server-url`. Whether the reverse proxy in front of the server keeps the
    header is an assumption, settled by AC-9 and by the failure log line that
