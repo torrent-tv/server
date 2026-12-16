@@ -66,6 +66,15 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
       `identity proof failed`; the server logs once at startup that
       `SERVER_PUBLIC_HOST` is not set and, on each refusal, a line naming
       `SERVER_PUBLIC_HOST`. Legacy ids are accepted as before.
+   3a. A set `SERVER_PUBLIC_HOST` that is not a host (contains whitespace,
+      `/`, `\`, `?`, `#` or `@` after trimming, or `new URL("https://" + value)`
+      throws) is invalid, not unset. One function in the route module judges
+      the value (`unset`, `invalid` or the host) and `server.js` uses it for the
+      startup warning, so the two never disagree. Refusal line:
+      `... : no-public-host, SERVER_PUBLIC_HOST is invalid: <JSON.stringify(value)>`;
+      startup line: `[server] SERVER_PUBLIC_HOST is invalid: <JSON.stringify(value)>: every proxy with a k1- id is refused at the tunnel`.
+      Every `k1-` proof is refused as when unset. Before this, `host/path` was
+      silently reduced to `host`.
    4. A socket that closes before a valid proof logs no "connected" and no
       "disconnected" line for its id (it was never registered).
    5. Log values that come from the request (id, host) are written with
@@ -79,6 +88,11 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    new connection is verified, or the existing one is not. When the existing
    one is verified and the new one is not: close the new socket 1008
    `identity proof failed` and keep the existing one; register nothing.
+3. When an open connection is replaced the server logs once
+   `[tunnel] Proxy <id> replaced its connection (previous: <key proved|no proof>, new: <key proved|no proof>)`,
+   `<id>` through `JSON.stringify`, so a takeover and a reconnect are visible.
+   Nothing is logged when no open connection existed or the newcomer is refused
+   (AC-3).
 3. A legacy id never equals a verified id (verified ids start with `k1-`), so in
    the route the second case cannot occur; the rule is kept in
    `registerConnection` so the service is safe on its own (AC-5, tested at

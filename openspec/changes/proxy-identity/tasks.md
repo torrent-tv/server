@@ -7,10 +7,14 @@ after the add-on release carrying the new proxy.
 - [ ] 1. `services/proxy-identity-proof.js`: `makeNonce`, `proofText`,
       `idOfPublicKey`, `verifyProof`, `isKeyId` (new, not yet used). AC-4.
 - [ ] 2. `services/proxy-tunnel-server.js`: `registerConnection` option
-      `verified`, replacement rule. AC-3, AC-5 (legacy cannot replace).
+      `verified`, replacement rule, replaced-connection log line. AC-3, AC-5
+      (legacy cannot replace).
 - [ ] 3. `routes/ws/proxy-tunnel/get.js`: challenge, proof wait with
       `IDENTITY_PROOF_TIMEOUT_MS`, legacy path, registration after proof. AC-2,
       AC-3, AC-4, AC-5.
+- [ ] 3a. `routes/ws/proxy-tunnel/get.js` and `server.js`: one function judges
+      `SERVER_PUBLIC_HOST` (unset, invalid, host); the refusal and the startup
+      warning say "invalid" and quote the value. AC-4.
 - [ ] 4. `routes/api/proxy-clients/register/post.js` and `server.js:196`: the
       route writes nothing and echoes `{ client: { id, name } }`. AC-7.
 - [ ] 5. `README.md` (register route and tunnel description), changeset
@@ -66,7 +70,12 @@ code exists.
    `JSON.stringify`.
 2. AC-3: another key with the id of a verified proxy: newcomer closed 1008
    `identity proof failed`, first stays open and receives signals; key of one
-   id presented for another id; same key reconnecting replaces as `replaced`.
+   id presented for another id; same key reconnecting replaces as `replaced`;
+   the replaced-connection line (AC-3): exact text for verified over verified,
+   verified over unverified and unverified over unverified; `JSON.stringify` of
+   an id with a quote and a newline; no line for a refused unverified newcomer,
+   for a first connection or for a closed previous one; once on the route for a
+   reconnect of the same key.
 3. AC-4: signature over another host, another nonce, a nonce of another
    connection; the host is the injected `publicHost` (the `SERVER_PUBLIC_HOST`
    dependency of the route): a proof over the request's own `Host`
@@ -74,7 +83,12 @@ code exists.
    `publicHost` is compared in lower case; the port of `publicHost` is part of
    the text; the request's `Host` header, missing or not, does not matter; an
    unset or empty `publicHost` refuses a valid `k1-` proof and still accepts a
-   legacy id; boundary shapes:
+   legacy id; an invalid `publicHost` (path, user info, scheme, inner whitespace,
+   newline, `[`) refuses a valid proof over the host part and logs one warning
+   `SERVER_PUBLIC_HOST is invalid: <JSON.stringify(value)>` and never "is not
+   set"; the startup warning is not tested here (`server.js` is not imported by
+   tests; it uses the same function, design 2.5.3a);
+   boundary shapes:
    no signature, key of 31 bytes, signature not a string, signature of the
    wrong length. All close 1008 `identity proof failed` and register nothing.
 4. AC-5: no proof: open at 9 999 ms, closed 1008 `identity proof required` at
