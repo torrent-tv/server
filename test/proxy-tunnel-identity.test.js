@@ -88,7 +88,7 @@ function nonceOf(socket) {
 
 const proofSignal = { sessionId: "s1", signal: { type: "answer", sdp: "v=0" } };
 
-test("a k1 proxy that has not proved its key is not listed and no signal reaches it or comes from it", { todo: "AC-2", ...BOUND }, async (t) => {
+test("a k1 proxy that has not proved its key is not listed and no signal reaches it or comes from it", BOUND, async (t) => {
   const { tunnelServer, signals, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -101,7 +101,7 @@ test("a k1 proxy that has not proved its key is not listed and no signal reaches
   assert.deepEqual(signals, []);
 });
 
-test("a k1 proxy that sent a valid proof is listed and signals flow both ways", { todo: "AC-2", ...BOUND }, async (t) => {
+test("a k1 proxy that sent a valid proof is listed and signals flow both ways", BOUND, async (t) => {
   const { tunnelServer, signals, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -115,7 +115,7 @@ test("a k1 proxy that sent a valid proof is listed and signals flow both ways", 
   assert.deepEqual(signals, [proofSignal]);
 });
 
-test("the name and base URL of a k1 proxy are stored only after its proof", { todo: "AC-2", ...BOUND }, (t) => {
+test("the name and base URL of a k1 proxy are stored only after its proof", BOUND, (t) => {
   const { clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: "Living room" });
@@ -127,7 +127,7 @@ test("the name and base URL of a k1 proxy are stored only after its proof", { to
   assert.equal(record.baseUrl, "http://192.168.1.5:3000");
 });
 
-test("a proof made with another key for the id of a verified proxy closes the newcomer with 1008 and leaves the first connection open", { todo: "AC-3", ...BOUND }, async (t) => {
+test("a proof made with another key for the id of a verified proxy closes the newcomer with 1008 and leaves the first connection open", BOUND, async (t) => {
   const { tunnelServer, signals, connect, listed } = setup(t);
   const real = makeIdentity();
   const attacker = makeIdentity();
@@ -147,7 +147,7 @@ test("a proof made with another key for the id of a verified proxy closes the ne
   assert.deepEqual(signals, []);
 });
 
-test("a proof made by the key of the id for the id of another proxy is refused", { todo: "AC-3", ...BOUND }, async (t) => {
+test("a proof made by the key of the id for the id of another proxy is refused", BOUND, async (t) => {
   const { connect, listed } = setup(t);
   const real = makeIdentity();
   const attacker = makeIdentity();
@@ -158,7 +158,7 @@ test("a proof made by the key of the id for the id of another proxy is refused",
   assert.deepEqual(await listed(), []);
 });
 
-test("a connection verified through the route cannot be replaced by an unverified one", { todo: "AC-3", ...BOUND }, (t) => {
+test("a connection verified through the route cannot be replaced by an unverified one", BOUND, (t) => {
   const { tunnelServer, connect } = setup(t);
   const identity = makeIdentity();
   const verified = connect({ id: identity.id });
@@ -170,7 +170,7 @@ test("a connection verified through the route cannot be replaced by an unverifie
   assert.equal(tunnelServer.isConnected(identity.id), true);
 });
 
-test("a valid proof of the same key replaces the earlier connection of that proxy as replaced", { todo: "AC-3", ...BOUND }, async (t) => {
+test("a valid proof of the same key replaces the earlier connection of that proxy as replaced", BOUND, async (t) => {
   const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const first = connect({ id: identity.id });
@@ -183,7 +183,7 @@ test("a valid proof of the same key replaces the earlier connection of that prox
   assert.deepEqual(await listed(), [identity.id]);
 });
 
-test("a signature over another host is refused with 1008 and nothing is registered", { todo: "AC-4", ...BOUND }, async (t) => {
+test("a signature over another host is refused with 1008 and nothing is registered", BOUND, async (t) => {
   const { tunnelServer, clientsStore, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: HOST });
@@ -194,7 +194,7 @@ test("a signature over another host is refused with 1008 and nothing is register
   assert.deepEqual(await listed(), []);
 });
 
-test("a signature over another nonce is refused with 1008 and nothing is registered", { todo: "AC-4", ...BOUND }, async (t) => {
+test("a signature over another nonce is refused with 1008 and nothing is registered", BOUND, async (t) => {
   const { tunnelServer, clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -205,7 +205,7 @@ test("a signature over another nonce is refused with 1008 and nothing is registe
   assert.deepEqual(clientsStore.listClients(), []);
 });
 
-test("a proof made for the nonce of another connection is refused", { todo: "AC-4", ...BOUND }, (t) => {
+test("a proof made for the nonce of another connection is refused", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const other = connect({ id: identity.id });
@@ -215,7 +215,7 @@ test("a proof made for the nonce of another connection is refused", { todo: "AC-
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("the Host header is read in lower case: a proof over the lower-case host is accepted for a mixed-case header", { todo: "AC-4", ...BOUND }, async (t) => {
+test("the Host header is read in lower case: a proof over the lower-case host is accepted for a mixed-case header", BOUND, async (t) => {
   const { connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "WebAuth.Courses:8443" });
@@ -224,7 +224,7 @@ test("the Host header is read in lower case: a proof over the lower-case host is
   assert.deepEqual(await listed(), [identity.id]);
 });
 
-test("a proof over the host without its port is refused when the Host header carries a port", { todo: "AC-4", ...BOUND }, (t) => {
+test("a proof over the host without its port is refused when the Host header carries a port", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "webauth.courses:8443" });
@@ -232,7 +232,7 @@ test("a proof over the host without its port is refused when the Host header car
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("a request with no Host header cannot pass a proof", { todo: "AC-4", ...BOUND }, (t) => {
+test("a request with no Host header cannot pass a proof", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: null });
@@ -246,7 +246,7 @@ for (const [label, mutate] of [
   ["a proof with a signature that is not a string", (proof) => ({ ...proof, signature: 5 })],
   ["a proof with a signature of another length", (proof) => ({ ...proof, signature: Buffer.alloc(10, 1).toString("base64url") })]
 ]) {
-  test(`${label} is refused with 1008`, { todo: "AC-4", ...BOUND }, (t) => {
+  test(`${label} is refused with 1008`, BOUND, (t) => {
     const { connect } = setup(t);
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
@@ -255,7 +255,7 @@ for (const [label, mutate] of [
   });
 }
 
-test("a proxy-state sent before the proof is neither stored nor relayed and the connection stays open, and a valid proof after it registers the proxy", { todo: "AC-2", ...BOUND }, async (t) => {
+test("a proxy-state sent before the proof is neither stored nor relayed and the connection stays open, and a valid proof after it registers the proxy", BOUND, async (t) => {
   const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -271,7 +271,7 @@ test("a proxy-state sent before the proof is neither stored nor relayed and the 
   assert.equal(tunnelServer.stateOf(identity.id), null);
 });
 
-test("a k1 connection that sends no proof is closed with 1008 identity proof required at 10 seconds and not before", { todo: "AC-5", ...BOUND }, async (t) => {
+test("a k1 connection that sends no proof is closed with 1008 identity proof required at 10 seconds and not before", BOUND, async (t) => {
   const { tunnelServer, clientsStore, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -285,7 +285,7 @@ test("a k1 connection that sends no proof is closed with 1008 identity proof req
   assert.deepEqual(await listed(), []);
 });
 
-test("a valid proof stops the 10 second timer", { todo: "AC-5", ...BOUND }, (t) => {
+test("a valid proof stops the 10 second timer", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -295,7 +295,7 @@ test("a valid proof stops the 10 second timer", { todo: "AC-5", ...BOUND }, (t) 
   assert.equal(socket.readyState, 1);
 });
 
-test("a k1 connection that closes before its proof is not closed again at 10 seconds", { todo: "AC-5", ...BOUND }, (t) => {
+test("a k1 connection that closes before its proof is not closed again at 10 seconds", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -317,7 +317,7 @@ test("a legacy id with no proof is accepted at once and stays open after 10 seco
   assert.equal(socket.sent.filter((message) => message.type === "signal").length, 1);
 });
 
-test("a k1 id with no proof never replaces a verified connection", { todo: "AC-5", ...BOUND }, (t) => {
+test("a k1 id with no proof never replaces a verified connection", BOUND, (t) => {
   const { tunnelServer, connect } = setup(t);
   const identity = makeIdentity();
   const verified = connect({ id: identity.id });
@@ -329,7 +329,7 @@ test("a k1 id with no proof never replaces a verified connection", { todo: "AC-5
   assert.equal(tunnelServer.isConnected(identity.id), true);
 });
 
-test("registerConnection keeps a verified connection and closes an unverified newcomer with 1008", { todo: "AC-5", ...BOUND }, (t) => {
+test("registerConnection keeps a verified connection and closes an unverified newcomer with 1008", BOUND, (t) => {
   const tunnelServer = createProxyTunnelServer();
   const changes = [];
   tunnelServer.setConnectionHandler((proxyId, connected) => { changes.push([proxyId, connected]); });
@@ -348,7 +348,7 @@ test("registerConnection keeps a verified connection and closes an unverified ne
   assert.equal(second.sent.length, 0);
 });
 
-test("registerConnection with no verified option is unverified and cannot replace a verified connection", { todo: "AC-5", ...BOUND }, () => {
+test("registerConnection with no verified option is unverified and cannot replace a verified connection", BOUND, () => {
   const tunnelServer = createProxyTunnelServer();
   const first = fakeSocket();
   const second = fakeSocket();

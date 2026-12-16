@@ -80,6 +80,8 @@ export function createProxyTunnelServer() {
    * @type {WeakSet<import("ws").WebSocket>}
    */
   const followingMoves = new WeakSet();
+  /** Sockets whose proxy proved its key (torrent-tv/meta#475). */
+  const verifiedSockets = new WeakSet();
 
   const connectedProxies = () => {
     const proxies = [];
@@ -213,18 +215,28 @@ export function createProxyTunnelServer() {
   return {
     /**
      * Register a WebSocket connection for the given proxy ID.
-     * If a previous connection exists it is closed and replaced.
+     * If a previous connection exists it is closed and replaced, unless it
+     * is verified and the new one is not: then the new one is closed.
      *
      * @param {string} proxyId
      * @param {import("ws").WebSocket} socket
+     * @param {{ followsMoves?: boolean, verified?: boolean }} [options]
      * @returns {void}
      */
-    registerConnection(proxyId, socket, { followsMoves = false } = {}) {
+    registerConnection(proxyId, socket, { followsMoves = false, verified = false } = {}) {
       const previousSocket = connections.get(proxyId);
-      if (previousSocket && previousSocket.readyState < 2 /* CLOSING */) {
+      const previousOpen = previousSocket && previousSocket.readyState < 2 /* CLOSING */;
+      if (previousOpen && !verified && verifiedSockets.has(previousSocket)) {
+        socket.close(1008, "identity proof failed");
+        return;
+      }
+      if (previousOpen) {
         previousSocket.close(1000, "replaced");
       }
       connections.set(proxyId, socket);
+      if (verified) {
+        verifiedSockets.add(socket);
+      }
       if (followsMoves) {
         followingMoves.add(socket);
       }

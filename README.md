@@ -68,7 +68,7 @@ graph TB
 
 Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 
-- **Proxy client registry** — proxies register and send heartbeats; the store tracks them.
+- **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
 - **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`). The films a proxy holds never leave the server.
 - **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.
 - **Static file serving** — serves the frontend from `public/`.
@@ -76,7 +76,7 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 ### HTTP / WebSocket Routes
 
 ```
-POST /api/proxy-clients/register      register a proxy client
+POST /api/proxy-clients/register      answers 200 and writes nothing (kept for proxies released before the tunnel registered them)
 GET  /api/proxy-clients               list all registered proxy clients
 GET  /api/proxy-clients/health        the connected proxies and their last stated metrics
 POST /api/proxy-clients/choose        the proxy this viewer should connect to, for a film
@@ -112,6 +112,7 @@ The provider-separated response format, anime routing and artwork selection are 
 
 Each proxy client opens one persistent WebSocket to this endpoint after starting. The server uses it for two purposes:
 
+- **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity-challenge` with a random nonce and is listed, stored and relayed only after an `identity-proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the request's `Host`; a wrong proof closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A verified connection is never replaced by an unverified one. A proxy with another id is accepted as legacy without a proof.
 - **Proxy state** — a proxy sends `proxy-state` (`metrics`, `holds`) when it changes and on every new connection; the server answers its keepalive `ping` with `rtt-probe`, and the proxy's `rtt-echo` gives the tunnel round trip on the server's own clock. Nothing is asked of a proxy when a viewer is placed.
 - **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser.
 
