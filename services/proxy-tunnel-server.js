@@ -231,6 +231,8 @@ export function createProxyTunnelServer() {
         return;
       }
       if (previousOpen) {
+        const stateOf = (isVerified) => (isVerified ? "key proved" : "no proof");
+        console.log(`[tunnel] Proxy ${JSON.stringify(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
         previousSocket.close(1000, "replaced");
       }
       connections.set(proxyId, socket);

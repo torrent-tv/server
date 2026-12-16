@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.1
+
+### Patch Changes
+
+- The server now logs a replaced proxy connection and reports an invalid SERVER_PUBLIC_HOST as invalid.
+
 ## 0.67.0
 
 ### Minor Changes

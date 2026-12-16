@@ -16,7 +16,7 @@ import { handleApiProxyClientsHealthGet } from "./routes/api/proxy-clients/healt
 import { handleApiProxyClientsChoosePost } from "./routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsCanServePost } from "./routes/api/proxy-clients/can-serve/post.js";
 import { handleApiClientLogsPost } from "./routes/api/client-logs/post.js";
-import { handleWsProxyTunnel } from "./routes/ws/proxy-tunnel/get.js";
+import { handleWsProxyTunnel, judgePublicHost, publicHostProblem } from "./routes/ws/proxy-tunnel/get.js";
 import { handleWsBrowserSignal } from "./routes/ws/browser-signal/get.js";
 import { createSignalHub } from "./services/signal-hub.js";
 import { createInstanceRole } from "./services/instance-role.js";
@@ -334,8 +334,9 @@ try {
   });
   await app.listen({ port, host: "0.0.0.0" });
   console.log(`[server] Listening on http://localhost:${port}`);
-  if (publicHost.trim() === "") {
-    console.warn("[server] SERVER_PUBLIC_HOST is not set: every proxy with a k1- id is refused at the tunnel");
+  const judgedPublicHost = judgePublicHost(publicHost);
+  if (judgedPublicHost.state !== "host") {
+    console.warn(`[server] ${publicHostProblem(judgedPublicHost)}: every proxy with a k1- id is refused at the tunnel`);
   }
   console.log(`[server] Token validation: ${serverToken ? "enabled" : "disabled (PROXY_TOKEN not set)"}`);
   // After listening, so a peer that starts at the same moment always reaches
