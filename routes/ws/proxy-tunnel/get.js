@@ -5,20 +5,35 @@ import { isKeyId, makeNonce, proofFailure } from "../../../services/proxy-identi
 const IDENTITY_PROOF_TIMEOUT_MS = 10_000;
 
 /**
- * The host a proof must be signed over, in `URL.host` form and lower case:
- * the server's public host from `SERVER_PUBLIC_HOST`.
+ * Judge `SERVER_PUBLIC_HOST`: unset, invalid, or the host a proof must be
+ * signed over (`URL.host` form, lower case). Used by the tunnel route and by
+ * the startup warning in `server.js`, so the two never disagree.
  *
  * @param {string | undefined} publicHost
- * @returns {string} Empty when unset or not a host.
+ * @returns {{ state: "unset" } | { state: "invalid", value: string } | { state: "host", host: string }}
  */
-function expectedHostOf(publicHost) {
-  if (typeof publicHost !== "string" || publicHost.trim().length === 0) return "";
+export function judgePublicHost(publicHost) {
+  if (typeof publicHost !== "string" || publicHost.trim().length === 0) return { state: "unset" };
+  const value = publicHost.trim();
+  if (/[\s/\\?#@]/.test(value)) return { state: "invalid", value: publicHost };
   try {
-    return new URL(`https://${publicHost.trim()}`).host;
+    return { state: "host", host: new URL(`https://${value}`).host };
   } catch {
-    // silent-ok: a value that is not a host is the same as an unset one.
-    return "";
+    // silent-ok: a value that is not a host is reported as invalid.
+    return { state: "invalid", value: publicHost };
   }
+}
+
+/**
+ * The warning text naming `SERVER_PUBLIC_HOST` for an unusable judgement.
+ *
+ * @param {{ state: "unset" } | { state: "invalid", value: string }} judged
+ * @returns {string}
+ */
+export function publicHostProblem(judged) {
+  return judged.state === "invalid"
+    ? `SERVER_PUBLIC_HOST is invalid: ${JSON.stringify(judged.value)}`
+    : "SERVER_PUBLIC_HOST is not set";
 }
 
 /**
@@ -91,8 +106,9 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   // nothing is stored and nothing is relayed: messages other than the proof
   // are discarded here and never reach the tunnel server.
   const nonce = makeNonce();
-  const host = expectedHostOf(publicHost);
-  const expected = host === "" ? "SERVER_PUBLIC_HOST is not set" : `expected host ${JSON.stringify(host)}`;
+  const judged = judgePublicHost(publicHost);
+  const host = judged.state === "host" ? judged.host : "";
+  const expected = judged.state === "host" ? `expected host ${JSON.stringify(host)}` : publicHostProblem(judged);
   let timer = null;
   const stop = () => {
     if (timer !== null) clearTimeout(timer);

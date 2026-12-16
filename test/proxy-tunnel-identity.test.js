@@ -494,7 +494,7 @@ for (const [previousVerified, newVerified, previous, next] of [
   [false, true, "no proof", "key proved"],
   [false, false, "no proof", "no proof"]
 ]) {
-  test(`registerConnection logs one replaced line when ${previous} is replaced by ${next}`, { ...BOUND, todo: "AC-3" }, (t) => {
+  test(`registerConnection logs one replaced line when ${previous} is replaced by ${next}`, BOUND, (t) => {
     const lines = captureLogs(t);
     const tunnelServer = createProxyTunnelServer();
     tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: previousVerified });
@@ -503,7 +503,7 @@ for (const [previousVerified, newVerified, previous, next] of [
   });
 }
 
-test("registerConnection writes the id of the replaced line with JSON.stringify", { ...BOUND, todo: "AC-3" }, (t) => {
+test("registerConnection writes the id of the replaced line with JSON.stringify", BOUND, (t) => {
   const lines = captureLogs(t);
   const tunnelServer = createProxyTunnelServer();
   const id = 'k1-"x\nforged line';
@@ -528,7 +528,7 @@ test("registerConnection logs no replaced line for a first connection, a closed 
   assert.deepEqual(lines.filter((line) => line.includes("replaced")), []);
 });
 
-test("a valid proof of the same key logs the replaced line once through the route", { ...BOUND, todo: "AC-3" }, (t) => {
+test("a valid proof of the same key logs the replaced line once through the route", BOUND, (t) => {
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const first = connect({ id: identity.id });
@@ -562,7 +562,7 @@ for (const value of [
   "webauth.courses\\path",
   "["
 ]) {
-  test(`SERVER_PUBLIC_HOST ${JSON.stringify(value)} is reported as invalid, quoted, and every k1 proof is refused`, { ...BOUND, todo: "AC-4" }, async (t) => {
+  test(`SERVER_PUBLIC_HOST ${JSON.stringify(value)} is reported as invalid, quoted, and every k1 proof is refused`, BOUND, async (t) => {
     const { tunnelServer, clientsStore, connect, listed, logs } = setup(t, { publicHost: value });
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
