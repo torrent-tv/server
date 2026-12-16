@@ -17,8 +17,8 @@ const PROXY_CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
  * @property {string}  id         - Stable unique identifier for the proxy client.
  * @property {string}  name       - Human-readable display name.
  * @property {string}  baseUrl    - Base URL advertised by the proxy (used for display only).
- * @property {string}  createdAt  - ISO timestamp of first registration.
- * @property {string}  lastSeenAt - ISO timestamp of last registration.
+ * @property {string}  createdAt  - ISO timestamp of the first store from a tunnel connection.
+ * @property {string}  lastSeenAt - ISO timestamp of the last store from a tunnel connection.
  * @property {ProxyEndpoint | null} endpoint - Last endpoint reported by the proxy, or null.
  * @property {boolean | null} reachable - Result of the last dial-back probe (null = not probed yet).
  * @property {string | null} lastProbedAt - ISO timestamp of the last dial-back probe, or null.
@@ -37,7 +37,7 @@ const PROXY_CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
  * @property {() => ProxyClientRecord[]} listClients
  *   Return all registered proxy clients.
  * @property {(options: { isConnected: (id: string) => boolean, now?: number, maxIdleMs?: number }) => number} pruneDisconnected
- *   Remove records whose tunnel is closed and whose last registration expired.
+ *   Remove records whose tunnel is closed and whose last store from a tunnel connection expired.
  */
 
 /**
@@ -71,8 +71,8 @@ export function createProxyClientsStore() {
         baseUrl: normalizedBaseUrl,
         createdAt: existing?.createdAt ?? nowIso(),
         lastSeenAt: nowIso(),
-        // Preserve reachability across re-registrations — the proxy re-registers
-        // on every tunnel reconnect, and a fresh record here would wipe a
+        // Preserve reachability across stores — a proxy is stored again on every
+        // tunnel reconnect, and a fresh record here would wipe a
         // previously-probed endpoint.
         endpoint: existing?.endpoint ?? null,
         reachable: existing?.reachable ?? null,

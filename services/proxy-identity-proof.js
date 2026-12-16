@@ -19,7 +19,7 @@ export function makeNonce() {
  * The text a proxy signs: the wire contract shared with the proxy.
  *
  * @param {string} nonce
- * @param {string} host Host header of the tunnel request, lower case, with port.
+ * @param {string} host The server's public host from `SERVER_PUBLIC_HOST`, lower case, in `URL.host` form (with port when not default).
  * @returns {string}
  */
 export function proofText(nonce, host) {
