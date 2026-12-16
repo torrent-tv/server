@@ -16,3 +16,85 @@ after the add-on release carrying the new proxy.
 - [ ] 5. `README.md` (register route and tunnel description), changeset
       (`.changeset/*.md`, one plain sentence) for `CHANGELOG.md`.
 - [ ] 6. After release: field check on the Home Assistant host (AC-9).
+
+## Test plan (server)
+
+Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the
+code exists.
+
+### 1. Scope and risk
+
+1. In scope and the tests covering each:
+   1. `routes/ws/proxy-tunnel/get.js` (challenge, proof, timer, legacy path):
+      `test/proxy-tunnel-identity.test.js`. AC-2, AC-3, AC-4, AC-5. High risk
+      (authentication of a proxy).
+   2. `services/proxy-tunnel-server.js` `registerConnection` (replacement
+      rule): the same file, service-level cases. AC-3, AC-5. High risk.
+   3. `routes/api/proxy-clients/register/post.js`:
+      `test/proxy-clients-register.test.js`. AC-7 (server part). Low risk: the
+      main case and the 400 case.
+   4. `services/proxy-identity-proof.js` is covered through the route tests
+      (every proof shape the route can receive); it has no test file of its
+      own, so the tests stay independent of its function names.
+2. Out of scope: `server.js` wiring (checked by the route tests calling the
+   handlers with the same dependencies); the proxy side and AC-1, AC-6, AC-8
+   (proxy repository); AC-9 (field check); `utils/token.js` (unchanged).
+3. Depth: the proof check and replacement rule get every case of part 3 below;
+   the register route gets one positive group and one negative.
+
+### 2. Types and levels
+
+1. Integration (real `createProxyTunnelServer`, real `createProxyClientsStore`,
+   real route handlers, a fake proxy socket, mocked `setTimeout`):
+   `node --test test/proxy-tunnel-identity.test.js`.
+2. Integration (Fastify `inject()` over the register and list routes):
+   `node --test test/proxy-clients-register.test.js`.
+3. Unit (`registerConnection` with fake sockets), in the first file.
+4. Proofs are made with `crypto.generateKeyPairSync("ed25519")` and the exact
+   text and id of issue meta#475 "How" 1-2, independent of the server code.
+5. End to end: AC-9 only, on the Home Assistant host.
+
+### 3. Case coverage
+
+1. AC-2: no listing, no stored record, no relayed signal in either direction
+   before the proof; a valid proof lists the proxy, stores name and base URL,
+   and signals flow both ways; the challenge is 32 random bytes in base64url;
+   a `proxy-state` sent before the proof is neither stored nor relayed, the
+   connection stays open, and a valid proof after it registers the proxy.
+2. AC-3: another key with the id of a verified proxy: newcomer closed 1008
+   `identity proof failed`, first stays open and receives signals; key of one
+   id presented for another id; same key reconnecting replaces as `replaced`.
+3. AC-4: signature over another host, another nonce, a nonce of another
+   connection; Host header in mixed case (accepted when signed lower case);
+   port part of the host is part of the text; missing Host; boundary shapes:
+   no signature, key of 31 bytes, signature not a string, signature of the
+   wrong length. All close 1008 `identity proof failed` and register nothing.
+4. AC-5: no proof: open at 9 999 ms, closed 1008 `identity proof required` at
+   10 000 ms; a valid proof stops the timer; a socket closed first is not
+   closed again; a legacy id is registered at once and stays open; a `k1-` id
+   without a proof never replaces a verified connection;
+   `registerConnection`: unverified (option false or absent) newcomer is closed
+   1008 and the verified connection stays (no connection-change event for it);
+   verified replaces verified and unverified; unverified replaces unverified;
+   a closed verified connection leaves the id free.
+5. AC-7: the answer is exactly `200 { client: { id, name } }`; no record is
+   written for a new id, none changes for an id already held by a connected
+   proxy, `upsertClient` is not called, `GET /api/proxy-clients` is unchanged;
+   a body with no id is 400.
+6. Not covered: a proof that arrives after the socket closed (the socket emits
+   no message); message ordering across two server slots (nothing is stored,
+   design 2.4); a legacy connection sending a `proof` message (ignored, design
+   2.2: nothing to observe).
+
+### 4. Rules and exit
+
+1. Before the code exists the new tests fail for these reasons: the route
+   sends no `identity-challenge` (AC-2 to AC-5 route cases); `registerConnection`
+   ignores `verified` and replaces (AC-5 service cases); the register route
+   stores a record and answers the full summary (AC-7). Command:
+   `node --test test/proxy-tunnel-identity.test.js test/proxy-clients-register.test.js`.
+   Cases that describe behaviour that already holds (legacy accepted, verified
+   replaces, 400) are not marked `todo`.
+2. No real timers: `mock.timers` for `setTimeout`; no network; every test has a
+   `timeout` bound of 5 s.
+3. Exit: `npm test` (lint plus every test).
