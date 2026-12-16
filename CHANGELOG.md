@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.2
+
+### Patch Changes
+
+- CI no longer pulls from Docker Hub: commitlint runs from npm and the actionlint step is removed.
+
 ## 0.67.1
 
 ### Patch Changes
