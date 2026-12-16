@@ -29,8 +29,11 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    connection is ignored.
 3. `k1-` id: send `{ type: "identity-challenge", nonce }`, start a timer of
    `IDENTITY_PROOF_TIMEOUT_MS = 10_000` (owner's figure in the issue, "How" 2).
-   Listen to every message until a valid proof. `host` is the request's `Host`
-   header, lower case; empty or missing is a failed proof.
+   Listen to every message until a valid proof. `host` is the server's own
+   public host from the environment variable `SERVER_PUBLIC_HOST`, in the form
+   of `URL.host` (host and port when not default), compared in lower case; the
+   request's `Host` header is not used for the proof (see 2.5). When the
+   variable is unset or empty, every proof is a failed proof.
    - a message whose type is not `identity-proof` (a proxy sends `proxy-state`
      and `proxy-endpoint` at `open`, before it has the challenge): discarded,
      neither stored nor relayed; the connection stays open and the timer runs;
@@ -46,6 +49,27 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    signal is relayed and nothing is stored.
 4. The challenge state is per connection (closure); nothing is stored, so a
    restarted server or the other server slot verifies the same way.
+
+5. The expected host and the logs.
+   1. `server.js` reads `process.env.SERVER_PUBLIC_HOST` once and passes it to
+      `handleWsProxyTunnel` as the dependency `publicHost`, as it passes
+      `serverToken` read from `PROXY_TOKEN`; the route lower-cases it, so tests
+      inject it and never set `process.env`. Production sets
+      `SERVER_PUBLIC_HOST: webauth.courses` in `infra/docker-compose.yml`
+      `x-server-environment`.
+   2. Why not the `Host` header: nginx serves any `Host` and forwards it
+      (`infra/nginx/webauth.courses.conf`), so a proof signed over the request's
+      own `Host` binds nothing (reviewer smoke run of server#45: `Host:
+      evil.example` with a victim's proof signed over `evil.example` replaced the
+      victim's connection).
+   3. Unset or empty `SERVER_PUBLIC_HOST`: every `k1-` proof is closed 1008
+      `identity proof failed`; the server logs once at startup that
+      `SERVER_PUBLIC_HOST` is not set and, on each refusal, a line naming
+      `SERVER_PUBLIC_HOST`. Legacy ids are accepted as before.
+   4. A socket that closes before a valid proof logs no "connected" and no
+      "disconnected" line for its id (it was never registered).
+   5. Log values that come from the request (id, host) are written with
+      `JSON.stringify`.
 
 ## 3. Replacement: `services/proxy-tunnel-server.js` `registerConnection`
 
@@ -76,7 +100,8 @@ passes `clientsStore` and `serverToken`.
 1. Messages sent by the proxy at `open` (`proxy-state`, `proxy-endpoint`, sent by
    `onConnect` in the proxy's `bin/cli.js`) arrive before its proof and are
    discarded (the connection stays open); the new proxy repeats them after the proof (proxy design 2.3).
-2. Host: the server reads the `Host` header; the proxy signs the host of
-   `--server-url`. Whether the reverse proxy in front of the server keeps the
-   header is an assumption, settled by AC-9 and by the failure log line that
-   names the expected host.
+2. Host: the server compares the proof with its own `SERVER_PUBLIC_HOST`; the
+   proxy signs the host of `--server-url`. The two agree when the proxy is
+   given the server's public address; the failure log line names the expected
+   host and, when it is unset, `SERVER_PUBLIC_HOST`. Rollout order: proxy
+   release, then the infra variable, then the server release.

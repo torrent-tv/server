@@ -11,8 +11,10 @@ message of that connection until it receives `{ type: "identity-proof",
 publicKey, signature }` that is valid. A proof is valid when `x-proxy-id` equals
 `k1-` plus the hex SHA-256 of the 32-byte raw `publicKey` and `signature` is an
 Ed25519 signature by that key over the UTF-8 text
-`torrent-tv proxy tunnel v1\n<nonce>\n<host>`, `<host>` being the lower-case
-`Host` header of the request.
+`torrent-tv proxy tunnel v1\n<nonce>\n<host>`, `<host>` being the server's
+configured public host (`SERVER_PUBLIC_HOST`, `URL.host` form, compared in lower
+case), never the request's `Host` header. When it is not configured, every
+proof SHALL be refused.
 
 #### Scenario: Before the proof
 - **WHEN** a fake proxy socket has connected and not yet sent a proof
@@ -22,6 +24,22 @@ Ed25519 signature by that key over the UTF-8 text
 #### Scenario: Valid proof
 - **WHEN** the proof is valid
 - **THEN** the proxy is listed and receives signals
+
+#### Scenario: Host not configured
+- **WHEN** `SERVER_PUBLIC_HOST` is unset or empty and a `k1-` proxy sends a valid
+  proof
+- **THEN** the connection is closed with 1008 `identity proof failed`; a legacy
+  id is still accepted
+
+#### Scenario: A proof signed over the request's own Host
+- **WHEN** the request carries `Host: evil.example` and the proof is signed over
+  `evil.example` while `SERVER_PUBLIC_HOST` is `webauth.courses`
+- **THEN** the connection is closed with 1008 `identity proof failed` and a
+  verified connection of that id stays
+
+#### Scenario: A socket closed before its proof
+- **WHEN** a `k1-` socket closes before a valid proof
+- **THEN** no "connected" or "disconnected" line is logged for its id
 
 #### Scenario: Other host or other nonce
 - **WHEN** the signature is over another host or another nonce

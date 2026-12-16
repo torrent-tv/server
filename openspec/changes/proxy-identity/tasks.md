@@ -60,13 +60,21 @@ code exists.
    before the proof; a valid proof lists the proxy, stores name and base URL,
    and signals flow both ways; the challenge is 32 random bytes in base64url;
    a `proxy-state` sent before the proof is neither stored nor relayed, the
-   connection stays open, and a valid proof after it registers the proxy.
+   connection stays open, and a valid proof after it registers the proxy; a
+   socket closed before its proof, or refused, logs no "connected" or
+   "disconnected" line for its id; request values in log lines are written with
+   `JSON.stringify`.
 2. AC-3: another key with the id of a verified proxy: newcomer closed 1008
    `identity proof failed`, first stays open and receives signals; key of one
    id presented for another id; same key reconnecting replaces as `replaced`.
 3. AC-4: signature over another host, another nonce, a nonce of another
-   connection; Host header in mixed case (accepted when signed lower case);
-   port part of the host is part of the text; missing Host; boundary shapes:
+   connection; the host is the injected `publicHost` (the `SERVER_PUBLIC_HOST`
+   dependency of the route): a proof over the request's own `Host`
+   (`evil.example`) is refused and a verified connection stays; a mixed-case
+   `publicHost` is compared in lower case; the port of `publicHost` is part of
+   the text; the request's `Host` header, missing or not, does not matter; an
+   unset or empty `publicHost` refuses a valid `k1-` proof and still accepts a
+   legacy id; boundary shapes:
    no signature, key of 31 bytes, signature not a string, signature of the
    wrong length. All close 1008 `identity proof failed` and register nothing.
 4. AC-5: no proof: open at 9 999 ms, closed 1008 `identity proof required` at
