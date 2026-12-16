@@ -110,9 +110,9 @@ The provider-separated response format, anime routing and artwork selection are 
 
 ### Proxy Tunnel (`/ws/proxy-tunnel`)
 
-Each proxy client opens one persistent WebSocket to this endpoint after starting. The server uses it for two purposes:
+Each proxy client opens one persistent WebSocket to this endpoint after starting. The server uses it for three purposes:
 
-- **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity-challenge` with a random nonce and is listed, stored and relayed only after an `identity-proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the request's `Host`; a wrong proof closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A verified connection is never replaced by an unverified one. A proxy with another id is accepted as legacy without a proof.
+- **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity-challenge` with a random nonce and is listed, stored and relayed only after an `identity-proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the server's own host from `SERVER_PUBLIC_HOST` (the request's `Host` header is not used); a wrong proof, or any proof while `SERVER_PUBLIC_HOST` is unset, closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A verified connection is never replaced by an unverified one. A proxy with another id is accepted as legacy without a proof.
 - **Proxy state** — a proxy sends `proxy-state` (`metrics`, `holds`) when it changes and on every new connection; the server answers its keepalive `ping` with `rtt-probe`, and the proxy's `rtt-echo` gives the tunnel round trip on the server's own clock. Nothing is asked of a proxy when a viewer is placed.
 - **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser.
 

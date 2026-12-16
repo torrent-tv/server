@@ -32,7 +32,8 @@ const PROXY_CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
  *   Insert or update a proxy client record.
  * @property {(id: string, params: { endpoint: ProxyEndpoint | null, reachable: boolean | null, lastProbedAt: string | null }) => ProxyClientRecord} setReachability
  *   Record the reported endpoint and dial-back result. Creates a minimal record
- *   if the proxy reported its endpoint before the HTTP registration landed.
+ *   if the proxy reported its endpoint before its record was stored
+ *   (a record is stored when its tunnel connects, after its proof for a `k1-` id).
  * @property {() => ProxyClientRecord[]} listClients
  *   Return all registered proxy clients.
  * @property {(options: { isConnected: (id: string) => boolean, now?: number, maxIdleMs?: number }) => number} pruneDisconnected
@@ -83,8 +84,8 @@ export function createProxyClientsStore() {
 
     /**
      * Record the reported endpoint and dial-back result for a proxy.
-     * Creates a minimal record if the endpoint report arrives before the HTTP
-     * registration (the two race on tunnel connect); a later `upsertClient`
+     * Creates a minimal record if the endpoint report arrives before the
+     * record is stored on tunnel connect; a later `upsertClient`
      * fills in name/baseUrl and preserves these fields.
      *
      * @param {string} id
