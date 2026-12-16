@@ -1,0 +1,79 @@
+# Design: The server registers a proxy only after it proves its key (server side)
+
+Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
+`routes/ws/proxy-tunnel/get.js` (`handleWsProxyTunnel`),
+`services/proxy-tunnel-server.js` (`registerConnection`, `onMessage`),
+`routes/api/proxy-clients/register/post.js`, `server.js:188-196` (wiring).
+
+## 1. Proof check: `services/proxy-identity-proof.js` (new, pure)
+
+1. `makeNonce()`: 32 bytes from `crypto.randomBytes`, base64url.
+2. `proofText(nonce, host)`: `torrent-tv proxy tunnel v1\n<nonce>\n<host>`
+   (the same text as the proxy's `proofText`; it is the wire contract).
+3. `idOfPublicKey(publicKeyBase64url)`: `k1-` + hex SHA-256 of the decoded
+   bytes; the key must decode to exactly 32 bytes.
+4. `verifyProof({ proxyId, publicKey, signature, nonce, host })`: true only when
+   `proxyId === idOfPublicKey(publicKey)` and `crypto.verify(null, Buffer.from(
+   proofText(nonce, host)), createPublicKey({ key: { kty: "OKP", crv: "Ed25519",
+   x: publicKey }, format: "jwk" }), Buffer.from(signature, "base64url"))`.
+   Any exception (bad base64, wrong length) is a failed proof. Input is
+   untrusted: types and lengths are checked before use (meta AGENTS.md,
+   "Security" 1).
+5. `isKeyId(id)`: `id.startsWith("k1-")`.
+
+## 2. Connection flow: `routes/ws/proxy-tunnel/get.js`
+
+1. Token and empty-id checks stay as they are (`:33-42`).
+2. Legacy (`!isKeyId(id)`): continue exactly as today, `registerConnection(id,
+   socket, { followsMoves, verified: false })`. A `proof` message from a legacy
+   connection is ignored.
+3. `k1-` id: send `{ type: "identity-challenge", nonce }`, start a timer of
+   `IDENTITY_PROOF_TIMEOUT_MS = 10_000` (owner's figure in the issue, "How" 2).
+   Listen for the first message. `host` is the request's `Host` header, lower
+   case; empty or missing is a failed proof.
+   - the first message is not a valid `identity-proof` or fails `verifyProof`:
+     clear the timer, close 1008 `identity proof failed`, log the reason class
+     (bad shape, id mismatch, signature) and the expected host, never the nonce
+     or signature;
+   - valid: clear the timer, then do what the code does today after the checks:
+     `upsertClient` (name and base URL from the headers, only now),
+     `registerConnection(id, socket, { followsMoves, verified: true })`.
+   - the timer fires first: close 1008 `identity proof required`.
+   - the socket closes first: clear the timer.
+   Messages that arrive before the proof are discarded: none of them reaches
+   `onMessage`, so no signal is relayed and nothing is stored.
+4. The challenge state is per connection (closure); nothing is stored, so a
+   restarted server or the other server slot verifies the same way.
+
+## 3. Replacement: `services/proxy-tunnel-server.js` `registerConnection`
+
+1. New option `verified` (default false). A set `verifiedSockets` (WeakSet)
+   records verified sockets.
+2. Same id, existing open socket: replace (close 1000 `replaced`) only when the
+   new connection is verified, or the existing one is not. When the existing
+   one is verified and the new one is not: close the new socket 1008
+   `identity proof failed` and keep the existing one; register nothing.
+3. A legacy id never equals a verified id (verified ids start with `k1-`), so in
+   the route the second case cannot occur; the rule is kept in
+   `registerConnection` so the service is safe on its own (AC-5, tested at
+   service level).
+
+## 4. Registration route: `routes/api/proxy-clients/register/post.js`
+
+The route stops calling `upsertClient`. It answers `200 { client: { id, name } }`
+with the `id` and `name` of the body for a body that has a non-empty string `id`
+(400 as today otherwise); the token check, `buildReachableBaseUrl`,
+`normalizeRemoteIp` and `toClientSummary` are deleted. It stays so that proxies
+released earlier, which register over HTTP, get an answer and keep running;
+deleting it belongs to ending legacy acceptance. `server.js:196` no longer
+passes `clientsStore` and `serverToken`.
+
+## 5. Fit with the current code (checked 2026-12-16)
+
+1. Messages sent by the proxy at `open` (`proxy-state`, `proxy-endpoint`, sent by
+   `onConnect` in the proxy's `bin/cli.js`) arrive before its proof and are
+   discarded; the new proxy repeats them after the proof (proxy design 2.3).
+2. Host: the server reads the `Host` header; the proxy signs the host of
+   `--server-url`. Whether the reverse proxy in front of the server keeps the
+   header is an assumption, settled by AC-9 and by the failure log line that
+   names the expected host.
