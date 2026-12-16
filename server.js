@@ -54,6 +54,8 @@ const mediaChromeRoot = path.resolve(__dirname, "./node_modules/media-chrome/dis
 
 const preferredPort = Number(process.env.PORT ?? 8080);
 const serverToken = process.env.PROXY_TOKEN ?? "";
+// The host a proxy signs its identity proof over; the tunnel route compares it with the proof.
+const publicHost = process.env.SERVER_PUBLIC_HOST ?? "";
 
 const app = Fastify({
   bodyLimit: 10 * 1024 * 1024
@@ -185,7 +187,7 @@ await app.register(fastifyCors, {
 });
 
 app.get("/ws/proxy-tunnel", { websocket: true }, (socket, req) =>
-  handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, serverToken })
+  handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, serverToken, publicHost })
 );
 
 app.get("/ws/browser-signal", { websocket: true }, (socket, req) =>
@@ -332,6 +334,9 @@ try {
   });
   await app.listen({ port, host: "0.0.0.0" });
   console.log(`[server] Listening on http://localhost:${port}`);
+  if (publicHost.trim() === "") {
+    console.warn("[server] SERVER_PUBLIC_HOST is not set: every proxy with a k1- id is refused at the tunnel");
+  }
   console.log(`[server] Token validation: ${serverToken ? "enabled" : "disabled (PROXY_TOKEN not set)"}`);
   // After listening, so a peer that starts at the same moment always reaches
   // whichever of the two listened first.

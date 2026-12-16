@@ -220,7 +220,7 @@ test("a proof made for the nonce of another connection is refused", BOUND, (t) =
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("a proof signed over the request's own Host is refused when it is not the configured host, and the verified connection stays", { todo: "AC-4", ...BOUND }, async (t) => {
+test("a proof signed over the request's own Host is refused when it is not the configured host, and the verified connection stays", BOUND, async (t) => {
   const { tunnelServer, clientsStore, connect, listed } = setup(t, { publicHost: "webauth.courses" });
   const victim = makeIdentity();
   const verified = connect({ id: victim.id, host: "webauth.courses" });
@@ -235,7 +235,7 @@ test("a proof signed over the request's own Host is refused when it is not the c
   assert.equal(clientsStore.listClients().length, 1);
 });
 
-test("the configured host is compared in lower case: a proof over the lower-case host is accepted for a mixed-case setting, whatever the request's Host", { todo: "AC-4", ...BOUND }, async (t) => {
+test("the configured host is compared in lower case: a proof over the lower-case host is accepted for a mixed-case setting, whatever the request's Host", BOUND, async (t) => {
   const { connect, listed } = setup(t, { publicHost: "WebAuth.Courses:8443" });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "other.example" });
@@ -244,7 +244,7 @@ test("the configured host is compared in lower case: a proof over the lower-case
   assert.deepEqual(await listed(), [identity.id]);
 });
 
-test("a proof over the host without its port is refused when the configured host has a port", { todo: "AC-4", ...BOUND }, (t) => {
+test("a proof over the host without its port is refused when the configured host has a port", BOUND, (t) => {
   const { connect } = setup(t, { publicHost: "webauth.courses:8443" });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "webauth.courses" });
@@ -252,7 +252,7 @@ test("a proof over the host without its port is refused when the configured host
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
-test("a request with no Host header passes a proof signed over the configured host", { todo: "AC-4", ...BOUND }, async (t) => {
+test("a request with no Host header passes a proof signed over the configured host", BOUND, async (t) => {
   const { connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: null });
@@ -262,7 +262,7 @@ test("a request with no Host header passes a proof signed over the configured ho
 });
 
 for (const publicHost of ["", undefined]) {
-  test(`a valid k1 proof is refused with 1008 when the configured host is ${publicHost === undefined ? "absent" : "empty"}, and the refusal is logged with the variable name`, { todo: "AC-4", ...BOUND }, async (t) => {
+  test(`a valid k1 proof is refused with 1008 when the configured host is ${publicHost === undefined ? "absent" : "empty"}, and the refusal is logged with the variable name`, BOUND, async (t) => {
     const { tunnelServer, clientsStore, connect, listed, logs } = setup(t, { publicHost });
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
@@ -283,7 +283,7 @@ for (const publicHost of ["", undefined]) {
   });
 }
 
-test("a socket that closes before its proof logs no connected and no disconnected line for its id", { todo: "AC-2", ...BOUND }, (t) => {
+test("a socket that closes before its proof logs no connected and no disconnected line for its id", BOUND, (t) => {
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -292,7 +292,7 @@ test("a socket that closes before its proof logs no connected and no disconnecte
   assert.deepEqual(logs.filter((entry) => /Proxy (dis)?connected/.test(entry.line)), []);
 });
 
-test("a refused proof logs no connected and no disconnected line for its id", { todo: "AC-2", ...BOUND }, (t) => {
+test("a refused proof logs no connected and no disconnected line for its id", BOUND, (t) => {
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
@@ -312,7 +312,7 @@ test("a verified connection logs connected after its proof and disconnected when
   assert.match(lines[1], /Proxy disconnected/);
 });
 
-test("a value from the request is written to the log line with JSON.stringify", { todo: "AC-2", ...BOUND }, (t) => {
+test("a value from the request is written to the log line with JSON.stringify", BOUND, (t) => {
   const { connect, logs } = setup(t);
   const id = "legacy\n[tunnel] Proxy connected: forged";
   const socket = connect({ id });

@@ -5,6 +5,23 @@ import { isKeyId, makeNonce, proofFailure } from "../../../services/proxy-identi
 const IDENTITY_PROOF_TIMEOUT_MS = 10_000;
 
 /**
+ * The host a proof must be signed over, in `URL.host` form and lower case:
+ * the server's public host from `SERVER_PUBLIC_HOST`.
+ *
+ * @param {string | undefined} publicHost
+ * @returns {string} Empty when unset or not a host.
+ */
+function expectedHostOf(publicHost) {
+  if (typeof publicHost !== "string" || publicHost.trim().length === 0) return "";
+  try {
+    return new URL(`https://${publicHost.trim()}`).host;
+  } catch {
+    // silent-ok: a value that is not a host is the same as an unset one.
+    return "";
+  }
+}
+
+/**
  * Read a header that may be absent or repeated as one string.
  *
  * @param {import("fastify").FastifyRequest} req
@@ -21,17 +38,17 @@ function headerOf(req, name) {
  * Each proxy client connects here once on startup and keeps the
  * connection open for the lifetime of the process.
  *
- * A proxy that sends its name with the connection is registered from the
- * connection itself, after it proves its key when its id is a `k1-` id. During a server release its separate registration
- * request may reach the other server instance, and the instance that holds
- * the tunnel must know the proxy without it.
+ * A proxy is stored and registered from its tunnel connection alone (the
+ * register route writes nothing). A proxy whose id starts with `k1-` is
+ * stored and registered only after a valid proof of its key over
+ * `publicHost`; any other id is accepted as legacy without a proof.
  *
  * @param {import("ws").WebSocket} socket - The WebSocket connection from the proxy.
  * @param {import("fastify").FastifyRequest} req
- * @param {{ tunnelServer: import("../../../services/proxy-tunnel-server.js").ProxyTunnelServer, clientsStore: import("../../../store/proxy-clients-store.js").ProxyClientsStore, serverToken: string }} deps
+ * @param {{ tunnelServer: import("../../../services/proxy-tunnel-server.js").ProxyTunnelServer, clientsStore: import("../../../store/proxy-clients-store.js").ProxyClientsStore, serverToken: string, publicHost?: string }} deps
  * @returns {void}
  */
-export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, serverToken }) {
+export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, serverToken, publicHost = "" }) {
   const clientToken = headerOf(req, "x-proxy-token");
 
   if (!isTokenValid(serverToken, clientToken)) {
@@ -58,13 +75,12 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
       }
       clientsStore.upsertClient({ id: trimmedProxyId, name, baseUrl: headerOf(req, "x-proxy-base-url") });
     }
-    console.log(`[tunnel] Proxy connected: ${trimmedProxyId}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
+    console.log(`[tunnel] Proxy connected: ${JSON.stringify(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
     tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified });
+    socket.on("close", () => {
+      console.log(`[tunnel] Proxy disconnected: ${JSON.stringify(trimmedProxyId)}`);
+    });
   };
-
-  socket.on("close", () => {
-    console.log(`[tunnel] Proxy disconnected: ${trimmedProxyId}`);
-  });
 
   if (!isKeyId(trimmedProxyId)) {
     register(false);
@@ -75,7 +91,8 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   // nothing is stored and nothing is relayed: messages other than the proof
   // are discarded here and never reach the tunnel server.
   const nonce = makeNonce();
-  const host = headerOf(req, "host").trim().toLowerCase();
+  const host = expectedHostOf(publicHost);
+  const expected = host === "" ? "SERVER_PUBLIC_HOST is not set" : `expected host ${JSON.stringify(host)}`;
   let timer = null;
   const stop = () => {
     if (timer !== null) clearTimeout(timer);
@@ -91,7 +108,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     }
     if (!message || typeof message !== "object" || message.type !== "identity-proof") return;
     stop();
-    const failure = proofFailure({
+    const failure = host === "" ? "no-public-host" : proofFailure({
       proxyId: trimmedProxyId,
       publicKey: message.publicKey,
       signature: message.signature,
@@ -99,7 +116,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
       host
     });
     if (failure !== null) {
-      console.warn(`[tunnel] Identity proof failed for ${trimmedProxyId}: ${failure}, expected host "${host}"`);
+      console.warn(`[tunnel] Identity proof failed for ${JSON.stringify(trimmedProxyId)}: ${failure}, ${expected}`);
       socket.close(1008, "identity proof failed");
       return;
     }
@@ -109,7 +126,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   socket.on("close", stop);
   timer = setTimeout(() => {
     timer = null;
-    console.warn(`[tunnel] No identity proof from ${trimmedProxyId} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, expected host "${host}"`);
+    console.warn(`[tunnel] No identity proof from ${JSON.stringify(trimmedProxyId)} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, ${expected}`);
     socket.off("message", onProofMessage);
     if (socket.readyState < 2 /* CLOSING */) socket.close(1008, "identity proof required");
   }, IDENTITY_PROOF_TIMEOUT_MS);
