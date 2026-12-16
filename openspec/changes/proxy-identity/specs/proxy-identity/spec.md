@@ -72,6 +72,64 @@ verified one: it is closed and the verified connection stays open.
 - **WHEN** a second connection with the id of a verified proxy sends a valid proof
 - **THEN** the first is closed as `replaced` and the second carries the proxy
 
+### Requirement: A replaced connection is logged
+
+When `registerConnection` closes an open connection of the same id as
+`replaced`, the server SHALL log one line
+`[tunnel] Proxy <id> replaced its connection (previous: <state>, new: <state>)`,
+`<id>` written with `JSON.stringify` and each `<state>` being `key proved` or
+`no proof`. The line SHALL NOT be logged when there was no open connection of
+that id, or when an unverified newcomer is refused against a verified
+connection.
+
+#### Scenario: Same installation reconnects
+- **WHEN** a verified connection replaces a verified one for id `k1-abc`
+- **THEN** the log has the line
+  `[tunnel] Proxy "k1-abc" replaced its connection (previous: key proved, new: key proved)`
+
+#### Scenario: Verified replaces unverified
+- **WHEN** a verified connection replaces an unverified one
+- **THEN** the line ends `(previous: no proof, new: key proved)`
+
+#### Scenario: Unverified replaces unverified
+- **WHEN** an unverified connection replaces an unverified one
+- **THEN** the line ends `(previous: no proof, new: no proof)`
+
+#### Scenario: Unverified newcomer refused
+- **WHEN** an unverified connection is closed 1008 against a verified one
+- **THEN** no "replaced" line is logged
+
+#### Scenario: Nothing to replace
+- **WHEN** the id has no connection, or its connection is already closed
+- **THEN** no "replaced" line is logged
+
+### Requirement: An invalid SERVER_PUBLIC_HOST is reported as invalid
+
+`SERVER_PUBLIC_HOST` is unset when it is absent or empty after trimming
+whitespace at both ends. It is invalid when it is set and, after that trim,
+contains whitespace, `/`, `\`, `?`, `#` or `@`, or `new URL("https://" + value)`
+throws. For an invalid value the startup warning and each refusal log line SHALL
+say that `SERVER_PUBLIC_HOST` is invalid and quote the value with
+`JSON.stringify`, and SHALL NOT say it is not set. Every `k1-` proof SHALL be
+refused, as when it is unset; legacy ids are accepted. The route and the startup
+warning SHALL judge the value by the same function.
+
+#### Scenario: Value with a path, user info or whitespace
+- **WHEN** `SERVER_PUBLIC_HOST` is `webauth.courses/path`,
+  `user:pw@webauth.courses`, `https://webauth.courses` or `web auth.courses` and
+  a `k1-` proxy sends a proof signed over `webauth.courses`
+- **THEN** the connection is closed with 1008 `identity proof failed` and one
+  warning says `SERVER_PUBLIC_HOST is invalid: <JSON.stringify(value)>`
+
+#### Scenario: Value that is not a URL host
+- **WHEN** `SERVER_PUBLIC_HOST` is `[`
+- **THEN** the same, and the warning does not say "is not set"
+
+#### Scenario: Startup
+- **WHEN** the server starts with an invalid `SERVER_PUBLIC_HOST`
+- **THEN** it logs
+  `[server] SERVER_PUBLIC_HOST is invalid: <JSON.stringify(value)>: every proxy with a k1- id is refused at the tunnel`
+
 ### Requirement: Legacy ids are accepted without a proof
 
 A connection whose id does not start with `k1-` and that sends no proof SHALL be
