@@ -1,6 +1,6 @@
 # Design: append execute span
 
-hls.js 1.7.4 `src/controller/buffer-controller.ts`: `onBufferAppending` takes
+hls.js 1.7.5 `src/controller/buffer-controller.ts`: `onBufferAppending` takes
 `chunkStats = chunkMeta.buffering[type]`; the queued operation's `execute` sets
 `chunkStats.executeStart = self.performance.now()`; `onComplete` sets
 `chunkStats.executeEnd = chunkStats.end = end` and then triggers

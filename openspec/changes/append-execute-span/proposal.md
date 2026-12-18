@@ -9,7 +9,7 @@ The page reports every SourceBuffer append to the proxy (`append-service.js`)
 with `elapsedMs`, measured from hls.js `BUFFER_APPENDING` to `BUFFER_APPENDED`.
 That interval includes waiting: hls.js holds a soundtrack append while the
 picture buffer is empty or behind (`buffer-controller.ts`,
-`blockAudio(partOrFrag)` in `onBufferAppending`, hls.js 1.7.4), and each append
+`blockAudio(partOrFrag)` in `onBufferAppending`, hls.js 1.7.5), and each append
 waits in its SourceBuffer's operation queue. The proxy needs the work alone to
 charge the browser's processing of each fragment in its readiness schedule;
 charging the waits would count the picture's production again as sound
