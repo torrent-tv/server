@@ -499,7 +499,7 @@ for (const [previousVerified, newVerified, previous, next] of [
     const tunnelServer = createProxyTunnelServer();
     tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: previousVerified });
     tunnelServer.registerConnection("k1-abc", fakeSocket(), { verified: newVerified });
-    assert.deepEqual(lines.filter((line) => line.includes("replaced")), [REPLACED("k1-abc", previous, next)]);
+    assert.deepEqual(lines.filter((line) => line.includes(" replaced its connection (")), [REPLACED("k1-abc", previous, next)]);
   });
 }
 
@@ -509,7 +509,7 @@ test("registerConnection writes the id of the replaced line with JSON.stringify"
   const id = 'k1-"x\nforged line';
   tunnelServer.registerConnection(id, fakeSocket(), { verified: true });
   tunnelServer.registerConnection(id, fakeSocket(), { verified: true });
-  assert.deepEqual(lines.filter((line) => line.includes("replaced")), [REPLACED(id, "key proved", "key proved")]);
+  assert.deepEqual(lines.filter((line) => line.includes(" replaced its connection (")), [REPLACED(id, "key proved", "key proved")]);
   assert.equal(lines.some((line) => line.includes("\n")), false);
 });
 
