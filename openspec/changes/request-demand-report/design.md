@@ -58,8 +58,20 @@ export function inFlightStreamsOf(hls, now = performance.now())
 ```
 
 1. `id` = `${method} ${demandPathOf(path)} #${attempt}`; `attempt` counts opens of
-   that method+path in this epoch (a `Map` bounded by `MAX_ENTRIES`, oldest
-   evicted; an evicted key restarts at 1 and sets `truncated`).
+   that method+path in this epoch. The map drops a key only when no record of
+   it is open or inside the `closed` window; dropping such a key is not a cut
+   and does not set `truncated`. `truncated` is set only when a record is cut
+   from `open` or `closed`, or when a key with a live record must be dropped
+   (an `id` could then repeat). (Coordinator amendment 2026-12-19, review round 1
+   of server#48: the earlier rule marked normal long sessions as cut.)
+   `close` takes the handle `open` returned, never the `id` string, so a record
+   opened again after `reset` with the same `id` is not closed by the old
+   request. Every record carries its `link` from the moment it opens, a request
+   refused before it reaches a channel included. The ledger and its trace line
+   skip `/api/client-logs`, as the existing trace does (`proxy-transport.js`),
+   so the log sender does not log itself. An `available: false` report is
+   exactly `{ available: false, reason }`. Stream ages and request ages are
+   taken at the one `snapshotAt` moment.
 2. `closed` keeps the outcomes of the last `SAMPLE_WINDOW_MS` (30 000 ms) and at
    most `MAX_ENTRIES`. The constant is defined twice already (`append-service.js`
    L8, `fragment-service.js` L5); the ledger does not add a third: the implementer
