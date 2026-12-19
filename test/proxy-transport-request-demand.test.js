@@ -138,7 +138,7 @@ test("a replaced request is closed as replaced and its asked-again request is op
   calls[1].resolve({ status: 200 });
 });
 
-test("a WebRTC transport reports the ledger, not an unavailable marker", { todo: "S-AC-4" }, async (t) => {
+test("a WebRTC transport reports the ledger, not an unavailable marker", async (t) => {
   clockAt(t);
   const { transport } = pendingTransport();
   const snapshot = transport.requestDemandSnapshot(0);
@@ -170,7 +170,7 @@ test("an HTTP transport's real fetch receives no demand option and the response 
     "the request was still recorded");
 });
 
-test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", { todo: "S-AC-4" }, async (t) => {
+test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 200 }) });
@@ -218,7 +218,7 @@ test("after a reset the page's new request of the same id stays open when the ol
   calls[1].resolve({ status: 200 });
 });
 
-test("more than 64 distinct paths with a live record each, none cut from open or closed, is an identity cut", { todo: "S-AC-4" }, async (t) => {
+test("more than 64 distinct paths with a live record each, none cut from open or closed, is an identity cut", async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const { transport, calls } = pendingTransport();

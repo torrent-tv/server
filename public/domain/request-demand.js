@@ -9,7 +9,7 @@
 
 import { SAMPLE_WINDOW_MS } from "./fragment-service.js";
 
-// chosen: memory and wire bound only; a cut sets `truncated: true`.
+// chosen: memory and wire bound only; a cut is counted in `cut`, never hidden.
 export const MAX_ENTRIES = 64;
 const MAX_PATH_LENGTH = 200;
 const OUTCOMES = new Set(["completed", "cancelled", "failed", "replaced"]);
@@ -35,13 +35,16 @@ export function demandPathOf(path) {
 export class RequestDemand {
   #records = [];
   #attempts = new Map();
-  #truncated = false;
+  #identityCut = false;
+  // The cut said last, so a log line is written on the edge and not per report.
+  #said = { open: false, closed: false, identity: false };
 
   /** Start a new reporter epoch: nothing of the earlier one is reported. */
   reset() {
     this.#records = [];
     this.#attempts = new Map();
-    this.#truncated = false;
+    this.#identityCut = false;
+    this.#said = { open: false, closed: false, identity: false };
   }
 
   /**
@@ -86,10 +89,13 @@ export class RequestDemand {
 
   /**
    * The open requests and those closed in the last `SAMPLE_WINDOW_MS`, each in
-   * the order they were opened, at most `MAX_ENTRIES` of each.
+   * the order they were opened. `open` keeps the first `MAX_ENTRIES` opened,
+   * `closed` the `MAX_ENTRIES` closed most recently; `cut` counts what each
+   * list dropped, and `identity` says an `id` could repeat (first snapshot after
+   * the drop only).
    *
    * @param {number} now
-   * @returns {{ open: object[], closed: object[], truncated: boolean }}
+   * @returns {{ open: object[], closed: object[], cut: { open: number, closed: number, identity: boolean } }}
    */
   snapshot(now) {
     this.#forget(now);
@@ -105,14 +111,36 @@ export class RequestDemand {
           closedAgeMs: now - record.closedAt });
       }
     }
-    const truncated = this.#truncated || open.length > MAX_ENTRIES || closed.length > MAX_ENTRIES;
-    this.#truncated = false; // an eviction is reported once, by the report after it
-    return { open: open.slice(0, MAX_ENTRIES), closed: closed.slice(-MAX_ENTRIES), truncated };
+    const cut = {
+      open: Math.max(0, open.length - MAX_ENTRIES),
+      closed: Math.max(0, closed.length - MAX_ENTRIES),
+      identity: this.#identityCut
+    };
+    // The kept ones are the most recently closed; they stay listed in opening order.
+    const kept = new Set([...closed].sort((a, b) => a.closedAgeMs - b.closedAgeMs).slice(0, MAX_ENTRIES));
+    this.#identityCut = false; // an identity cut is reported once, by the report after it
+    this.#sayCut(cut);
+    return { open: open.slice(0, MAX_ENTRIES), closed: closed.filter(entry => kept.has(entry)), cut };
+  }
+
+  // Log the cut on its edges: reports come every 1.5 s.
+  #sayCut(cut) {
+    const said = this.#said;
+    if (cut.closed > 0 && !said.closed) {
+      console.debug(`[torrent-tv][demand] closed list cut: dropped=${cut.closed} kept=${MAX_ENTRIES} window=${SAMPLE_WINDOW_MS}ms`);
+    } else if (cut.closed === 0 && said.closed) {
+      console.debug("[torrent-tv][demand] closed list no longer cut");
+    }
+    if (cut.open > 0 && !said.open) console.warn(`[torrent-tv][demand] open list cut: dropped=${cut.open}`);
+    if (cut.identity && !said.identity) console.warn("[torrent-tv][demand] ids may repeat: a live key was dropped");
+    said.closed = cut.closed > 0;
+    said.open = cut.open > 0;
+    said.identity = cut.identity;
   }
 
   // A key with no record open or in the window can go without a trace: its next
   // attempt cannot repeat an id. Only when every key is live is one dropped, and
-  // then an id could repeat, so that is a cut.
+  // then an id could repeat, so that is an identity cut.
   #dropKey(newest) {
     const live = new Set(this.#records.map(record => record.key));
     const dead = [...this.#attempts.keys()].find(key => key !== newest && !live.has(key));
@@ -121,7 +149,7 @@ export class RequestDemand {
       return;
     }
     this.#attempts.delete(this.#attempts.keys().next().value);
-    this.#truncated = true;
+    this.#identityCut = true;
   }
 
   // Closed records leave when they are older than the window.

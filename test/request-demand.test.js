@@ -7,7 +7,7 @@ const NO_CUT = { open: 0, closed: 0, identity: false };
 const WINDOW_MS = 30_000;
 const reportedIds = list => list.map(entry => entry.id);
 
-test("a request opens with method, path without consumer, attempt 1 and its release age", { todo: "S-AC-4" }, async () => {
+test("a request opens with method, path without consumer, attempt 1 and its release age", async () => {
   const demand = await ledger();
   const { id } = demand.open({ method: "GET", path: "/transcode/a/seg0.m4s?generation=3&consumer=viewer-1", now: 1_000 });
   assert.equal(id, "GET /transcode/a/seg0.m4s?generation=3 #1");
@@ -93,7 +93,7 @@ test("closing a request twice keeps the first outcome and one entry", async () =
   assert.equal(closed[0].closedAgeMs, 20);
 });
 
-test("closing a handle that was never opened changes nothing", { todo: "S-AC-4" }, async () => {
+test("closing a handle that was never opened changes nothing", async () => {
   const demand = await ledger();
   demand.close({ id: "GET /nothing #1", demand: { bytes: 0, link: null } }, "completed", 10);
   assert.deepEqual(demand.snapshot(20), { open: [], closed: [], cut: NO_CUT });
@@ -116,7 +116,7 @@ test("a request closed after a later one keeps the order in which the requests w
   assert.deepEqual(demand.snapshot(10).closed.map(entry => entry.id), [first.id, second.id]);
 });
 
-test("reset starts a new epoch: no entries and attempts count from 1 again", { todo: "S-AC-4" }, async () => {
+test("reset starts a new epoch: no entries and attempts count from 1 again", async () => {
   const demand = await ledger();
   const opened = demand.open({ method: "GET", path: "/api/epoch", now: 0 });
   demand.close(opened, "completed", 1);
@@ -126,7 +126,7 @@ test("reset starts a new epoch: no entries and attempts count from 1 again", { t
   assert.equal(demand.open({ method: "GET", path: "/api/epoch", now: 4 }).id, "GET /api/epoch #1");
 });
 
-test("exactly MAX_ENTRIES open requests are reported whole", { todo: "S-AC-4" }, async () => {
+test("exactly MAX_ENTRIES open requests are reported whole", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < MAX_ENTRIES; index += 1) demand.open({ method: "GET", path: `/api/n${index}`, now: 0 });
@@ -135,7 +135,7 @@ test("exactly MAX_ENTRIES open requests are reported whole", { todo: "S-AC-4" },
   assert.deepEqual(snapshot.cut, NO_CUT);
 });
 
-test("one open request more than MAX_ENTRIES is counted in cut.open and invents or reorders nothing", { todo: "S-AC-4" }, async () => {
+test("one open request more than MAX_ENTRIES is counted in cut.open and invents or reorders nothing", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   const opened = [];
@@ -156,7 +156,7 @@ test("one open request more than MAX_ENTRIES is counted in cut.open and invents 
   }
 });
 
-test("exactly MAX_ENTRIES closed requests within the window are reported whole", { todo: "S-AC-4" }, async () => {
+test("exactly MAX_ENTRIES closed requests within the window are reported whole", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < MAX_ENTRIES; index += 1) {
@@ -168,7 +168,7 @@ test("exactly MAX_ENTRIES closed requests within the window are reported whole",
 });
 
 for (const [total, dropped] of [[65, 1], [90, 26]]) {
-  test(`${total} closed requests within the window keep 64, in opening order, and count ${dropped} in cut.closed`, { todo: "S-AC-4" }, async () => {
+  test(`${total} closed requests within the window keep 64, in opening order, and count ${dropped} in cut.closed`, async () => {
     const { RequestDemand, MAX_ENTRIES } = await load();
     const demand = new RequestDemand();
     // The first one opened is closed last: it is among the most recently closed, so it is kept.
@@ -188,14 +188,14 @@ for (const [total, dropped] of [[65, 1], [90, 26]]) {
   });
 }
 
-test("exactly MAX_ENTRIES live keys are not an identity cut", { todo: "S-AC-4" }, async () => {
+test("exactly MAX_ENTRIES live keys are not an identity cut", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < MAX_ENTRIES; index += 1) demand.open({ method: "GET", path: `/api/k${index}`, now: 0 });
   assert.deepEqual(demand.snapshot(1).cut, NO_CUT);
 });
 
-test("more than MAX_ENTRIES live keys, with no list cut, set cut.identity", { todo: "S-AC-4" }, async () => {
+test("more than MAX_ENTRIES live keys, with no list cut, set cut.identity", async () => {
   const { RequestDemand } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < 40; index += 1) {
@@ -208,7 +208,7 @@ test("more than MAX_ENTRIES live keys, with no list cut, set cut.identity", { to
   assert.deepEqual(snapshot.cut, { open: 0, closed: 0, identity: true });
 });
 
-test("a session of many distinct paths, each closed past the window, never reports a cut", { todo: "S-AC-4" }, async () => {
+test("a session of many distinct paths, each closed past the window, never reports a cut", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   const reported = [];
@@ -223,7 +223,7 @@ test("a session of many distinct paths, each closed past the window, never repor
   assert.deepEqual(reported[0], NO_CUT);
 });
 
-test("the snapshot has no truncated member", { todo: "S-AC-4" }, async () => {
+test("the snapshot has no truncated member", async () => {
   const demand = await ledger();
   assert.equal("truncated" in demand.snapshot(0), false);
 });
@@ -245,7 +245,7 @@ function closeMany(demand, count, { opened, closedAt }) {
   }
 }
 
-test("a closed list cut is said once when it rises, once when it ends, and not in between", { todo: "S-AC-5" }, async (t) => {
+test("a closed list cut is said once when it rises, once when it ends, and not in between", async (t) => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
@@ -268,7 +268,7 @@ test("a closed list cut is said once when it rises, once when it ends, and not i
   assert.deepEqual(lines.warn, []);
 });
 
-test("a cut closed list that rises again after it ended is said again", { todo: "S-AC-5" }, async (t) => {
+test("a cut closed list that rises again after it ended is said again", async (t) => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
@@ -280,7 +280,7 @@ test("a cut closed list that rises again after it ended is said again", { todo: 
   assert.equal(lines.debug.filter(line => line.includes("closed list cut")).length, 2);
 });
 
-test("an open list cut warns once on its rise", { todo: "S-AC-5" }, async (t) => {
+test("an open list cut warns once on its rise", async (t) => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
@@ -293,7 +293,7 @@ test("an open list cut warns once on its rise", { todo: "S-AC-5" }, async (t) =>
   assert.deepEqual(lines.debug, []);
 });
 
-test("an identity cut warns once on its rise", { todo: "S-AC-5" }, async (t) => {
+test("an identity cut warns once on its rise", async (t) => {
   const { RequestDemand } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
@@ -308,7 +308,7 @@ test("an identity cut warns once on its rise", { todo: "S-AC-5" }, async (t) => 
   assert.deepEqual(lines.debug, []);
 });
 
-test("reset forgets the cut: the same cut in the next epoch is said again", { todo: "S-AC-5" }, async (t) => {
+test("reset forgets the cut: the same cut in the next epoch is said again", async (t) => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
