@@ -105,25 +105,54 @@ export function inFlightStreamsOf(hls, now = performance.now())
 
 ## 4. Test plan
 
-Server tests run with `node --test` (`npm test` = lint + `node --test`); the
-pass/fail command for the change is only the files below, never the whole suite
-(it runs in CI).
+1. Scope and risk. In scope: `request-demand.js` (new), `proxy-transport.js`,
+   `webrtc-proxy.js`, `net-report.js`. Out of scope: `hls-player.js`
+   `requestStreams()`, `torrent-session.js` and `loading.js` wiring (a
+   one-line pass-through of `getRequestStreams`, no logic; the report test
+   injects `getRequestStreams`), the `?waitTrace=1` debug line, `docs/layout.md`
+   and the changeset (checked by `npm run lint` and `Checks`). Risk: the net
+   report body is read by the proxy as untrusted input and feeds scheduling, so
+   the ledger, the caps and the snapshot moment get every case of part 3; the
+   transport and WebRTC wiring get the positive case and the negative ones
+   (abort, replace, error); nothing here starts a torrent or a browser.
+2. Types and levels. All levels are `node:test` units with fakes: a fake
+   `fetchFn` (transport), the fake data channel of `webrtc-control-connection.test.js`
+   (WebRTC), a fake `transport` and `getRequestStreams` (net report), a fake
+   `hls` (streams). The ledger is also run through the real `ProxyTransport`
+   and `WebRtcProxy` in `webrtc-proxy-request-demand.test.js` (integration).
+   Time comes from an injected `now` or a mocked `performance.now`, never a timer.
+   No end-to-end level: the proxy reading of the report is the proxy change's test.
 
 ```
 npm run lint && node --test test/request-demand.test.js test/proxy-transport-request-demand.test.js \
   test/webrtc-proxy-request-demand.test.js test/net-report-request-demand.test.js \
   test/hls-request-streams.test.js test/net-report-probe.test.js test/net-report-opening-probe.test.js \
-  test/net-report-quality-mode.test.js test/hls-loader-cancellation.test.js
+  test/net-report-quality-mode.test.js test/hls-loader-cancellation.test.js test/webrtc-control-connection.test.js
 ```
 
 | AC | File (new unless noted) | Asserts | Runs |
 |---|---|---|---|
-| S-AC-1 | `request-demand.test.js` | ledger: `id` and `attempt` (a repeat is attempt 2 with the earlier one closed), outcomes, idempotent close, `closed` window by an injected clock, `MAX_ENTRIES` cut sets `truncated`, `demandPathOf` drops `consumer` and keeps `generation` | local + CI |
-| S-AC-1 | `proxy-transport-request-demand.test.js` | a fake `fetchFn`: open on call, `completed` on resolve (also with an HTTP error status), `cancelled` on `AbortError`, `replaced` on `TransportReplacedError`, `failed` otherwise; `demand` is stripped from the real fetch options of `fromHttp`; `isHttp` snapshot → `available:false` | local + CI |
-| S-AC-1 | `webrtc-proxy-request-demand.test.js` | a fake channel as in `webrtc-control-connection.test.js`: `demand.bytes` follows delivered chunks, `link` is `media` for a segment path and `control` for `/api/…/progress`, abort sends `request-cancel` and the entry closes `cancelled` once | local + CI |
-| S-AC-2 | `hls-request-streams.test.js` | `inFlightStreamsOf` with a fake `hls` (`inFlightFragments`, `maxBufferLength`): state names, `OTHER` for `KEY_LOADING`/`WAITING_TRACK`/`WAITING_INIT_PTS`/`FRAG_LOADING_WAITING_RETRY`, `sn`, age, absent audio, a throwing getter | local + CI |
-| S-AC-2 | `net-report-request-demand.test.js` | body has `requestDemand` with the same `snapshotAt` as `appendSnapshotAt`; `epoch` = `appendEpoch`; `available:false` without `getRequestStreams`; reset per reporter | local + CI |
-| S-AC-3 | existing `net-report-*.test.js`, `hls-loader-cancellation.test.js` | unchanged results; changeset present; `npm run lint` clean | local + CI; CI `Checks` |
+| S-AC-1 | `request-demand.test.js` | `id` and `attempt` (a repeat is attempt 2 with the earlier one closed), per method and path, outcomes, idempotent close, unknown id, `closed` window by an injected clock (29.999 s kept, 30.001 s dropped), order of opening, `reset`, `MAX_ENTRIES` = 64 exactly whole and one more sets `truncated` for open and for closed with no entry invented or reordered, `demandPathOf` drops `consumer` and keeps `generation`, 200 and 240 character caps | local + CI |
+| S-AC-1 | `proxy-transport-request-demand.test.js` | a fake `fetchFn`: open on call with `demand` handle, caller's options unchanged, `completed` on resolve (also with an HTTP error status), `cancelled` on `AbortError`, `replaced` on `TransportReplacedError`, `failed` otherwise, the error reaches the caller unchanged, closed before a repeat opens as attempt 2, `isHttp` snapshot is `available:false` | local + CI |
+| S-AC-1 | `webrtc-proxy-request-demand.test.js` | the fake channel: `demand.bytes` follows JSON and binary chunks, `link` is `media` for a segment path and a large body and `control` for `/api/…/progress`, abort sends `request-cancel` and the entry closes `cancelled` once with the bytes so far | local + CI |
+| S-AC-2 | `hls-request-streams.test.js` | `inFlightStreamsOf` with a fake `hls`: each wire state by name, `OTHER` for `KEY_LOADING`/`WAITING_TRACK`/`WAITING_INIT_PTS`/`FRAG_LOADING_WAITING_RETRY` and an unknown name, `sn` (0 valid; fraction, string, NaN, beyond safe integer, missing are null), age (null when 0, negative, missing or not a number), `forwardLimitSeconds` (null for 0, negative, infinite, NaN, missing), absent audio, missing and throwing `inFlightFragments` | local + CI |
+| S-AC-2 | `net-report-request-demand.test.js` | body has `requestDemand` with `epoch` = `appendEpoch` and `snapshotAt` = `appendSnapshotAt`, the transport snapshot taken at that moment and again on each report, `available:false` without `getRequestStreams` or with a null result, the `http-transport` reason passed on, a new reporter has a new epoch and clears the ledger | local + CI |
+| S-AC-3 | `proxy-transport-request-demand.test.js` | an HTTP transport's real `fetch` receives no `demand` and the response is unchanged | local + CI |
+| S-AC-3 | existing `net-report-*.test.js`, `hls-loader-cancellation.test.js`, `webrtc-control-connection.test.js` | unchanged results; changeset present; `npm run lint` clean | local + CI; CI `Checks` |
+
+3. Not covered, with the reason: a synchronous throw of `fetchFn` (the spec states
+   only rejected promises); the eviction of the attempt map beyond `MAX_ENTRIES`
+   (observable only through `truncated`, which the cap tests cover); the net
+   report's own earlier request listed as `control` (it is an ordinary `fetch`
+   of the transport, covered by the control-link test).
+4. Rules and exit. Each new test is marked `{ todo: "S-AC-n" }` and fails before
+   the code exists: `node --test <new file>` lists it under "failing tests" with
+   `# S-AC-n`. The tests of a new module (`request-demand.test.js`,
+   `hls-request-streams.test.js`) import it inside the test, so each one fails on
+   the absent module (`ERR_MODULE_NOT_FOUND`); the others fail on the missing
+   behaviour (`requestDemandSnapshot is not a function`, `demand.link` still
+   `null`, `requestDemand` absent from the body). The command above exits 0 with
+   the tests marked. A mutant that survives is a defect in the tests.
 
 The existing hls.js fakes of the test files are reused; no browser is launched
 (root `AGENTS.md`: a browser check is only on the Home Assistant host, through
