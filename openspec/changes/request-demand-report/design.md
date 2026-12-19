@@ -67,12 +67,14 @@ export function inFlightStreamsOf(hls, now = performance.now())
    `close` takes the handle `open` returned, never the `id` string, so a record
    opened again after `reset` with the same `id` is not closed by the old
    request. Every record carries its `link` from the moment it opens, a request
-   refused before it reaches a channel included. The ledger and its trace line
-   skip `/api/client-logs`, as the existing trace does (`proxy-transport.js`),
-   so the log sender does not log itself. An `available: false` report is
+   refused before it reaches a channel included. The trace line skips
+   `/api/client-logs`, as the existing trace does (`proxy-transport.js`), so the
+   log sender does not log itself; the ledger still records it, because it is
+   real traffic on the control link (review round 2 of server#48). An `available: false` report is
    exactly `{ available: false, reason }`. Stream ages and request ages are
-   taken at the one `snapshotAt` moment: the net report calls
-   `getRequestStreams(snapshotAt)`, which passes it to `inFlightStreamsOf(hls, now)`.
+   taken at the one snapshot moment: the net report calls
+   `getRequestStreams(appendSnapshotNow)` (the `performance.now()` reading whose
+   wall-clock form is `snapshotAt`), which passes it to `inFlightStreamsOf(hls, now)`.
    `open` returns the record handle and `close(handle, outcome)` takes only it;
    tests call `close` with the handle.
 2. `closed` keeps the outcomes of the last `SAMPLE_WINDOW_MS` (30 000 ms) and at

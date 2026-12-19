@@ -48,6 +48,23 @@ HTTP transport, reason `http-transport`.
 - **GIVEN** more open and closed requests than `MAX_ENTRIES`
 - **THEN** `truncated` is `true` and no entry is invented or reordered
 
+#### Scenario: A long session is not a cut (S-AC-1)
+- **GIVEN** more than `MAX_ENTRIES` distinct paths opened over time, each closed
+  longer ago than the 30 s window
+- **THEN** no report says `truncated: true`
+
+#### Scenario: The client log sender (S-AC-1)
+- **GIVEN** `?waitTrace=1` and a request to `/api/client-logs`
+- **THEN** it is in the ledger with `link: "control"` and writes no trace line
+
+#### Scenario: A request refused before a channel (S-AC-1)
+- **GIVEN** a request made while the data channel is closed
+- **THEN** it is `closed` with outcome `failed` and its `link`
+
+#### Scenario: No ledger (S-AC-1)
+- **GIVEN** an HTTP transport
+- **THEN** `requestDemand` is exactly `{ available: false, reason: "http-transport" }`
+
 ### Requirement: Observing changes nothing
 
 The ledger SHALL NOT change which requests are made, their options (apart from
