@@ -4,10 +4,12 @@
  */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 
 import { InstanceState, compareVersions, createInstanceRole, decideOnPeer } from "../services/instance-role.js";
+import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 
 async function waitFor(until, what, limit = 10_000) {
   const deadline = Date.now() + limit;
@@ -49,7 +51,12 @@ function fakeServer() {
   const proxies = new Map();
   let handler = () => {};
   let whereMovesGo = null;
+  /** What `departed()` returns, and what `adoptDeparted()` was given, in order. */
+  const departures = [];
+  const adoptions = [];
   const tunnelServer = {
+    departed: (isKnown) => departures.filter(({ id }) => (isKnown ? isKnown(id) : true)),
+    adoptDeparted: (entries) => { adoptions.push(entries); },
     connectedProxies: () => [...proxies.values()].map(({ proxyId, followsMoves }) => ({ proxyId, followsMoves })),
     askToMove: (proxyId) => { queueMicrotask(() => whereMovesGo?.connect(proxyId, true)); },
     closeAll: () => {
@@ -70,6 +77,8 @@ function fakeServer() {
     signalHub,
     browsers,
     proxies,
+    departures,
+    adoptions,
     connect(proxyId, followsMoves) {
       proxies.set(proxyId, { proxyId, followsMoves });
       handler(proxyId, true);
@@ -226,4 +235,184 @@ test("an older instance starting beside a newer one stands by", async (t) => {
   await waitFor(() => previousRole.describe().state === InstanceState.STANDBY, "the older instance standing by");
   assert.equal(currentRole.describe().state, InstanceState.SERVING);
   assert.equal(previousRole.acceptsPages(), false);
+});
+
+/** Serve a scripted old instance: it says it serves and answers `take-over` with the given message. */
+async function scriptedOld(serveMessage) {
+  const server = new WebSocketServer({ port: 0 });
+  await new Promise((resolve) => { server.on("listening", resolve); });
+  server.on("connection", (socket) => {
+    socket.on("message", (data) => {
+      const message = JSON.parse(String(data));
+      if (message.type === "hello") socket.send(JSON.stringify({ type: "state", state: "serving", slot: "a", version: "0.39.0" }));
+      if (message.type === "take-over") socket.send(JSON.stringify(serveMessage));
+    });
+  });
+  return { url: `ws://127.0.0.1:${server.address().port}`, close: () => new Promise((resolve) => { for (const c of server.clients) c.terminate(); server.close(() => resolve()); }) };
+}
+
+const lost = (id, code = 1006) => ({ id, code, cause: "lost" });
+
+test("the serve message carries the old instance's entries that the pool knows and no others", { todo: "AC-20" }, async (t) => {
+  const old = fakeServer();
+  old.departures.push(lost("known"), lost("unknown"));
+  const oldRole = createInstanceRole({
+    slot: "a", version: "0.39.0", peerUrl: null, tunnelServer: old.tunnelServer, signalHub: old.signalHub,
+    connectDeadlineMs: 0, log: () => {}, isKnownProxy: (id) => id === "known"
+  });
+  await oldRole.start();
+  const listening = await listenFor(oldRole);
+  t.after(() => listening.close());
+  const fresh = fakeServer();
+  const newRole = createInstanceRole({
+    slot: "b", version: "0.40.0", peerUrl: listening.url, tunnelServer: fresh.tunnelServer, signalHub: fresh.signalHub,
+    connectDeadlineMs: 0, log: () => {}
+  });
+  await newRole.start();
+  await waitFor(() => newRole.describe().state === InstanceState.SERVING, "the new instance serving");
+  assert.deepEqual(fresh.adoptions.filter(Array.isArray).flat(), [lost("known")]);
+});
+
+test("the new instance adopts the old instance's entries before it serves", { todo: "AC-20" }, async (t) => {
+  const events = [];
+  const old = fakeServer();
+  old.departures.push(lost("known"));
+  const oldRole = createInstanceRole({
+    slot: "a", version: "0.39.0", peerUrl: null, tunnelServer: old.tunnelServer, signalHub: old.signalHub,
+    connectDeadlineMs: 0, log: () => {}, isKnownProxy: () => true
+  });
+  await oldRole.start();
+  const listening = await listenFor(oldRole);
+  t.after(() => listening.close());
+  const fresh = fakeServer();
+  fresh.tunnelServer.adoptDeparted = () => { events.push("adopts"); };
+  const newRole = createInstanceRole({
+    slot: "b", version: "0.40.0", peerUrl: listening.url, tunnelServer: fresh.tunnelServer, signalHub: fresh.signalHub,
+    connectDeadlineMs: 0, log: () => {}, onServe: () => { events.push("serves"); }
+  });
+  await newRole.start();
+  await waitFor(() => newRole.describe().state === InstanceState.SERVING, "the new instance serving");
+  assert.deepEqual(events, ["adopts", "serves"]);
+});
+
+/** A proxy socket for a real tunnel server: it answers `server-moving` with `onMove`, and the test can close it as the peer. */
+function proxySocket(onMove) {
+  const socket = new EventEmitter();
+  socket.readyState = 1;
+  socket.send = (data) => {
+    if (JSON.parse(data).type === "server-moving") queueMicrotask(() => onMove?.(socket));
+  };
+  socket.close = () => { socket.readyState = 2; };
+  socket.peerCloses = (code, reason) => {
+    socket.readyState = 3;
+    socket.emit("close", code, Buffer.from(reason));
+  };
+  return socket;
+}
+
+/** An instance with a real tunnel server and a role; `join` opens a proxy tunnel on it. */
+function instance({ slot, version, peerUrl = null, isKnownProxy = () => true }) {
+  const tunnelServer = createProxyTunnelServer();
+  const { signalHub } = fakeServer();
+  const role = createInstanceRole({ slot, version, peerUrl, tunnelServer, signalHub, connectDeadlineMs: 0, log: () => {}, isKnownProxy });
+  tunnelServer.setConnectionHandler((id, connected) => role.onProxyConnection(id, connected));
+  const join = (id, { followsMoves = true, onMove } = {}) => {
+    const socket = proxySocket(onMove);
+    tunnelServer.registerConnection(id, socket, { followsMoves });
+    return socket;
+  };
+  return { tunnelServer, role, join };
+}
+
+const sortedById = (entries) => [...entries].sort((a, b) => (a.id < b.id ? -1 : 1));
+
+/** The handover of the cases below: `proxy-1` moves to the new instance, `proxy-2` drops its connection to the old one when asked to move. */
+async function handOverWithADrop(t, { extraOld = () => {}, arrivedMoves } = {}) {
+  const old = instance({ slot: "a", version: "0.39.0" });
+  await old.role.start();
+  const listening = await listenFor(old.role);
+  t.after(() => listening.close());
+  const fresh = instance({ slot: "b", version: "0.40.0", peerUrl: listening.url });
+  old.join("proxy-1", { onMove: () => { fresh.join("proxy-1", { onMove: arrivedMoves }); } });
+  old.join("proxy-2", { onMove: (socket) => { socket.peerCloses(1006, ""); } });
+  extraOld(old, fresh);
+  await fresh.role.start();
+  await waitFor(() => fresh.role.describe().state === InstanceState.SERVING, "the new instance serving");
+  return { old, fresh, listening };
+}
+
+test("a proxy that leaves the old instance during the handover is listed by the new instance once it serves", { todo: "AC-20" }, async (t) => {
+  const { fresh } = await handOverWithADrop(t);
+  assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
+});
+
+test("a proxy that arrived at the new instance is not listed there although it left the old one", { todo: "AC-20" }, async (t) => {
+  const { fresh } = await handOverWithADrop(t, {
+    extraOld: (old, next) => {
+      old.join("proxy-3", { onMove: (socket) => { next.join("proxy-3"); socket.peerCloses(1006, ""); } });
+    }
+  });
+  assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
+});
+
+test("an adopted entry goes when that proxy registers at the new instance", { todo: "AC-20" }, async (t) => {
+  const { fresh } = await handOverWithADrop(t);
+  assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
+  fresh.join("proxy-2");
+  assert.deepEqual(fresh.tunnelServer.departed(), []);
+});
+
+test("an adopted entry is not carried on to a further instance, the new instance's own entries are", { todo: "AC-20" }, async (t) => {
+  let next = null;
+  const { fresh } = await handOverWithADrop(t, { arrivedMoves: () => { next.join("proxy-1"); } });
+  fresh.join("proxy-6", { followsMoves: false }).peerCloses(1006, "");
+  const listening = await listenFor(fresh.role);
+  t.after(() => listening.close());
+  next = instance({ slot: "a", version: "0.41.0", peerUrl: listening.url });
+  await next.role.start();
+  await waitFor(() => next.role.describe().state === InstanceState.SERVING, "the further instance serving");
+  assert.deepEqual(sortedById(next.tunnelServer.departed()), [lost("proxy-6")]);
+});
+
+test("the new instance adopts the valid entries of a serve and none of the malformed ones", { todo: "AC-20" }, async (t) => {
+  const listening = await scriptedOld({
+    type: "serve",
+    departed: [
+      { id: 7, code: 1006, cause: "lost" },
+      { id: "bad-code", code: "1006", cause: "lost" },
+      { id: "bad-fraction", code: 1006.5, cause: "lost" },
+      { id: "bad-cause", code: 1006, cause: "Lost" },
+      { id: "no-cause", code: 1006 },
+      null,
+      "proxy",
+      lost("proxy-1"),
+      { id: "proxy-2", code: 1012, cause: "server" },
+      { id: "proxy-3", code: 1000, cause: "proxy" }
+    ]
+  });
+  t.after(() => listening.close());
+  const fresh = instance({ slot: "b", version: "0.40.0", peerUrl: listening.url });
+  await fresh.role.start();
+  await waitFor(() => fresh.role.describe().state === InstanceState.SERVING, "the new instance serving");
+  assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-1"), { id: "proxy-2", code: 1012, cause: "server" }, { id: "proxy-3", code: 1000, cause: "proxy" }]);
+});
+
+for (const [what, departed] of [["a string", "proxy-1"], ["an object", lost("proxy-1")], ["a number", 5], ["null", null], ["an object of entries", { first: lost("proxy-1") }]]) {
+  test(`a serve whose departed is ${what} adopts nothing and the new instance serves`, async (t) => {
+    const listening = await scriptedOld({ type: "serve", departed });
+    t.after(() => listening.close());
+    const fresh = instance({ slot: "b", version: "0.40.0", peerUrl: listening.url });
+    await fresh.role.start();
+    await waitFor(() => fresh.role.describe().state === InstanceState.SERVING, "the new instance serving");
+    assert.deepEqual(fresh.tunnelServer.departed(), []);
+  });
+}
+
+test("a serve with no departed adopts nothing and the new instance serves", async (t) => {
+  const listening = await scriptedOld({ type: "serve" });
+  t.after(() => listening.close());
+  const fresh = instance({ slot: "b", version: "0.40.0", peerUrl: listening.url });
+  await fresh.role.start();
+  await waitFor(() => fresh.role.describe().state === InstanceState.SERVING, "the new instance serving");
+  assert.deepEqual(fresh.tunnelServer.departed(), []);
 });

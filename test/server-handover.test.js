@@ -62,14 +62,18 @@ async function instanceOf(port) {
   }
 }
 
-/** A proxy that follows moves, answering health on the connection asked. */
-function fakeProxy(firstPort, moveToPort) {
+/**
+ * A proxy that follows moves, answering health on the connection asked. With
+ * `dropOnMove` it drops its connection when asked to move instead of moving,
+ * as a proxy that is killed at that moment would.
+ */
+function fakeProxy(firstPort, moveToPort, { id = "proxy-1", named = true, dropOnMove = false } = {}) {
   const sockets = [];
   const open = (port) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/proxy-tunnel`, {
       headers: {
-        "x-proxy-id": "proxy-1",
-        "x-proxy-name": encodeURIComponent("Гостиная"),
+        "x-proxy-id": id,
+        ...(named ? { "x-proxy-name": encodeURIComponent("Гостиная") } : {}),
         "x-proxy-base-url": "http://192.168.1.7:9090",
         "x-proxy-follows-moves": "1"
       }
@@ -80,7 +84,8 @@ function fakeProxy(firstPort, moveToPort) {
         socket.send(JSON.stringify({ type: "health-response", requestId: message.requestId, metrics: {}, holds: [] }));
       }
       if (message.type === "server-moving") {
-        open(moveToPort);
+        if (dropOnMove) socket.terminate();
+        else open(moveToPort);
       }
     });
     sockets.push(socket);
@@ -135,4 +140,31 @@ test("a new slot takes the proxy over and the old one refuses what it no longer 
   // The handover is not reachable through nginx, which marks what it forwards.
   const forwarded = await fetch(`http://127.0.0.1:${portB}/internal/hand-over`, { headers: { "x-forwarded-for": "203.0.113.9" } });
   assert.equal(forwarded.status, 404);
+});
+
+test("a proxy that drops its connection to the old slot at the handover is listed as left by the new slot, one the pool has no record of is not", { todo: "AC-20" }, async (t) => {
+  const portA = await getPort();
+  const portB = await getPort({ exclude: [portA] });
+  const a = startSlot({ port: portA, slot: "a", peerPort: portB });
+  let b = null;
+  const proxies = [];
+  t.after(() => {
+    for (const proxy of proxies) proxy.close();
+    a.child.kill();
+    b?.child.kill();
+  });
+
+  await waitFor(async () => (await instanceOf(portA))?.state === "serving", "slot a serving");
+  proxies.push(fakeProxy(portA, portB, { dropOnMove: true }));
+  proxies.push(fakeProxy(portA, portB, { id: "proxy-nameless", named: false, dropOnMove: true }));
+  await waitFor(async () => {
+    const response = await fetch(`http://127.0.0.1:${portA}/api/proxy-clients/health`);
+    return response.ok && JSON.stringify(await response.json()).includes("proxy-1") && a.output.join("").includes('[tunnel] Proxy connected: "proxy-nameless"');
+  }, "both proxies connected to slot a");
+
+  b = startSlot({ port: portB, slot: "b", peerPort: portA });
+  await waitFor(async () => (await instanceOf(portB))?.state === "serving", `slot b serving\n${b.output.join("")}\n${a.output.join("")}`);
+
+  const answer = await (await fetch(`http://127.0.0.1:${portB}/api/proxy-clients/health`)).json();
+  assert.deepEqual(answer, { clients: [], left: [{ id: "proxy-1", code: 1006, cause: "lost" }] });
 });
