@@ -41,12 +41,12 @@ async function failedSelection(t) {
   return { announced, warnings };
 }
 
-test("onConnecting is called with the id of the chosen proxy", { ...BOUND, todo: "AC-6" }, async (t) => {
+test("onConnecting is called with the id of the chosen proxy", { ...BOUND }, async (t) => {
   const { announced } = await failedSelection(t);
   assert.deepEqual(announced, ["proxy-1"]);
 });
 
-test("the warning about a proxy that could not be connected to names it by its id", { ...BOUND, todo: "AC-6" }, async (t) => {
+test("the warning about a proxy that could not be connected to names it by its id", { ...BOUND }, async (t) => {
   const { warnings } = await failedSelection(t);
   const warning = warnings.find((line) => line.startsWith("[proxy-selector] could not connect to"));
   assert.ok(warning?.startsWith("[proxy-selector] could not connect to proxy-1;"), String(warning));

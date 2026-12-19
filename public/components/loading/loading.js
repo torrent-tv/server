@@ -67,9 +67,9 @@ import { categoryOfTorrent } from "../../domain/torrent-category.js";
  *
  * @typedef {object} TransportAcquisition
  * @property {Promise<import("../../domain/proxy-transport.js").ProxyTransport>} promise
- * @property {Set<(proxyName: string) => void>} listeners - Each waiting
+ * @property {Set<(proxyId: string) => void>} listeners - Each waiting
  *   caller's progress callback.
- * @property {string | null} announced - The proxy named to them, once one has
+ * @property {string | null} announced - The id of the proxy that serves them, once one has
  *   been chosen. Replayed to a caller that joins after the announcement.
  * @property {AbortController} controller - Cancels the pending pool wait when
  *   this acquisition is abandoned.
@@ -3752,7 +3752,7 @@ export class Loading extends StateDerivedView {
    * connections with two data channels each; one carried 5 MB, the other 1204
    * bytes and stayed open, unclosed, for the whole session.
    *
-   * @param {{ onConnecting?: (proxyName: string) => void }} [options]
+   * @param {{ onConnecting?: (proxyId: string) => void }} [options]
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
   /**
@@ -4008,11 +4008,11 @@ export class Loading extends StateDerivedView {
    */
   async #connectTransport(record) {
     const traceContext = waitTrace.contextForOperation("A2");
-    const onConnecting = (proxyName) => {
-      record.announced = proxyName;
+    const onConnecting = (proxyId) => {
+      record.announced = proxyId;
       for (const listener of record.listeners) {
         try {
-          listener(proxyName);
+          listener(proxyId);
         } catch {
           // silent-ok: as above — a listener that throws costs a line of text,
           // not the connection.
@@ -4054,7 +4054,7 @@ export class Loading extends StateDerivedView {
           ? publicOnlyError.lanProbeUrl
           : null;
       const endLocalRetry = waitTrace.open("A2.4.local-network-retry", {
-        process: "A2.4", proxyName: record.announced ?? null,
+        process: "A2.4", proxyId: record.announced ?? null,
         publicOnlyError: String(publicOnlyError?.message ?? publicOnlyError)
       }, traceContext);
       try {

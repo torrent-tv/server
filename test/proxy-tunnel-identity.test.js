@@ -121,7 +121,7 @@ test("a k1 proxy that sent a valid proof is listed and signals flow both ways", 
   assert.deepEqual(signals, [proofSignal]);
 });
 
-test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", { ...BOUND, todo: "AC-5" }, (t) => {
+test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", { ...BOUND }, (t) => {
   const { clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: "Living room" });
@@ -133,7 +133,7 @@ test("the base URL of a k1 proxy is stored only after its proof, and the record 
   assert.equal(record.baseUrl, "http://192.168.1.5:3000");
 });
 
-test("a k1 proxy that sends no name is stored only after its proof, then listed", { ...BOUND, todo: "AC-3" }, async (t) => {
+test("a k1 proxy that sends no name is stored only after its proof, then listed", { ...BOUND }, async (t) => {
   const { clientsStore, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: null });

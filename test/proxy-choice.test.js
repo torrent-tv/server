@@ -46,7 +46,7 @@ async function waitFor(until, what, limit = 120_000) {
   }
 }
 
-test("what a proxy says over its tunnel decides the choice, and what it holds stays on the server", { todo: "AC-3" }, async (t) => {
+test("what a proxy says over its tunnel decides the choice, and what it holds stays on the server", async (t) => {
   // The proxy sends no `x-proxy-name`; it is stored, listed and chosen all the same.
   const port = await getPort();
   const child = spawn(process.execPath, [serverEntry], {

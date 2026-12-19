@@ -99,7 +99,7 @@ function tunnelUpgradeStatus(port) {
   });
 }
 
-test("a new slot takes the proxy over and the old one refuses what it no longer serves", { todo: "AC-5" }, async (t) => {
+test("a new slot takes the proxy over and the old one refuses what it no longer serves", async (t) => {
   const portA = await getPort();
   const portB = await getPort({ exclude: [portA] });
   const a = startSlot({ port: portA, slot: "a", peerPort: portB });
