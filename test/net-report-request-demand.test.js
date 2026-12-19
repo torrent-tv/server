@@ -95,7 +95,7 @@ test("a new reporter has a new epoch and clears the page's request ledger", asyn
   assert.deepEqual(requestDemand.snapshot(1), { open: [], closed: [], truncated: false });
 });
 
-test("an HTTP transport's requestDemand is exactly the unavailable marker", { todo: "S-AC-2" }, (t) => {
+test("an HTTP transport's requestDemand is exactly the unavailable marker", (t) => {
   t.mock.method(performance, "now", () => 12_345);
   t.mock.method(globalThis, "fetch", async () => ({ status: 200 }));
   t.after(stopNetReporter);
@@ -107,7 +107,7 @@ test("an HTTP transport's requestDemand is exactly the unavailable marker", { to
   assert.deepEqual(bodies.at(-1).requestDemand, { available: false, reason: "http-transport" });
 });
 
-test("stream ages and request ages are both measured at snapshotAt", { todo: "S-AC-2" }, async (t) => {
+test("stream ages and request ages are both measured at snapshotAt", async (t) => {
   let tick = 5_000;
   t.mock.method(performance, "now", () => { tick += 10; return tick; });
   t.after(stopNetReporter);

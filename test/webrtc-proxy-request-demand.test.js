@@ -215,7 +215,7 @@ test("an aborted media request sends request-cancel and closes once as cancelled
 });
 
 for (const [name, path] of [["a segment", "/transcode/rd-closed/seg5.m4s"], ["a progress request", "/api/transcode-sessions/rd-closed/progress"]]) {
-  test(`${name} refused because the data channel is closed is closed with its link, not null`, { todo: "S-AC-1" }, async t => {
+  test(`${name} refused because the data channel is closed is closed with its link, not null`, async t => {
     const { proxy, media, control } = await connect(t);
     const transport = ProxyTransport.fromWebRtc(proxy);
     media.close();

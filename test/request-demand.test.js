@@ -41,7 +41,7 @@ test("the cap is the wire contract's 64 entries", async () => {
   assert.equal((await load()).MAX_ENTRIES, 64);
 });
 
-test("the same method and path requested again is attempt 2 with a different id and the first one closed", { todo: "S-AC-1" }, async () => {
+test("the same method and path requested again is attempt 2 with a different id and the first one closed", async () => {
   const demand = await ledger();
   const first = demand.open({ method: "GET", path: "/transcode/a/seg2.m4s", now: 0 });
   first.demand.bytes = 700;
@@ -69,7 +69,7 @@ test("attempts are counted per method and path", async () => {
 });
 
 for (const outcome of ["completed", "cancelled", "failed", "replaced"]) {
-  test(`a request closed as ${outcome} leaves open and is listed with that outcome`, { todo: "S-AC-1" }, async () => {
+  test(`a request closed as ${outcome} leaves open and is listed with that outcome`, async () => {
     const demand = await ledger();
     const opened = demand.open({ method: "GET", path: "/api/o", now: 0 });
     demand.close(opened, outcome, 50);
@@ -79,7 +79,7 @@ for (const outcome of ["completed", "cancelled", "failed", "replaced"]) {
   });
 }
 
-test("closing a request twice keeps the first outcome and one entry", { todo: "S-AC-1" }, async () => {
+test("closing a request twice keeps the first outcome and one entry", async () => {
   const demand = await ledger();
   const opened = demand.open({ method: "GET", path: "/api/twice", now: 0 });
   demand.close(opened, "cancelled", 10);
@@ -96,7 +96,7 @@ test("closing a handle that was never opened changes nothing", async () => {
   assert.deepEqual(demand.snapshot(20), { open: [], closed: [], truncated: false });
 });
 
-test("a closed request stays for 30 s after it closed and then leaves the report", { todo: "S-AC-1" }, async () => {
+test("a closed request stays for 30 s after it closed and then leaves the report", async () => {
   const demand = await ledger();
   const opened = demand.open({ method: "GET", path: "/api/window", now: 0 });
   demand.close(opened, "completed", 1_000);
@@ -104,7 +104,7 @@ test("a closed request stays for 30 s after it closed and then leaves the report
   assert.deepEqual(demand.snapshot(31_001).closed, []);
 });
 
-test("a request closed after a later one keeps the order in which the requests were opened", { todo: "S-AC-1" }, async () => {
+test("a request closed after a later one keeps the order in which the requests were opened", async () => {
   const demand = await ledger();
   const first = demand.open({ method: "GET", path: "/api/first", now: 0 });
   const second = demand.open({ method: "GET", path: "/api/second", now: 1 });

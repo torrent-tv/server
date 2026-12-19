@@ -49,40 +49,38 @@ export class RequestDemand {
    *
    * @param {{ method: string, path: string, now: number }} request
    * @returns {{ id: string, demand: { bytes: number, link: string|null } }}
-   *   `demand` is filled by `WebRtcProxy` while the request runs.
+   *   The handle `close` takes; `demand` is filled by `WebRtcProxy` while the request runs.
    */
   open({ method, path, now }) {
-    const key = `${method} ${demandPathOf(path)}`;
-    const attempt = (this.#attempts.get(key) ?? 0) + 1;
-    this.#attempts.delete(key); // re-insert last, so the oldest key is evicted first
-    this.#attempts.set(key, attempt);
-    if (this.#attempts.size > MAX_ENTRIES) {
-      this.#attempts.delete(this.#attempts.keys().next().value);
-      this.#truncated = true;
-    }
-    const id = `${key} #${attempt}`;
-    const demand = { bytes: 0, link: null };
-    this.#records.push({ id, method, path: demandPathOf(path), attempt, openedAt: now, demand, closedAt: null,
-      outcome: null, bytes: 0, link: null });
     this.#forget(now);
-    return { id, demand };
+    const demandPath = demandPathOf(path);
+    const key = `${method} ${demandPath}`;
+    const attempt = (this.#attempts.get(key) ?? 0) + 1;
+    this.#attempts.delete(key); // re-insert last, so the oldest key is dropped first
+    this.#attempts.set(key, attempt);
+    if (this.#attempts.size > MAX_ENTRIES) this.#dropKey(key);
+    const handle = { id: `${key} #${attempt}`, demand: { bytes: 0, link: null } };
+    this.#records.push({ handle, key, method, path: demandPath, attempt, openedAt: now, closedAt: null, outcome: null,
+      bytes: 0, link: null });
+    return handle;
   }
 
   /**
-   * Record how a request ended. Closing twice or an unknown id changes nothing.
+   * Record how a request ended. Closing twice, or a handle of an earlier epoch
+   * or never opened, changes nothing.
    *
-   * @param {string} id
+   * @param {{ id: string, demand: object }} handle - What `open` returned.
    * @param {"completed"|"cancelled"|"failed"|"replaced"} outcome
    * @param {number} now
    */
-  close(id, outcome, now) {
+  close(handle, outcome, now) {
     if (!OUTCOMES.has(outcome)) return;
-    const record = this.#records.findLast(item => item.id === id && item.closedAt === null);
-    if (!record) return;
+    const record = this.#records.find(item => item.handle === handle);
+    if (!record || record.closedAt !== null) return;
     record.closedAt = now;
     record.outcome = outcome;
-    record.bytes = record.demand.bytes;
-    record.link = record.demand.link;
+    record.bytes = handle.demand.bytes;
+    record.link = handle.demand.link;
     this.#forget(now);
   }
 
@@ -98,10 +96,10 @@ export class RequestDemand {
     const open = [];
     const closed = [];
     for (const record of this.#records) {
-      const base = { id: record.id, path: record.path, method: record.method, attempt: record.attempt,
+      const base = { id: record.handle.id, path: record.path, method: record.method, attempt: record.attempt,
         releasedAgeMs: now - record.openedAt };
       if (record.closedAt === null) {
-        open.push({ ...base, link: record.demand.link, receivedBytes: record.demand.bytes });
+        open.push({ ...base, link: record.handle.demand.link, receivedBytes: record.handle.demand.bytes });
       } else {
         closed.push({ ...base, link: record.link, receivedBytes: record.bytes, outcome: record.outcome,
           closedAgeMs: now - record.closedAt });
@@ -110,6 +108,20 @@ export class RequestDemand {
     const truncated = this.#truncated || open.length > MAX_ENTRIES || closed.length > MAX_ENTRIES;
     this.#truncated = false; // an eviction is reported once, by the report after it
     return { open: open.slice(0, MAX_ENTRIES), closed: closed.slice(-MAX_ENTRIES), truncated };
+  }
+
+  // A key with no record open or in the window can go without a trace: its next
+  // attempt cannot repeat an id. Only when every key is live is one dropped, and
+  // then an id could repeat, so that is a cut.
+  #dropKey(newest) {
+    const live = new Set(this.#records.map(record => record.key));
+    const dead = [...this.#attempts.keys()].find(key => key !== newest && !live.has(key));
+    if (dead !== undefined) {
+      this.#attempts.delete(dead);
+      return;
+    }
+    this.#attempts.delete(this.#attempts.keys().next().value);
+    this.#truncated = true;
   }
 
   // Closed records leave when they are older than the window.
