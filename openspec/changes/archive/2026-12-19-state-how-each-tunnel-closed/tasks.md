@@ -23,7 +23,7 @@ change reads `left` and merges after this one is live.
       `"@torrent-tv/server"` (a plain, short description). AC-6.
 - [x] 5. Remove the `todo` markers of `test/proxy-tunnel-departures.test.js` in the commit
       that makes the tests pass (the unmark patch of the test writer).
-- [ ] 6. After release: the `install` job puts the image into infra; the field check
+- [x] 6. After release: the `install` job puts the image into infra; the field check
       (AC-14 and AC-15 of the issue) belongs to the coordinator.
 
 ## Test plan (server)
