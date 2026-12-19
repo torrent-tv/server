@@ -141,14 +141,15 @@ export class ProxyTransport {
   fetch(path, options = {}) {
     const { waitProcess = null, ...fetchOptions } = options;
     const method = options.method ?? "GET";
-    // The log sender's own requests stay out: the line below reaches it, and would log itself.
-    if (path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
+    // The log sender's request is in the ledger (it takes the control link) but writes no
+    // line: the client logger copies the line into this request, which would log itself.
+    const logLine = waitTrace.enabled && !path.startsWith("/api/client-logs");
     const handle = requestDemand.open({ method, path, now: performance.now() });
     const { id, demand } = handle;
-    if (waitTrace.enabled) console.debug(`[torrent-tv][demand] opened ${id}`);
+    if (logLine) console.debug(`[torrent-tv][demand] opened ${id}`);
     const close = (outcome) => {
       requestDemand.close(handle, outcome, performance.now());
-      if (waitTrace.enabled) console.debug(`[torrent-tv][demand] closed ${id} ${outcome}`);
+      if (logLine) console.debug(`[torrent-tv][demand] closed ${id} ${outcome}`);
     };
     let request;
     try {
