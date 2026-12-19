@@ -5,7 +5,7 @@ Acceptance criteria AC-1 to AC-6 are the Server criteria of the issue's plan; AC
 `left` by the proxies the pool knows) was added after the first review. The infra
 change reads `left` and merges after this one is live.
 
-- [ ] 1. `services/proxy-tunnel-server.js`: the pairs of a proxy's own stop (one named
+- [x] 1. `services/proxy-tunnel-server.js`: the pairs of a proxy's own stop (one named
       constant beside a comment naming the two proxy files that send them),
       `isProxyOwnStop(code, reason)`, `departures`, the close listener takes
       `(code, reason)` and records `{ code, ownStop }` for the current socket only,
@@ -13,15 +13,15 @@ change reads `left` and merges after this one is live.
       `departed(isKnown)` (with a predicate it deletes the entries whose id is not
       known and returns the rest; without one it returns all), the typedef gets
       `departed`. AC-1, AC-2, AC-3, AC-7.
-- [ ] 2. `routes/api/proxy-clients/health/get.js`: send `{ clients, left }` with `left` from
+- [x] 2. `routes/api/proxy-clients/health/get.js`: send `{ clients, left }` with `left` from
       `tunnelServer.departed(isKnown)`, `isKnown` accepting an id the store holds a record of
       (`clientsStore.listClients()` has no lookup by id); the docblock says what `left` is.
       AC-4, AC-7.
-- [ ] 3. `routes/ws/proxy-tunnel/get.js`: the close listener takes `(code, reason)` and logs
+- [x] 3. `routes/ws/proxy-tunnel/get.js`: the close listener takes `(code, reason)` and logs
       `[tunnel] Proxy disconnected: "<id>" (code <n>, <JSON reason>)`. AC-5.
-- [ ] 4. `README.md` (the health route line) states `left`; a changeset for
+- [x] 4. `README.md` (the health route line) states `left`; a changeset for
       `"@torrent-tv/server"` (a plain, short description). AC-6.
-- [ ] 5. Remove the `todo` markers of `test/proxy-tunnel-departures.test.js` in the commit
+- [x] 5. Remove the `todo` markers of `test/proxy-tunnel-departures.test.js` in the commit
       that makes the tests pass (the unmark patch of the test writer).
 - [ ] 6. After release: the `install` job puts the image into infra; the field check
       (AC-14 and AC-15 of the issue) belongs to the coordinator.
@@ -145,6 +145,6 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
          mutants killed, the 2 others equivalent).
    - [x] AC-7 tests written, six failing for their reason today, mutation tested (the new logic;
          one survivor outside the contract: a predicate result that is truthy but not `true`).
-   - [ ] AC-6 checks of part 2.4, run by the reviewer on the pull request.
+   - [x] AC-6 checks of part 2.4, run by the reviewer on the pull request.
 4. Exit: `npm test` (lint plus every test), run by CI as `Lint and tests`. The test writer ran
    only `node --test test/proxy-tunnel-departures.test.js` and `npm run lint`.
