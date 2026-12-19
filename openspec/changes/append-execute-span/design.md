@@ -20,4 +20,4 @@ hls.js 1.7.5 `src/controller/buffer-controller.ts`: `onBufferAppending` takes
 Both clocks are the page's `performance.now()`; the difference needs no
 conversion.
 
-Changeset: `.changeset/<name>.md`, `"@torrent-tv/server": patch`, one sentence.
+Changeset: `.changeset/<name>.md`, `"@torrent-tv/server": patch`, a plain description, simple and as short as possible.

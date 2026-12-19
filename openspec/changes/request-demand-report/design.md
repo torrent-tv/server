@@ -196,5 +196,5 @@ Chrome Canary).
 
 ## 6. Changeset
 
-`.changeset/<name>.md`, `"@torrent-tv/server": patch`, one sentence. The paired
+`.changeset/<name>.md`, `"@torrent-tv/server": patch`, a plain description, simple and as short as possible. The paired
 proxy change is released first; this one merges after the add-on carrying it.
