@@ -71,7 +71,10 @@ export function inFlightStreamsOf(hls, now = performance.now())
    skip `/api/client-logs`, as the existing trace does (`proxy-transport.js`),
    so the log sender does not log itself. An `available: false` report is
    exactly `{ available: false, reason }`. Stream ages and request ages are
-   taken at the one `snapshotAt` moment.
+   taken at the one `snapshotAt` moment: the net report calls
+   `getRequestStreams(snapshotAt)`, which passes it to `inFlightStreamsOf(hls, now)`.
+   `open` returns the record handle and `close(handle, outcome)` takes only it;
+   tests call `close` with the handle.
 2. `closed` keeps the outcomes of the last `SAMPLE_WINDOW_MS` (30 000 ms) and at
    most `MAX_ENTRIES`. The constant is defined twice already (`append-service.js`
    L8, `fragment-service.js` L5); the ledger does not add a third: the implementer
