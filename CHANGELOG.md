@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.9
+
+### Patch Changes
+
+- Changeset checks accept a description that is simple and short, not only one sentence.
+
 ## 0.67.8
 
 ### Patch Changes

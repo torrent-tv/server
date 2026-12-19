@@ -18,7 +18,7 @@ after the add-on release carrying the new proxy.
 - [ ] 4. `routes/api/proxy-clients/register/post.js` and `server.js:196`: the
       route writes nothing and echoes `{ client: { id, name } }`. AC-7.
 - [ ] 5. `README.md` (register route and tunnel description), changeset
-      (`.changeset/*.md`, one plain sentence) for `CHANGELOG.md`.
+      (`.changeset/*.md`, a plain description, simple and as short as possible) for `CHANGELOG.md`.
 - [ ] 6. After release: field check on the Home Assistant host (AC-9).
 
 ## Test plan (server)
