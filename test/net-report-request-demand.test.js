@@ -87,7 +87,7 @@ test("each report takes a fresh snapshot, not the previous one", (t) => {
   assert.equal(snapshotMoments.length, 2);
 });
 
-test("a new reporter has a new epoch and clears the page's request ledger", { todo: "S-AC-4" }, async (t) => {
+test("a new reporter has a new epoch and clears the page's request ledger", async (t) => {
   const { requestDemand } = await import("../public/domain/request-demand.js");
   const first = start(t, { getRequestStreams: () => STREAMS });
   requestDemand.open({ method: "GET", path: "/api/nr-leftover", now: 0 });
