@@ -1,5 +1,6 @@
 /**
- * The connected proxies and what each last said about its machine.
+ * The connected proxies and what each last said about its machine, and how
+ * the tunnel of each proxy that has left closed.
  *
  * GET /api/proxy-clients/health
  *
@@ -8,6 +9,11 @@
  * A proxy that has not said anything yet is listed with `metrics: null`. The
  * films a proxy holds are not listed: they stay on this server, and a page
  * asks `POST /api/proxy-clients/choose` with the film it is opening instead.
+ * `left` is `[{ id, code, ownStop }]`: the close code of that proxy's last
+ * tunnel and whether it was a close a proxy sends for its own stop. It lists
+ * only proxies the pool knows by record (the store forgets a proxy that stays
+ * away), and an entry goes when that proxy connects again. The close reason is
+ * not in the answer.
  * Read by the deploy checks (`infra/scripts/verify-site.mjs`) to see that the
  * pool is not empty.
  *
@@ -22,5 +28,7 @@ import { proxyCandidates, requesterPublicIp } from "../../../../services/proxy-c
 export async function handleApiProxyClientsHealthGet(req, reply, { clientsStore, tunnelServer }) {
   const clients = proxyCandidates({ clientsStore, tunnelServer, requesterIp: requesterPublicIp(req) })
     .map(({ holdsThisFilm: _holdsThisFilm, ...client }) => client);
-  return reply.send({ clients });
+  // After `clients`: `proxyCandidates` prunes the store first.
+  const left = tunnelServer.departed((id) => clientsStore.listClients().some((client) => client.id === id));
+  return reply.send({ clients, left });
 }

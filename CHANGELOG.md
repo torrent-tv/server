@@ -1,5 +1,17 @@
 # @torrent-tv/server
 
+## 0.68.1
+
+### Patch Changes
+
+- The OpenSpec change for the tunnel close states is archived.
+
+## 0.68.0
+
+### Minor Changes
+
+- The server now states how each proxy tunnel closed: the proxy health list tells which proxies have left, with the close code and whether the proxy stopped itself.
+
 ## 0.67.10
 
 ### Patch Changes
