@@ -91,3 +91,55 @@ test("a throwing inFlightFragments getter gives no streams and no limit", async 
   const hls = { maxBufferLength: 30, get inFlightFragments() { throw new Error("detached"); } };
   assert.deepEqual(inFlightStreamsOf(hls, 10), none);
 });
+
+const readable = { maxBufferLength: 30, inFlightFragments: { main: fragment("IDLE", 1, 1) } };
+const unreadableGetter = { maxBufferLength: 30, get inFlightFragments() { throw new Error("detached"); } };
+const unreadableFrag = {
+  maxBufferLength: 30,
+  inFlightFragments: { main: { state: "IDLE", get frag() { throw new Error("frag gone"); } } }
+};
+const warnLine = "[torrent-tv][demand] hls.js streams could not be read";
+
+// The outage flag lives in the module and persists across tests: each starts with a completed read.
+async function warnings(t, read) {
+  const inFlightStreamsOf = await load();
+  inFlightStreamsOf(readable, 10);
+  const lines = [];
+  t.mock.method(console, "warn", (...values) => lines.push(values));
+  read(inFlightStreamsOf);
+  return lines;
+}
+
+test("two reads of a throwing inFlightFragments getter warn once, with the error", async (t) => {
+  const lines = await warnings(t, (read) => {
+    assert.deepEqual(read(unreadableGetter, 10), none);
+    assert.deepEqual(read(unreadableGetter, 20), none);
+  });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0][0], warnLine);
+  assert.equal(lines[0][1].message, "detached");
+});
+
+test("two reads of a stream whose frag throws warn once, with the error", { todo: "S-AC-2" }, async (t) => {
+  const lines = await warnings(t, (read) => {
+    assert.deepEqual(read(unreadableFrag, 10), none);
+    assert.deepEqual(read(unreadableFrag, 20), none);
+  });
+  assert.equal(lines.length, 1, "a failing frag read warns once per outage, not on every read");
+  assert.equal(lines[0][0], warnLine);
+  assert.equal(lines[0][1].message, "frag gone");
+});
+
+test("a failed read, a completed read and a failed read warn twice", async (t) => {
+  const lines = await warnings(t, (read) => {
+    assert.deepEqual(read(unreadableGetter, 10), none);
+    assert.equal(read(readable, 10).streams.video.state, "IDLE");
+    assert.deepEqual(read(unreadableGetter, 10), none);
+  });
+  assert.equal(lines.length, 2);
+});
+
+test("a completed read warns nothing", async (t) => {
+  const lines = await warnings(t, (read) => { read(readable, 10); });
+  assert.deepEqual(lines, []);
+});
