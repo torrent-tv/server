@@ -120,7 +120,7 @@ async function connect(t) {
 
 const newDemand = () => ({ bytes: 0, link: null });
 
-test("a media request's demand handle follows the bytes of each delivered JSON chunk", { todo: "S-AC-1" }, async t => {
+test("a media request's demand handle follows the bytes of each delivered JSON chunk", async t => {
   const { proxy, media } = await connect(t);
   const demand = newDemand();
   const request = proxy.fetch("/transcode/rd-json/seg0.m4s", { demand });
@@ -136,7 +136,7 @@ test("a media request's demand handle follows the bytes of each delivered JSON c
   await request;
 });
 
-test("a media request's demand handle follows the bytes of each delivered binary frame", { todo: "S-AC-1" }, async t => {
+test("a media request's demand handle follows the bytes of each delivered binary frame", async t => {
   const { proxy, media } = await connect(t);
   const demand = newDemand();
   const request = proxy.fetch("/transcode/rd-binary/seg1.m4s", { demand });
@@ -151,7 +151,7 @@ test("a media request's demand handle follows the bytes of each delivered binary
   await request;
 });
 
-test("a segment request is on the media link", { todo: "S-AC-1" }, async t => {
+test("a segment request is on the media link", async t => {
   const { proxy, media } = await connect(t);
   const demand = newDemand();
   const request = proxy.fetch("/transcode/rd-link/seg2.m4s", { demand });
@@ -162,7 +162,7 @@ test("a segment request is on the media link", { todo: "S-AC-1" }, async t => {
   await request;
 });
 
-test("a progress request is on the control link", { todo: "S-AC-1" }, async t => {
+test("a progress request is on the control link", async t => {
   const { proxy, control } = await connect(t);
   const demand = newDemand();
   const request = proxy.fetch("/api/transcode-sessions/rd-session/progress", { demand });
@@ -173,7 +173,7 @@ test("a progress request is on the control link", { todo: "S-AC-1" }, async t =>
   await request;
 });
 
-test("a request body large enough for the media association puts its demand on the media link", { todo: "S-AC-1" }, async t => {
+test("a request body large enough for the media association puts its demand on the media link", async t => {
   const { proxy, media } = await connect(t);
   const demand = newDemand();
   const abort = new AbortController();
@@ -187,7 +187,7 @@ test("a request body large enough for the media association puts its demand on t
   await refused;
 });
 
-test("an aborted media request sends request-cancel and closes once as cancelled with the bytes so far", { todo: "S-AC-1" }, async t => {
+test("an aborted media request sends request-cancel and closes once as cancelled with the bytes so far", async t => {
   const { proxy, media } = await connect(t);
   const transport = ProxyTransport.fromWebRtc(proxy);
   const abort = new AbortController();

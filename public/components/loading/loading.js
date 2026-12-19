@@ -5407,6 +5407,7 @@ export class Loading extends StateDerivedView {
         getPlayingHeight: () => this.#playingHeight,
         getBufferLimitSeconds: () => this.#browserBufferLimitSeconds,
         getBufferedRanges: () => this.#hlsPlayer.getBufferedRanges(this.#videoElement),
+        getRequestStreams: () => this.#hlsPlayer.requestStreams(),
         playHls: (videoElement, manifestUrl, playOptions = {}) =>
           this.#hlsPlayer.play(videoElement, manifestUrl, {
             ...(hlsLoader ? { loader: hlsLoader } : {}),

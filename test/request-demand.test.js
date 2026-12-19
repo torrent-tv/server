@@ -4,7 +4,7 @@ import test from "node:test";
 const load = () => import("../public/domain/request-demand.js");
 const ledger = async () => new (await load()).RequestDemand();
 
-test("a request opens with method, path without consumer, attempt 1 and its release age", { todo: "S-AC-1" }, async () => {
+test("a request opens with method, path without consumer, attempt 1 and its release age", async () => {
   const demand = await ledger();
   const { id } = demand.open({ method: "GET", path: "/transcode/a/seg0.m4s?generation=3&consumer=viewer-1", now: 1_000 });
   assert.equal(id, "GET /transcode/a/seg0.m4s?generation=3 #1");
@@ -20,7 +20,7 @@ test("a request opens with method, path without consumer, attempt 1 and its rele
   assert.equal(open[0].receivedBytes, 0);
 });
 
-test("an open request reports the link and the bytes its demand handle has received so far", { todo: "S-AC-1" }, async () => {
+test("an open request reports the link and the bytes its demand handle has received so far", async () => {
   const demand = await ledger();
   const opened = demand.open({ method: "GET", path: "/transcode/a/seg1.m4s", now: 0 });
   opened.demand.link = "media";
@@ -30,18 +30,18 @@ test("an open request reports the link and the bytes its demand handle has recei
   assert.equal(entry.receivedBytes, 4_096);
 });
 
-test("an open control request reports the control link", { todo: "S-AC-1" }, async () => {
+test("an open control request reports the control link", async () => {
   const demand = await ledger();
   const opened = demand.open({ method: "GET", path: "/api/transcode-sessions/s/progress", now: 0 });
   opened.demand.link = "control";
   assert.equal(demand.snapshot(10).open[0].link, "control");
 });
 
-test("the cap is the wire contract's 64 entries", { todo: "S-AC-1" }, async () => {
+test("the cap is the wire contract's 64 entries", async () => {
   assert.equal((await load()).MAX_ENTRIES, 64);
 });
 
-test("the same method and path requested again is attempt 2 with a different id and the first one closed", { todo: "S-AC-1" }, async () => {
+test("the same method and path requested again is attempt 2 with a different id and the first one closed", async () => {
   const demand = await ledger();
   const first = demand.open({ method: "GET", path: "/transcode/a/seg2.m4s", now: 0 });
   first.demand.bytes = 700;
@@ -60,7 +60,7 @@ test("the same method and path requested again is attempt 2 with a different id 
   assert.equal(closed[0].releasedAgeMs, 500);
 });
 
-test("attempts are counted per method and path", { todo: "S-AC-1" }, async () => {
+test("attempts are counted per method and path", async () => {
   const demand = await ledger();
   const get = demand.open({ method: "GET", path: "/api/x", now: 0 });
   const post = demand.open({ method: "POST", path: "/api/x", now: 0 });
@@ -69,7 +69,7 @@ test("attempts are counted per method and path", { todo: "S-AC-1" }, async () =>
 });
 
 for (const outcome of ["completed", "cancelled", "failed", "replaced"]) {
-  test(`a request closed as ${outcome} leaves open and is listed with that outcome`, { todo: "S-AC-1" }, async () => {
+  test(`a request closed as ${outcome} leaves open and is listed with that outcome`, async () => {
     const demand = await ledger();
     const { id } = demand.open({ method: "GET", path: "/api/o", now: 0 });
     demand.close(id, outcome, 50);
@@ -79,7 +79,7 @@ for (const outcome of ["completed", "cancelled", "failed", "replaced"]) {
   });
 }
 
-test("closing a request twice keeps the first outcome and one entry", { todo: "S-AC-1" }, async () => {
+test("closing a request twice keeps the first outcome and one entry", async () => {
   const demand = await ledger();
   const { id } = demand.open({ method: "GET", path: "/api/twice", now: 0 });
   demand.close(id, "cancelled", 10);
@@ -90,13 +90,13 @@ test("closing a request twice keeps the first outcome and one entry", { todo: "S
   assert.equal(closed[0].closedAgeMs, 20);
 });
 
-test("closing an id that was never opened changes nothing", { todo: "S-AC-1" }, async () => {
+test("closing an id that was never opened changes nothing", async () => {
   const demand = await ledger();
   demand.close("GET /nothing #1", "completed", 10);
   assert.deepEqual(demand.snapshot(20), { open: [], closed: [], truncated: false });
 });
 
-test("a closed request stays for 30 s after it closed and then leaves the report", { todo: "S-AC-1" }, async () => {
+test("a closed request stays for 30 s after it closed and then leaves the report", async () => {
   const demand = await ledger();
   const { id } = demand.open({ method: "GET", path: "/api/window", now: 0 });
   demand.close(id, "completed", 1_000);
@@ -104,7 +104,7 @@ test("a closed request stays for 30 s after it closed and then leaves the report
   assert.deepEqual(demand.snapshot(31_001).closed, []);
 });
 
-test("a request closed after a later one keeps the order in which the requests were opened", { todo: "S-AC-1" }, async () => {
+test("a request closed after a later one keeps the order in which the requests were opened", async () => {
   const demand = await ledger();
   const first = demand.open({ method: "GET", path: "/api/first", now: 0 });
   const second = demand.open({ method: "GET", path: "/api/second", now: 1 });
@@ -113,7 +113,7 @@ test("a request closed after a later one keeps the order in which the requests w
   assert.deepEqual(demand.snapshot(10).closed.map(entry => entry.id), [first.id, second.id]);
 });
 
-test("reset starts a new epoch: no entries and attempts count from 1 again", { todo: "S-AC-1" }, async () => {
+test("reset starts a new epoch: no entries and attempts count from 1 again", async () => {
   const demand = await ledger();
   const { id } = demand.open({ method: "GET", path: "/api/epoch", now: 0 });
   demand.close(id, "completed", 1);
@@ -123,7 +123,7 @@ test("reset starts a new epoch: no entries and attempts count from 1 again", { t
   assert.equal(demand.open({ method: "GET", path: "/api/epoch", now: 4 }).id, "GET /api/epoch #1");
 });
 
-test("exactly MAX_ENTRIES open requests are reported whole", { todo: "S-AC-1" }, async () => {
+test("exactly MAX_ENTRIES open requests are reported whole", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < MAX_ENTRIES; index += 1) demand.open({ method: "GET", path: `/api/n${index}`, now: 0 });
@@ -132,7 +132,7 @@ test("exactly MAX_ENTRIES open requests are reported whole", { todo: "S-AC-1" },
   assert.equal(snapshot.truncated, false);
 });
 
-test("one open request more than MAX_ENTRIES sets truncated and invents or reorders nothing", { todo: "S-AC-1" }, async () => {
+test("one open request more than MAX_ENTRIES sets truncated and invents or reorders nothing", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   const opened = [];
@@ -152,7 +152,7 @@ test("one open request more than MAX_ENTRIES sets truncated and invents or reord
   }
 });
 
-test("more than MAX_ENTRIES closed requests within the window sets truncated", { todo: "S-AC-1" }, async () => {
+test("more than MAX_ENTRIES closed requests within the window sets truncated", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index <= MAX_ENTRIES; index += 1) {
@@ -164,7 +164,7 @@ test("more than MAX_ENTRIES closed requests within the window sets truncated", {
   assert.ok(snapshot.closed.length <= MAX_ENTRIES);
 });
 
-test("demandPathOf drops consumer wherever it stands and keeps generation", { todo: "S-AC-1" }, async () => {
+test("demandPathOf drops consumer wherever it stands and keeps generation", async () => {
   const { demandPathOf } = await load();
   assert.equal(demandPathOf("/p/seg.m4s?generation=3&consumer=c1"), "/p/seg.m4s?generation=3");
   assert.equal(demandPathOf("/p/seg.m4s?consumer=c1&generation=3"), "/p/seg.m4s?generation=3");
@@ -172,7 +172,7 @@ test("demandPathOf drops consumer wherever it stands and keeps generation", { to
   assert.equal(demandPathOf("/p/seg.m4s"), "/p/seg.m4s");
 });
 
-test("demandPathOf and the id stay within the wire's 200 and 240 characters", { todo: "S-AC-1" }, async () => {
+test("demandPathOf and the id stay within the wire's 200 and 240 characters", async () => {
   const { RequestDemand, demandPathOf } = await load();
   const long = `/transcode/${"a".repeat(400)}/seg.m4s?generation=3`;
   assert.ok(demandPathOf(long).length <= 200);

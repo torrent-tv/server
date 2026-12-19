@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.8
+
+### Patch Changes
+
+- The net report now tells the proxy which requests the page has released, how far each has come and how each stream of the player stands.
+
 ## 0.67.7
 
 ### Patch Changes

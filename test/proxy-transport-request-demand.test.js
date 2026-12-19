@@ -20,7 +20,7 @@ function pendingTransport() {
   return { transport, calls };
 }
 
-test("a request is open from the call, with its path without consumer, attempt and release age", { todo: "S-AC-1" }, async (t) => {
+test("a request is open from the call, with its path without consumer, attempt and release age", async (t) => {
   const clock = clockAt(t, 1_000);
   const { transport, calls } = pendingTransport();
   transport.fetch("/api/ptd-open?generation=2&consumer=viewer", { method: "POST" }).catch(() => {});
@@ -34,7 +34,7 @@ test("a request is open from the call, with its path without consumer, attempt a
   calls[0].resolve({ status: 200 });
 });
 
-test("the demand handle given to the real fetch feeds the open entry's link and bytes", { todo: "S-AC-1" }, async (t) => {
+test("the demand handle given to the real fetch feeds the open entry's link and bytes", async (t) => {
   const clock = clockAt(t);
   const { transport, calls } = pendingTransport();
   transport.fetch("/transcode/ptd-media/seg0.m4s").catch(() => {});
@@ -48,7 +48,7 @@ test("the demand handle given to the real fetch feeds the open entry's link and 
   calls[0].resolve({ status: 200 });
 });
 
-test("the caller's options are not changed and waitProcess is still not passed on", { todo: "S-AC-1" }, async (t) => {
+test("the caller's options are not changed and waitProcess is still not passed on", async (t) => {
   clockAt(t);
   const { transport, calls } = pendingTransport();
   const options = { method: "GET", waitProcess: "A1", headers: { a: "b" } };
@@ -59,7 +59,7 @@ test("the caller's options are not changed and waitProcess is still not passed o
   calls[0].resolve({ status: 200 });
 });
 
-test("a resolved request closes as completed with the bytes received", { todo: "S-AC-1" }, async (t) => {
+test("a resolved request closes as completed with the bytes received", async (t) => {
   const clock = clockAt(t);
   const { transport, calls } = pendingTransport();
   const request = transport.fetch("/api/ptd-completed");
@@ -76,7 +76,7 @@ test("a resolved request closes as completed with the bytes received", { todo: "
   assert.equal(entry.closedAgeMs, 60);
 });
 
-test("an HTTP error status is still a completed transfer", { todo: "S-AC-1" }, async (t) => {
+test("an HTTP error status is still a completed transfer", async (t) => {
   clockAt(t);
   const { transport, calls } = pendingTransport();
   const request = transport.fetch("/api/ptd-503");
@@ -91,7 +91,7 @@ for (const [name, expected, make] of [
   ["a TransportReplacedError", "replaced", () => Object.assign(new Error("replaced"), { name: "TransportReplacedError" })],
   ["any other error", "failed", () => new Error("channel closed")]
 ]) {
-  test(`${name} closes the request as ${expected} and reaches the caller unchanged`, { todo: "S-AC-1" }, async (t) => {
+  test(`${name} closes the request as ${expected} and reaches the caller unchanged`, async (t) => {
     clockAt(t);
     const { transport, calls } = pendingTransport();
     const path = `/api/ptd-${expected}`;
@@ -106,7 +106,7 @@ for (const [name, expected, make] of [
   });
 }
 
-test("a cancelled request is closed before a repeat of it opens, as attempt 2", { todo: "S-AC-1" }, async (t) => {
+test("a cancelled request is closed before a repeat of it opens, as attempt 2", async (t) => {
   clockAt(t);
   const { transport, calls } = pendingTransport();
   const path = "/transcode/ptd-repeat/seg3.m4s";
@@ -122,7 +122,7 @@ test("a cancelled request is closed before a repeat of it opens, as attempt 2", 
   calls[1].resolve({ status: 200 });
 });
 
-test("a replaced request is closed as replaced and its asked-again request is open as attempt 2", { todo: "S-AC-1" }, async (t) => {
+test("a replaced request is closed as replaced and its asked-again request is open as attempt 2", async (t) => {
   clockAt(t);
   const { transport, calls } = pendingTransport();
   const path = "/transcode/ptd-replaced/seg4.m4s";
@@ -136,7 +136,7 @@ test("a replaced request is closed as replaced and its asked-again request is op
   calls[1].resolve({ status: 200 });
 });
 
-test("a WebRTC transport reports the ledger, not an unavailable marker", { todo: "S-AC-1" }, async (t) => {
+test("a WebRTC transport reports the ledger, not an unavailable marker", async (t) => {
   clockAt(t);
   const { transport } = pendingTransport();
   const snapshot = transport.requestDemandSnapshot(0);
@@ -146,12 +146,12 @@ test("a WebRTC transport reports the ledger, not an unavailable marker", { todo:
   assert.equal(snapshot.truncated, false);
 });
 
-test("an HTTP transport reports the demand as unavailable", { todo: "S-AC-1" }, () => {
+test("an HTTP transport reports the demand as unavailable", () => {
   const transport = ProxyTransport.fromHttp("http://127.0.0.1:9/");
   assert.deepEqual(transport.requestDemandSnapshot(0), { available: false, reason: "http-transport" });
 });
 
-test("an HTTP transport's real fetch receives no demand option and the response is unchanged", { todo: "S-AC-3" }, async (t) => {
+test("an HTTP transport's real fetch receives no demand option and the response is unchanged", async (t) => {
   clockAt(t);
   const response = { status: 200 };
   const received = [];

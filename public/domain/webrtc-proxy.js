@@ -1052,7 +1052,9 @@ export class WebRtcProxy {
       // immediately so chunks are uniformly Uint8Array regardless of transport.
       if (msg.data) {
         entry.firstByteAt ??= performance.now();
-        entry.chunks.push(base64ToBytes(msg.data));
+        const bytes = base64ToBytes(msg.data);
+        entry.chunks.push(bytes);
+        if (entry.demand) entry.demand.bytes += bytes.length;
       }
       if (msg.done) {
         this.#pending.delete(msg.requestId);
@@ -1107,6 +1109,7 @@ export class WebRtcProxy {
         entry.firstByteAt = performance.now();
       }
       entry.chunks.push(payload);
+      if (entry.demand) entry.demand.bytes += payload.length;
     }
     if ((flags & 1) === 1) {
       this.#pending.delete(requestId);
@@ -1194,6 +1197,9 @@ export class WebRtcProxy {
     const payload = options.body != null ? new TextEncoder().encode(options.body) : null;
     const largeBody = payload && payload.length > REQUEST_CHUNK_THRESHOLD_BYTES;
     const isMedia = isBulkPath(url.pathname, method) || largeBody;
+    // The page's request ledger (`request-demand.js`) reads these two facts.
+    const demand = options.demand ?? null;
+    if (demand) demand.link = isMedia ? "media" : "control";
     if (!isMedia && this.#controlLink) await this.#controlLink.wait(signal);
     if (!this.isOpen) throw new Error("Data channel is not open.");
     const channel = isMedia ? this.#channel : this.#controlChannelFor();
@@ -1234,7 +1240,8 @@ export class WebRtcProxy {
       startedAt: performance.now(),
       path,
       firstByteAt: undefined,
-      channel
+      channel,
+      demand
     });
     // Somebody is waiting now: a silence from here on means something.
     this.#armDeliveryCheck();

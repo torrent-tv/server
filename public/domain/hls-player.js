@@ -13,6 +13,7 @@ import { bufferedAheadSeconds, bufferedBehindSeconds, bufferedEndSeconds, MAX_BU
 import { observeHlsWait } from "./wait-trace.js";
 import { observeHlsAppendService } from "./append-service.js";
 import { observeHlsFragmentService } from "./fragment-service.js";
+import { inFlightStreamsOf } from "./request-demand.js";
 import { PLAYER_EVENTS } from "../shared/events.js";
 import { describeEndedSource, describeMediaFailure, ELEMENT_RECOVERY_STEP, elementRecoveryStep } from "./media-failure.js";
 import { constrainOutputLevel, fixedOutputErrorController } from "./hls-load-control.js";
@@ -823,6 +824,15 @@ export function createHlsPlayer(onLog) {
   return {
     getBufferedRanges(videoElement) {
       return readPlayerBuffers(hlsInstance, videoElement);
+    },
+    /**
+     * The state of each hls.js stream for the net report's request demand;
+     * `null` without an hls.js instance (native HLS).
+     *
+     * @returns {ReturnType<typeof inFlightStreamsOf> | null}
+     */
+    requestStreams() {
+      return hlsInstance ? inFlightStreamsOf(hlsInstance) : null;
     },
     /**
      * The quality variants this stream offers, in the player's own order.

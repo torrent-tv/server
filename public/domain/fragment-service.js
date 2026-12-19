@@ -2,7 +2,7 @@
 
 const TRACKS = ["video", "audio"];
 const KINDS = ["init", "media"];
-const SAMPLE_WINDOW_MS = 30_000;
+export const SAMPLE_WINDOW_MS = 30_000;
 
 function emptyValues() {
   return Object.fromEntries(TRACKS.map(track => [track, Object.fromEntries(KINDS.map(kind => [kind,

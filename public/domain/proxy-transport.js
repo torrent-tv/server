@@ -28,6 +28,7 @@
  * Use `transport.isHttp` to distinguish the two kinds.
  */
 
+import { requestDemand } from "./request-demand.js";
 import { waitTrace } from "./wait-trace.js";
 /** @import { WebRtcProxy } from './webrtc-proxy.js' */
 
@@ -139,6 +140,30 @@ export class ProxyTransport {
    */
   fetch(path, options = {}) {
     const { waitProcess = null, ...fetchOptions } = options;
+    const method = options.method ?? "GET";
+    const { id, demand } = requestDemand.open({ method, path, now: performance.now() });
+    if (waitTrace.enabled) console.debug(`[torrent-tv][demand] opened ${id}`);
+    const close = (outcome) => {
+      requestDemand.close(id, outcome, performance.now());
+      if (waitTrace.enabled) console.debug(`[torrent-tv][demand] closed ${id} ${outcome}`);
+    };
+    let request;
+    try {
+      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess);
+    } catch (error) {
+      close("failed");
+      throw error;
+    }
+    return request.then(response => {
+      close("completed"); // an HTTP error status is still a completed transfer
+      return response;
+    }, error => {
+      close(error?.name === "AbortError" ? "cancelled" : error?.name === "TransportReplacedError" ? "replaced" : "failed");
+      throw error;
+    });
+  }
+
+  #fetchWithTrace(path, fetchOptions, options, waitProcess) {
     if (!waitTrace.current || path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
     const trace = waitTrace.request(path, options.method ?? "GET", waitProcess);
     const headers = Object.fromEntries(new Headers(fetchOptions.headers ?? {}).entries());
@@ -155,6 +180,17 @@ export class ProxyTransport {
       trace.end({ outcome: "error", error: String(error?.message ?? error) });
       throw error;
     }
+  }
+
+  /**
+   * The page's open and recently closed requests for the net report. An HTTP
+   * transport has no channel to attribute bytes and link to, so it says so.
+   *
+   * @param {number} now - `performance.now()` moment of the snapshot.
+   * @returns {object}
+   */
+  requestDemandSnapshot(now) {
+    return this.isHttp ? { available: false, reason: "http-transport" } : requestDemand.snapshot(now);
   }
 
   /**
@@ -209,7 +245,8 @@ export class ProxyTransport {
     const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
     return new ProxyTransport({
       baseUrl,
-      fetchFn: (path, options = {}) => {
+      fetchFn: (path, { demand: _demand, ...options } = {}) => {
+        // `demand` is the page ledger's handle for a data channel; the browser's fetch has no use for it.
         const url = new URL(path.replace(/^\/+/, ""), base);
         // Per-call signal takes priority; fall back to transport-level signal.
         const effectiveSignal = options.signal !== undefined ? options.signal : signal;
