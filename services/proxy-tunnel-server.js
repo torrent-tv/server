@@ -1,6 +1,27 @@
 import { randomUUID } from "node:crypto";
 
 /**
+ * The two closes a proxy sends for its own stop, as `[code, reason]`: SIGINT
+ * and SIGTERM close with `1000` `shutdown` (proxy `services/transport/tunnel-client.js`
+ * `disconnect`), a torrent worker that ended closes with `1011`
+ * `torrent-worker-ended` (proxy `services/server/proxy-shutdown.js`). No other
+ * close is one (torrent-tv/meta#522).
+ */
+const PROXY_OWN_STOPS = [[1000, "shutdown"], [1011, "torrent-worker-ended"]];
+
+/**
+ * Whether a close is one a proxy sends for its own stop: both the code and
+ * the reason match one pair exactly.
+ *
+ * @param {number} code
+ * @param {string} reason
+ * @returns {boolean}
+ */
+function isProxyOwnStop(code, reason) {
+  return PROXY_OWN_STOPS.some(([ownCode, ownReason]) => code === ownCode && reason === ownReason);
+}
+
+/**
  * A WebRTC signal object forwarded between browser and proxy.
  *
  * @typedef {{ type: string, sdp?: string, candidate?: string, mid?: string }} WebRtcSignal
@@ -24,6 +45,10 @@ import { randomUUID } from "node:crypto";
  *   Close every tunnel connection.
  * @property {(handler: (proxyId: string, connected: boolean) => void) => void} setConnectionHandler
  *   Wire up the callback told when a proxy's tunnel opens or closes.
+ * @property {() => { id: string, code: number, ownStop: boolean }[]} departed
+ *   How the current tunnel of each proxy that has left closed: the close code
+ *   and whether it was a close the proxy sends for its own stop. An entry is
+ *   removed when that proxy registers again.
  * @property {(proxyId: string) => boolean} isConnected
  *   Return true when the proxy has an open tunnel connection.
  * @property {(handler: (sessionId: string, signal: WebRtcSignal) => void) => void} setSignalHandler
@@ -74,6 +99,13 @@ export function createProxyTunnelServer() {
   const states = new Map();
   /** The last tunnel round trip measured, per proxy. @type {Map<string, number>} */
   const roundTrips = new Map();
+  /**
+   * How the current tunnel of each proxy that has left closed. Removed when
+   * the proxy registers again; otherwise kept until the process ends.
+   *
+   * @type {Map<string, { code: number, ownStop: boolean }>}
+   */
+  const departures = new Map();
   /**
    * The connections whose proxy follows a move (see `registerConnection`).
    *
@@ -235,6 +267,7 @@ export function createProxyTunnelServer() {
         console.log(`[tunnel] Proxy ${JSON.stringify(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
         previousSocket.close(1000, "replaced");
       }
+      departures.delete(proxyId);
       connections.set(proxyId, socket);
       if (verified) {
         verifiedSockets.add(socket);
@@ -243,11 +276,12 @@ export function createProxyTunnelServer() {
         followingMoves.add(socket);
       }
       socket.on("message", (data) => onMessage(data, proxyId, socket));
-      socket.on("close", () => {
+      socket.on("close", (code, reason) => {
         if (connections.get(proxyId) === socket) {
           connections.delete(proxyId);
           states.delete(proxyId);
           roundTrips.delete(proxyId);
+          departures.set(proxyId, { code, ownStop: isProxyOwnStop(code, reason.toString()) });
           onConnectionChange?.(proxyId, false);
         }
       });
@@ -257,6 +291,10 @@ export function createProxyTunnelServer() {
 
     connectedProxies() {
       return connectedProxies();
+    },
+
+    departed() {
+      return [...departures].map(([id, departure]) => ({ id, ...departure }));
     },
 
     waitForFirstConnection({ signal } = {}) {
