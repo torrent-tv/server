@@ -7,9 +7,11 @@
 Each net report SHALL carry `requestDemand`, taken at the same snapshot moment
 as `appendService` and `fragmentService`, with the reporter's epoch, the page's
 open requests, the requests closed in the last 30 s with their outcome, and
-the state of each hls.js stream with `Hls#maxBufferLength`. When the page has no
-hls.js instance it SHALL say `available: false` with reason `no-player`; on an
-HTTP transport, reason `http-transport`.
+the state of each hls.js stream with `Hls#maxBufferLength`, and what it left out
+for want of room (`cut`: how many `open` and `closed` entries, and whether an id
+could repeat). When the page has no hls.js instance it SHALL say
+`available: false` with reason `no-player`; on an HTTP transport, reason
+`http-transport`.
 
 #### Scenario: An open segment request (S-AC-1)
 - **GIVEN** a media request sent 1.2 s before the snapshot with 4096 bytes received
@@ -44,14 +46,30 @@ HTTP transport, reason `http-transport`.
 - **GIVEN** a stream in `WAITING_TRACK`
 - **THEN** its state is `OTHER`
 
-#### Scenario: The cap (S-AC-1)
-- **GIVEN** more open and closed requests than `MAX_ENTRIES`
-- **THEN** `truncated` is `true` and no entry is invented or reordered
+#### Scenario: The cap (S-AC-4)
+- **GIVEN** more open requests than `MAX_ENTRIES`
+- **THEN** `open` holds the first `MAX_ENTRIES` opened, `cut.open` is the number
+  left out, and no entry is invented or reordered
 
-#### Scenario: A long session is not a cut (S-AC-1)
+#### Scenario: A closed list over the cap is counted, not hidden (S-AC-4)
+- **GIVEN** 90 requests closed within the last 30 s and `MAX_ENTRIES` 64
+- **THEN** `closed` holds the 64 closed most recently, in the order they were
+  opened (a request opened first and closed last is kept), `cut.closed` is 26,
+  `cut.open` is 0, `cut.identity` is `false`, and the report has no `truncated`
+
+#### Scenario: Exactly the cap is whole (S-AC-4)
+- **GIVEN** exactly `MAX_ENTRIES` open and exactly `MAX_ENTRIES` closed requests
+- **THEN** `cut` is `{ open: 0, closed: 0, identity: false }`
+
+#### Scenario: The identity cut (S-AC-4)
+- **GIVEN** more than `MAX_ENTRIES` distinct method-and-path keys, every one with a
+  record open or inside the 30 s window
+- **THEN** `cut.identity` is `true`, because a key was dropped whose `id` could repeat
+
+#### Scenario: A long session is not a cut (S-AC-4)
 - **GIVEN** more than `MAX_ENTRIES` distinct paths opened over time, each closed
   longer ago than the 30 s window
-- **THEN** no report says `truncated: true`
+- **THEN** no report has a non-zero `cut`
 
 #### Scenario: The client log sender (S-AC-1)
 - **GIVEN** `?waitTrace=1` and a request to `/api/client-logs`
@@ -60,6 +78,20 @@ HTTP transport, reason `http-transport`.
 #### Scenario: A request refused before a channel (S-AC-1)
 - **GIVEN** a request made while the data channel is closed
 - **THEN** it is `closed` with outcome `failed` and its `link`
+
+#### Scenario: The cut is said on its edge (S-AC-5)
+- **GIVEN** a reporter whose `closed` list is cut by 26 on one report and by 27 on
+  the next, then by 0
+- **THEN** one `[torrent-tv][demand] closed list cut: dropped=26 …` line is
+  written at the first, nothing at the second, one `closed list no longer cut`
+  line at the third; an `open` or `identity` cut writes one `console.warn` on its
+  rise; a new reporter epoch starts with no memory of an earlier cut
+
+#### Scenario: Identical requests in flight together (S-AC-5)
+- **GIVEN** two requests of one method and path in flight together (progress
+  polls started by two loops of the page)
+- **THEN** `open` has both, with `attempt` 1 and 2 and different `id`s, each with
+  its own release age and bytes; the ledger neither merges nor refuses them
 
 #### Scenario: No ledger (S-AC-1)
 - **GIVEN** an HTTP transport
