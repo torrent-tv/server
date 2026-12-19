@@ -88,7 +88,14 @@ export function inFlightStreamsOf(hls, now = performance.now())
    safe integer else `null`; `releasedAgeMs` is `now − frag.stats.loading.start`
    when positive else `null`; `forwardLimitSeconds` is `hls.maxBufferLength` when
    finite and positive else `null`. A missing `inFlightFragments` or a throw →
-   `{ forwardLimitSeconds: null, streams: { video: null, audio: null } }`.
+   `{ forwardLimitSeconds: null, streams: { video: null, audio: null } }`. A throw
+   anywhere in the read (the `inFlightFragments` getter or a stream's `frag`)
+   logs `[torrent-tv][demand] hls.js streams could not be read` with the error
+   once per outage: the first failed read after a successful one (or after page
+   load) logs, later failed reads do not, and a read that completes ends the
+   outage. Reports come every 1.5 s, so a line per read would repeat
+   (coordinator amendment 2026-12-19, review round 4 of server#48; the
+   repository test `silent-failure.test.js` refuses a silent catch).
 
 ## 3. Wiring
 
