@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { inFlightStreamsOf } from "../public/domain/request-demand.js";
 import { reportNow, startNetReporter, stopNetReporter } from "../public/domain/net-report.js";
 
 const STREAMS = {
@@ -91,4 +93,39 @@ test("a new reporter has a new epoch and clears the page's request ledger", asyn
   const second = start(t, { getRequestStreams: () => STREAMS });
   assert.notEqual(second.reports.at(-1).requestDemand.epoch, first.reports.at(-1).requestDemand.epoch);
   assert.deepEqual(requestDemand.snapshot(1), { open: [], closed: [], truncated: false });
+});
+
+test("an HTTP transport's requestDemand is exactly the unavailable marker", { todo: "S-AC-2" }, (t) => {
+  t.mock.method(performance, "now", () => 12_345);
+  t.mock.method(globalThis, "fetch", async () => ({ status: 200 }));
+  t.after(stopNetReporter);
+  const bodies = [];
+  const http = ProxyTransport.fromHttp("http://127.0.0.1:9/");
+  const transport = { fetch: (path, options) => { bodies.push(JSON.parse(options.body)); return http.fetch(path, options); },
+    requestDemandSnapshot: now => http.requestDemandSnapshot(now) };
+  startNetReporter({ transport, sessionId: "http-session", getBufferedAheadSec: () => 0, getRequestStreams: () => STREAMS });
+  assert.deepEqual(bodies.at(-1).requestDemand, { available: false, reason: "http-transport" });
+});
+
+test("stream ages and request ages are both measured at snapshotAt", { todo: "S-AC-2" }, async (t) => {
+  let tick = 5_000;
+  t.mock.method(performance, "now", () => { tick += 10; return tick; });
+  t.after(stopNetReporter);
+  const bodies = [];
+  const inner = new ProxyTransport({ baseUrl: "http://webrtc-proxy/", fetchFn: () => new Promise(() => {}) });
+  const transport = { fetch: (path, options) => { bodies.push(JSON.parse(options.body)); return Promise.resolve(); },
+    requestDemandSnapshot: now => inner.requestDemandSnapshot(now) };
+  const { requestDemand } = await import("../public/domain/request-demand.js");
+  const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "FRAG_LOADING", frag: { sn: 1, stats: { loading: { start: 0 } } } } } };
+  startNetReporter({ transport, sessionId: "age-session", getBufferedAheadSec: () => 0,
+    getRequestStreams: (now) => inFlightStreamsOf(hls, now) });
+  inner.fetch("/transcode/ages/seg0.m4s").catch(() => {});
+  const [entry] = requestDemand.snapshot(1_000_000).open;
+  const openedAt = 1_000_000 - entry.releasedAgeMs;
+  hls.inFlightFragments.main.frag.stats.loading.start = openedAt;
+  reportNow();
+  const { requestDemand: reported, appendSnapshotAt } = bodies.at(-1);
+  const expected = appendSnapshotAt - performance.timeOrigin - openedAt;
+  assert.equal(reported.open[0].releasedAgeMs, expected);
+  assert.equal(reported.streams.video.releasedAgeMs, expected);
 });

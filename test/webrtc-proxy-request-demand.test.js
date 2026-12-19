@@ -213,3 +213,18 @@ test("an aborted media request sends request-cancel and closes once as cancelled
   assert.equal(entries[0].receivedBytes, 3);
   assert.equal(entries[0].link, "media");
 });
+
+for (const [name, path] of [["a segment", "/transcode/rd-closed/seg5.m4s"], ["a progress request", "/api/transcode-sessions/rd-closed/progress"]]) {
+  test(`${name} refused because the data channel is closed is closed with its link, not null`, { todo: "S-AC-1" }, async t => {
+    const { proxy, media, control } = await connect(t);
+    const transport = ProxyTransport.fromWebRtc(proxy);
+    media.close();
+    control.close();
+    await flush();
+    assert.equal(proxy.isOpen, false);
+    await assert.rejects(transport.fetch(path), Error);
+    const entry = transport.requestDemandSnapshot(performance.now()).closed.find(item => item.path === path);
+    assert.ok(entry, "the refused request is in closed");
+    assert.equal(entry.link, path.startsWith("/transcode/") ? "media" : "control");
+  });
+}
