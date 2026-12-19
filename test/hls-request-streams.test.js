@@ -120,7 +120,7 @@ test("two reads of a throwing inFlightFragments getter warn once, with the error
   assert.equal(lines[0][1].message, "detached");
 });
 
-test("two reads of a stream whose frag throws warn once, with the error", { todo: "S-AC-2" }, async (t) => {
+test("two reads of a stream whose frag throws warn once, with the error", async (t) => {
   const lines = await warnings(t, (read) => {
     assert.deepEqual(read(unreadableFrag, 10), none);
     assert.deepEqual(read(unreadableFrag, 20), none);

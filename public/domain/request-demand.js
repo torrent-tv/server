@@ -154,19 +154,24 @@ function streamOf(entry, now) {
  * @returns {{ forwardLimitSeconds: number|null, streams: { video: object|null, audio: object|null } }}
  */
 export function inFlightStreamsOf(hls, now = performance.now()) {
+  let read;
   try {
     const inFlight = hls?.inFlightFragments;
-    if (!inFlight || typeof inFlight !== "object") return noStreams();
-    const limit = hls.maxBufferLength;
-    streamsUnreadable = false;
-    return {
-      forwardLimitSeconds: finite(limit) && limit > 0 ? limit : null,
-      streams: { video: streamOf(inFlight.main, now), audio: streamOf(inFlight.audio, now) }
-    };
+    if (!inFlight || typeof inFlight !== "object") {
+      read = noStreams();
+    } else {
+      const limit = hls.maxBufferLength;
+      read = {
+        forwardLimitSeconds: finite(limit) && limit > 0 ? limit : null,
+        streams: { video: streamOf(inFlight.main, now), audio: streamOf(inFlight.audio, now) }
+      };
+    }
   } catch (error) {
     // Unknown stays unknown, said once per outage: reports come every 1.5 s.
     if (!streamsUnreadable) console.warn("[torrent-tv][demand] hls.js streams could not be read", error);
     streamsUnreadable = true;
     return noStreams();
   }
+  streamsUnreadable = false; // the outage ends only when a whole read completed
+  return read;
 }
