@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.68.1
+
+### Patch Changes
+
+- The OpenSpec change for the tunnel close states is archived.
+
 ## 0.68.0
 
 ### Minor Changes

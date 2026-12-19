@@ -83,7 +83,7 @@ listed again by its next close.
 - **WHEN** `departed()` is called without an argument
 - **THEN** every entry is returned and none is removed
 
-### Limit: a record on an instance that is not serving
+**Limit: a record on an instance that is not serving.**
 
 An entry stays on a server instance that is not serving until the proxy
 registers on that instance again. Every proxy of this product sends
