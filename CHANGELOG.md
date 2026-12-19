@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.6
+
+### Patch Changes
+
+- Update dependencies: ws 8.23.3 -> 8.23.4; 3 package(s) changed in the lock file.
+
 ## 0.67.5
 
 ### Patch Changes
