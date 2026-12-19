@@ -86,7 +86,10 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
       store's `listClients()` are what they were; the handler took no `clientsStore`.
    5. no leak: the answer for a connected proxy that has a store record carries no name, base URL or
       state (the text of the answer is the two keys).
-2. AC-12 (the checks), with the exported `TUNNEL_CHECK_INTERVAL_MS` as the unit of fake time:
+2. AC-12 (the checks). The period is injected, never named: the tests pass `timing = { intervalMs,
+   now, setTimeout, clearTimeout }` with a period of their own and move a fake clock by it (the seam
+   `timing.intervalMs`: the module takes the period from `timing` and defaults it to
+   `TUNNEL_CHECK_INTERVAL_MS`; no test imports or states the production value):
    1. positive: `start()` with an open proxy; advance one interval: one question about that proxy's id;
       `{ seen: true }` sends nothing; `{ seen: false }` calls `reportTunnelUnseen()` once.
    2. events: `visibilitychange` with `visibilityState` `visible` asks; `hidden` does not; `online` asks.
@@ -98,41 +101,68 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
       nothing sent; `{ seen: false }` for a proxy that is no longer open sends nothing.
    6. failures: `ask` rejects; answers `{}`; `{ seen: "yes" }`; `null`: nothing sent, the next question
       goes, one "could not ask" line for a run of failures.
-   7. no proxy: `getProxy()` null or not open: no question, no timer left running (`mock.timers`
-      shows none pending); the timer starts again when a proxy is in hand and `start()`/an event runs.
+   7. no proxy: `getProxy()` null or not open: no question, no timer left running (the fake clock
+      shows none pending after the timer fires or after an event that finds no proxy); the timer runs
+      again once a proxy is in hand and an event asks.
    8. logs: true, false, false, true gives two lines (the first false, with "told the proxy"; the
       return, with the elapsed time of the fake clock); true, true gives none; the id is the first 8
       characters; failure after success gives one line.
    9. `stop()` removes the listeners and the timer.
+   10. the question carries the proxy's id and an `AbortSignal`; an abandoned question that is answered
+       later sends nothing.
 3. AC-13 (never touches the player, one-way):
-   1. the module's source has no `import` of the player, session, transport, ledger, wait trace or
-      component files (a check of the file's import lines; a rule of the design, so it is stated once
-      here and not mirrored elsewhere); the test passes `getProxy` a fake with `proxyId`, `isOpen`,
-      `reportTunnelUnseen` only, and nothing else is called on it.
+   1. the module's source has no `import` (static, re-export or dynamic) of the player, session,
+      transport, ledger, wait trace or component files (a check of the file's import specifiers; a rule
+      of the design, so it is stated once here and not mirrored elsewhere); the fake proxy records every
+      property the watch reads, and only `proxyId`, `isOpen` and `reportTunnelUnseen` are read.
    2. `reportTunnelUnseen()` with an open control channel sends exactly `{ "type": "tunnel-unseen" }`
-      once, on the channel `#controlChannelFor()` gives; the connection's pending requests are
-      unchanged (no entry, no timer); with a control link that is closed or a closed channel nothing is
-      sent and nothing is thrown; a `send` that throws is caught and debug-logged.
-   3. an old proxy: the watch does not wait for an answer; the call returns at once and a second
-      `{ seen: false }` one interval later sends a second hint (no state remembers the first).
+      once, on the channel `#controlChannelFor()` gives, nothing on the media channel, and returns
+      `undefined`; no timer is armed (`setTimeout`, `setInterval` not called); a request in flight on
+      the control channel still completes (no pending entry was made or disturbed; the connection's
+      pending map is private, so this is shown by behaviour); with a closed control channel or a
+      connection that never opened nothing is sent, nothing is logged and nothing is thrown; a `send`
+      that throws is caught and debug-logged.
+   3. an old proxy: the watch does not wait for an answer (the fake hint returns a promise that never
+      settles); a second `{ seen: false }` one interval later sends a second hint (no state remembers
+      the first); a hint that throws does not stop the next check.
 4. Not covered, with the reason: the real browser events and the real `fetch` (the field check), the
    throttling of timers in a hidden tab (a browser behaviour; the event on `visible` is the case that
-   covers it), `loading.js` (out of scope 2.1).
+   covers it), `loading.js` (out of scope 2.1). Left open because the spec does not decide them, so a
+   test would pin a guess: whether a question abandoned by the next due check, when its `fetch` then
+   rejects, logs "could not ask"; whether `start()` called twice is idempotent; whether `start()` with
+   no proxy in hand arms a timer at once (the design says `start()` arms the timer; the requirement
+   says no timer without a proxy in hand; the tests check only that none is left after the timer fires
+   or an event finds no proxy); what an event does that arrives at exactly one interval with the timer
+   due at the same instant (the tests meet that instant only through the timer).
 
 ### 4. Rules and exit
 
-1. Before the code exists every test fails for its AC's reason: the route answers 404 (AC-11
-   cases: `expected 200, got 404`), `public/domain/tunnel-watch.js` does not exist (AC-12 and AC-13
-   cases of the module: a test that needs the file imports it inside the test body and ends in an
-   assertion error naming the missing factory, not a loader trace at the top of the file),
-   `reportTunnelUnseen` is not a function (AC-13). Each appears under "failing tests" with its
-   `# AC-n`, with the three commands of part 2.
-2. No real timers (`mock.timers`); no network (the route runs through `inject()`); a test waits for
+1. Before the code exists every test fails for the missing seam its AC names; each appears as a
+   failing `todo` test with its `# AC-n`, from the three commands of part 2 (measured 2026-12-19):
+   1. `test/proxy-clients-seen.test.js`, 20 tests, AC-11: `ERR_MODULE_NOT_FOUND`
+      `routes/api/proxy-clients/seen/post.js`. The test registers the handler itself, so the failure
+      is the missing module, not a 404; the module is imported inside the test, so one test fails and
+      not the file.
+   2. `test/tunnel-watch.test.js`, 33 tests (29 AC-12, 4 AC-13, the import-lines test among them):
+      `ERR_MODULE_NOT_FOUND` `public/domain/tunnel-watch.js` in 32; the import-lines test fails with
+      `ENOENT` of the same file.
+   3. `test/webrtc-proxy-tunnel-unseen.test.js`, 6 tests, AC-13:
+      `TypeError: proxy.reportTunnelUnseen is not a function` (the three that expect no throw fail with
+      `Got unwanted exception` carrying the same TypeError).
+   A test against a reference written for the run (not committed) passes all 59: they fail for the
+   missing code only.
+2. No real timers (the fake clock injected through `timing`; `t.mock.method` only counts calls in the connection test); no network (the route runs through `inject()`); a test waits for
    the event it is about and shows that something did NOT happen by advancing the fake clock past the
    moment it would have happened; every test has a `timeout` bound as a backstop (5 s).
 3. Test tasks:
-   - [ ] AC-11 tests written, each failing for its AC's reason, mutation tested.
-   - [ ] AC-12 and AC-13 tests written, each failing for its AC's reason, mutation tested.
+   - [x] AC-11 tests written, each failing for its AC's reason, mutation tested.
+   - [x] AC-12 and AC-13 tests written, each failing for its AC's reason, mutation tested.
    - [ ] AC-14 checks of part 2.4, run by the reviewer on the pull request.
-4. Exit: `npm test` (lint plus every test), run by CI as `Required checks`. The test writer runs only
+4. Mutation test (test writer only, new tests only): 58 mutants of a reference written for the run
+   (route 11, watch 39, `reportTunnelUnseen` 8), each run against its file. Killed: 54. Survived: 4, none a
+   defect in the tests: removing `if (inflight) return;` (the spacing rule already refuses every
+   trigger while a question is out, until the timer abandons it); the `aborted` guard in the failure
+   path, the arm at `start()` with no proxy and the `start()` guard (the spec leaves these open, part
+   3.4). An `Array.isArray` guard in the route is an equivalent mutant (`[].id` is `undefined`) and was not run.
+5. Exit: `npm test` (lint plus every test), run by CI as `Required checks`. The test writer runs only
    the three files above and `npm run lint`.
