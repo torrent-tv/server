@@ -138,14 +138,15 @@ test("a replaced request is closed as replaced and its asked-again request is op
   calls[1].resolve({ status: 200 });
 });
 
-test("a WebRTC transport reports the ledger, not an unavailable marker", async (t) => {
+test("a WebRTC transport reports the ledger, not an unavailable marker", { todo: "S-AC-4" }, async (t) => {
   clockAt(t);
   const { transport } = pendingTransport();
   const snapshot = transport.requestDemandSnapshot(0);
   assert.notEqual(snapshot.available, false);
   assert.equal(Array.isArray(snapshot.open), true);
   assert.equal(Array.isArray(snapshot.closed), true);
-  assert.equal(snapshot.truncated, false);
+  assert.deepEqual(snapshot.cut, { open: 0, closed: 0, identity: false });
+  assert.equal("truncated" in snapshot, false);
 });
 
 test("an HTTP transport reports the demand as unavailable", () => {
@@ -169,7 +170,7 @@ test("an HTTP transport's real fetch receives no demand option and the response 
     "the request was still recorded");
 });
 
-test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", async (t) => {
+test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", { todo: "S-AC-4" }, async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 200 }) });
@@ -178,9 +179,10 @@ test("a long session of more than 64 distinct paths, each closed record past the
     clock.now += 40_000;
     await transport.fetch(`/transcode/ptd-long/seg${index}.m4s`);
     clock.now += 31_000;
-    reported.push(transport.requestDemandSnapshot(clock.now).truncated);
+    reported.push(transport.requestDemandSnapshot(clock.now).cut);
   }
-  assert.deepEqual(reported.filter(Boolean), []);
+  assert.equal(reported.length, 70);
+  assert.deepEqual(reported.filter(cut => cut === undefined || cut.open !== 0 || cut.closed !== 0 || cut.identity), []);
 });
 
 test("with waitTrace enabled a client-logs request is in the ledger but writes no trace line", async (t) => {
@@ -216,7 +218,7 @@ test("after a reset the page's new request of the same id stays open when the ol
   calls[1].resolve({ status: 200 });
 });
 
-test("more than 64 distinct paths with a live record each, none cut from open or closed, is reported as cut", async (t) => {
+test("more than 64 distinct paths with a live record each, none cut from open or closed, is an identity cut", { todo: "S-AC-4" }, async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const { transport, calls } = pendingTransport();
@@ -226,8 +228,9 @@ test("more than 64 distinct paths with a live record each, none cut from open or
     await request;
   }
   for (let index = 0; index < 40; index += 1) transport.fetch(`/transcode/ptd-live/open${index}.m4s`).catch(() => {});
-  const { open, closed, truncated } = transport.requestDemandSnapshot(clock.now);
+  const { open, closed, cut, truncated } = transport.requestDemandSnapshot(clock.now);
   assert.equal(open.length, 40);
   assert.equal(closed.length, 40);
-  assert.equal(truncated, true);
+  assert.deepEqual(cut, { open: 0, closed: 0, identity: true });
+  assert.equal(truncated, undefined);
 });
