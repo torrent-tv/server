@@ -161,7 +161,7 @@ function observedFragment(loaded) {
 }
 
 test("a fragment loaded with a detached payload records the loader's byte count as its bytes",
-  { todo: "F-AC-1" }, () => {
+  () => {
     const samples = observedFragment({ payload: new ArrayBuffer(0), stats: { loaded: 64 } });
     assert.equal(samples.length, 1);
     assert.equal(samples[0].bytes, 64);
@@ -172,23 +172,23 @@ test("a fragment loaded with a detached payload records the loader's byte count 
       stats: { loaded: Number.MAX_SAFE_INTEGER } })[0].bytes, Number.MAX_SAFE_INTEGER);
   });
 
-test("a fragment's bytes are the loader's byte count, not the payload's length", { todo: "F-AC-1" }, () => {
+test("a fragment's bytes are the loader's byte count, not the payload's length", () => {
   const samples = observedFragment({ payload: new Uint8Array(10), stats: { loaded: 64 } });
   assert.equal(samples.length, 1);
   assert.equal(samples[0].bytes, 64);
 });
 
-test("a fragment whose loader byte count is zero records no sample", { todo: "F-AC-2" }, () => {
+test("a fragment whose loader byte count is zero records no sample", () => {
   assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: { loaded: 0 } }), []);
 });
 
-test("a fragment without a loader byte count records no sample", { todo: "F-AC-2" }, () => {
+test("a fragment without a loader byte count records no sample", () => {
   assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: {} }), []);
   assert.deepEqual(observedFragment({ payload: new Uint8Array(10) }), []);
 });
 
 test("a fragment whose loader byte count is not a positive safe integer records no sample",
-  { todo: "F-AC-2" }, () => {
+  () => {
     for (const loaded of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, "64", Number.MAX_SAFE_INTEGER + 1]) {
       assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: { loaded } }), [],
         `loaded ${String(loaded)}`);

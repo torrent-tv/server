@@ -13,8 +13,8 @@ server (lint plus `node --test`).
 
 ## Tasks
 
-1. [ ] Test writer (fresh): test plan below, tests for F-AC-1, F-AC-2 marked `todo`, failing for their reason; commit `test(fragment): check F-AC-1 F-AC-2 fragment loaded bytes #ttv-260`.
-2. [ ] Implementer (fresh): design; F-AC-3; `npm test` exits 0.
+1. [x] Test writer (fresh): test plan below, tests for F-AC-1, F-AC-2 marked `todo`, failing for their reason; commit `test(fragment): check F-AC-1 F-AC-2 fragment loaded bytes #ttv-260`.
+2. [x] Implementer (fresh): design; F-AC-3; `npm test` exits 0.
 3. [ ] Reviewer approves; CI green; merge by rebase after the add-on with the paired proxy is released.
 
 ## Test plan
