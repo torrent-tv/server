@@ -86,7 +86,7 @@ function departedOf(tunnelServer, isKnown) {
 }
 
 for (const [code, reason] of OWN_STOPS) {
-  test(`a proxy that closes with its own stop (${code}, "${reason}") is listed as left with cause proxy`, { ...BOUND, todo: "AC-16" }, () => {
+  test(`a proxy that closes with its own stop (${code}, "${reason}") is listed as left with cause proxy`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const socket = connect("proxy-1");
     socket.peerCloses(code, reason);
@@ -100,7 +100,7 @@ test("a proxy whose tunnel is still open is not listed as left", { ...BOUND }, (
   assert.deepEqual(departedOf(tunnelServer), []);
 });
 
-test("every proxy that has left is listed with its own cause", { ...BOUND, todo: "AC-16" }, () => {
+test("every proxy that has left is listed with its own cause", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-2").peerCloses(1011, "torrent-worker-ended");
@@ -130,7 +130,7 @@ const OTHER_CLOSES = [
 ];
 
 for (const [code, reason] of OTHER_CLOSES) {
-  test(`any other close by the peer is left with cause lost: (${code}, "${reason}")`, { ...BOUND, todo: "AC-16" }, () => {
+  test(`any other close by the peer is left with cause lost: (${code}, "${reason}")`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const socket = connect("proxy-1");
     socket.peerCloses(code, reason);
@@ -138,7 +138,7 @@ for (const [code, reason] of OTHER_CLOSES) {
   });
 }
 
-test("a close the server started with closeAll(1012, \"server restart\") is left with cause server", { ...BOUND, todo: "AC-16" }, () => {
+test("a close the server started with closeAll(1012, \"server restart\") is left with cause server", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   const socket = connect("proxy-1");
   tunnelServer.closeAll(1012, "server restart");
@@ -148,7 +148,7 @@ test("a close the server started with closeAll(1012, \"server restart\") is left
 });
 
 for (const [code, reason] of [[1006, ""], [1000, "shutdown"], [1011, "torrent-worker-ended"]]) {
-  test(`a close the server started stays cause server when the proxy's own close ends it with (${code}, "${reason}")`, { ...BOUND, todo: "AC-16" }, () => {
+  test(`a close the server started stays cause server when the proxy's own close ends it with (${code}, "${reason}")`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const socket = connect("proxy-1");
     tunnelServer.closeAll(1012, "server restart");
@@ -178,7 +178,7 @@ for (const [code, reason] of [[1006, ""], [1000, "shutdown"], [1011, "torrent-wo
   });
 }
 
-test("a replaced connection closing late does not change the entry of the current tunnel", { ...BOUND, todo: "AC-17" }, () => {
+test("a replaced connection closing late does not change the entry of the current tunnel", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   const first = connect("proxy-1");
   const second = connect("proxy-1");
@@ -198,7 +198,7 @@ test("a refused newcomer makes no entry and leaves the verified connection alone
   assert.equal(verified.readyState, 1);
 });
 
-test("a proxy that registers again has its entry removed", { ...BOUND, todo: "AC-17" }, () => {
+test("a proxy that registers again has its entry removed", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, cause: "proxy" }]);
@@ -206,7 +206,7 @@ test("a proxy that registers again has its entry removed", { ...BOUND, todo: "AC
   assert.deepEqual(departedOf(tunnelServer), []);
 });
 
-test("a proxy that registers again removes its own entry and no other", { ...BOUND, todo: "AC-17" }, () => {
+test("a proxy that registers again removes its own entry and no other", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-2").peerCloses(1006, "");
@@ -214,14 +214,14 @@ test("a proxy that registers again removes its own entry and no other", { ...BOU
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-2", code: 1006, cause: "lost" }]);
 });
 
-test("a stop followed by a registration and a 1006 close shows lost with the 1006", { ...BOUND, todo: "AC-17" }, () => {
+test("a stop followed by a registration and a 1006 close shows lost with the 1006", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-1").peerCloses(1006, "");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1006, cause: "lost" }]);
 });
 
-test("an entry stays for as long as the proxy has not registered again", { ...BOUND, todo: "AC-17" }, (t) => {
+test("an entry stays for as long as the proxy has not registered again", { ...BOUND }, (t) => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   t.after(() => mock.timers.reset());
   const { tunnelServer, connect } = setup();
@@ -239,7 +239,7 @@ function twoProxiesLeft() {
   return setupResult;
 }
 
-test("departed(isKnown) leaves out the proxies the predicate does not know and asks about each entry", { ...BOUND, todo: "AC-17" }, () => {
+test("departed(isKnown) leaves out the proxies the predicate does not know and asks about each entry", { ...BOUND }, () => {
   const { tunnelServer } = twoProxiesLeft();
   const asked = [];
   const entries = departedOf(tunnelServer, (id) => { asked.push(id); return id === "proxy-1"; });
@@ -247,20 +247,20 @@ test("departed(isKnown) leaves out the proxies the predicate does not know and a
   assert.deepEqual(asked.sort(), ["proxy-1", "proxy-2"]);
 });
 
-test("an entry the predicate does not know is removed for good", { ...BOUND, todo: "AC-17" }, () => {
+test("an entry the predicate does not know is removed for good", { ...BOUND }, () => {
   const { tunnelServer } = twoProxiesLeft();
   departedOf(tunnelServer, (id) => id === "proxy-1");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, cause: "proxy" }]);
 });
 
-test("the entries the predicate knows are kept for later calls", { ...BOUND, todo: "AC-17" }, () => {
+test("the entries the predicate knows are kept for later calls", { ...BOUND }, () => {
   const { tunnelServer } = twoProxiesLeft();
   const both = [{ id: "proxy-1", code: 1000, cause: "proxy" }, { id: "proxy-2", code: 1006, cause: "lost" }];
   assert.deepEqual(departedOf(tunnelServer, () => true), both);
   assert.deepEqual(departedOf(tunnelServer), both);
 });
 
-test("every entry the predicate does not know is removed, whatever its close, not only the first", { ...BOUND, todo: "AC-17" }, () => {
+test("every entry the predicate does not know is removed, whatever its close, not only the first", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1006, "");
   connect("proxy-2").peerCloses(1001, "going away");
@@ -269,14 +269,14 @@ test("every entry the predicate does not know is removed, whatever its close, no
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-3", code: 1006, cause: "lost" }]);
 });
 
-test("a proxy whose entry the predicate dropped has none when it registers again", { ...BOUND, todo: "AC-17" }, () => {
+test("a proxy whose entry the predicate dropped has none when it registers again", { ...BOUND }, () => {
   const { tunnelServer, connect } = twoProxiesLeft();
   departedOf(tunnelServer, (id) => id === "proxy-1");
   connect("proxy-2");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, cause: "proxy" }]);
 });
 
-test("a proxy whose entry the predicate dropped is listed again by its next close", { ...BOUND, todo: "AC-17" }, () => {
+test("a proxy whose entry the predicate dropped is listed again by its next close", { ...BOUND }, () => {
   const { tunnelServer, connect } = twoProxiesLeft();
   departedOf(tunnelServer, () => false);
   connect("proxy-2").peerCloses(1001, "going away");
@@ -290,7 +290,7 @@ async function healthOf({ clientsStore, tunnelServer }) {
   return reply.body;
 }
 
-test("an entry is freed once the store has forgotten the proxy", { ...BOUND, todo: "AC-17" }, async (t) => {
+test("an entry is freed once the store has forgotten the proxy", { ...BOUND }, async (t) => {
   mock.timers.enable({ apis: ["Date"] });
   t.after(() => mock.timers.reset());
   const clientsStore = createProxyClientsStore();
@@ -319,19 +319,19 @@ function openRouteTunnel(t) {
   return { socket, disconnected };
 }
 
-test("the close of a proxy tunnel is logged with its code, its quoted reason and its cause", { ...BOUND, todo: "AC-19" }, (t) => {
+test("the close of a proxy tunnel is logged with its code, its quoted reason and its cause", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1000, "shutdown");
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1000, "shutdown", cause proxy)']);
 });
 
-test("a proxy that sent no state is logged with no memFree", { ...BOUND, todo: "AC-19" }, (t) => {
+test("a proxy that sent no state is logged with no memFree", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1006, "");
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1006, "", cause lost)']);
 });
 
-test("a reason with a quote and line breaks is logged whole, escaped, as one line", { ...BOUND, todo: "AC-19" }, (t) => {
+test("a reason with a quote and line breaks is logged whole, escaped, as one line", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1001, ' a"b\nc\n');
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1001, " a\\"b\\nc\\n", cause lost)']);
@@ -340,7 +340,7 @@ test("a reason with a quote and line breaks is logged whole, escaped, as one lin
 /** What a proxy sends as its state: `metrics` as the raw JSON text of the metrics object. */
 const stateWith = (metricsJson) => `{"type":"proxy-state","metrics":${metricsJson},"holds":[]}`;
 
-test("the last memFree a proxy stated is logged at its close", { ...BOUND, todo: "AC-19" }, (t) => {
+test("the last memFree a proxy stated is logged at its close", { ...BOUND }, (t) => {
   const disconnected = collectDisconnected(t);
   const { connect } = setup();
   const socket = connect("proxy-1");
@@ -349,7 +349,7 @@ test("the last memFree a proxy stated is logged at its close", { ...BOUND, todo:
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1006, "", cause lost, memFree 0.052)']);
 });
 
-test("of two states the later memFree is the one logged", { ...BOUND, todo: "AC-19" }, (t) => {
+test("of two states the later memFree is the one logged", { ...BOUND }, (t) => {
   const disconnected = collectDisconnected(t);
   const { connect } = setup();
   const socket = connect("proxy-1");
@@ -359,7 +359,7 @@ test("of two states the later memFree is the one logged", { ...BOUND, todo: "AC-
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1006, "", cause lost, memFree 0.052)']);
 });
 
-test("a memFree of zero is logged", { ...BOUND, todo: "AC-19" }, (t) => {
+test("a memFree of zero is logged", { ...BOUND }, (t) => {
   const disconnected = collectDisconnected(t);
   const { connect } = setup();
   const socket = connect("proxy-1");
@@ -376,7 +376,7 @@ for (const [what, metrics] of [
   ["an object", '{"memFree":{"value":0.1}}'],
   ["missing", "{}"]
 ]) {
-  test(`a memFree that is ${what} is not logged`, { ...BOUND, todo: "AC-19" }, (t) => {
+  test(`a memFree that is ${what} is not logged`, { ...BOUND }, (t) => {
     const disconnected = collectDisconnected(t);
     const { connect } = setup();
     const socket = connect("proxy-1");
@@ -386,7 +386,7 @@ for (const [what, metrics] of [
   });
 }
 
-test("a replaced old socket is logged with cause server and makes no second line", { ...BOUND, todo: "AC-19" }, (t) => {
+test("a replaced old socket is logged with cause server and makes no second line", { ...BOUND }, (t) => {
   const disconnected = collectDisconnected(t);
   const { connect } = setup();
   const first = connect("proxy-1");
@@ -395,7 +395,7 @@ test("a replaced old socket is logged with cause server and makes no second line
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1000, "replaced", cause server)']);
 });
 
-test("a refused socket is logged with cause server", { ...BOUND, todo: "AC-19" }, (t) => {
+test("a refused socket is logged with cause server", { ...BOUND }, (t) => {
   const disconnected = collectDisconnected(t);
   const { connect } = setup();
   connect("proxy-1", { verified: true });
@@ -418,7 +418,7 @@ function adoptingServer(entries) {
   return { tunnelServer, connect };
 }
 
-test("adopted entries are listed with their id, code and cause", { ...BOUND, todo: "AC-20" }, () => {
+test("adopted entries are listed with their id, code and cause", { ...BOUND }, () => {
   const { tunnelServer } = adoptingServer([adopted, { id: "proxy-8", code: 1012, cause: "server" }, { id: "proxy-7", code: 1000, cause: "proxy" }]);
   assert.deepEqual(departedOf(tunnelServer), [
     { id: "proxy-7", code: 1000, cause: "proxy" },
@@ -427,39 +427,39 @@ test("adopted entries are listed with their id, code and cause", { ...BOUND, tod
   ]);
 });
 
-test("an adopted entry carries nothing but id, code and cause", { ...BOUND, todo: "AC-20" }, () => {
+test("an adopted entry carries nothing but id, code and cause", { ...BOUND }, () => {
   const { tunnelServer } = adoptingServer([{ ...adopted, reason: "secret", extra: 1 }]);
   assert.deepEqual(departedOf(tunnelServer), [adopted]);
 });
 
-test("a proxy connected to the new instance is not adopted", { ...BOUND, todo: "AC-20" }, () => {
+test("a proxy connected to the new instance is not adopted", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-9");
   adopt(tunnelServer, [adopted, { id: "proxy-8", code: 1006, cause: "lost" }]);
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-8", code: 1006, cause: "lost" }]);
 });
 
-test("a proxy that already has an entry keeps it when another is adopted", { ...BOUND, todo: "AC-20" }, () => {
+test("a proxy that already has an entry keeps it when another is adopted", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-9").peerCloses(1000, "shutdown");
   adopt(tunnelServer, [adopted]);
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-9", code: 1000, cause: "proxy" }]);
 });
 
-test("an adopted entry is not pruned by a predicate that does not know the proxy, an own entry is", { ...BOUND, todo: "AC-20" }, () => {
+test("an adopted entry is not pruned by a predicate that does not know the proxy, an own entry is", { ...BOUND }, () => {
   const { tunnelServer, connect } = adoptingServer([adopted]);
   connect("proxy-1").peerCloses(1006, "");
   assert.deepEqual(departedOf(tunnelServer, () => false), [adopted]);
   assert.deepEqual(departedOf(tunnelServer), [adopted]);
 });
 
-test("an adopted entry goes when that proxy registers at the new instance", { ...BOUND, todo: "AC-20" }, () => {
+test("an adopted entry goes when that proxy registers at the new instance", { ...BOUND }, () => {
   const { tunnelServer, connect } = adoptingServer([adopted, { id: "proxy-8", code: 1006, cause: "lost" }]);
   connect("proxy-9");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-8", code: 1006, cause: "lost" }]);
 });
 
-test("a proxy whose entry was adopted and that registers and leaves again has an own entry", { ...BOUND, todo: "AC-20" }, () => {
+test("a proxy whose entry was adopted and that registers and leaves again has an own entry", { ...BOUND }, () => {
   const { tunnelServer, connect } = adoptingServer([adopted]);
   connect("proxy-9").peerCloses(1000, "shutdown");
   assert.deepEqual(departedOf(tunnelServer, () => false), []);
@@ -488,14 +488,14 @@ const MALFORMED_ENTRIES = [
 ];
 
 for (const [what, entry] of MALFORMED_ENTRIES) {
-  test(`an entry that is ${what} is not adopted and the valid ones beside it are`, { ...BOUND, todo: "AC-20" }, () => {
+  test(`an entry that is ${what} is not adopted and the valid ones beside it are`, { ...BOUND }, () => {
     const { tunnelServer } = adoptingServer([entry, adopted]);
     assert.deepEqual(departedOf(tunnelServer), [adopted]);
   });
 }
 
 for (const [what, value] of [["undefined", undefined], ["null", null], ["a string", "proxy-9"], ["a number", 5], ["an object", { id: "proxy-9", code: 1006, cause: "lost" }], ["an object of entries", { first: adopted }], ["an empty array", []]]) {
-  test(`adoptDeparted(${what}) adopts nothing and does not throw`, { ...BOUND, todo: "AC-20" }, () => {
+  test(`adoptDeparted(${what}) adopts nothing and does not throw`, { ...BOUND }, () => {
     const { tunnelServer } = adoptingServer(value);
     assert.deepEqual(departedOf(tunnelServer), []);
   });
@@ -575,7 +575,7 @@ async function startServer(t) {
   };
 }
 
-test("the pool answer lists a proxy that stopped itself in left with cause proxy, without the reason, until it connects again", { ...WIRE_BOUND, todo: "AC-18" }, async (t) => {
+test("the pool answer lists a proxy that stopped itself in left with cause proxy, without the reason, until it connects again", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const first = await server.connect("proxy-1");
   let answer = await server.health();
@@ -593,7 +593,7 @@ test("the pool answer lists a proxy that stopped itself in left with cause proxy
   assert.deepEqual(answer.body.left, [], answer.text);
 });
 
-test("the pool answer lists a proxy that lost its connection in left with code 1006 and cause lost", { ...WIRE_BOUND, todo: "AC-18" }, async (t) => {
+test("the pool answer lists a proxy that lost its connection in left with code 1006 and cause lost", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const socket = await server.connect("proxy-1");
   await server.drop(socket, "proxy-1");
@@ -601,7 +601,7 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, cause: "lost" }] }, answer.text);
 });
 
-test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND, todo: "AC-18" }, async (t) => {
+test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const named = await server.connect("proxy-named");
   const nameless = await server.connect("proxy-nameless", { named: false });
@@ -611,7 +611,7 @@ test("left lists the proxy that sent a name and leaves out the one that sent non
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-named", code: 1000, cause: "proxy" }] }, answer.text);
 });
 
-test("the server logs the code, the reason and the cause of a proxy tunnel's close", { ...WIRE_BOUND, todo: "AC-19" }, async (t) => {
+test("the server logs the code, the reason and the cause of a proxy tunnel's close", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const socket = await server.connect("proxy-1");
   await server.close(socket, "proxy-1", 1000, "shutdown");

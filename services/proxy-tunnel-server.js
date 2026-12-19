@@ -22,6 +22,22 @@ function isProxyOwnStop(code, reason) {
 }
 
 /**
+ * Who closed a proxy's tunnel: the proxy (its own stop), this server process
+ * (it started the close) or neither, a connection that was lost.
+ *
+ * @typedef {"proxy" | "server" | "lost"} CloseCause
+ */
+
+/** @type {readonly CloseCause[]} */
+const CLOSE_CAUSES = ["proxy", "server", "lost"];
+
+/**
+ * How the current tunnel of a proxy that has left closed.
+ *
+ * @typedef {{ id: string, code: number, cause: CloseCause }} Departure
+ */
+
+/**
  * A WebRTC signal object forwarded between browser and proxy.
  *
  * @typedef {{ type: string, sdp?: string, candidate?: string, mid?: string }} WebRtcSignal
@@ -45,11 +61,18 @@ function isProxyOwnStop(code, reason) {
  *   Close every tunnel connection.
  * @property {(handler: (proxyId: string, connected: boolean) => void) => void} setConnectionHandler
  *   Wire up the callback told when a proxy's tunnel opens or closes.
- * @property {(isKnown?: (proxyId: string) => boolean) => { id: string, code: number, ownStop: boolean }[]} departed
+ * @property {(isKnown?: (proxyId: string) => boolean, options?: { includeAdopted?: boolean }) => Departure[]} departed
  *   How the current tunnel of each proxy that has left closed: the close code
- *   and whether it was a close the proxy sends for its own stop. An entry is
- *   removed when that proxy registers again. Given `isKnown`, it also removes
- *   every entry whose proxy `isKnown` does not accept, and returns the rest.
+ *   and who closed it (`cause`). An entry is removed when that proxy registers
+ *   again. Given `isKnown`, it also removes every entry of this process whose
+ *   proxy `isKnown` does not accept, and returns the rest. The entries adopted
+ *   from another instance (`adoptDeparted`) are returned too, and are not
+ *   removed by `isKnown`, unless `includeAdopted` is `false`.
+ * @property {(entries: unknown) => void} adoptDeparted
+ *   Take over the entries of the instance this one replaces: each with a string
+ *   `id`, an integer `code` and a `cause` of the three; anything else is
+ *   skipped, as is a proxy that is connected or already has an entry. They are
+ *   kept apart from this process's own entries and end when that proxy registers.
  * @property {(proxyId: string) => boolean} isConnected
  *   Return true when the proxy has an open tunnel connection.
  * @property {(handler: (sessionId: string, signal: WebRtcSignal) => void) => void} setSignalHandler
@@ -105,9 +128,24 @@ export function createProxyTunnelServer() {
    * the proxy registers again, or when `departed` is asked to drop the proxies
    * its caller does not know; otherwise kept until the process ends.
    *
-   * @type {Map<string, { code: number, ownStop: boolean }>}
+   * @type {Map<string, { code: number, cause: CloseCause }>}
    */
   const departures = new Map();
+  /**
+   * The same for the proxies that left the instance this one replaced
+   * (`adoptDeparted`). Kept apart: not removed by the `isKnown` of `departed`,
+   * removed when the proxy registers, and not carried on to a further instance.
+   *
+   * @type {Map<string, { code: number, cause: CloseCause }>}
+   */
+  const adoptedDepartures = new Map();
+  /**
+   * The sockets this process closes (`closeAll`, a replaced connection, a
+   * refused one): their close is the server's, whatever the peer then sends.
+   *
+   * @type {WeakSet<import("ws").WebSocket>}
+   */
+  const closedByServer = new WeakSet();
   /**
    * The connections whose proxy follows a move (see `registerConnection`).
    *
@@ -116,6 +154,32 @@ export function createProxyTunnelServer() {
   const followingMoves = new WeakSet();
   /** Sockets whose proxy proved its key (torrent-tv/meta#475). */
   const verifiedSockets = new WeakSet();
+
+  /**
+   * Who closed this socket. A close this process started is the server's and
+   * is tested first, so it is never the proxy's, whatever the peer sent back.
+   *
+   * @param {import("ws").WebSocket} socket
+   * @param {number} code
+   * @param {string} reason
+   * @returns {CloseCause}
+   */
+  const causeOf = (socket, code, reason) => {
+    if (closedByServer.has(socket)) return "server";
+    return isProxyOwnStop(code, reason) ? "proxy" : "lost";
+  };
+
+  /**
+   * Start a close from this process.
+   *
+   * @param {import("ws").WebSocket} socket
+   * @param {number} code
+   * @param {string} reason
+   */
+  const closeFromServer = (socket, code, reason) => {
+    closedByServer.add(socket);
+    socket.close(code, reason);
+  };
 
   const connectedProxies = () => {
     const proxies = [];
@@ -251,6 +315,9 @@ export function createProxyTunnelServer() {
      * Register a WebSocket connection for the given proxy ID.
      * If a previous connection exists it is closed and replaced, unless it
      * is verified and the new one is not: then the new one is closed.
+     * The close of every socket given here is logged with who closed it, the
+     * refused one included; only the close of the current one is an entry of
+     * `departed`.
      *
      * @param {string} proxyId
      * @param {import("ws").WebSocket} socket
@@ -258,18 +325,35 @@ export function createProxyTunnelServer() {
      * @returns {void}
      */
     registerConnection(proxyId, socket, { followsMoves = false, verified = false } = {}) {
+      socket.on("close", (code, reason) => {
+        const reasonText = reason.toString();
+        const cause = causeOf(socket, code, reasonText);
+        const isCurrent = connections.get(proxyId) === socket;
+        // Read before the state is forgotten; it is what the proxy last said, so it can be stale.
+        const memFree = isCurrent ? states.get(proxyId)?.metrics.memFree : undefined;
+        const memory = Number.isFinite(memFree) ? `, memFree ${memFree}` : "";
+        console.log(`[tunnel] Proxy disconnected: ${JSON.stringify(proxyId)} (code ${code}, ${JSON.stringify(reasonText)}, cause ${cause}${memory})`);
+        if (isCurrent) {
+          connections.delete(proxyId);
+          states.delete(proxyId);
+          roundTrips.delete(proxyId);
+          departures.set(proxyId, { code, cause });
+          onConnectionChange?.(proxyId, false);
+        }
+      });
       const previousSocket = connections.get(proxyId);
       const previousOpen = previousSocket && previousSocket.readyState < 2 /* CLOSING */;
       if (previousOpen && !verified && verifiedSockets.has(previousSocket)) {
-        socket.close(1008, "identity proof failed");
+        closeFromServer(socket, 1008, "identity proof failed");
         return;
       }
       if (previousOpen) {
         const stateOf = (isVerified) => (isVerified ? "key proved" : "no proof");
         console.log(`[tunnel] Proxy ${JSON.stringify(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
-        previousSocket.close(1000, "replaced");
+        closeFromServer(previousSocket, 1000, "replaced");
       }
       departures.delete(proxyId);
+      adoptedDepartures.delete(proxyId);
       connections.set(proxyId, socket);
       if (verified) {
         verifiedSockets.add(socket);
@@ -278,15 +362,6 @@ export function createProxyTunnelServer() {
         followingMoves.add(socket);
       }
       socket.on("message", (data) => onMessage(data, proxyId, socket));
-      socket.on("close", (code, reason) => {
-        if (connections.get(proxyId) === socket) {
-          connections.delete(proxyId);
-          states.delete(proxyId);
-          roundTrips.delete(proxyId);
-          departures.set(proxyId, { code, ownStop: isProxyOwnStop(code, reason.toString()) });
-          onConnectionChange?.(proxyId, false);
-        }
-      });
       onConnectionChange?.(proxyId, true);
       for (const resolve of [...firstConnectionWaiters]) resolve();
     },
@@ -295,13 +370,28 @@ export function createProxyTunnelServer() {
       return connectedProxies();
     },
 
-    departed(isKnown) {
+    departed(isKnown, { includeAdopted = true } = {}) {
       if (isKnown) {
         for (const id of departures.keys()) {
           if (!isKnown(id)) departures.delete(id);
         }
       }
-      return [...departures].map(([id, departure]) => ({ id, ...departure }));
+      const own = [...departures].map(([id, { code, cause }]) => ({ id, code, cause }));
+      if (!includeAdopted) return own;
+      return [...own, ...[...adoptedDepartures].map(([id, { code, cause }]) => ({ id, code, cause }))];
+    },
+
+    adoptDeparted(entries) {
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        const isEntry = entry !== null && typeof entry === "object"
+          && typeof entry.id === "string"
+          && Number.isInteger(entry.code)
+          && CLOSE_CAUSES.includes(entry.cause);
+        if (isEntry && !connections.has(entry.id) && !departures.has(entry.id) && !adoptedDepartures.has(entry.id)) {
+          adoptedDepartures.set(entry.id, { code: entry.code, cause: entry.cause });
+        }
+      }
     },
 
     waitForFirstConnection({ signal } = {}) {
@@ -337,7 +427,7 @@ export function createProxyTunnelServer() {
     closeAll(code, reason) {
       for (const socket of connections.values()) {
         if (socket.readyState < 2 /* CLOSING */) {
-          socket.close(code, reason);
+          closeFromServer(socket, code, reason);
         }
       }
     },

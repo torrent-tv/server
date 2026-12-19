@@ -98,6 +98,11 @@ const role = createInstanceRole({
   tunnelServer,
   signalHub,
   connectDeadlineMs: CONNECT_TIMEOUT_MS,
+  // The record test of the health route (the store forgets a proxy that stayed away first), so what a handover carries is bounded as the route bounds it.
+  isKnownProxy(id) {
+    clientsStore.pruneDisconnected({ isConnected: (proxyId) => tunnelServer.isConnected(proxyId) });
+    return clientsStore.listClients().some((client) => client.id === id);
+  },
   async onServe() {
     await diskCache?.start();
     if (process.env.STATIC_VOLUME_DIR && process.env.STATIC_RELEASE) {

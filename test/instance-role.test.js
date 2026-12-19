@@ -253,7 +253,7 @@ async function scriptedOld(serveMessage) {
 
 const lost = (id, code = 1006) => ({ id, code, cause: "lost" });
 
-test("the serve message carries the old instance's entries that the pool knows and no others", { todo: "AC-20" }, async (t) => {
+test("the serve message carries the old instance's entries that the pool knows and no others", async (t) => {
   const old = fakeServer();
   old.departures.push(lost("known"), lost("unknown"));
   const oldRole = createInstanceRole({
@@ -273,7 +273,7 @@ test("the serve message carries the old instance's entries that the pool knows a
   assert.deepEqual(fresh.adoptions.filter(Array.isArray).flat(), [lost("known")]);
 });
 
-test("the new instance adopts the old instance's entries before it serves", { todo: "AC-20" }, async (t) => {
+test("the new instance adopts the old instance's entries before it serves", async (t) => {
   const events = [];
   const old = fakeServer();
   old.departures.push(lost("known"));
@@ -341,12 +341,12 @@ async function handOverWithADrop(t, { extraOld = () => {}, arrivedMoves } = {}) 
   return { old, fresh, listening };
 }
 
-test("a proxy that leaves the old instance during the handover is listed by the new instance once it serves", { todo: "AC-20" }, async (t) => {
+test("a proxy that leaves the old instance during the handover is listed by the new instance once it serves", async (t) => {
   const { fresh } = await handOverWithADrop(t);
   assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
 });
 
-test("a proxy that arrived at the new instance is not listed there although it left the old one", { todo: "AC-20" }, async (t) => {
+test("a proxy that arrived at the new instance is not listed there although it left the old one", async (t) => {
   const { fresh } = await handOverWithADrop(t, {
     extraOld: (old, next) => {
       old.join("proxy-3", { onMove: (socket) => { next.join("proxy-3"); socket.peerCloses(1006, ""); } });
@@ -355,14 +355,14 @@ test("a proxy that arrived at the new instance is not listed there although it l
   assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
 });
 
-test("an adopted entry goes when that proxy registers at the new instance", { todo: "AC-20" }, async (t) => {
+test("an adopted entry goes when that proxy registers at the new instance", async (t) => {
   const { fresh } = await handOverWithADrop(t);
   assert.deepEqual(sortedById(fresh.tunnelServer.departed()), [lost("proxy-2")]);
   fresh.join("proxy-2");
   assert.deepEqual(fresh.tunnelServer.departed(), []);
 });
 
-test("an adopted entry is not carried on to a further instance, the new instance's own entries are", { todo: "AC-20" }, async (t) => {
+test("an adopted entry is not carried on to a further instance, the new instance's own entries are", async (t) => {
   let next = null;
   const { fresh } = await handOverWithADrop(t, { arrivedMoves: () => { next.join("proxy-1"); } });
   fresh.join("proxy-6", { followsMoves: false }).peerCloses(1006, "");
@@ -374,7 +374,7 @@ test("an adopted entry is not carried on to a further instance, the new instance
   assert.deepEqual(sortedById(next.tunnelServer.departed()), [lost("proxy-6")]);
 });
 
-test("the new instance adopts the valid entries of a serve and none of the malformed ones", { todo: "AC-20" }, async (t) => {
+test("the new instance adopts the valid entries of a serve and none of the malformed ones", async (t) => {
   const listening = await scriptedOld({
     type: "serve",
     departed: [

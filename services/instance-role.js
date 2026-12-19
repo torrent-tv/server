@@ -15,7 +15,9 @@
  *    open a second connection; nginx sends that connection to N, because O
  *    refuses it. N tells O each proxy that has arrived.
  * 3. When every such proxy still connected to O has arrived at N, O tells N to
- *    serve. N serves; O stops accepting pages and new signalling sockets.
+ *    serve, with how the tunnel of each proxy that has left O closed. N adopts
+ *    those entries and serves; O stops accepting pages and new signalling
+ *    sockets.
  * 4. O keeps its existing signalling sockets until the newest of them is older
  *    than the page's connect deadline — a socket that old has finished its
  *    connection attempt — then closes them and its tunnels and stands by.
@@ -111,6 +113,7 @@ export function decideOnPeer(self, peer) {
  *   tunnelServer: import("./proxy-tunnel-server.js").ProxyTunnelServer,
  *   signalHub: import("./signal-hub.js").SignalHub,
  *   connectDeadlineMs: number,
+ *   isKnownProxy?: (proxyId: string) => boolean,
  *   onServe?: () => Promise<void> | void,
  *   onLeave?: () => Promise<void> | void,
  *   log?: (line: string) => void,
@@ -126,6 +129,7 @@ export function createInstanceRole({
   tunnelServer,
   signalHub,
   connectDeadlineMs,
+  isKnownProxy,
   onServe = () => {},
   onLeave = () => {},
   log = (line) => console.log(line),
@@ -186,7 +190,8 @@ export function createInstanceRole({
       return;
     }
     say("every proxy that follows moves has arrived at the new instance; telling it to serve");
-    send(handingOverTo, { type: "serve" });
+    // Only this instance's own entries, bounded by the pool's records: what an earlier instance handed over is not carried on.
+    send(handingOverTo, { type: "serve", departed: tunnelServer.departed(isKnownProxy, { includeAdopted: false }) });
   }
 
   function startDraining() {
@@ -226,6 +231,7 @@ export function createInstanceRole({
     }
     if (message.type === "serve" && state === InstanceState.TAKING_OVER) {
       takingOverFrom = null;
+      tunnelServer.adoptDeparted(message.departed);
       await becomeServing("the peer has handed over");
       send(socket, { type: "serving" });
       socket.close(1000, "done");

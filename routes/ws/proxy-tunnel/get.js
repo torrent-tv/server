@@ -92,9 +92,6 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     }
     console.log(`[tunnel] Proxy connected: ${JSON.stringify(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
     tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified });
-    socket.on("close", (code, reason) => {
-      console.log(`[tunnel] Proxy disconnected: ${JSON.stringify(trimmedProxyId)} (code ${code}, ${JSON.stringify(reason.toString())})`);
-    });
   };
 
   if (!isKeyId(trimmedProxyId)) {

@@ -142,7 +142,7 @@ test("a new slot takes the proxy over and the old one refuses what it no longer 
   assert.equal(forwarded.status, 404);
 });
 
-test("a proxy that drops its connection to the old slot at the handover is listed as left by the new slot, one the pool has no record of is not", { todo: "AC-20" }, async (t) => {
+test("a proxy that drops its connection to the old slot at the handover is listed as left by the new slot, one the pool has no record of is not", async (t) => {
   const portA = await getPort();
   const portB = await getPort({ exclude: [portA] });
   const a = startSlot({ port: portA, slot: "a", peerPort: portB });
