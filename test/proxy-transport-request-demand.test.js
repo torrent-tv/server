@@ -183,7 +183,7 @@ test("a long session of more than 64 distinct paths, each closed record past the
   assert.deepEqual(reported.filter(Boolean), []);
 });
 
-test("with waitTrace enabled a client-logs request creates no ledger entry and no trace line", async (t) => {
+test("with waitTrace enabled a client-logs request is in the ledger but writes no trace line", { todo: "S-AC-1" }, async (t) => {
   const clock = clockAt(t);
   const saved = { ...waitTrace };
   const lines = [];
@@ -195,7 +195,8 @@ test("with waitTrace enabled a client-logs request creates no ledger entry and n
   const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 204 }) });
   await transport.fetch("/api/client-logs", { method: "POST", body: "[]" });
   const { open, closed } = transport.requestDemandSnapshot(clock.now);
-  assert.deepEqual([...open, ...closed], []);
+  assert.deepEqual(open, []);
+  assert.deepEqual(closed.map(entry => [entry.id, entry.method, entry.outcome]), [["POST /api/client-logs #1", "POST", "completed"]]);
   assert.deepEqual(lines.filter(line => line.includes("client-logs")), []);
   assert.deepEqual(records.filter(record => JSON.stringify(record).includes("client-logs")), []);
 });

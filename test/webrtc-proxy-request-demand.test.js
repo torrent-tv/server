@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { waitTrace } from "../public/domain/wait-trace.js";
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -228,3 +229,33 @@ for (const [name, path] of [["a segment", "/transcode/rd-closed/seg5.m4s"], ["a 
     assert.equal(entry.link, path.startsWith("/transcode/") ? "media" : "control");
   });
 }
+
+test("a request refused because the data channel is closed is closed with outcome failed", async t => {
+  const { proxy, media, control } = await connect(t);
+  const transport = ProxyTransport.fromWebRtc(proxy);
+  media.close();
+  control.close();
+  await flush();
+  const path = "/transcode/rd-failed/seg6.m4s";
+  await assert.rejects(transport.fetch(path), Error);
+  assert.equal(transport.requestDemandSnapshot(performance.now()).closed.find(item => item.path === path).outcome, "failed");
+});
+
+test("with waitTrace enabled a client-logs request is on the control link and writes no demand trace line", { todo: "S-AC-1" }, async t => {
+  const { proxy, control, debugLines } = await connect(t);
+  const saved = { ...waitTrace };
+  t.after(() => Object.assign(waitTrace, saved));
+  Object.assign(waitTrace, { enabled: true, emit: () => {} });
+  const transport = ProxyTransport.fromWebRtc(proxy);
+  const request = transport.fetch("/api/client-logs", { method: "POST", body: "[]" });
+  request.catch(() => {});
+  await flush();
+  const sent = control.sent.at(-1);
+  assert.equal(sent.path, "/api/client-logs");
+  control.answer(sent.requestId);
+  await request;
+  const entry = transport.requestDemandSnapshot(performance.now()).closed.find(item => item.path === "/api/client-logs");
+  assert.ok(entry, "the client-logs request is in the ledger");
+  assert.equal(entry.link, "control");
+  assert.deepEqual(debugLines.filter(line => line.includes("[demand]") && line.includes("client-logs")), []);
+});
