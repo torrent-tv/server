@@ -79,7 +79,7 @@ test("fragment load-to-parse samples retain their track, bytes, age and identity
     DESTROYING: "destroying" }, service, () => at);
 
   const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0,
-    stats: { loading: { start: 8, first: 9, end: 14 }, parsing: { start: 12, end: 20 },
+    stats: { loaded: 64, loading: { start: 8, first: 9, end: 14 }, parsing: { start: 12, end: 20 },
       buffering: { start: 27, end: 29 } } };
   instance.emit("loaded", { frag,
     payload: new Uint8Array(64) });
@@ -111,7 +111,7 @@ test("parse and append samples share the fragment identity used to join their se
     FRAG_LOADED: "loaded", FRAG_PARSED: "parsed", DESTROYING: "destroying" };
   observeHlsAppendService(instance, events, append, () => at);
   observeHlsFragmentService(instance, events, fragment, () => at);
-  const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0 };
+  const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0, stats: { loaded: 64 } };
   const initData = new Uint8Array(16);
   instance.emit("codecs", { tracks: { main: { initSegment: initData } } });
 
@@ -135,7 +135,7 @@ test("different parts of one media fragment keep distinct service identities", (
   const instance = new Events();
   let at = 10;
   observeHlsFragmentService(instance, { FRAG_LOADED: "loaded", FRAG_PARSED: "parsed" }, service, () => at);
-  const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0 };
+  const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0, stats: { loaded: 32 } };
   for (const index of [0, 1]) {
     instance.emit("loaded", { frag, part: { index }, payload: new Uint8Array(32) });
     at += 5;
@@ -146,6 +146,54 @@ test("different parts of one media fragment keep distinct service identities", (
   assert.equal(samples.length, 2);
   assert.notEqual(samples[0].fragmentId, samples[1].fragmentId);
 });
+
+/** One media fragment loaded at 10 and parsed at 25; returns its recorded video samples. */
+function observedFragment(loaded) {
+  const service = new FragmentService();
+  const instance = new Events();
+  let at = 10;
+  observeHlsFragmentService(instance, { FRAG_LOADED: "loaded", FRAG_PARSED: "parsed" }, service, () => at);
+  const frag = { type: "main", cc: 0, level: 2, sn: 7, start: 0 };
+  instance.emit("loaded", { frag: { ...frag, stats: loaded.stats }, payload: loaded.payload });
+  at = 25;
+  instance.emit("parsed", { frag });
+  return service.snapshot(at).video.media.samples;
+}
+
+test("a fragment loaded with a detached payload records the loader's byte count as its bytes",
+  { todo: "F-AC-1" }, () => {
+    const samples = observedFragment({ payload: new ArrayBuffer(0), stats: { loaded: 64 } });
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].bytes, 64);
+    assert.equal(samples[0].elapsedMs, 15);
+    assert.equal(samples[0].fragmentId, "main:0:2:7:0:");
+    assert.equal(observedFragment({ payload: new ArrayBuffer(0), stats: { loaded: 1 } })[0].bytes, 1);
+    assert.equal(observedFragment({ payload: new ArrayBuffer(0),
+      stats: { loaded: Number.MAX_SAFE_INTEGER } })[0].bytes, Number.MAX_SAFE_INTEGER);
+  });
+
+test("a fragment's bytes are the loader's byte count, not the payload's length", { todo: "F-AC-1" }, () => {
+  const samples = observedFragment({ payload: new Uint8Array(10), stats: { loaded: 64 } });
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0].bytes, 64);
+});
+
+test("a fragment whose loader byte count is zero records no sample", { todo: "F-AC-2" }, () => {
+  assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: { loaded: 0 } }), []);
+});
+
+test("a fragment without a loader byte count records no sample", { todo: "F-AC-2" }, () => {
+  assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: {} }), []);
+  assert.deepEqual(observedFragment({ payload: new Uint8Array(10) }), []);
+});
+
+test("a fragment whose loader byte count is not a positive safe integer records no sample",
+  { todo: "F-AC-2" }, () => {
+    for (const loaded of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, "64", Number.MAX_SAFE_INTEGER + 1]) {
+      assert.deepEqual(observedFragment({ payload: new Uint8Array(10), stats: { loaded } }), [],
+        `loaded ${String(loaded)}`);
+    }
+  });
 
 const APPEND_EVENTS = { BUFFER_CODECS: "codecs", BUFFER_APPENDING: "appending", BUFFER_APPENDED: "appended",
   DESTROYING: "destroying" };
