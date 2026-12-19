@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { requestDemand } from "../public/domain/request-demand.js";
+import { waitTrace } from "../public/domain/wait-trace.js";
 
 const WEBRTC_BASE = "http://webrtc-proxy/";
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -165,4 +167,66 @@ test("an HTTP transport's real fetch receives no demand option and the response 
   await settle();
   assert.ok(requestDemand.snapshot(10).closed.some(entry => entry.path === "/api/ptd-http?x=1" && entry.outcome === "completed"),
     "the request was still recorded");
+});
+
+test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", { todo: "S-AC-1" }, async (t) => {
+  const clock = clockAt(t);
+  requestDemand.reset();
+  const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 200 }) });
+  const reported = [];
+  for (let index = 0; index < 70; index += 1) {
+    clock.now += 40_000;
+    await transport.fetch(`/transcode/ptd-long/seg${index}.m4s`);
+    clock.now += 31_000;
+    reported.push(transport.requestDemandSnapshot(clock.now).truncated);
+  }
+  assert.deepEqual(reported.filter(Boolean), []);
+});
+
+test("with waitTrace enabled a client-logs request creates no ledger entry and no trace line", { todo: "S-AC-1" }, async (t) => {
+  const clock = clockAt(t);
+  const saved = { ...waitTrace };
+  const lines = [];
+  const records = [];
+  t.after(() => Object.assign(waitTrace, saved));
+  t.mock.method(console, "debug", (...values) => lines.push(values.join(" ")));
+  Object.assign(waitTrace, { enabled: true, emit: record => records.push(record) });
+  requestDemand.reset();
+  const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 204 }) });
+  await transport.fetch("/api/client-logs", { method: "POST", body: "[]" });
+  const { open, closed } = transport.requestDemandSnapshot(clock.now);
+  assert.deepEqual([...open, ...closed], []);
+  assert.deepEqual(lines.filter(line => line.includes("client-logs")), []);
+  assert.deepEqual(records.filter(record => JSON.stringify(record).includes("client-logs")), []);
+});
+
+test("after a reset the page's new request of the same id stays open when the old request aborts", { todo: "S-AC-1" }, async (t) => {
+  const clock = clockAt(t);
+  const { transport, calls } = pendingTransport();
+  const path = "/transcode/ptd-reset/seg9.m4s";
+  const old = transport.fetch(path);
+  requestDemand.reset();
+  transport.fetch(path).catch(() => {});
+  calls[0].reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  await assert.rejects(old);
+  const { open, closed } = transport.requestDemandSnapshot(clock.now);
+  assert.deepEqual(open.map(entry => entry.id), [`GET ${path} #1`]);
+  assert.deepEqual(closed, []);
+  calls[1].resolve({ status: 200 });
+});
+
+test("more than 64 distinct paths with a live record each, none cut from open or closed, is reported as cut", async (t) => {
+  const clock = clockAt(t);
+  requestDemand.reset();
+  const { transport, calls } = pendingTransport();
+  for (let index = 0; index < 40; index += 1) {
+    const request = transport.fetch(`/transcode/ptd-live/done${index}.m4s`);
+    calls[index].resolve({ status: 200 });
+    await request;
+  }
+  for (let index = 0; index < 40; index += 1) transport.fetch(`/transcode/ptd-live/open${index}.m4s`).catch(() => {});
+  const { open, closed, truncated } = transport.requestDemandSnapshot(clock.now);
+  assert.equal(open.length, 40);
+  assert.equal(closed.length, 40);
+  assert.equal(truncated, true);
 });
