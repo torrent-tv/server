@@ -28,7 +28,11 @@ the only place that sees the close frame, and the pool answer
 3. The log line `[tunnel] Proxy disconnected: "<id>"` states the code and the
    reason: `[tunnel] Proxy disconnected: "<id>" (code <n>, <reason>)`, the reason
    quoted with `JSON.stringify` like the id.
-4. `README.md` states `left` on the health route; a changeset for
+4. `left` is bounded by what the pool already knows: the health route lists only
+   proxies the proxy store holds a record of, and frees the entry of any other id
+   (no count limit, no timer, no new number; the store's own idle limit forgets
+   records).
+5. `README.md` states `left` on the health route; a changeset for
    `"@torrent-tv/server"`.
 
 ## Out of scope

@@ -1,7 +1,8 @@
 # Tasks: The server states how each proxy tunnel closed
 
 Issue torrent-tv/meta#522 (server part). Branch `feat/ttv-522-state-how-each-tunnel-closed`.
-Acceptance criteria AC-1 to AC-6 are the Server criteria of the issue's plan. The infra
+Acceptance criteria AC-1 to AC-6 are the Server criteria of the issue's plan; AC-7 (bound
+`left` by the proxies the pool knows) was added after the first review. The infra
 change reads `left` and merges after this one is live.
 
 - [ ] 1. `services/proxy-tunnel-server.js`: the pairs of a proxy's own stop (one named
@@ -9,9 +10,13 @@ change reads `left` and merges after this one is live.
       `isProxyOwnStop(code, reason)`, `departures`, the close listener takes
       `(code, reason)` and records `{ code, ownStop }` for the current socket only,
       `registerConnection` removes the entry after its refusal check, the method
-      `departed()`, the typedef gets `departed`. AC-1, AC-2, AC-3.
-- [ ] 2. `routes/api/proxy-clients/health/get.js`: send `{ clients, left: tunnelServer.departed() }`;
-      the docblock says what `left` is. AC-4.
+      `departed(isKnown)` (with a predicate it deletes the entries whose id is not
+      known and returns the rest; without one it returns all), the typedef gets
+      `departed`. AC-1, AC-2, AC-3, AC-7.
+- [ ] 2. `routes/api/proxy-clients/health/get.js`: send `{ clients, left }` with `left` from
+      `tunnelServer.departed(isKnown)`, `isKnown` accepting an id the store holds a record of
+      (`clientsStore.listClients()` has no lookup by id); the docblock says what `left` is.
+      AC-4, AC-7.
 - [ ] 3. `routes/ws/proxy-tunnel/get.js`: the close listener takes `(code, reason)` and logs
       `[tunnel] Proxy disconnected: "<id>" (code <n>, <JSON reason>)`. AC-5.
 - [ ] 4. `README.md` (the health route line) states `left`; a changeset for
@@ -36,6 +41,9 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
       a fake socket. AC-5. Low risk: the main case, an empty reason and an escaped reason.
    3. `routes/api/proxy-clients/health/get.js` (`left` in the answer): two cases on a spawned
       `server.js` with a real `ws` client. AC-4. Medium risk: the field is the interface to infra.
+      The bound of `left` by the store's records (`departed(isKnown)` and the route's predicate):
+      unit cases of `departed(isKnown)`, one route case with the real store, one spawned case.
+      AC-7. Medium risk: the answer is on a public route and the entries must not grow without limit.
    4. The log line on the wire: one spawned case. AC-5.
 2. Out of scope:
    1. `routes/ws/proxy-tunnel/get.js` registration and the identity proof: covered by
@@ -103,7 +111,18 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
 5. AC-5: the log line for `(1000, "shutdown")`, for an empty reason (`(code 1006, "")`) and for a
    reason with a leading space, a quote and line breaks (escaped, one line); on the spawned server
    the output holds `[tunnel] Proxy disconnected: "proxy-1" (code 1000, "shutdown")`.
-6. Not covered, with the reason: the answer when two server instances serve (a record lives in the
+6. AC-7: `departed(isKnown)` drops the entries `isKnown` does not accept and asks about each id;
+   it removes them for good (a later `departed()` does not list them), keeps the accepted ones for
+   later calls, removes every unknown entry and not only the first, whatever the closes (also when
+   no entry is an own stop); a proxy whose entry was dropped has none when it registers again and
+   is listed again by its next close; without a predicate every entry is returned. Route with the
+   real store and mocked `Date`: a proxy with a record is listed; after the store's idle limit has
+   passed (a year of mocked time) two answers later `left` is `[]` and the tunnel server holds no
+   entry. Spawned server: a proxy that sent `x-proxy-name` and one that sent none close with
+   `(1000, "shutdown")`; `left` lists only the first. Two of these cases
+   ("kept for later calls", "has none when it registers again") describe behaviour that holds before
+   the code and are not marked `todo`.
+7. Not covered, with the reason: the answer when two server instances serve (a record lives in the
    instance that saw the close; the issue's design 6 states it as a residual); a `closeAll` close
    on a real `ws` socket (the code the server's own close reports depends on the peer's echo, and
    no AC names it); a proxy that has never connected (there is nothing to list).
@@ -111,7 +130,8 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
 ### 4. Rules and exit
 
 1. Before the code exists every test fails for its AC's reason: `departed()` does not exist
-   (AC-1 to AC-3 cases: `the tunnel server has no departed()`), the log line has no code and
+   (AC-1 to AC-3 cases: `the tunnel server has no departed()`; AC-7 cases: `departed` ignores
+   the predicate, and the route lists the proxy that sent no name), the log line has no code and
    reason (AC-5 cases: `[tunnel] Proxy disconnected: "proxy-1"` against the expected line), the
    answer has no `left` (AC-4 cases). Command:
    `node --test test/proxy-tunnel-departures.test.js`; each test appears under "failing tests"
@@ -120,5 +140,11 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
    cases poll with `fetch` against 127.0.0.1 for the event they wait for (the listing, the logged
    close) and never wait a fixed time; no network beyond 127.0.0.1; no dependence on order;
    every case has a `timeout` bound as a backstop (5 s unit, 60 s spawned).
-3. Exit: `npm test` (lint plus every test), run by CI as `Lint and tests`. The test writer ran
+3. Test tasks:
+   - [x] AC-1 to AC-5 tests written, each failing for its AC's reason, mutation tested (70 of 72
+         mutants killed, the 2 others equivalent).
+   - [x] AC-7 tests written, six failing for their reason today, mutation tested (the new logic;
+         one survivor outside the contract: a predicate result that is truthy but not `true`).
+   - [ ] AC-6 checks of part 2.4, run by the reviewer on the pull request.
+4. Exit: `npm test` (lint plus every test), run by CI as `Lint and tests`. The test writer ran
    only `node --test test/proxy-tunnel-departures.test.js` and `npm run lint`.
