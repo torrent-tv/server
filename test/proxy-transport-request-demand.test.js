@@ -183,7 +183,7 @@ test("a long session of more than 64 distinct paths, each closed record past the
   assert.deepEqual(reported.filter(Boolean), []);
 });
 
-test("with waitTrace enabled a client-logs request is in the ledger but writes no trace line", { todo: "S-AC-1" }, async (t) => {
+test("with waitTrace enabled a client-logs request is in the ledger but writes no trace line", async (t) => {
   const clock = clockAt(t);
   const saved = { ...waitTrace };
   const lines = [];

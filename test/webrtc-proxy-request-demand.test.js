@@ -241,7 +241,7 @@ test("a request refused because the data channel is closed is closed with outcom
   assert.equal(transport.requestDemandSnapshot(performance.now()).closed.find(item => item.path === path).outcome, "failed");
 });
 
-test("with waitTrace enabled a client-logs request is on the control link and writes no demand trace line", { todo: "S-AC-1" }, async t => {
+test("with waitTrace enabled a client-logs request is on the control link and writes no demand trace line", async t => {
   const { proxy, control, debugLines } = await connect(t);
   const saved = { ...waitTrace };
   t.after(() => Object.assign(waitTrace, saved));
