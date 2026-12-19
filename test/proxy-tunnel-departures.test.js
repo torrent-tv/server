@@ -72,7 +72,7 @@ function departedOf(tunnelServer) {
 }
 
 for (const [code, reason] of OWN_STOPS) {
-  test(`a proxy that closes with its own stop (${code}, "${reason}") is listed as left with ownStop true`, { ...BOUND, todo: "AC-1" }, () => {
+  test(`a proxy that closes with its own stop (${code}, "${reason}") is listed as left with ownStop true`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const socket = connect("proxy-1");
     socket.peerCloses(code, reason);
@@ -80,13 +80,13 @@ for (const [code, reason] of OWN_STOPS) {
   });
 }
 
-test("a proxy whose tunnel is still open is not listed as left", { ...BOUND, todo: "AC-1" }, () => {
+test("a proxy whose tunnel is still open is not listed as left", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1");
   assert.deepEqual(departedOf(tunnelServer), []);
 });
 
-test("every proxy that has left is listed", { ...BOUND, todo: "AC-1" }, () => {
+test("every proxy that has left is listed", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-2").peerCloses(1011, "torrent-worker-ended");
@@ -114,7 +114,7 @@ const OTHER_CLOSES = [
 ];
 
 for (const [code, reason] of OTHER_CLOSES) {
-  test(`any other close is left with ownStop false: (${code}, "${reason}")`, { ...BOUND, todo: "AC-2" }, () => {
+  test(`any other close is left with ownStop false: (${code}, "${reason}")`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const socket = connect("proxy-1");
     socket.peerCloses(code, reason);
@@ -122,7 +122,7 @@ for (const [code, reason] of OTHER_CLOSES) {
   });
 }
 
-test("any other close is left with ownStop false: a close the server started with closeAll(1012, \"server restart\")", { ...BOUND, todo: "AC-2" }, () => {
+test("any other close is left with ownStop false: a close the server started with closeAll(1012, \"server restart\")", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   const socket = connect("proxy-1");
   tunnelServer.closeAll(1012, "server restart");
@@ -131,7 +131,7 @@ test("any other close is left with ownStop false: a close the server started wit
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1012, ownStop: false }]);
 });
 
-test("a connection the server replaced makes no entry when it finishes closing", { ...BOUND, todo: "AC-3" }, () => {
+test("a connection the server replaced makes no entry when it finishes closing", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   const first = connect("proxy-1");
   const second = connect("proxy-1");
@@ -143,7 +143,7 @@ test("a connection the server replaced makes no entry when it finishes closing",
 });
 
 for (const [code, reason] of [[1006, ""], [1000, "shutdown"], [1011, "torrent-worker-ended"]]) {
-  test(`a connection the server replaced makes no entry when it closes later with (${code}, "${reason}")`, { ...BOUND, todo: "AC-3" }, () => {
+  test(`a connection the server replaced makes no entry when it closes later with (${code}, "${reason}")`, { ...BOUND }, () => {
     const { tunnelServer, connect } = setup();
     const first = connect("proxy-1");
     connect("proxy-1");
@@ -152,7 +152,7 @@ for (const [code, reason] of [[1006, ""], [1000, "shutdown"], [1011, "torrent-wo
   });
 }
 
-test("a replaced connection closing late does not change the entry of the current tunnel", { ...BOUND, todo: "AC-3" }, () => {
+test("a replaced connection closing late does not change the entry of the current tunnel", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   const first = connect("proxy-1");
   const second = connect("proxy-1");
@@ -161,7 +161,7 @@ test("a replaced connection closing late does not change the entry of the curren
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1006, ownStop: false }]);
 });
 
-test("a proxy that registers again has its entry removed", { ...BOUND, todo: "AC-3" }, () => {
+test("a proxy that registers again has its entry removed", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
@@ -169,7 +169,7 @@ test("a proxy that registers again has its entry removed", { ...BOUND, todo: "AC
   assert.deepEqual(departedOf(tunnelServer), []);
 });
 
-test("a proxy that registers again removes its own entry and no other", { ...BOUND, todo: "AC-3" }, () => {
+test("a proxy that registers again removes its own entry and no other", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-2").peerCloses(1006, "");
@@ -177,14 +177,14 @@ test("a proxy that registers again removes its own entry and no other", { ...BOU
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-2", code: 1006, ownStop: false }]);
 });
 
-test("a stop followed by a registration and a 1006 close shows the 1006", { ...BOUND, todo: "AC-3" }, () => {
+test("a stop followed by a registration and a 1006 close shows the 1006", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1000, "shutdown");
   connect("proxy-1").peerCloses(1006, "");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1006, ownStop: false }]);
 });
 
-test("an entry stays for as long as the proxy has not registered again", { ...BOUND, todo: "AC-3" }, (t) => {
+test("an entry stays for as long as the proxy has not registered again", { ...BOUND }, (t) => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   t.after(() => mock.timers.reset());
   const { tunnelServer, connect } = setup();
@@ -207,19 +207,19 @@ function openRouteTunnel(t) {
   return { socket, disconnected: () => lines.filter((line) => line.startsWith("[tunnel] Proxy disconnected")) };
 }
 
-test("the close of a proxy tunnel is logged with its code and its quoted reason", { ...BOUND, todo: "AC-5" }, (t) => {
+test("the close of a proxy tunnel is logged with its code and its quoted reason", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1000, "shutdown");
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1000, "shutdown")']);
 });
 
-test("a close with no reason is logged with an empty quoted reason", { ...BOUND, todo: "AC-5" }, (t) => {
+test("a close with no reason is logged with an empty quoted reason", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1006, "");
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1006, "")']);
 });
 
-test("a reason with a quote and line breaks is logged whole, escaped, as one line", { ...BOUND, todo: "AC-5" }, (t) => {
+test("a reason with a quote and line breaks is logged whole, escaped, as one line", { ...BOUND }, (t) => {
   const { socket, disconnected } = openRouteTunnel(t);
   socket.peerCloses(1001, ' a"b\nc\n');
   assert.deepEqual(disconnected(), ['[tunnel] Proxy disconnected: "proxy-1" (code 1001, " a\\"b\\nc\\n")']);
@@ -288,7 +288,7 @@ async function startServer(t) {
   };
 }
 
-test("the pool answer lists a proxy that stopped itself in left, without the reason, until it connects again", { ...WIRE_BOUND, todo: "AC-4" }, async (t) => {
+test("the pool answer lists a proxy that stopped itself in left, without the reason, until it connects again", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const first = await server.connect("proxy-1");
   let answer = await server.health();
@@ -306,7 +306,7 @@ test("the pool answer lists a proxy that stopped itself in left, without the rea
   assert.deepEqual(answer.body.left, [], answer.text);
 });
 
-test("the pool answer lists a proxy that lost its connection in left with code 1006 and ownStop false", { ...WIRE_BOUND, todo: "AC-4" }, async (t) => {
+test("the pool answer lists a proxy that lost its connection in left with code 1006 and ownStop false", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const socket = await server.connect("proxy-1");
   await server.drop(socket, "proxy-1");
@@ -314,7 +314,7 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, ownStop: false }] }, answer.text);
 });
 
-test("the server logs the code and the reason of a proxy tunnel's close", { ...WIRE_BOUND, todo: "AC-5" }, async (t) => {
+test("the server logs the code and the reason of a proxy tunnel's close", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const socket = await server.connect("proxy-1");
   await server.close(socket, "proxy-1", 1000, "shutdown");
