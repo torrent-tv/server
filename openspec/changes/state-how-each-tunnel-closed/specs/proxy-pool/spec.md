@@ -28,7 +28,8 @@ entry for that proxy id with the close code and `ownStop`; a later close of the
 same proxy's current tunnel SHALL replace it. A connection that the server
 replaced with a newer one of the same id, closing later, SHALL make no entry and
 SHALL NOT change one. An entry SHALL be kept until the same proxy id registers a
-tunnel again or the process ends: no timer, no age and no count limit removes it.
+tunnel again, the pool stops knowing the proxy (next requirement) or the process
+ends: no timer, no age and no count limit of its own removes it.
 
 #### Scenario: A replaced connection closes
 - **WHEN** a proxy registers a second tunnel while the first is open and the
@@ -49,8 +50,47 @@ tunnel again or the process ends: no timer, no age and no count limit removes it
 - **THEN** its entry has code 1006 and `ownStop: false`
 
 #### Scenario: Time passes
-- **WHEN** a long time passes after a proxy left and it has not registered again
-- **THEN** its entry is still in `left`
+- **WHEN** a long time passes after a proxy left and it has not registered again,
+  and no one asks which proxies the pool knows
+- **THEN** its entry is still held
+
+### Requirement: `left` lists only the proxies the pool knows by record
+
+The tunnel server SHALL offer `departed(isKnown)`, where the optional `isKnown`
+is a function of a proxy id returning a boolean. When it is given, the server
+SHALL delete every entry whose id `isKnown` does not accept and return the
+others; when it is not given, it SHALL return every entry. The health route
+SHALL pass a function that accepts an id when the proxy store holds a record of
+it (a record exists for a tunnel that sent `x-proxy-name`, and is forgotten by
+the store's own idle limit). So `left` lists only proxies the pool also knows by
+record; the entry of any other id is freed at once and for good. No count limit,
+no timer and no new number bound the entries. A proxy whose entry was freed is
+listed again by its next close.
+
+#### Scenario: A tunnel that sent no name
+- **WHEN** a proxy connects without `x-proxy-name` and closes with 1000 `shutdown`
+- **THEN** it is not in `left`, and its entry is gone from the tunnel server
+
+#### Scenario: A tunnel that sent a name
+- **WHEN** a proxy connects with `x-proxy-name` and closes with 1000 `shutdown`
+- **THEN** it is in `left` with `ownStop: true`
+
+#### Scenario: The store forgets the proxy
+- **WHEN** the store drops the proxy's record after its idle limit
+- **THEN** the next answers have no entry for it and the entry is freed
+
+#### Scenario: No predicate
+- **WHEN** `departed()` is called without an argument
+- **THEN** every entry is returned and none is removed
+
+### Limit: a record on an instance that is not serving
+
+An entry stays on a server instance that is not serving until the proxy
+registers on that instance again. Every proxy of this product sends
+`x-proxy-follows-moves: 1` (proxy `services/transport/tunnel-client.js`) and so
+registers on the instance about to serve (`instance-role.js` of the server),
+which clears the entry. A proxy that left an instance that does not serve
+afterwards is not seen by the serving instance (the issue's design, residual).
 
 ### Requirement: Only the two closes of a proxy's own stop are own stops
 

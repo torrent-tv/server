@@ -16,6 +16,7 @@ import test, { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import getPort from "get-port";
 import { WebSocket } from "ws";
+import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
@@ -63,10 +64,13 @@ function setup() {
   return { tunnelServer, connect };
 }
 
-/** `departed()` of the tunnel server, ordered by id so that a case does not depend on insertion order. */
-function departedOf(tunnelServer) {
+/**
+ * `departed()` of the tunnel server, ordered by id so that a case does not
+ * depend on insertion order; the predicate is passed only when given.
+ */
+function departedOf(tunnelServer, isKnown) {
   assert.equal(typeof tunnelServer.departed, "function", "the tunnel server has no departed()");
-  const entries = tunnelServer.departed();
+  const entries = isKnown === undefined ? tunnelServer.departed() : tunnelServer.departed(isKnown);
   assert.ok(Array.isArray(entries), "departed() does not return an array");
   return [...entries].sort((a, b) => (a.id < b.id ? -1 : 1));
 }
@@ -194,6 +198,82 @@ test("an entry stays for as long as the proxy has not registered again", { ...BO
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
 });
 
+/** The unit cases of `departed(isKnown)`: two proxies have left, `proxy-1` with its own stop. */
+function twoProxiesLeft() {
+  const setupResult = setup();
+  setupResult.connect("proxy-1").peerCloses(1000, "shutdown");
+  setupResult.connect("proxy-2").peerCloses(1006, "");
+  return setupResult;
+}
+
+test("departed(isKnown) leaves out the proxies the predicate does not know and asks about each entry", { ...BOUND, todo: "AC-7" }, () => {
+  const { tunnelServer } = twoProxiesLeft();
+  const asked = [];
+  const entries = departedOf(tunnelServer, (id) => { asked.push(id); return id === "proxy-1"; });
+  assert.deepEqual(entries, [{ id: "proxy-1", code: 1000, ownStop: true }]);
+  assert.deepEqual(asked.sort(), ["proxy-1", "proxy-2"]);
+});
+
+test("an entry the predicate does not know is removed for good", { ...BOUND, todo: "AC-7" }, () => {
+  const { tunnelServer } = twoProxiesLeft();
+  departedOf(tunnelServer, (id) => id === "proxy-1");
+  assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
+});
+
+test("the entries the predicate knows are kept for later calls", BOUND, () => {
+  const { tunnelServer } = twoProxiesLeft();
+  const both = [{ id: "proxy-1", code: 1000, ownStop: true }, { id: "proxy-2", code: 1006, ownStop: false }];
+  assert.deepEqual(departedOf(tunnelServer, () => true), both);
+  assert.deepEqual(departedOf(tunnelServer), both);
+});
+
+test("every entry the predicate does not know is removed, whatever its close, not only the first", { ...BOUND, todo: "AC-7" }, () => {
+  const { tunnelServer, connect } = setup();
+  connect("proxy-1").peerCloses(1006, "");
+  connect("proxy-2").peerCloses(1001, "going away");
+  connect("proxy-3").peerCloses(1006, "");
+  assert.deepEqual(departedOf(tunnelServer, (id) => id === "proxy-3"), [{ id: "proxy-3", code: 1006, ownStop: false }]);
+  assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-3", code: 1006, ownStop: false }]);
+});
+
+test("a proxy whose entry the predicate dropped has none when it registers again", BOUND, () => {
+  const { tunnelServer, connect } = twoProxiesLeft();
+  departedOf(tunnelServer, (id) => id === "proxy-1");
+  connect("proxy-2");
+  assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
+});
+
+test("a proxy whose entry the predicate dropped is listed again by its next close", { ...BOUND, todo: "AC-7" }, () => {
+  const { tunnelServer, connect } = twoProxiesLeft();
+  departedOf(tunnelServer, () => false);
+  connect("proxy-2").peerCloses(1001, "going away");
+  assert.deepEqual(departedOf(tunnelServer, () => true), [{ id: "proxy-2", code: 1001, ownStop: false }]);
+});
+
+/** The answer of the health route for this store and tunnel server. */
+async function healthOf({ clientsStore, tunnelServer }) {
+  const reply = { send(body) { reply.body = body; return reply; } };
+  await handleApiProxyClientsHealthGet({ headers: {}, ip: "127.0.0.1" }, reply, { clientsStore, tunnelServer });
+  return reply.body;
+}
+
+test("an entry is freed once the store has forgotten the proxy", { ...BOUND, todo: "AC-7" }, async (t) => {
+  mock.timers.enable({ apis: ["Date"] });
+  t.after(() => mock.timers.reset());
+  const clientsStore = createProxyClientsStore();
+  const tunnelServer = createProxyTunnelServer();
+  clientsStore.upsertClient({ id: "proxy-1", name: "proxy-1", baseUrl: "" });
+  const socket = fakeSocket();
+  tunnelServer.registerConnection("proxy-1", socket);
+  socket.peerCloses(1000, "shutdown");
+  assert.deepEqual((await healthOf({ clientsStore, tunnelServer })).left, [{ id: "proxy-1", code: 1000, ownStop: true }]);
+  // The store forgets a proxy that has been away for its idle limit; a long time passes.
+  mock.timers.tick(A_YEAR_MS);
+  await healthOf({ clientsStore, tunnelServer });
+  assert.deepEqual((await healthOf({ clientsStore, tunnelServer })).left, []);
+  assert.deepEqual(departedOf(tunnelServer), []);
+});
+
 /** Open a tunnel through the route, as a proxy of a legacy id does, and collect the "disconnected" log lines. */
 function openRouteTunnel(t) {
   const lines = [];
@@ -259,13 +339,18 @@ async function startServer(t) {
       const text = await (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/health`)).text();
       return { text, body: JSON.parse(text) };
     },
-    async connect(id) {
+    /** A proxy that sends `x-proxy-name` is listed in `clients`; one that sends none is only registered in the tunnel server. */
+    async connect(id, { named = true } = {}) {
       const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/proxy-tunnel`, {
-        headers: { "x-proxy-id": id, "x-proxy-name": id, "x-proxy-base-url": "http://192.168.1.7:9090" }
+        headers: { "x-proxy-id": id, ...(named ? { "x-proxy-name": id } : {}), "x-proxy-base-url": "http://192.168.1.7:9090" }
       });
       sockets.push(socket);
       await once(socket, "open");
-      await waitFor(async () => (await this.health()).body.clients.some((client) => client.id === id), `${id} listed`);
+      if (named) {
+        await waitFor(async () => (await this.health()).body.clients.some((client) => client.id === id), `${id} listed`);
+      } else {
+        await waitFor(() => output.join("").includes(`[tunnel] Proxy connected: ${JSON.stringify(id)}`), `${id} connected\n${output.join("")}`);
+      }
       return socket;
     },
     /** Wait until the server has logged the close of that proxy's tunnel. */
@@ -312,6 +397,16 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   await server.drop(socket, "proxy-1");
   const answer = await server.health();
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, ownStop: false }] }, answer.text);
+});
+
+test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND, todo: "AC-7" }, async (t) => {
+  const server = await startServer(t);
+  const named = await server.connect("proxy-named");
+  const nameless = await server.connect("proxy-nameless", { named: false });
+  await server.close(named, "proxy-named", 1000, "shutdown");
+  await server.close(nameless, "proxy-nameless", 1000, "shutdown");
+  const answer = await server.health();
+  assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-named", code: 1000, ownStop: true }] }, answer.text);
 });
 
 test("the server logs the code and the reason of a proxy tunnel's close", { ...WIRE_BOUND }, async (t) => {
