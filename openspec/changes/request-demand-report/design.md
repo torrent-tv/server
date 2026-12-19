@@ -64,7 +64,9 @@ export function inFlightStreamsOf(hls, now = performance.now())
    ids, §7 D3). The map drops a key only when no record of
    it is open or inside the `closed` window; dropping such a key is not a cut.
    `cut.identity` is `true` only when a key with a live record must be dropped
-   (an `id` could then repeat). (Coordinator amendment 2026-12-19, review round 1
+   (an `id` could then repeat), in the first snapshot after that drop and not
+   after it, as the one-shot `truncated` was; the edge log warns once for it.
+   (Coordinator amendment 2026-12-19, review round 1
    of server#48: the earlier rule marked normal long sessions as cut; field
    amendment 2026-12-19: the one `truncated` flag became `cut`, §7 D1.)
    `close` takes the handle `open` returned, never the `id` string, so a record
