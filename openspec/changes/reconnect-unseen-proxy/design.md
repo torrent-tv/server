@@ -58,9 +58,12 @@ adding one is not part of this change.
   module has no global. `timing` carries `setTimeout`, `clearTimeout`, `now`, and `env` carries the `document` and `window` that
   receive the two events (both default to the globals).
 - `start()` registers `visibilitychange` (acting when `document.visibilityState === "visible"`) and
-  `online` on `window`/`document` and arms the timer; `stop()` removes all. The component calls
-  `start()` at its first `#adoptProxy`. The timer re-arms itself only while `getProxy()` returns an
-  open proxy, and stops otherwise, so no proxy in hand means no timer.
+  `online` on `window`/`document` once and arms the timer only when `getProxy()` returns an open
+  proxy; calling `start()` again registers nothing twice and arms the timer if none is armed and a
+  proxy is in hand; `stop()` removes all. The component calls `start()` at every `#adoptProxy`, so a
+  watch whose timer stopped for lack of a proxy runs again when the next proxy is adopted. The timer
+  re-arms itself only while `getProxy()` returns an open proxy, and stops otherwise, so no proxy in
+  hand means no timer.
 - `check()`: skip when a check is in flight or the previous one began less than
   `TUNNEL_CHECK_INTERVAL_MS` ago; skip when there is no open proxy; ask with an `AbortSignal` that fires at
   the next due check (the period bounds the wait, so there is no second number); drop the answer when
