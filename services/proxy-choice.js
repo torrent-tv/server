@@ -13,7 +13,6 @@
 /**
  * @typedef {object} Candidate
  * @property {string} id
- * @property {string} name
  * @property {string} baseUrl
  * @property {{ cpuLoad?: number, memFree?: number, encodeSpeedX?: number | null } | null} metrics
  * @property {number | null} rttMs - The tunnel round trip last measured.

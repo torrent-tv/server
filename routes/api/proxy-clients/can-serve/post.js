@@ -50,7 +50,6 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
         const heights = [...(offer?.copy ?? []), ...(offer?.transcode ?? [])];
         return {
           id: client.id,
-          name: client.name,
           // Both lists empty is the same answer the refusing proxy gave about
           // itself: no height works here either.
           canServe: heights.length > 0,
@@ -61,7 +60,7 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
         // A proxy that did not answer in time is not a proxy to send a viewer
         // to. Reported rather than dropped, so the browser can say how many
         // were asked.
-        return { id: client.id, name: client.name, canServe: false, offer: null, rttMs: null };
+        return { id: client.id, canServe: false, offer: null, rttMs: null };
       }
     })
   );

@@ -37,7 +37,7 @@ async function appWith(t, { connectedIds = [] } = {}) {
 
 const register = (app, body) => app.inject({ method: "POST", url: "/api/proxy-clients/register", payload: body });
 
-test("the register route answers 200 with the id of the request and no name", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("the register route answers 200 with the id of the request and no name", { ...BOUND }, async (t) => {
   const { app } = await appWith(t);
   const response = await register(app, { id: "legacy-1", name: "Kitchen", baseUrl: "http://192.168.1.9:3000" });
   assert.equal(response.statusCode, 200);
@@ -51,7 +51,7 @@ test("the register route stores no record for a new id and does not call upsertC
   assert.equal(upserts(), 0);
 });
 
-test("the register route leaves the record of a connected proxy with the same id as it was", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("the register route leaves the record of a connected proxy with the same id as it was", { ...BOUND }, async (t) => {
   const { app, clientsStore } = await appWith(t, { connectedIds: ["legacy-1"] });
   clientsStore.upsertClient({ id: "legacy-1", baseUrl: "http://10.0.0.2:3000" });
   const before = structuredClone(clientsStore.listClients());

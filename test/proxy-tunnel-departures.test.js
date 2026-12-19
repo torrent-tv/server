@@ -257,7 +257,7 @@ async function healthOf({ clientsStore, tunnelServer }) {
   return reply.body;
 }
 
-test("an entry is freed once the store has forgotten the proxy", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("an entry is freed once the store has forgotten the proxy", { ...BOUND }, async (t) => {
   mock.timers.enable({ apis: ["Date"] });
   t.after(() => mock.timers.reset());
   const clientsStore = createProxyClientsStore();
@@ -395,7 +395,7 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, ownStop: false }] }, answer.text);
 });
 
-test("left lists a proxy that sent no name as it lists one that sent a name", { ...WIRE_BOUND, todo: "AC-3" }, async (t) => {
+test("left lists a proxy that sent no name as it lists one that sent a name", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const named = await server.connect("proxy-named");
   const nameless = await server.connect("proxy-nameless", { sendsName: false });

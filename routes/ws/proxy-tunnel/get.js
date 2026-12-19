@@ -80,16 +80,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   const followsMoves = headerOf(req, "x-proxy-follows-moves") === "1";
 
   const register = (verified) => {
-    const encodedName = headerOf(req, "x-proxy-name");
-    if (encodedName) {
-      let name = encodedName;
-      try {
-        name = decodeURIComponent(encodedName);
-      } catch {
-        // silent-ok: a name that is not valid percent-encoding is shown as sent.
-      }
-      clientsStore.upsertClient({ id: trimmedProxyId, name, baseUrl: headerOf(req, "x-proxy-base-url") });
-    }
+    clientsStore.upsertClient({ id: trimmedProxyId, baseUrl: headerOf(req, "x-proxy-base-url") });
     console.log(`[tunnel] Proxy connected: ${JSON.stringify(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
     tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified });
     socket.on("close", (code, reason) => {

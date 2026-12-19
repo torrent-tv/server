@@ -15,7 +15,6 @@ const PROXY_CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 /**
  * @typedef {Object} ProxyClientRecord
  * @property {string}  id         - Stable unique identifier for the proxy client.
- * @property {string}  name       - Human-readable display name.
  * @property {string}  baseUrl    - Base URL advertised by the proxy (used for display only).
  * @property {string}  createdAt  - ISO timestamp of the first store from a tunnel connection.
  * @property {string}  lastSeenAt - ISO timestamp of the last store from a tunnel connection.
@@ -28,7 +27,7 @@ const PROXY_CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
  * Public API of the proxy client store.
  *
  * @typedef {Object} ProxyClientsStore
- * @property {(params: { id: string, name: string, baseUrl: string }) => ProxyClientRecord} upsertClient
+ * @property {(params: { id: string, baseUrl: string }) => ProxyClientRecord} upsertClient
  *   Insert or update a proxy client record.
  * @property {(id: string, params: { endpoint: ProxyEndpoint | null, reachable: boolean | null, lastProbedAt: string | null }) => ProxyClientRecord} setReachability
  *   Record the reported endpoint and dial-back result. Creates a minimal record
@@ -58,16 +57,15 @@ export function createProxyClientsStore() {
      * Insert or update a proxy client record.
      * `createdAt` is preserved for existing clients; `lastSeenAt` is always refreshed.
      *
-     * @param {{ id: string, name: string, baseUrl: string }} params
+     * @param {{ id: string, baseUrl: string }} params
      * @returns {ProxyClientRecord}
      */
-    upsertClient({ id, name, baseUrl }) {
+    upsertClient({ id, baseUrl }) {
       const trimmedId = id.trim();
       const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
       const existing = clients.get(trimmedId);
       const record = {
         id: trimmedId,
-        name: name.trim().length > 0 ? name.trim() : trimmedId,
         baseUrl: normalizedBaseUrl,
         createdAt: existing?.createdAt ?? nowIso(),
         lastSeenAt: nowIso(),
@@ -86,7 +84,7 @@ export function createProxyClientsStore() {
      * Record the reported endpoint and dial-back result for a proxy.
      * Creates a minimal record if the endpoint report arrives before the
      * record is stored on tunnel connect; a later `upsertClient`
-     * fills in name/baseUrl and preserves these fields.
+     * fills in baseUrl and preserves these fields.
      *
      * @param {string} id
      * @param {{ endpoint: ProxyEndpoint | null, reachable: boolean | null, lastProbedAt: string | null }} params
@@ -97,7 +95,6 @@ export function createProxyClientsStore() {
       const existing = clients.get(trimmedId);
       const record = {
         id: trimmedId,
-        name: existing?.name ?? trimmedId,
         baseUrl: existing?.baseUrl ?? "",
         createdAt: existing?.createdAt ?? nowIso(),
         lastSeenAt: existing?.lastSeenAt ?? nowIso(),

@@ -76,20 +76,20 @@ async function answersOf({ ask }) {
   };
 }
 
-test("a legacy proxy that sends no name is stored with its id and base URL", { ...BOUND, todo: "AC-3" }, (t) => {
+test("a legacy proxy that sends no name is stored with its id and base URL", { ...BOUND }, (t) => {
   const { clientsStore, connect } = setup(t);
   connect("legacy-1");
   assert.deepEqual(clientsStore.listClients().map(({ id, baseUrl }) => ({ id, baseUrl })), [{ id: "legacy-1", baseUrl: BASE_URL }]);
 });
 
-test("a legacy proxy that sends no name is listed by GET /api/proxy-clients", { ...BOUND, todo: "AC-3" }, async (t) => {
+test("a legacy proxy that sends no name is listed by GET /api/proxy-clients", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1");
   const { clients } = await ask("GET", "/api/proxy-clients");
   assert.deepEqual(clients.map(({ id, baseUrl }) => ({ id, baseUrl })), [{ id: "legacy-1", baseUrl: BASE_URL }]);
 });
 
-test("a legacy proxy that sends no name can be chosen", { ...BOUND, todo: "AC-3" }, async (t) => {
+test("a legacy proxy that sends no name can be chosen", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1");
   const answer = await ask("POST", "/api/proxy-clients/choose", {});
@@ -97,7 +97,7 @@ test("a legacy proxy that sends no name can be chosen", { ...BOUND, todo: "AC-3"
   assert.deepEqual(answer.candidates.map(({ id }) => id), ["legacy-1"]);
 });
 
-test("a legacy proxy that sends no name is listed in clients of the health answer", { ...BOUND, todo: "AC-3" }, async (t) => {
+test("a legacy proxy that sends no name is listed in clients of the health answer", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1");
   assert.deepEqual((await ask("GET", "/api/proxy-clients/health")).clients.map(({ id }) => id), ["legacy-1"]);
@@ -108,7 +108,7 @@ for (const [what, headers] of [
   ["a name that is not valid percent-encoding", { "x-proxy-name": "%E0%A4%A" }],
   ["an empty name", { "x-proxy-name": "" }]
 ]) {
-  test(`a proxy that sends ${what} is handled exactly like one that sends none`, { ...BOUND, todo: "AC-4" }, async (t) => {
+  test(`a proxy that sends ${what} is handled exactly like one that sends none`, { ...BOUND }, async (t) => {
     fixClock(t);
     const without = setup(t);
     without.connect("legacy-1");
@@ -120,7 +120,7 @@ for (const [what, headers] of [
   });
 }
 
-test("the entries of GET /api/proxy-clients carry no name", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("the entries of GET /api/proxy-clients carry no name", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
   const { clients } = await ask("GET", "/api/proxy-clients");
@@ -128,7 +128,7 @@ test("the entries of GET /api/proxy-clients carry no name", { ...BOUND, todo: "A
   assert.deepEqual(Object.keys(clients[0]).sort(), ["baseUrl", "createdAt", "id", "lastSeenAt"]);
 });
 
-test("each entry of clients of the health answer carries no name", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("each entry of clients of the health answer carries no name", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
   const { clients } = await ask("GET", "/api/proxy-clients/health");
@@ -136,7 +136,7 @@ test("each entry of clients of the health answer carries no name", { ...BOUND, t
   assert.equal("name" in clients[0], false);
 });
 
-test("chosen and every candidate of the choose answer carry no name", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("chosen and every candidate of the choose answer carry no name", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
   connect("legacy-2");
@@ -147,7 +147,7 @@ test("chosen and every candidate of the choose answer carry no name", { ...BOUND
   assert.deepEqual(answer.candidates.filter((candidate) => "name" in candidate), []);
 });
 
-test("each proxy of the can-serve answer carries no name", { ...BOUND, todo: "AC-5" }, async (t) => {
+test("each proxy of the can-serve answer carries no name", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
   const answer = await ask("POST", "/api/proxy-clients/can-serve", { mediaInfo: MEDIA_INFO });
@@ -156,7 +156,7 @@ test("each proxy of the can-serve answer carries no name", { ...BOUND, todo: "AC
   assert.equal("name" in answer.clients[0], false);
 });
 
-test("the record of a stored proxy has no name", { ...BOUND, todo: "AC-5" }, (t) => {
+test("the record of a stored proxy has no name", { ...BOUND }, (t) => {
   const { clientsStore, connect } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
   assert.equal(clientsStore.listClients().length, 1);

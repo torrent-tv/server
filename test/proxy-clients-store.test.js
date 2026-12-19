@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 
-test("disconnected proxy records expire after their idle period", { todo: "AC-5" }, () => {
+test("disconnected proxy records expire after their idle period", () => {
   const store = createProxyClientsStore();
   const record = store.upsertClient({ id: "old", baseUrl: "http://old" });
 
@@ -14,7 +14,7 @@ test("disconnected proxy records expire after their idle period", { todo: "AC-5"
   assert.deepEqual(store.listClients(), []);
 });
 
-test("connected proxies and recently disconnected proxies keep their records", { todo: "AC-5" }, () => {
+test("connected proxies and recently disconnected proxies keep their records", () => {
   const store = createProxyClientsStore();
   const old = store.upsertClient({ id: "connected", baseUrl: "http://connected" });
   old.lastSeenAt = new Date(Date.now() - 120_000).toISOString();
@@ -30,7 +30,7 @@ test("connected proxies and recently disconnected proxies keep their records", {
   assert.ok(now - Date.parse(recent.lastSeenAt) < 60_000);
 });
 
-test("a record made from an id and a base URL has no name", { todo: "AC-5" }, () => {
+test("a record made from an id and a base URL has no name", () => {
   const store = createProxyClientsStore();
   const record = store.upsertClient({ id: "proxy-1", baseUrl: "http://192.168.1.7:9090/" });
 
@@ -38,14 +38,14 @@ test("a record made from an id and a base URL has no name", { todo: "AC-5" }, ()
   assert.equal(record.baseUrl, "http://192.168.1.7:9090");
 });
 
-test("a record made by a reachability report before the proxy is stored has no name", { todo: "AC-5" }, () => {
+test("a record made by a reachability report before the proxy is stored has no name", () => {
   const store = createProxyClientsStore();
   const record = store.setReachability("proxy-1", { endpoint: null, reachable: true, lastProbedAt: "2026-12-19T10:00:00.000Z" });
 
   assert.equal("name" in record, false);
 });
 
-test("a reachability report keeps the base URL of a stored proxy and adds no name", { todo: "AC-5" }, () => {
+test("a reachability report keeps the base URL of a stored proxy and adds no name", () => {
   const store = createProxyClientsStore();
   store.upsertClient({ id: "proxy-1", baseUrl: "http://192.168.1.7:9090" });
   const record = store.setReachability("proxy-1", { endpoint: null, reachable: false, lastProbedAt: "2026-12-19T10:00:00.000Z" });

@@ -20,7 +20,6 @@ const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
  *
  * @typedef {Object} ChosenProxy
  * @property {string}  id            - Stable proxy identifier.
- * @property {string}  name          - Human-readable display name.
  * @property {string}  baseUrl       - Advertised HTTP base URL; its port is the LAN port.
  * @property {boolean} sameNetwork   - Shares a public IP with this viewer.
  * @property {boolean} holdsThisFilm - Holds the film being opened.
@@ -112,7 +111,7 @@ export class ProxySelector {
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
    * thrown as it was.
    *
-   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyName: string) => void, infoHash?: string, onlyIds?: string[] | null, signal?: AbortSignal }} [options]
+   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, onlyIds?: string[] | null, signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
    *   local-address candidates are dropped, so the browser never asks for the
    *   local-network permission (same-LAN connects via router hairpin when
@@ -149,7 +148,7 @@ export class ProxySelector {
           throw error;
         }
         tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error) });
-        console.warn(`[proxy-selector] could not connect to ${chosen.name}; asking for another (${tried.at(-1).error})`);
+        console.warn(`[proxy-selector] could not connect to ${chosen.id}; asking for another (${tried.at(-1).error})`);
       }
     }
   }
@@ -158,7 +157,7 @@ export class ProxySelector {
    * Connect to one chosen proxy and prove the channel carries data.
    *
    * @param {ChosenProxy} chosen
-   * @param {{ allowPrivateCandidates: boolean, connectTimeoutMs?: number, onConnecting?: (proxyName: string) => void }} options
+   * @param {{ allowPrivateCandidates: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void }} options
    * @returns {Promise<WebRtcProxy>}
    */
   async #connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting }) {
@@ -196,7 +195,7 @@ export class ProxySelector {
     // The pick is done; what follows (WebRTC connect + liveness ping) is the
     // round-trip cost. Let the caller relabel from "selecting" to "connecting".
     if (typeof onConnecting === "function") {
-      onConnecting(chosen.name);
+      onConnecting(chosen.id);
     }
 
     const proxy = new WebRtcProxy(chosen.id, proxyLocalPort, allowPrivateCandidates);
