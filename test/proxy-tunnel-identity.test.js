@@ -67,9 +67,10 @@ function setup(t, options = {}) {
   const clientsStore = createProxyClientsStore();
   const signals = [];
   tunnelServer.setSignalHandler((sessionId, signal) => { signals.push({ sessionId, signal }); });
+  // An older proxy sends `x-proxy-name`; `name: null` is a proxy that sends none.
   const connect = ({ id, host = HOST, name = "Living room" }) => {
     const socket = fakeSocket();
-    const headers = { ...(host === null ? {} : { host }), "x-proxy-id": id, "x-proxy-name": name, "x-proxy-base-url": "http://192.168.1.5:3000" };
+    const headers = { ...(host === null ? {} : { host }), "x-proxy-id": id, ...(name === null ? {} : { "x-proxy-name": name }), "x-proxy-base-url": "http://192.168.1.5:3000" };
     handleWsProxyTunnel(socket, { headers }, { tunnelServer, clientsStore, serverToken: "", publicHost });
     return socket;
   };
@@ -120,7 +121,7 @@ test("a k1 proxy that sent a valid proof is listed and signals flow both ways", 
   assert.deepEqual(signals, [proofSignal]);
 });
 
-test("the name and base URL of a k1 proxy are stored only after its proof", BOUND, (t) => {
+test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", { ...BOUND, todo: "AC-5" }, (t) => {
   const { clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: "Living room" });
@@ -128,8 +129,29 @@ test("the name and base URL of a k1 proxy are stored only after its proof", BOUN
   socket.receive(identity.proof(nonceOf(socket)));
   const [record] = clientsStore.listClients();
   assert.equal(record.id, identity.id);
-  assert.equal(record.name, "Living room");
+  assert.equal("name" in record, false);
   assert.equal(record.baseUrl, "http://192.168.1.5:3000");
+});
+
+test("a k1 proxy that sends no name is stored only after its proof, then listed", { ...BOUND, todo: "AC-3" }, async (t) => {
+  const { clientsStore, connect, listed } = setup(t);
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id, name: null });
+  assert.deepEqual(clientsStore.listClients(), []);
+  assert.deepEqual(await listed(), []);
+  socket.receive(identity.proof(nonceOf(socket)));
+  assert.deepEqual(clientsStore.listClients().map(({ id, baseUrl }) => ({ id, baseUrl })), [{ id: identity.id, baseUrl: "http://192.168.1.5:3000" }]);
+  assert.deepEqual(await listed(), [identity.id]);
+});
+
+test("a k1 proxy that sends no name and a wrong proof is not stored", BOUND, async (t) => {
+  const { clientsStore, connect, listed } = setup(t);
+  const identity = makeIdentity();
+  const other = makeIdentity();
+  const socket = connect({ id: identity.id, name: null });
+  socket.receive(other.proof(nonceOf(socket)));
+  assert.deepEqual(clientsStore.listClients(), []);
+  assert.deepEqual(await listed(), []);
 });
 
 test("a proof made with another key for the id of a verified proxy closes the newcomer with 1008 and leaves the first connection open", BOUND, async (t) => {

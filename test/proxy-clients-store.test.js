@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 
-test("disconnected proxy records expire after their idle period", () => {
+test("disconnected proxy records expire after their idle period", { todo: "AC-5" }, () => {
   const store = createProxyClientsStore();
-  const record = store.upsertClient({ id: "old", name: "old", baseUrl: "http://old" });
+  const record = store.upsertClient({ id: "old", baseUrl: "http://old" });
 
   assert.equal(store.pruneDisconnected({
     isConnected: () => false,
@@ -14,11 +14,11 @@ test("disconnected proxy records expire after their idle period", () => {
   assert.deepEqual(store.listClients(), []);
 });
 
-test("connected proxies and recently disconnected proxies keep their records", () => {
+test("connected proxies and recently disconnected proxies keep their records", { todo: "AC-5" }, () => {
   const store = createProxyClientsStore();
-  const old = store.upsertClient({ id: "connected", name: "connected", baseUrl: "http://connected" });
+  const old = store.upsertClient({ id: "connected", baseUrl: "http://connected" });
   old.lastSeenAt = new Date(Date.now() - 120_000).toISOString();
-  const recent = store.upsertClient({ id: "recent", name: "recent", baseUrl: "http://recent" });
+  const recent = store.upsertClient({ id: "recent", baseUrl: "http://recent" });
   const now = Date.now();
 
   assert.equal(store.pruneDisconnected({
@@ -28,4 +28,28 @@ test("connected proxies and recently disconnected proxies keep their records", (
   }), 0);
   assert.deepEqual(store.listClients().map(({ id }) => id), ["connected", "recent"]);
   assert.ok(now - Date.parse(recent.lastSeenAt) < 60_000);
+});
+
+test("a record made from an id and a base URL has no name", { todo: "AC-5" }, () => {
+  const store = createProxyClientsStore();
+  const record = store.upsertClient({ id: "proxy-1", baseUrl: "http://192.168.1.7:9090/" });
+
+  assert.deepEqual(Object.keys(record).sort(), ["baseUrl", "createdAt", "endpoint", "id", "lastProbedAt", "lastSeenAt", "reachable"]);
+  assert.equal(record.baseUrl, "http://192.168.1.7:9090");
+});
+
+test("a record made by a reachability report before the proxy is stored has no name", { todo: "AC-5" }, () => {
+  const store = createProxyClientsStore();
+  const record = store.setReachability("proxy-1", { endpoint: null, reachable: true, lastProbedAt: "2026-12-19T10:00:00.000Z" });
+
+  assert.equal("name" in record, false);
+});
+
+test("a reachability report keeps the base URL of a stored proxy and adds no name", { todo: "AC-5" }, () => {
+  const store = createProxyClientsStore();
+  store.upsertClient({ id: "proxy-1", baseUrl: "http://192.168.1.7:9090" });
+  const record = store.setReachability("proxy-1", { endpoint: null, reachable: false, lastProbedAt: "2026-12-19T10:00:00.000Z" });
+
+  assert.equal(record.baseUrl, "http://192.168.1.7:9090");
+  assert.equal("name" in record, false);
 });

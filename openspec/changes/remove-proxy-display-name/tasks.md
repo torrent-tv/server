@@ -78,3 +78,96 @@ checkout this change was written against (found with `grep -n`).
    `onConnecting` and the log field in `loading.js` carry the id (`proxyId`).
 5. AC-7: the open changes and main specs of this repository that mention the
    name are updated (tasks 9 and 10).
+
+## Test plan (server)
+
+Procedure: skill `writing-tests`. Tests that must fail before the code are
+marked `{ todo: "AC-n" }` until the code exists. The browser app has no DOM
+test here; AC-6 is checked through the proxy selector module (below).
+
+### 1. Scope and risk
+
+1. In scope and the tests covering each:
+   1. `routes/ws/proxy-tunnel/get.js` (store after the checks, header
+      ignored): `test/proxy-registry-without-name.test.js` (AC-3, AC-4, AC-5),
+      `test/proxy-tunnel-identity.test.js` (a `k1-` id with no name, stored only
+      after its proof), `test/proxy-tunnel-departures.test.js` (`left`),
+      `test/proxy-choice.test.js` (real `server.js`, a proxy that sends no name
+      is chosen). High risk (it decides which proxies exist).
+   2. `store/proxy-clients-store.js`: `test/proxy-clients-store.test.js`
+      (the record keys, `setReachability`). AC-5. Medium risk.
+   3. `services/proxy-candidates.js`, `routes/api/proxy-clients/get.js`,
+      `can-serve/post.js`, `health/get.js`, `choose/post.js`:
+      `test/proxy-registry-without-name.test.js`, one test per answer. AC-5.
+   4. `routes/api/proxy-clients/register/post.js`:
+      `test/proxy-clients-register.test.js`. AC-5. Low risk: the answer, the
+      two 400 cases.
+   5. `public/components/proxy-selector/proxy-selector.js`:
+      `test/proxy-selector.test.js` (`onConnecting` argument, console warning).
+      AC-6. Low risk.
+   6. Handover of a proxy between two real processes:
+      `test/server-handover.test.js` (the listed proxy has no name). AC-5.
+2. Out of scope: `public/components/loading/loading.js` (`proxyName` to
+   `proxyId`): no test names it and it needs a DOM and the whole viewer state;
+   the rename is checked by the AC-6 test of the selector (the argument
+   `onConnecting` receives) and by `npm test` lint. `README.md` and the
+   changeset (text). AC-7 and AC-8 (specs, release order). The proxy
+   repository.
+3. Depth: the tunnel route gets every case of part 3; the store, the routes
+   and the selector get the main positive case and one negative.
+
+### 2. Types and levels
+
+1. Integration (real tunnel route, tunnel server, store and the five proxy
+   routes over Fastify `inject()`, a fake proxy socket, mocked `Date`):
+   `node --test test/proxy-registry-without-name.test.js`.
+2. Integration (store with the real route, fake socket):
+   `node --test test/proxy-tunnel-identity.test.js`,
+   `node --test test/proxy-tunnel-departures.test.js` (this one also runs a real
+   server and a real WebSocket on `127.0.0.1`).
+3. Unit: `node --test test/proxy-clients-store.test.js`,
+   `node --test test/proxy-clients-register.test.js`,
+   `node --test test/proxy-selector.test.js` (the peer connection and `fetch`
+   replaced).
+4. Integration with real processes on `127.0.0.1`:
+   `node --test test/proxy-choice.test.js`,
+   `node --test test/server-handover.test.js`.
+5. End to end: none; the field check belongs to the proxy change.
+
+### 3. Case coverage
+
+1. AC-3: a legacy id that sends no name is stored with its id and base URL,
+   listed by `GET /api/proxy-clients`, in `clients` of the health answer, and
+   chosen by `choose`; through `server.js` it is chosen after a waiting choice
+   resumes; a `k1-` id that sends no name is not stored and not listed before
+   its proof, and stored and listed after it; with a wrong proof it is not
+   stored; in the pool answer `left` it is listed like a proxy that sent a name.
+2. AC-4: a proxy that sends a name, a name that is not valid percent-encoding,
+   or an empty name leaves the same records and the same four answers (list,
+   health, choose, can-serve) as one that sends none, compared with a fixed
+   clock.
+3. AC-5: the record keys are `id`, `baseUrl`, `createdAt`, `lastSeenAt`,
+   `endpoint`, `reachable`, `lastProbedAt`; the record that `setReachability`
+   makes, before or after the proxy was stored, has no `name` and keeps the
+   base URL; no `name` in the entries of `GET /api/proxy-clients`, of `clients`
+   of the health answer, of `chosen` and every candidate of `choose`, of each
+   proxy of `can-serve`; the register route answers `200 { client: { id } }`
+   for a body with `name`, writes nothing, leaves a connected proxy's record
+   as it was, and still answers 400 without `id` and without `baseUrl`; after
+   a handover the new process lists the proxy with no name.
+4. AC-6: `onConnecting` is called with the id of the chosen proxy; the warning
+   for a failed connection reads `could not connect to <id>;`.
+5. Not covered, with the reason: a `name` in the body of `can-serve` or
+   `choose` (the routes never read it); `loading.js` (part 1, item 2).
+
+### 4. Rules and exit
+
+1. Every `todo` test fails now for the AC's reason: a stored proxy missing
+   (`[]`, `undefined`, 0 of 1), a `name` present (`true` for `"name" in`), the
+   answer holding `name`, `upsertClient` called without a name throwing on
+   `name.trim()`, the selector naming `undefined`. Run
+   `node --test test/<file>.test.js` for each file of part 2.
+2. Tests are deterministic: the clock is mocked where records are compared;
+   the real-process tests wait for the events they are about and carry
+   `timeout` as a backstop.
+3. Exit: `npm test` (lint and every test) exits 0 before and after the code.

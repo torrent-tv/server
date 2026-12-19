@@ -257,12 +257,12 @@ async function healthOf({ clientsStore, tunnelServer }) {
   return reply.body;
 }
 
-test("an entry is freed once the store has forgotten the proxy", { ...BOUND }, async (t) => {
+test("an entry is freed once the store has forgotten the proxy", { ...BOUND, todo: "AC-5" }, async (t) => {
   mock.timers.enable({ apis: ["Date"] });
   t.after(() => mock.timers.reset());
   const clientsStore = createProxyClientsStore();
   const tunnelServer = createProxyTunnelServer();
-  clientsStore.upsertClient({ id: "proxy-1", name: "proxy-1", baseUrl: "" });
+  clientsStore.upsertClient({ id: "proxy-1", baseUrl: "" });
   const socket = fakeSocket();
   tunnelServer.registerConnection("proxy-1", socket);
   socket.peerCloses(1000, "shutdown");
@@ -339,18 +339,14 @@ async function startServer(t) {
       const text = await (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/health`)).text();
       return { text, body: JSON.parse(text) };
     },
-    /** A proxy that sends `x-proxy-name` is listed in `clients`; one that sends none is only registered in the tunnel server. */
-    async connect(id, { named = true } = {}) {
+    /** Open a tunnel; an older proxy sends `x-proxy-name`, which the server ignores. Wait until the server has logged the connection. */
+    async connect(id, { sendsName = true } = {}) {
       const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/proxy-tunnel`, {
-        headers: { "x-proxy-id": id, ...(named ? { "x-proxy-name": id } : {}), "x-proxy-base-url": "http://192.168.1.7:9090" }
+        headers: { "x-proxy-id": id, ...(sendsName ? { "x-proxy-name": id } : {}), "x-proxy-base-url": "http://192.168.1.7:9090" }
       });
       sockets.push(socket);
       await once(socket, "open");
-      if (named) {
-        await waitFor(async () => (await this.health()).body.clients.some((client) => client.id === id), `${id} listed`);
-      } else {
-        await waitFor(() => output.join("").includes(`[tunnel] Proxy connected: ${JSON.stringify(id)}`), `${id} connected\n${output.join("")}`);
-      }
+      await waitFor(() => output.join("").includes(`[tunnel] Proxy connected: ${JSON.stringify(id)}`), `${id} connected\n${output.join("")}`);
       return socket;
     },
     /** Wait until the server has logged the close of that proxy's tunnel. */
@@ -399,14 +395,19 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, ownStop: false }] }, answer.text);
 });
 
-test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND }, async (t) => {
+test("left lists a proxy that sent no name as it lists one that sent a name", { ...WIRE_BOUND, todo: "AC-3" }, async (t) => {
   const server = await startServer(t);
   const named = await server.connect("proxy-named");
-  const nameless = await server.connect("proxy-nameless", { named: false });
+  const nameless = await server.connect("proxy-nameless", { sendsName: false });
   await server.close(named, "proxy-named", 1000, "shutdown");
   await server.close(nameless, "proxy-nameless", 1000, "shutdown");
   const answer = await server.health();
-  assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-named", code: 1000, ownStop: true }] }, answer.text);
+  assert.deepEqual(answer.body.clients, [], answer.text);
+  assert.deepEqual(
+    [...answer.body.left].sort((a, b) => (a.id < b.id ? -1 : 1)),
+    [{ id: "proxy-named", code: 1000, ownStop: true }, { id: "proxy-nameless", code: 1000, ownStop: true }],
+    answer.text
+  );
 });
 
 test("the server logs the code and the reason of a proxy tunnel's close", { ...WIRE_BOUND }, async (t) => {
