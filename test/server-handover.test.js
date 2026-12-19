@@ -4,9 +4,9 @@
  * The slot that serves holds a proxy's tunnel. A new version starts in the
  * other slot, the proxy is asked to move and reaches the new process — here
  * directly, where nginx would send it after the old one refused it — and the
- * new process lists it by the name the connection carried, without the
- * separate registration request. The old one then refuses pages and tunnels,
- * which is what makes nginx send them to the new one.
+ * new process lists it, with no display name even though the connection
+ * carried one, without the separate registration request. The old one then
+ * refuses pages and tunnels, which is what makes nginx send them to the new one.
  */
 
 import assert from "node:assert/strict";
@@ -124,7 +124,7 @@ test("a new slot takes the proxy over and the old one refuses what it no longer 
   const listed = await (await fetch(`http://127.0.0.1:${portB}/api/proxy-clients/health`)).json();
   const text = JSON.stringify(listed);
   assert.ok(text.includes("proxy-1"), text);
-  assert.ok(text.includes("Гостиная"), text);
+  assert.ok(!text.includes("Гостиная"), text);
 
   // The page's connect deadline is 30 s; with no browser socket open the old
   // slot stands by at once.

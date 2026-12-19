@@ -15,7 +15,7 @@ import { chooseProxy } from "../services/proxy-choice.js";
 const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 const FILM = "84acab5f03b1477337d989d05578c84519585af7";
 
-const proxy = (id, extra = {}) => ({ id, name: id, baseUrl: "", metrics: { cpuLoad: 0.2, memFree: 0.5 }, rttMs: 10, reachable: true, sameNetwork: false, holdsThisFilm: false, ...extra });
+const proxy = (id, extra = {}) => ({ id, baseUrl: "", metrics: { cpuLoad: 0.2, memFree: 0.5 }, rttMs: 10, reachable: true, sameNetwork: false, holdsThisFilm: false, ...extra });
 
 test("a proxy that could not be reached is left out of the next choice, and only of it", () => {
   const candidates = [proxy("a", { metrics: { cpuLoad: 0.1, memFree: 0.9 } }), proxy("b")];
@@ -47,6 +47,7 @@ async function waitFor(until, what, limit = 120_000) {
 }
 
 test("what a proxy says over its tunnel decides the choice, and what it holds stays on the server", async (t) => {
+  // The proxy sends no `x-proxy-name`; it is stored, listed and chosen all the same.
   const port = await getPort();
   const child = spawn(process.execPath, [serverEntry], {
     env: { ...process.env, PORT: String(port), SERVER_SLOT: "a", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" },
@@ -79,7 +80,7 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
   assert.equal(waitingChoiceResolved, false, "selection remains pending while no tunnel is connected");
 
   socket = new WebSocket(`ws://127.0.0.1:${port}/ws/proxy-tunnel`, {
-    headers: { "x-proxy-id": "proxy-1", "x-proxy-name": "proxy-1", "x-proxy-base-url": "http://192.168.1.7:9090" }
+    headers: { "x-proxy-id": "proxy-1", "x-proxy-base-url": "http://192.168.1.7:9090" }
   });
   socket.on("open", () => socket.send(JSON.stringify({
     type: "proxy-state",

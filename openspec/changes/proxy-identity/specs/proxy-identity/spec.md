@@ -148,9 +148,9 @@ accepted as before this change, and SHALL NOT replace a verified connection. A
 ### Requirement: The register route writes nothing
 
 `POST /api/proxy-clients/register` SHALL change no record and SHALL answer
-`200 { client: { id, name } }` with the `id` and `name` of the request.
+`200 { client: { id } }` with the `id` of the request; a `name` in the request is ignored.
 
 #### Scenario: Register call
 - **WHEN** a proxy released earlier posts its id, name and base URL
-- **THEN** the answer is 200 with its id and name and `GET /api/proxy-clients`
+- **THEN** the answer is 200 with its id and no name and `GET /api/proxy-clients`
   is unchanged

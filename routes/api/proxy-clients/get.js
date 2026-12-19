@@ -3,12 +3,11 @@
  * omitting any internal fields.
  *
  * @param {import("../../../store/proxy-clients-store.js").ProxyClientRecord} client
- * @returns {{ id: string, name: string, baseUrl: string, createdAt: string, lastSeenAt: string }}
+ * @returns {{ id: string, baseUrl: string, createdAt: string, lastSeenAt: string }}
  */
 function toClientSummary(client) {
   return {
     id: client.id,
-    name: client.name,
     baseUrl: client.baseUrl,
     createdAt: client.createdAt,
     lastSeenAt: client.lastSeenAt

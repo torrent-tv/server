@@ -16,7 +16,7 @@ after the add-on release carrying the new proxy.
       `SERVER_PUBLIC_HOST` (unset, invalid, host); the refusal and the startup
       warning say "invalid" and quote the value. AC-4.
 - [ ] 4. `routes/api/proxy-clients/register/post.js` and `server.js:196`: the
-      route writes nothing and echoes `{ client: { id, name } }`. AC-7.
+      route writes nothing and echoes `{ client: { id } }`. AC-7.
 - [ ] 5. `README.md` (register route and tunnel description), changeset
       (`.changeset/*.md`, a plain description, simple and as short as possible) for `CHANGELOG.md`.
 - [ ] 6. After release: field check on the Home Assistant host (AC-9).
@@ -61,7 +61,7 @@ code exists.
 ### 3. Case coverage
 
 1. AC-2: no listing, no stored record, no relayed signal in either direction
-   before the proof; a valid proof lists the proxy, stores name and base URL,
+   before the proof; a valid proof lists the proxy, stores its base URL,
    and signals flow both ways; the challenge is 32 random bytes in base64url;
    a `proxy-state` sent before the proof is neither stored nor relayed, the
    connection stays open, and a valid proof after it registers the proxy; a
@@ -99,7 +99,7 @@ code exists.
    1008 and the verified connection stays (no connection-change event for it);
    verified replaces verified and unverified; unverified replaces unverified;
    a closed verified connection leaves the id free.
-5. AC-7: the answer is exactly `200 { client: { id, name } }`; no record is
+5. AC-7: the answer is exactly `200 { client: { id } }`; no record is
    written for a new id, none changes for an id already held by a connected
    proxy, `upsertClient` is not called, `GET /api/proxy-clients` is unchanged;
    a body with no id is 400.

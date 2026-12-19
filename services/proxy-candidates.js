@@ -43,7 +43,6 @@ export function proxyCandidates({ clientsStore, tunnelServer, requesterIp, infoH
       const state = tunnelServer.stateOf(client.id);
       return {
         id: client.id,
-        name: client.name,
         baseUrl: client.baseUrl,
         metrics: state?.metrics ?? null,
         rttMs: state?.rttMs ?? null,

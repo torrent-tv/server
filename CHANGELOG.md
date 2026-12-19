@@ -1,5 +1,17 @@
 # @torrent-tv/server
 
+## 0.68.3
+
+### Patch Changes
+
+- The OpenSpec change that removes the proxy display name is archived and its requirements are part of the main specs.
+
+## 0.68.2
+
+### Patch Changes
+
+- A proxy is listed and chosen without a display name: the `x-proxy-name` header is ignored and no answer of the proxy routes carries a `name`.
+
 ## 0.68.1
 
 ### Patch Changes

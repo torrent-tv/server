@@ -33,7 +33,7 @@ id. - можно так.", "Доказательство при подключе
 3. Transition: an id that does not start with `k1-` and sends no proof is
    accepted as legacy. A `k1-` id without a valid proof is refused.
 4. `POST /api/proxy-clients/register` writes nothing and answers
-   `200 { client: { id, name } }` echoed from the request.
+   `200 { client: { id } }` echoed from the request.
 5. `PROXY_TOKEN` is unchanged. The server stores no proxy secret.
 
 ## Out of scope

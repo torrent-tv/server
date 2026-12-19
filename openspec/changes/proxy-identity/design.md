@@ -41,8 +41,8 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
      `identity proof failed`, log the reason class (bad shape, id mismatch,
      signature) and the expected host, never the nonce or signature;
    - a valid `identity-proof`: clear the timer, then do what the code does today
-     after the checks: `upsertClient` (name and base URL from the headers, only
-     now, and only when `x-proxy-name` is set, as today), `registerConnection(id, socket, { followsMoves, verified: true })`.
+     after the checks: `upsertClient` (the base URL from the header, only
+     now), `registerConnection(id, socket, { followsMoves, verified: true })`.
    - no valid proof within the timer: close 1008 `identity proof required`.
    - the socket closes first: clear the timer.
    Messages that arrive before the valid proof never reach `onMessage`, so no
@@ -100,8 +100,8 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
 
 ## 4. Registration route: `routes/api/proxy-clients/register/post.js`
 
-The route stops calling `upsertClient`. It answers `200 { client: { id, name } }`
-with the `id` and `name` of the body. The request validation stays unchanged
+The route stops calling `upsertClient`. It answers `200 { client: { id } }`
+with the `id` of the body; a `name` in the body is ignored. The request validation stays unchanged
 (`routes/api/proxy-clients/register/post.js:31-36`: 400 for a missing or empty
 `id`, 400 for a missing or empty `baseUrl`); the token check, `buildReachableBaseUrl`,
 `normalizeRemoteIp` and `toClientSummary` are deleted. It stays so that proxies
