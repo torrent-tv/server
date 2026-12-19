@@ -25,6 +25,7 @@ import { FIRST_PROBE_BYTES, nextProbeBytes } from "./transport/link-probe.js";
 import { timed } from "./page-timings.js";
 import { appendService } from "./append-service.js";
 import { fragmentService } from "./fragment-service.js";
+import { requestDemand } from "./request-demand.js";
 
 const SAMPLE_WINDOW_MS = 30_000;
 const REPORT_INTERVAL_MS = 1_500;
@@ -163,7 +164,7 @@ function medianLinkReading() {
  * Start reporting for a transcode session. Stops any previous reporter (one
  * playback at a time) and resets the sample window.
  *
- * @param {{ transport: { fetch: (path: string, options?: object) => Promise<unknown> }, sessionId: string, consumerId?: string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getPositionSeconds?: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
+ * @param {{ transport: { fetch: (path: string, options?: object) => Promise<unknown> }, sessionId: string, consumerId?: string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: () => object | null, getPositionSeconds?: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
  * @returns {void}
  */
 export function startNetReporter({
@@ -174,6 +175,7 @@ export function startNetReporter({
   getBufferedAheadSec,
   getBufferLimitSeconds,
   getBufferedRanges,
+  getRequestStreams,
   getPositionSeconds,
   getGeneration,
   getPlaying,
@@ -185,6 +187,7 @@ export function startNetReporter({
   samples = [];
   appendService.reset();
   fragmentService.reset();
+  requestDemand.reset();
   const appendEpoch = crypto.randomUUID();
   const appendEpochStartedAt = performance.timeOrigin + performance.now();
   reportRevision = 0;
@@ -355,6 +358,8 @@ export function startNetReporter({
     }
     const appendSnapshotNow = performance.now();
     const captureCompletedAtBrowser = browserNow();
+    // Native HLS has no hls.js streams to report; the proxy then reads no demand, not an idle one.
+    const requestStreams = getRequestStreams?.() ?? null;
     const body = timed("net-report:body", () => JSON.stringify({
       bufferedAheadSec,
       ...(getBufferedRanges ? { bufferedRanges: getBufferedRanges() } : {}),
@@ -389,6 +394,9 @@ export function startNetReporter({
       appendSnapshotAt: performance.timeOrigin + appendSnapshotNow,
       appendService: appendService.snapshot(appendSnapshotNow),
       fragmentService: fragmentService.snapshot(appendSnapshotNow),
+      requestDemand: requestStreams === null ? { available: false, reason: "no-player" } :
+        { available: true, epoch: appendEpoch, snapshotAt: performance.timeOrigin + appendSnapshotNow,
+          ...requestStreams, ...transport.requestDemandSnapshot(appendSnapshotNow) },
       ...(positionSeconds === null ? {} : { positionSeconds })
 
     }));

@@ -1,0 +1,160 @@
+/**
+ * @file The page's request ledger for the net report (#ttv-259).
+ *
+ * Every request of the page passes `ProxyTransport.fetch`; the ledger records
+ * when each was released, its link, bytes so far and outcome, so the proxy can
+ * tell requests the browser has released from work it has only planned. The
+ * proxy reads the report as untrusted input: sizes are capped here too.
+ */
+
+import { SAMPLE_WINDOW_MS } from "./fragment-service.js";
+
+// chosen: memory and wire bound only; a cut sets `truncated: true`.
+export const MAX_ENTRIES = 64;
+const MAX_PATH_LENGTH = 200;
+const OUTCOMES = new Set(["completed", "cancelled", "failed", "replaced"]);
+// The hls.js stream states the wire names; any other is reported as `OTHER`.
+const WIRE_STATES = new Set(["STOPPED", "IDLE", "FRAG_LOADING", "PARSING", "PARSED", "ENDED", "ERROR", "WAITING_LEVEL"]);
+const noStreams = () => ({ forwardLimitSeconds: null, streams: { video: null, audio: null } });
+
+/**
+ * The request path as the ledger and the proxy name it: without `consumer`
+ * (it differs per viewer, not per request), with `generation`, capped.
+ *
+ * @param {string} path
+ * @returns {string}
+ */
+export function demandPathOf(path) {
+  const text = String(path);
+  const at = text.indexOf("?");
+  if (at === -1) return text.slice(0, MAX_PATH_LENGTH);
+  const query = text.slice(at + 1).split("&").filter(part => part.split("=")[0] !== "consumer");
+  return (query.length > 0 ? `${text.slice(0, at)}?${query.join("&")}` : text.slice(0, at)).slice(0, MAX_PATH_LENGTH);
+}
+
+export class RequestDemand {
+  #records = [];
+  #attempts = new Map();
+  #truncated = false;
+
+  /** Start a new reporter epoch: nothing of the earlier one is reported. */
+  reset() {
+    this.#records = [];
+    this.#attempts = new Map();
+    this.#truncated = false;
+  }
+
+  /**
+   * Record a request released at `now`.
+   *
+   * @param {{ method: string, path: string, now: number }} request
+   * @returns {{ id: string, demand: { bytes: number, link: string|null } }}
+   *   `demand` is filled by `WebRtcProxy` while the request runs.
+   */
+  open({ method, path, now }) {
+    const key = `${method} ${demandPathOf(path)}`;
+    const attempt = (this.#attempts.get(key) ?? 0) + 1;
+    this.#attempts.delete(key); // re-insert last, so the oldest key is evicted first
+    this.#attempts.set(key, attempt);
+    if (this.#attempts.size > MAX_ENTRIES) {
+      this.#attempts.delete(this.#attempts.keys().next().value);
+      this.#truncated = true;
+    }
+    const id = `${key} #${attempt}`;
+    const demand = { bytes: 0, link: null };
+    this.#records.push({ id, method, path: demandPathOf(path), attempt, openedAt: now, demand, closedAt: null,
+      outcome: null, bytes: 0, link: null });
+    this.#forget(now);
+    return { id, demand };
+  }
+
+  /**
+   * Record how a request ended. Closing twice or an unknown id changes nothing.
+   *
+   * @param {string} id
+   * @param {"completed"|"cancelled"|"failed"|"replaced"} outcome
+   * @param {number} now
+   */
+  close(id, outcome, now) {
+    if (!OUTCOMES.has(outcome)) return;
+    const record = this.#records.findLast(item => item.id === id && item.closedAt === null);
+    if (!record) return;
+    record.closedAt = now;
+    record.outcome = outcome;
+    record.bytes = record.demand.bytes;
+    record.link = record.demand.link;
+    this.#forget(now);
+  }
+
+  /**
+   * The open requests and those closed in the last `SAMPLE_WINDOW_MS`, each in
+   * the order they were opened, at most `MAX_ENTRIES` of each.
+   *
+   * @param {number} now
+   * @returns {{ open: object[], closed: object[], truncated: boolean }}
+   */
+  snapshot(now) {
+    this.#forget(now);
+    const open = [];
+    const closed = [];
+    for (const record of this.#records) {
+      const base = { id: record.id, path: record.path, method: record.method, attempt: record.attempt,
+        releasedAgeMs: now - record.openedAt };
+      if (record.closedAt === null) {
+        open.push({ ...base, link: record.demand.link, receivedBytes: record.demand.bytes });
+      } else {
+        closed.push({ ...base, link: record.link, receivedBytes: record.bytes, outcome: record.outcome,
+          closedAgeMs: now - record.closedAt });
+      }
+    }
+    const truncated = this.#truncated || open.length > MAX_ENTRIES || closed.length > MAX_ENTRIES;
+    this.#truncated = false; // an eviction is reported once, by the report after it
+    return { open: open.slice(0, MAX_ENTRIES), closed: closed.slice(-MAX_ENTRIES), truncated };
+  }
+
+  // Closed records leave when they are older than the window.
+  #forget(now) {
+    this.#records = this.#records.filter(record => record.closedAt === null || now - record.closedAt <= SAMPLE_WINDOW_MS);
+  }
+}
+
+export const requestDemand = new RequestDemand();
+
+let streamsUnreadable = false;
+const finite = value => typeof value === "number" && Number.isFinite(value);
+
+function streamOf(entry, now) {
+  if (!entry || typeof entry !== "object") return null;
+  const frag = entry.frag;
+  const start = frag?.stats?.loading?.start;
+  return {
+    state: WIRE_STATES.has(entry.state) ? entry.state : "OTHER",
+    sn: Number.isSafeInteger(frag?.sn) ? frag.sn : null,
+    releasedAgeMs: finite(start) && now - start > 0 ? now - start : null
+  };
+}
+
+/**
+ * The state of each hls.js stream and the forward limit it gates on.
+ *
+ * @param {object} hls - The hls.js instance.
+ * @param {number} [now] - Same clock as `frag.stats.loading.start`.
+ * @returns {{ forwardLimitSeconds: number|null, streams: { video: object|null, audio: object|null } }}
+ */
+export function inFlightStreamsOf(hls, now = performance.now()) {
+  try {
+    const inFlight = hls?.inFlightFragments;
+    if (!inFlight || typeof inFlight !== "object") return noStreams();
+    const limit = hls.maxBufferLength;
+    streamsUnreadable = false;
+    return {
+      forwardLimitSeconds: finite(limit) && limit > 0 ? limit : null,
+      streams: { video: streamOf(inFlight.main, now), audio: streamOf(inFlight.audio, now) }
+    };
+  } catch (error) {
+    // Unknown stays unknown, said once per outage: reports come every 1.5 s.
+    if (!streamsUnreadable) console.warn("[torrent-tv][demand] hls.js streams could not be read", error);
+    streamsUnreadable = true;
+    return noStreams();
+  }
+}

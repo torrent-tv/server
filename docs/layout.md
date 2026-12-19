@@ -22,6 +22,10 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   a private candidate is seen. Signalling is
   `domain/transport/signalling-session.js`; the permission request is
   `domain/local-network-permission.js`.
+- `domain/request-demand.js` — the page's request ledger: `ProxyTransport.fetch`
+  opens and closes each request (id, attempt, link, bytes, outcome), and
+  `inFlightStreamsOf` reads the hls.js stream states; the net report sends both
+  as `requestDemand` at the append snapshot moment.
 
 ## Subtitles and track menus
 

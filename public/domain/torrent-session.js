@@ -762,7 +762,8 @@ export class TorrentSession {
    *   visiblePicture?: { width: number, height: number } | null,
    *   getVisiblePicture?: () => { width: number, height: number } | null,
    *   getPlayingHeight?: () => number,
-   *   getBufferLimitSeconds?: () => number | null
+   *   getBufferLimitSeconds?: () => number | null,
+   *   getRequestStreams?: () => object | null
    * }} options
    * @returns {Promise<{ mode: "proxy-hls", offeredHeights: number[] | null }>}
    */
@@ -819,7 +820,8 @@ export class TorrentSession {
         getBufferLimitSeconds: typeof options.getBufferLimitSeconds === "function"
           ? options.getBufferLimitSeconds
           : undefined,
-        getBufferedRanges: options.getBufferedRanges
+        getBufferedRanges: options.getBufferedRanges,
+        getRequestStreams: options.getRequestStreams
       }
     );
     if (!playlistUrl) {
@@ -1046,7 +1048,7 @@ export class TorrentSession {
    * @param {number} fileIndex
    * @param {((progress: object) => void) | null} onTranscodeProgress
    * @param {boolean} transcodeVideo
-   * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null }} options
+   * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: () => object | null }} options
    * @returns {Promise<{ playlistUrl: string, variantHeight: number, offeredHeights: number[] | null, lookaheadSeconds: number, mediaPlaylistUrl: string }>}
    *   The manifest to load — a master playlist when the session offers quality
    *   variants, its media playlist otherwise — the height of the variant the
@@ -1280,6 +1282,7 @@ export class TorrentSession {
         getGeneration: () => this.#viewGeneration,
         getBufferLimitSeconds: options.getBufferLimitSeconds,
         getBufferedRanges: options.getBufferedRanges,
+        getRequestStreams: options.getRequestStreams,
         getPositionSeconds: () => {
           if (typeof options.getPositionSeconds === "function") return options.getPositionSeconds();
           const video = document.querySelector("#player__video");
