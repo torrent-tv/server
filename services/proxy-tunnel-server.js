@@ -45,10 +45,11 @@ function isProxyOwnStop(code, reason) {
  *   Close every tunnel connection.
  * @property {(handler: (proxyId: string, connected: boolean) => void) => void} setConnectionHandler
  *   Wire up the callback told when a proxy's tunnel opens or closes.
- * @property {() => { id: string, code: number, ownStop: boolean }[]} departed
+ * @property {(isKnown?: (proxyId: string) => boolean) => { id: string, code: number, ownStop: boolean }[]} departed
  *   How the current tunnel of each proxy that has left closed: the close code
  *   and whether it was a close the proxy sends for its own stop. An entry is
- *   removed when that proxy registers again.
+ *   removed when that proxy registers again. Given `isKnown`, it also removes
+ *   every entry whose proxy `isKnown` does not accept, and returns the rest.
  * @property {(proxyId: string) => boolean} isConnected
  *   Return true when the proxy has an open tunnel connection.
  * @property {(handler: (sessionId: string, signal: WebRtcSignal) => void) => void} setSignalHandler
@@ -101,7 +102,8 @@ export function createProxyTunnelServer() {
   const roundTrips = new Map();
   /**
    * How the current tunnel of each proxy that has left closed. Removed when
-   * the proxy registers again; otherwise kept until the process ends.
+   * the proxy registers again, or when `departed` is asked to drop the proxies
+   * its caller does not know; otherwise kept until the process ends.
    *
    * @type {Map<string, { code: number, ownStop: boolean }>}
    */
@@ -293,7 +295,12 @@ export function createProxyTunnelServer() {
       return connectedProxies();
     },
 
-    departed() {
+    departed(isKnown) {
+      if (isKnown) {
+        for (const id of departures.keys()) {
+          if (!isKnown(id)) departures.delete(id);
+        }
+      }
       return [...departures].map(([id, departure]) => ({ id, ...departure }));
     },
 

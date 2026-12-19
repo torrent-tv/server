@@ -206,7 +206,7 @@ function twoProxiesLeft() {
   return setupResult;
 }
 
-test("departed(isKnown) leaves out the proxies the predicate does not know and asks about each entry", { ...BOUND, todo: "AC-7" }, () => {
+test("departed(isKnown) leaves out the proxies the predicate does not know and asks about each entry", { ...BOUND }, () => {
   const { tunnelServer } = twoProxiesLeft();
   const asked = [];
   const entries = departedOf(tunnelServer, (id) => { asked.push(id); return id === "proxy-1"; });
@@ -214,7 +214,7 @@ test("departed(isKnown) leaves out the proxies the predicate does not know and a
   assert.deepEqual(asked.sort(), ["proxy-1", "proxy-2"]);
 });
 
-test("an entry the predicate does not know is removed for good", { ...BOUND, todo: "AC-7" }, () => {
+test("an entry the predicate does not know is removed for good", { ...BOUND }, () => {
   const { tunnelServer } = twoProxiesLeft();
   departedOf(tunnelServer, (id) => id === "proxy-1");
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
@@ -227,7 +227,7 @@ test("the entries the predicate knows are kept for later calls", BOUND, () => {
   assert.deepEqual(departedOf(tunnelServer), both);
 });
 
-test("every entry the predicate does not know is removed, whatever its close, not only the first", { ...BOUND, todo: "AC-7" }, () => {
+test("every entry the predicate does not know is removed, whatever its close, not only the first", { ...BOUND }, () => {
   const { tunnelServer, connect } = setup();
   connect("proxy-1").peerCloses(1006, "");
   connect("proxy-2").peerCloses(1001, "going away");
@@ -243,7 +243,7 @@ test("a proxy whose entry the predicate dropped has none when it registers again
   assert.deepEqual(departedOf(tunnelServer), [{ id: "proxy-1", code: 1000, ownStop: true }]);
 });
 
-test("a proxy whose entry the predicate dropped is listed again by its next close", { ...BOUND, todo: "AC-7" }, () => {
+test("a proxy whose entry the predicate dropped is listed again by its next close", { ...BOUND }, () => {
   const { tunnelServer, connect } = twoProxiesLeft();
   departedOf(tunnelServer, () => false);
   connect("proxy-2").peerCloses(1001, "going away");
@@ -257,7 +257,7 @@ async function healthOf({ clientsStore, tunnelServer }) {
   return reply.body;
 }
 
-test("an entry is freed once the store has forgotten the proxy", { ...BOUND, todo: "AC-7" }, async (t) => {
+test("an entry is freed once the store has forgotten the proxy", { ...BOUND }, async (t) => {
   mock.timers.enable({ apis: ["Date"] });
   t.after(() => mock.timers.reset());
   const clientsStore = createProxyClientsStore();
@@ -399,7 +399,7 @@ test("the pool answer lists a proxy that lost its connection in left with code 1
   assert.deepEqual(answer.body, { clients: [], left: [{ id: "proxy-1", code: 1006, ownStop: false }] }, answer.text);
 });
 
-test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND, todo: "AC-7" }, async (t) => {
+test("left lists the proxy that sent a name and leaves out the one that sent none", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
   const named = await server.connect("proxy-named");
   const nameless = await server.connect("proxy-nameless", { named: false });
