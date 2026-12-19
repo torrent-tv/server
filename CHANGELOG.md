@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.67.7
+
+### Patch Changes
+
+- The page now reports the real size of each loaded video fragment to the proxy, so the proxy has the data it needs to forecast the browser's processing time.
+
 ## 0.67.6
 
 ### Patch Changes

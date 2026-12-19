@@ -90,7 +90,7 @@ export function observeHlsFragmentService(instance, Events, service = fragmentSe
     Number.isFinite(frag.start) ? frag.start : "", part?.index ?? ""].join(":").slice(0, 128) : null;
   const onLoaded = (_event, data) => {
     const track = trackOf(data?.frag);
-    const bytes = data?.payload?.byteLength;
+    const bytes = data?.frag?.stats?.loaded;
     if (!track || !Number.isSafeInteger(bytes) || bytes <= 0) return;
     const id = fragmentIdOf(data.frag, data.part);
     const queue = pending.get(id) ?? [];
