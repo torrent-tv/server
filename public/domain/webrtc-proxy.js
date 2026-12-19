@@ -1185,10 +1185,6 @@ export class WebRtcProxy {
    * @returns {Promise<DataChannelResponse>}
    */
   async fetch(path, options = {}) {
-    if (!this.isOpen) {
-      return Promise.reject(new Error("Data channel is not open."));
-    }
-
     const requestId = crypto.randomUUID();
     const url = new URL(path, "http://proxy");
     const signal = options.signal instanceof AbortSignal ? options.signal : null;
@@ -1200,6 +1196,9 @@ export class WebRtcProxy {
     // The page's request ledger (`request-demand.js`) reads these two facts.
     const demand = options.demand ?? null;
     if (demand) demand.link = isMedia ? "media" : "control";
+    if (!this.isOpen) {
+      return Promise.reject(new Error("Data channel is not open."));
+    }
     if (!isMedia && this.#controlLink) await this.#controlLink.wait(signal);
     if (!this.isOpen) throw new Error("Data channel is not open.");
     const channel = isMedia ? this.#channel : this.#controlChannelFor();

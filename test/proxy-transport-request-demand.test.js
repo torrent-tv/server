@@ -169,7 +169,7 @@ test("an HTTP transport's real fetch receives no demand option and the response 
     "the request was still recorded");
 });
 
-test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", { todo: "S-AC-1" }, async (t) => {
+test("a long session of more than 64 distinct paths, each closed record past the 30 s window, is never reported as cut", async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 200 }) });
@@ -183,7 +183,7 @@ test("a long session of more than 64 distinct paths, each closed record past the
   assert.deepEqual(reported.filter(Boolean), []);
 });
 
-test("with waitTrace enabled a client-logs request creates no ledger entry and no trace line", { todo: "S-AC-1" }, async (t) => {
+test("with waitTrace enabled a client-logs request creates no ledger entry and no trace line", async (t) => {
   const clock = clockAt(t);
   const saved = { ...waitTrace };
   const lines = [];
@@ -200,7 +200,7 @@ test("with waitTrace enabled a client-logs request creates no ledger entry and n
   assert.deepEqual(records.filter(record => JSON.stringify(record).includes("client-logs")), []);
 });
 
-test("after a reset the page's new request of the same id stays open when the old request aborts", { todo: "S-AC-1" }, async (t) => {
+test("after a reset the page's new request of the same id stays open when the old request aborts", async (t) => {
   const clock = clockAt(t);
   const { transport, calls } = pendingTransport();
   const path = "/transcode/ptd-reset/seg9.m4s";

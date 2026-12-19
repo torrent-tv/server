@@ -161,10 +161,27 @@ function medianLinkReading() {
 }
 
 /**
+ * The `requestDemand` of a report: unavailable as the transport or the player
+ * says, otherwise the epoch, the moment, the streams and the ledger.
+ *
+ * @param {object | null} requestStreams - `null` for native HLS.
+ * @param {{ requestDemandSnapshot: (now: number) => object }} transport
+ * @param {string} epoch
+ * @param {number} snapshotNow
+ * @returns {object}
+ */
+function requestDemandOf(requestStreams, transport, epoch, snapshotNow) {
+  if (requestStreams === null) return { available: false, reason: "no-player" };
+  const ledger = transport.requestDemandSnapshot(snapshotNow);
+  if (ledger.available === false) return ledger;
+  return { available: true, epoch, snapshotAt: performance.timeOrigin + snapshotNow, ...requestStreams, ...ledger };
+}
+
+/**
  * Start reporting for a transcode session. Stops any previous reporter (one
  * playback at a time) and resets the sample window.
  *
- * @param {{ transport: { fetch: (path: string, options?: object) => Promise<unknown> }, sessionId: string, consumerId?: string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: () => object | null, getPositionSeconds?: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
+ * @param {{ transport: { fetch: (path: string, options?: object) => Promise<unknown> }, sessionId: string, consumerId?: string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: (now: number) => object | null, getPositionSeconds?: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
  * @returns {void}
  */
 export function startNetReporter({
@@ -359,7 +376,7 @@ export function startNetReporter({
     const appendSnapshotNow = performance.now();
     const captureCompletedAtBrowser = browserNow();
     // Native HLS has no hls.js streams to report; the proxy then reads no demand, not an idle one.
-    const requestStreams = getRequestStreams?.() ?? null;
+    const requestStreams = getRequestStreams?.(appendSnapshotNow) ?? null;
     const body = timed("net-report:body", () => JSON.stringify({
       bufferedAheadSec,
       ...(getBufferedRanges ? { bufferedRanges: getBufferedRanges() } : {}),
@@ -394,9 +411,7 @@ export function startNetReporter({
       appendSnapshotAt: performance.timeOrigin + appendSnapshotNow,
       appendService: appendService.snapshot(appendSnapshotNow),
       fragmentService: fragmentService.snapshot(appendSnapshotNow),
-      requestDemand: requestStreams === null ? { available: false, reason: "no-player" } :
-        { available: true, epoch: appendEpoch, snapshotAt: performance.timeOrigin + appendSnapshotNow,
-          ...requestStreams, ...transport.requestDemandSnapshot(appendSnapshotNow) },
+      requestDemand: requestDemandOf(requestStreams, transport, appendEpoch, appendSnapshotNow),
       ...(positionSeconds === null ? {} : { positionSeconds })
 
     }));

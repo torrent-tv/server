@@ -763,7 +763,7 @@ export class TorrentSession {
    *   getVisiblePicture?: () => { width: number, height: number } | null,
    *   getPlayingHeight?: () => number,
    *   getBufferLimitSeconds?: () => number | null,
-   *   getRequestStreams?: () => object | null
+   *   getRequestStreams?: (now: number) => object | null
    * }} options
    * @returns {Promise<{ mode: "proxy-hls", offeredHeights: number[] | null }>}
    */
@@ -1048,7 +1048,7 @@ export class TorrentSession {
    * @param {number} fileIndex
    * @param {((progress: object) => void) | null} onTranscodeProgress
    * @param {boolean} transcodeVideo
-   * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: () => object | null }} options
+   * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: (now: number) => object | null }} options
    * @returns {Promise<{ playlistUrl: string, variantHeight: number, offeredHeights: number[] | null, lookaheadSeconds: number, mediaPlaylistUrl: string }>}
    *   The manifest to load — a master playlist when the session offers quality
    *   variants, its media playlist otherwise — the height of the variant the

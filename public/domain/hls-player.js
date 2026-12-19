@@ -829,10 +829,11 @@ export function createHlsPlayer(onLog) {
      * The state of each hls.js stream for the net report's request demand;
      * `null` without an hls.js instance (native HLS).
      *
+     * @param {number} now - The report's snapshot moment.
      * @returns {ReturnType<typeof inFlightStreamsOf> | null}
      */
-    requestStreams() {
-      return hlsInstance ? inFlightStreamsOf(hlsInstance) : null;
+    requestStreams(now) {
+      return hlsInstance ? inFlightStreamsOf(hlsInstance, now) : null;
     },
     /**
      * The quality variants this stream offers, in the player's own order.
