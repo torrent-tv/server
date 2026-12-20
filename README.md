@@ -80,6 +80,7 @@ POST /api/proxy-clients/register      answers 200 and writes nothing (kept for p
 GET  /api/proxy-clients               list all registered proxy clients
 GET  /api/proxy-clients/health        the connected proxies and their last stated metrics, and `left`: how the tunnel of each proxy that has left closed (id, code, ownStop), only for proxies the pool knows by record; an entry goes when that proxy connects again
 POST /api/proxy-clients/choose        the proxy this viewer should connect to, for a film
+POST /api/proxy-clients/seen          `{ seen }`: whether the server holds an open tunnel for the proxy id in the body
 POST /api/proxy-clients/can-serve     which proxies could sustain a described file
 POST /api/metadata/identify           which work a release is (TMDB and AniList), from its names
 POST /api/metadata/episodes           which episode of one season each file is

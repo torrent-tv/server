@@ -28,6 +28,8 @@ import { getDebugState } from "../../shared/debug-state.js";
 import { TorrentSession } from "../../domain/torrent-session.js";
 import { ProxySelector } from "../proxy-selector/proxy-selector.js";
 import { ProxyTransport } from "../../domain/proxy-transport.js";
+import { createTunnelWatch } from "../../domain/tunnel-watch.js";
+import { requestHeaders } from "../../shared/request-headers.js";
 import { createWebRtcHlsLoader } from "../../domain/webrtc-hls-loader.js";
 import { queryLocalNetworkPermission, probeLocalNetwork } from "../../domain/local-network-permission.js";
 import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, SESSION_EVENTS, signalApp } from "../../shared/events.js";
@@ -252,6 +254,25 @@ export class Loading extends StateDerivedView {
   #directPlaybackHints = new Map();
   /** @type {import("../../domain/webrtc-proxy.js").WebRtcProxy | null} */
   #proxy = null;
+  /**
+   * Asks the server, when the tab becomes visible or the network returns, whether
+   * it still lists the proxy in hand, and tells the proxy when it does not
+   * (torrent-tv/meta#541). Started once, at the first adopted proxy.
+   */
+  #tunnelWatch = createTunnelWatch({
+    getProxy: () => this.#proxy,
+    ask: async (id, signal) => {
+      const response = await fetch("/api/proxy-clients/seen", {
+        method: "POST",
+        headers: requestHeaders(),
+        body: JSON.stringify({ id }),
+        signal
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    },
+    log: (...parts) => console.log(...parts)
+  });
   /**
    * Proxies that answered they could sustain the file being opened, or null.
    *
@@ -4165,6 +4186,7 @@ export class Loading extends StateDerivedView {
       }
     }
     this.#proxy = proxy;
+    this.#tunnelWatch.start();
     if (this.#transport && !this.#transport.isHttp) {
       this.#transport.replaceWebRtcProxy(proxy);
     } else {
