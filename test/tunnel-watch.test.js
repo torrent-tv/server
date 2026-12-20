@@ -1,10 +1,10 @@
 /**
  * @file The page asks the server whether it still lists the proxy it watches
  * through, and tells the proxy when it does not (torrent-tv/meta#541). The
- * module is run alone: the proxy, `ask`, the clock, the two event targets and
- * the log are fakes. The check period is injected through `timing`; no test
- * names or imports the production value. Time moves only when a test advances
- * the fake clock.
+ * module is run alone: the proxy, `ask`, the two event targets and the log are
+ * fakes. The check is driven by events only (`visibilitychange` to visible,
+ * `online`); the module has no timer and no clock seam, so a test moves time
+ * by nothing: it dispatches an event and answers the question it is about.
  */
 
 import assert from "node:assert/strict";
@@ -12,41 +12,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const BOUND = { timeout: 5_000 };
-/** The period these tests inject through `timing.intervalMs`. */
-const INTERVAL = 1_000;
 const ID = "abcdefgh1234567890";
 const ID8 = "abcdefgh";
 const OTHER_ID = "zyxwvuts0987654321";
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-
-/** A scheduler and a clock the test moves by hand. */
-function fakeClock() {
-  let now = 0;
-  let next = 1;
-  const timers = new Map();
-  return {
-    timing: {
-      intervalMs: INTERVAL,
-      now: () => now,
-      setTimeout(fn, ms) { const id = next++; timers.set(id, { at: now + ms, fn }); return id; },
-      clearTimeout(id) { timers.delete(id); }
-    },
-    pending: () => timers.size,
-    async advance(ms) {
-      const end = now + ms;
-      for (;;) {
-        const due = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
-        if (!due) break;
-        timers.delete(due[0]);
-        now = due[1].at;
-        due[1].fn();
-        await flush();
-      }
-      now = end;
-      await flush();
-    }
-  };
-}
 
 /** A `WebRtcProxy` as the watch may see it: `proxyId`, `isOpen`, `reportTunnelUnseen`. */
 function fakeProxy(id = ID, { open = true } = {}) {
@@ -80,26 +49,36 @@ async function fail(call, error) {
   await flush();
 }
 
+/** An event target that records every registration and removal made on it. */
+function recordingTarget(extra = {}) {
+  const target = Object.assign(new EventTarget(), extra);
+  target.added = [];
+  target.removed = [];
+  const add = target.addEventListener.bind(target);
+  const remove = target.removeEventListener.bind(target);
+  target.addEventListener = (type, listener, ...rest) => { target.added.push({ type, listener }); return add(type, listener, ...rest); };
+  target.removeEventListener = (type, listener, ...rest) => { target.removed.push({ type, listener }); return remove(type, listener, ...rest); };
+  return target;
+}
+
 /** The watch over fakes, started unless `start: false`; the module is loaded here so a missing file fails this test. */
 async function setup(t, { proxy: first = fakeProxy(), start = true } = {}) {
   const { createTunnelWatch } = await import("../public/domain/tunnel-watch.js");
-  const clock = fakeClock();
   const ask = fakeAsk();
   const lines = [];
-  const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
-  const window = new EventTarget();
+  const document = recordingTarget({ visibilityState: "visible" });
+  const window = recordingTarget();
   const state = { current: first.proxy };
   const watch = createTunnelWatch({
     getProxy: () => state.current,
     ask,
-    timing: clock.timing,
     env: { document, window },
     log: (...parts) => lines.push(parts.join(" "))
   });
   t.after(() => watch.stop());
   if (start) watch.start();
   return {
-    watch, clock, ask, lines, document, window,
+    watch, ask, lines, document, window,
     proxy: first.proxy, target: first.target, touched: first.touched,
     setProxy(proxy) { state.current = proxy; },
     async visible() { document.visibilityState = "visible"; document.dispatchEvent(new Event("visibilitychange")); await flush(); },
@@ -110,31 +89,13 @@ async function setup(t, { proxy: first = fakeProxy(), start = true } = {}) {
 
 // --- When the page asks ---
 
-test("the timer asks about the proxy in hand one interval after start and not before", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask } = await setup(t);
-  await clock.advance(INTERVAL - 1);
-  assert.equal(ask.calls.length, 0);
-  await clock.advance(1);
-  assert.equal(ask.calls.length, 1);
-  assert.equal(ask.calls[0].id, ID);
-  assert.ok(ask.calls[0].signal instanceof AbortSignal);
-});
-
-test("the timer keeps asking every interval while the proxy is in hand", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask } = await setup(t);
-  await clock.advance(INTERVAL);
-  await answer(ask.calls[0], { seen: true });
-  await clock.advance(INTERVAL);
-  await answer(ask.calls[1], { seen: true });
-  await clock.advance(INTERVAL);
-  assert.equal(ask.calls.length, 3);
-});
-
-test("the tab becoming visible asks", { ...BOUND, todo: "AC-12" }, async (t) => {
+test("the tab becoming visible asks once about the proxy in hand, with an abort signal", { ...BOUND, todo: "AC-12" }, async (t) => {
   const { ask, visible } = await setup(t);
   await visible();
   assert.equal(ask.calls.length, 1);
   assert.equal(ask.calls[0].id, ID);
+  assert.ok(ask.calls[0].signal instanceof AbortSignal);
+  assert.equal(ask.calls[0].signal.aborted, false);
 });
 
 test("the tab becoming hidden asks nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
@@ -148,91 +109,143 @@ test("the network coming back asks", { ...BOUND, todo: "AC-12" }, async (t) => {
   await online();
   assert.equal(ask.calls.length, 1);
   assert.equal(ask.calls[0].id, ID);
+  assert.ok(ask.calls[0].signal instanceof AbortSignal);
 });
 
-test("visible, online and the timer inside one interval ask once", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, visible, online } = await setup(t);
-  await visible();
-  await online();
-  await answer(ask.calls[0], { seen: true });
-  await visible();
-  await online();
-  await clock.advance(INTERVAL - 1);
-  await visible();
-  await online();
-  assert.equal(ask.calls.length, 1);
+test("with no event nothing is asked, however long the proxy is in hand", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask } = await setup(t);
+  for (let turn = 0; turn < 5; turn += 1) await flush();
+  assert.equal(ask.calls.length, 0);
 });
 
-test("the next check goes exactly one interval after the start of the previous", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, visible } = await setup(t);
+test("the next event asks again after an answer", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, visible, online } = await setup(t);
   await visible();
   await answer(ask.calls[0], { seen: true });
-  await clock.advance(INTERVAL - 1);
-  assert.equal(ask.calls.length, 1);
-  await clock.advance(1);
-  assert.equal(ask.calls.length, 2);
-});
-
-test("a trigger while the first answer is still out asks nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, visible, online } = await setup(t);
-  await visible();
-  assert.equal(ask.calls.length, 1);
   await online();
-  await clock.advance(INTERVAL - 1);
+  await answer(ask.calls[1], { seen: true });
   await visible();
+  assert.equal(ask.calls.length, 3);
+});
+
+test("an event asks about the proxy that is in hand at that event", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, setProxy, visible } = await setup(t);
+  await visible();
+  await answer(ask.calls[0], { seen: true });
+  setProxy(fakeProxy(OTHER_ID).proxy);
+  await visible();
+  assert.equal(ask.calls[1].id, OTHER_ID);
+});
+
+test("a hidden event after an answer asks nothing more", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, visible, hidden } = await setup(t);
+  await visible();
+  await answer(ask.calls[0], { seen: true });
+  await hidden();
   assert.equal(ask.calls.length, 1);
 });
 
-test("a question with no answer is abandoned when the next is due, and the next goes", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask } = await setup(t);
-  await clock.advance(INTERVAL);
-  assert.equal(ask.calls.length, 1);
-  await clock.advance(INTERVAL - 1);
+// --- A newer event wins ---
+
+test("a newer event aborts the question still out and asks one new question", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, visible, online } = await setup(t);
+  await visible();
   assert.equal(ask.calls[0].signal.aborted, false);
-  assert.equal(ask.calls.length, 1);
-  await clock.advance(1);
-  assert.equal(ask.calls[0].signal.aborted, true);
+  await online();
   assert.equal(ask.calls.length, 2);
+  assert.equal(ask.calls[0].signal.aborted, true);
   assert.equal(ask.calls[1].signal.aborted, false);
 });
 
-test("an abandoned question that is answered later sends nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
-  await clock.advance(INTERVAL);
-  await clock.advance(INTERVAL);
+test("at most one question is in flight at any time", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, visible, online } = await setup(t);
+  const live = () => ask.calls.filter((call) => !call.signal.aborted).length;
+  await visible();
+  assert.equal(live(), 1);
+  await online();
+  assert.equal(live(), 1);
+  await visible();
+  assert.equal(live(), 1);
+  await online();
+  assert.equal(live(), 1);
+  assert.equal(ask.calls.length, 4);
+});
+
+test("the answer of an aborted question sends nothing and logs nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, lines, visible, online } = await setup(t);
+  await visible();
+  await online();
   await answer(ask.calls[0], { seen: false });
   assert.equal(target.hints, 0);
+  assert.deepEqual(lines, []);
+});
+
+test("the answer of the newest question is acted on after an older one was aborted", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, visible, online } = await setup(t);
+  await visible();
+  await online();
+  await answer(ask.calls[0], { seen: false });
+  await answer(ask.calls[1], { seen: false });
+  assert.equal(target.hints, 1);
+});
+
+test("an event with no open proxy in hand while a question is out does not ask another", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, setProxy, visible, online } = await setup(t);
+  await visible();
+  setProxy(null);
+  await online();
+  assert.equal(ask.calls.length, 1);
 });
 
 // --- What the answer does ---
 
 test("an answer that the server sees the proxy sends nothing to it", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
-  await clock.advance(INTERVAL);
+  const { ask, target, visible } = await setup(t);
+  await visible();
   await answer(ask.calls[0], { seen: true });
   assert.equal(target.hints, 0);
 });
 
 test("an answer that the server does not see the proxy sends it one hint", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
-  await clock.advance(INTERVAL);
+  const { ask, target, visible } = await setup(t);
+  await visible();
   await answer(ask.calls[0], { seen: false });
   assert.equal(target.hints, 1);
 });
 
+test("one hint for each answered question that says false", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, visible, online } = await setup(t);
+  await visible();
+  await answer(ask.calls[0], { seen: false });
+  await online();
+  await answer(ask.calls[1], { seen: false });
+  await visible();
+  await answer(ask.calls[2], { seen: false });
+  assert.equal(target.hints, 3);
+});
+
 test("an answer for a proxy that is no longer the one in hand is dropped", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, target, setProxy } = await setup(t);
+  const { ask, target, lines, setProxy, visible } = await setup(t);
   const other = fakeProxy(OTHER_ID);
-  await clock.advance(INTERVAL);
+  await visible();
   setProxy(other.proxy);
   await answer(ask.calls[0], { seen: false });
   assert.equal(target.hints, 0);
   assert.equal(other.target.hints, 0);
+  assert.deepEqual(lines, []);
 });
 
-test("an answer for a proxy that is no longer open sends nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
-  await clock.advance(INTERVAL);
+test("an answer for a proxy that is no longer in hand at all is dropped", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, setProxy, visible } = await setup(t);
+  await visible();
+  setProxy(null);
+  await answer(ask.calls[0], { seen: false });
+  assert.equal(target.hints, 0);
+});
+
+test("an answer false for a proxy that is no longer open sends nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, visible } = await setup(t);
+  await visible();
   target.isOpen = false;
   await answer(ask.calls[0], { seen: false });
   assert.equal(target.hints, 0);
@@ -243,150 +256,204 @@ const NOT_ANSWERS = [
   ["an empty answer", (call) => answer(call, {})],
   ["a seen that is a string", (call) => answer(call, { seen: "yes" })],
   ["a seen that is a number", (call) => answer(call, { seen: 0 })],
-  ["a null answer", (call) => answer(call, null)]
+  ["a seen that is undefined", (call) => answer(call, { seen: undefined })],
+  ["a seen that is the text false", (call) => answer(call, { seen: "false" })],
+  ["a seen that is null", (call) => answer(call, { seen: null })],
+  ["a null answer", (call) => answer(call, null)],
+  ["an answer that is not an object", (call) => answer(call, "seen")]
 ];
 for (const [name, respond] of NOT_ANSWERS) {
-  test(`${name} sends nothing and the next check goes ahead`, { ...BOUND, todo: "AC-12" }, async (t) => {
-    const { clock, ask, target } = await setup(t);
-    await clock.advance(INTERVAL);
+  test(`${name} sends nothing and the next event asks again`, { ...BOUND, todo: "AC-12" }, async (t) => {
+    const { ask, target, visible, online } = await setup(t);
+    await visible();
     await respond(ask.calls[0]);
     assert.equal(target.hints, 0);
-    await clock.advance(INTERVAL);
+    await online();
     assert.equal(ask.calls.length, 2);
+    assert.equal(ask.calls[1].signal.aborted, false);
   });
 }
 
+for (const [name, respond] of NOT_ANSWERS.filter(([label]) => label !== "a rejected question")) {
+  test(`${name} after an answer logs one could-not-ask line, as a failure does`, { ...BOUND, todo: "AC-12" }, async (t) => {
+    const { ask, lines, visible } = await setup(t);
+    await visible();
+    await answer(ask.calls[0], { seen: true });
+    await visible();
+    await respond(ask.calls[1]);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], new RegExp(`\\[tunnel-watch\\] could not ask whether the server sees proxy ${ID8}`));
+  });
+}
+
+test("a failure at one question does not stop the hint of the next", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, target, visible, online } = await setup(t);
+  await visible();
+  await fail(ask.calls[0], new Error("offline"));
+  await online();
+  await answer(ask.calls[1], { seen: false });
+  assert.equal(target.hints, 1);
+});
+
 // --- No proxy in hand ---
 
-test("with no proxy in hand nothing is asked and no timer is left running", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, setProxy, visible, online } = await setup(t);
+test("with no proxy in hand no event asks", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, setProxy, visible, online } = await setup(t);
   setProxy(null);
-  await clock.advance(INTERVAL * 3);
   await visible();
   await online();
   assert.equal(ask.calls.length, 0);
-  assert.equal(clock.pending(), 0);
 });
 
 test("a proxy that is not open is not asked about", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, visible } = await setup(t, { proxy: fakeProxy(ID, { open: false }) });
-  await clock.advance(INTERVAL * 3);
+  const { ask, visible, online } = await setup(t, { proxy: fakeProxy(ID, { open: false }) });
+  await visible();
+  await online();
+  assert.equal(ask.calls.length, 0);
+});
+
+test("an event asks again once a proxy is in hand", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { ask, setProxy, visible } = await setup(t);
+  setProxy(null);
   await visible();
   assert.equal(ask.calls.length, 0);
-  assert.equal(clock.pending(), 0);
-});
-
-test("the timer stops when the proxy in hand is gone", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, setProxy } = await setup(t);
-  await clock.advance(INTERVAL);
-  await answer(ask.calls[0], { seen: true });
-  setProxy(null);
-  await clock.advance(INTERVAL * 3);
-  assert.equal(ask.calls.length, 1);
-  assert.equal(clock.pending(), 0);
-});
-
-test("an event that finds no proxy in hand leaves no timer pending", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, setProxy, visible } = await setup(t);
-  assert.equal(clock.pending(), 1, "the timer runs while the proxy is in hand");
-  setProxy(null);
-  await visible();
-  assert.equal(clock.pending(), 0);
-});
-
-test("the timer runs again once a proxy is in hand and an event asks", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, setProxy, visible } = await setup(t);
-  setProxy(null);
-  await clock.advance(INTERVAL);
-  assert.equal(clock.pending(), 0);
   setProxy(fakeProxy().proxy);
   await visible();
   assert.equal(ask.calls.length, 1);
-  await answer(ask.calls[0], { seen: true });
-  await clock.advance(INTERVAL);
-  assert.equal(ask.calls.length, 2);
 });
 
-test("stop removes the event listeners and the timer", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { watch, clock, ask, visible, online } = await setup(t);
+// --- start and stop ---
+
+test("start twice registers each of the two listeners once", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { watch, document, window, ask, visible } = await setup(t);
+  watch.start();
+  assert.deepEqual(document.added.map((entry) => entry.type), ["visibilitychange"]);
+  assert.deepEqual(window.added.map((entry) => entry.type), ["online"]);
+  await visible();
+  assert.equal(ask.calls.length, 1);
+});
+
+test("stop removes both listeners, the same functions that start registered", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { watch, document, window, ask, visible, online } = await setup(t);
   watch.stop();
+  assert.deepEqual(document.removed, document.added);
+  assert.deepEqual(window.removed, window.added);
   await visible();
   await online();
-  await clock.advance(INTERVAL * 3);
   assert.equal(ask.calls.length, 0);
-  assert.equal(clock.pending(), 0);
+});
+
+test("nothing is registered before start", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const { document, window, ask, visible, online } = await setup(t, { start: false });
+  assert.deepEqual(document.added, []);
+  assert.deepEqual(window.added, []);
+  await visible();
+  await online();
+  assert.equal(ask.calls.length, 0);
+});
+
+// --- No timer ---
+
+test("no timer is set by any event, answer, failure or hint", { ...BOUND, todo: "AC-12" }, async (t) => {
+  const timeouts = t.mock.method(globalThis, "setTimeout", () => 0);
+  const intervals = t.mock.method(globalThis, "setInterval", () => 0);
+  const { ask, visible, online, hidden } = await setup(t);
+  await visible();
+  await answer(ask.calls[0], { seen: false });
+  await online();
+  await fail(ask.calls[1], new Error("offline"));
+  await hidden();
+  await visible();
+  await online();
+  await answer(ask.calls[3], { seen: true });
+  assert.equal(timeouts.mock.callCount(), 0);
+  assert.equal(intervals.mock.callCount(), 0);
+});
+
+test("the module's code names no timer", { ...BOUND, todo: "AC-12" }, async () => {
+  const source = await readFile(new URL("../public/domain/tunnel-watch.js", import.meta.url), "utf8");
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  assert.equal(/\b(?:setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|setImmediate)\b/.test(code), false);
+  assert.equal(/\btiming\b/.test(code), false, "no timing option");
 });
 
 // --- What the page logs ---
 
-test("true, false, false, true logs two lines: the first false and the return", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, lines } = await setup(t);
-  for (const seen of [true, false, false, true]) {
-    await clock.advance(INTERVAL);
+test("true, false, false, true logs two lines: the first false and the return, with the time since the first false", { ...BOUND, todo: "AC-12" }, async (t) => {
+  let now = 1_000;
+  t.mock.method(Date, "now", () => now);
+  const { ask, lines, visible } = await setup(t);
+  for (const [at, seen] of [[1_000, true], [2_000, false], [3_000, false], [5_500, true]]) {
+    now = at;
+    await visible();
     await answer(ask.calls.at(-1), { seen });
   }
   assert.equal(lines.length, 2);
   assert.match(lines[0], new RegExp(`\\[tunnel-watch\\] the server does not see proxy ${ID8}; told the proxy`));
-  assert.match(lines[1], new RegExp(`\\[tunnel-watch\\] the server sees proxy ${ID8} again after ${2 * INTERVAL}ms`));
+  assert.match(lines[1], new RegExp(`\\[tunnel-watch\\] the server sees proxy ${ID8} again after 3500ms`));
 });
 
 test("a log line names the proxy by its first 8 characters only", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, lines } = await setup(t);
-  await clock.advance(INTERVAL);
-  await answer(ask.calls[0], { seen: false });
+  const { ask, lines, visible } = await setup(t);
+  await visible();
+  await answer(ask.calls[0], { seen: true });
+  await visible();
+  await answer(ask.calls[1], { seen: false });
   assert.equal(lines.length, 1);
   assert.ok(lines[0].includes(ID8));
   assert.equal(lines[0].includes(ID.slice(0, 9)), false);
 });
 
 test("answers that do not change the state log nothing", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, lines } = await setup(t);
+  const { ask, lines, visible } = await setup(t);
   for (let index = 0; index < 3; index += 1) {
-    await clock.advance(INTERVAL);
+    await visible();
     await answer(ask.calls.at(-1), { seen: true });
   }
   assert.deepEqual(lines, []);
 });
 
 test("a run of failures after an answer logs one could-not-ask line with the reason", { ...BOUND, todo: "AC-12" }, async (t) => {
-  const { clock, ask, lines } = await setup(t);
-  await clock.advance(INTERVAL);
+  const { ask, lines, visible } = await setup(t);
+  await visible();
   await answer(ask.calls[0], { seen: true });
-  await clock.advance(INTERVAL);
+  await visible();
   await fail(ask.calls[1], new Error("offline"));
-  await clock.advance(INTERVAL);
+  await visible();
   await fail(ask.calls[2], new Error("offline"));
+  await visible();
+  await answer(ask.calls[3], {});
   assert.equal(lines.length, 1);
   assert.match(lines[0], new RegExp(`\\[tunnel-watch\\] could not ask whether the server sees proxy ${ID8}: .*offline`));
 });
 
 // --- The hint never touches the player ---
 
-test("a hint is sent for every false answer and the watch waits for no reply", { ...BOUND, todo: "AC-13" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
+test("the watch waits for no reply to a hint", { ...BOUND, todo: "AC-13" }, async (t) => {
+  const { ask, target, visible, online } = await setup(t);
   target.reportTunnelUnseen = () => { target.hints += 1; return new Promise(() => {}); };
-  await clock.advance(INTERVAL);
+  await visible();
   await answer(ask.calls[0], { seen: false });
-  await clock.advance(INTERVAL);
+  await online();
   await answer(ask.calls[1], { seen: false });
   assert.equal(target.hints, 2);
 });
 
 test("a hint that throws does not stop the next check", { ...BOUND, todo: "AC-13" }, async (t) => {
-  const { clock, ask, target } = await setup(t);
+  const { ask, target, visible, online } = await setup(t);
   target.reportTunnelUnseen = () => { target.hints += 1; throw new Error("channel gone"); };
-  await clock.advance(INTERVAL);
+  await visible();
   await answer(ask.calls[0], { seen: false });
-  await clock.advance(INTERVAL);
+  await online();
   assert.equal(ask.calls.length, 2);
   assert.equal(target.hints, 1);
 });
 
 test("the watch uses nothing of the proxy but its id, its openness and the hint", { ...BOUND, todo: "AC-13" }, async (t) => {
-  const { clock, ask, touched, visible } = await setup(t);
+  const { ask, touched, visible, online } = await setup(t);
   await visible();
   await answer(ask.calls[0], { seen: false });
-  await clock.advance(INTERVAL);
+  await online();
   await answer(ask.calls[1], { seen: true });
   const allowed = new Set(["proxyId", "isOpen", "reportTunnelUnseen"]);
   assert.deepEqual([...touched].filter((key) => !allowed.has(key)), []);
