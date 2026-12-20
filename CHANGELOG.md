@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.1
+
+### Patch Changes
+
+- A pull request whose commit carries no changeset is now refused, so no change reaches a release without its note, and so is a commit that holds only a spec, an archive or changeset files, which belongs in the commit of its change.
+
 ## 0.69.0
 
 ### Minor Changes
