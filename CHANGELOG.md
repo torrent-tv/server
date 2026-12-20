@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.68.4
+
+### Patch Changes
+
+- Update dependencies: knip 6.56.2 -> 6.57.0; 3 package(s) changed in the lock file.
+
 ## 0.68.3
 
 ### Patch Changes
