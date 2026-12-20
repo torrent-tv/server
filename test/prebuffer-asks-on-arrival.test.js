@@ -35,7 +35,7 @@ test("the page asks again as soon as a piece has arrived, after reporting it", a
     "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = null;
-    #browserBufferLimitSeconds = null; #progressPollFailing = false;
+    #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
     #waitingModel = { update: () => ({ cushionPercent: 0 }) };
     #hlsPlayer = { resumeLoadAt() {} };
     #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
@@ -77,7 +77,7 @@ test("the supply row is read again with each answer the start waits on", async (
     "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = { downloadSpeed: 1_700_000, resumeNeededBytes: 2, resumeDownloadedBytes: 0 };
-    #browserBufferLimitSeconds = null; #progressPollFailing = false;
+    #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
     #waitingModel = { update: () => ({ cushionPercent: 0 }) };
     #hlsPlayer = { resumeLoadAt() {} };
     #subtitlePlayback = { startSelection: () => ({ state: "none" }) };

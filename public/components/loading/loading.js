@@ -285,6 +285,13 @@ export class Loading extends StateDerivedView {
   #restrictProxiesTo = null;
   /** Proxies already refused for the file in the current opening attempt. @type {Set<string>} */
   #refusedProxiesForThisOpen = new Set();
+  /**
+   * False once the pool has said that no proxy but the refusing one can serve the
+   * file: the waits then read that proxy's `no-capacity` answer as one they cannot
+   * read and ask again at their cadence. Set again when a wait begins, so the pool
+   * is asked once per wait.
+   */
+  #anotherProxyMayServe = true;
 
   /**
    * The description of the file being opened that the rest of the pool
@@ -472,6 +479,14 @@ export class Loading extends StateDerivedView {
   #bufferingShown = false;
   /** @type {ReturnType<typeof setInterval> | null} Periodic stats poll while buffering (peers/speed/amount-left). */
   #bufferingPollTimer = null;
+  /**
+   * The poll of the latest `#showBuffering()` call, which the timer runs: a
+   * re-entrant call keeps the timer of the first, and the first call's poll
+   * would stop at its stale epoch before it could read a refusal.
+   *
+   * @type {(() => Promise<void>) | null}
+   */
+  #bufferingPoll = null;
   /**
    * Most recent torrent stats (peers / speed / bytes still needed), kept so
    * every surface that answers "how long until I can watch" can show the
@@ -839,10 +854,6 @@ export class Loading extends StateDerivedView {
     });
     window.addEventListener("pagehide", () => this.#reflectStateInUrl());
     document.addEventListener(SESSION_EVENTS.GONE, () => { void this.#rebuildGoneSession(); });
-    document.addEventListener(SESSION_EVENTS.PROGRESS, (event) => {
-      const detail = event instanceof CustomEvent ? event.detail : null;
-      this.#noteEffectiveQuality(detail);
-    });
     // Leaving for the picker has to reach the address bar too. Nothing else
     // does it: every other write is driven by an event of the <video> element,
     // and by this point there is no longer anything playing.
@@ -1134,6 +1145,7 @@ export class Loading extends StateDerivedView {
     }
     this.#bufferingShown = true;
     this.#bufferingResumeAnchorByteStart = null; // fresh episode — re-pin on the first poll
+    this.#anotherProxyMayServe = true;
     this.#dispatchBuffering(true, ""); // spinner only until the first stats arrive
     // Poll live stats while buffering. Two DISTINCT stages, shown one at a time:
     // while there is no active transcode session yet, show download progress
@@ -1144,7 +1156,13 @@ export class Loading extends StateDerivedView {
     // Stopped by #clearBuffering. Guarded by `epoch` (see #bufferingEpoch) so a
     // re-entrant #showBuffering() call's poll can never have its DOM write
     // clobbered by a slower, now-stale response from an earlier one.
+    // A move is being made, or was made: the later ticks of the poll start none.
+    let moving = false;
+    let moved = false;
     const poll = async () => {
+      if (moving || moved) {
+        return;
+      }
       let downloadStats = null;
       let transcodeProgress = null;
       try {
@@ -1157,6 +1175,25 @@ export class Loading extends StateDerivedView {
         // pre-buffer wait does: this poll runs every 1.5 s.
         if (error?.name === "AbortError" || epoch !== this.#bufferingEpoch) {
           return;
+        }
+        // The proxy refuses the wait: the viewer moves to another one, at this
+        // position, once however many reads are in flight.
+        if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe) {
+          if (moving || moved) {
+            return;
+          }
+          moving = true;
+          let result;
+          try {
+            result = await this.#moveToAnotherProxy(error, { outsideTask: true });
+          } finally {
+            moving = false;
+          }
+          if (result === "moved") {
+            moved = true;
+            void this.#rebuildAtPosition("proxy has no place for this video", { afterMove: true });
+            return;
+          }
         }
         if (!this.#progressPollFailing) {
           this.#progressPollFailing = true;
@@ -1179,9 +1216,10 @@ export class Loading extends StateDerivedView {
         detail: { downloadStats, transcodeProgress }
       }));
     };
+    this.#bufferingPoll = poll;
     await poll();
     if (this.#bufferingShown && epoch === this.#bufferingEpoch && this.#bufferingPollTimer === null) {
-      this.#bufferingPollTimer = window.setInterval(() => { void poll(); }, 1500);
+      this.#bufferingPollTimer = window.setInterval(() => { void this.#bufferingPoll?.(); }, 1500);
     }
   }
 
@@ -1337,7 +1375,9 @@ export class Loading extends StateDerivedView {
    * The hold is taken by `#moveToPosition` (`#holds.beginSeek()`); this
    * releases it. A forecast that cannot be read is asked again rather than
    * read as none, and the seek's owner is let go however the wait ends, so a
-   * hold never outlives the playback it was taken in.
+   * hold never outlives the playback it was taken in. A proxy that refuses the
+   * wait (`no-capacity`) moves the viewer to another one at this position
+   * (`#moveToAnotherProxy`); with none to move to the hold asks again.
    *
    * @param {number} seq - The seek, from `#holds.beginSeek()`.
    * @param {number} epoch - The playback this seek belongs to.
@@ -1346,6 +1386,7 @@ export class Loading extends StateDerivedView {
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt) {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
+    this.#anotherProxyMayServe = true;
     let loggedReason = "";
     while (current()) {
       let progress = null;
@@ -1357,6 +1398,15 @@ export class Loading extends StateDerivedView {
           this.#session.fetchActiveTranscodeProgress(), { process: "S2.1" });
       } catch (error) {
         if (error?.name === "AbortError") break;
+        // The proxy refuses the wait: the viewer moves to another one, at this
+        // position, and the hold ends with the picture it held.
+        if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe && current()) {
+          const result = await this.#moveToAnotherProxy(error, { outsideTask: true });
+          if (result === "moved") {
+            void this.#rebuildAtPosition("proxy has no place for this video", { afterMove: true });
+            break;
+          }
+        }
         unread = true;
         // Said on the edge, as the start's own wait does: this poll runs
         // every 1.5 s while the picture is held.
@@ -1662,11 +1712,11 @@ export class Loading extends StateDerivedView {
     this.#runPlaybackTask(() => this.#processMagnetPlayback(magnetUri, currentTime, fileIndex, startedAt));
   };
 
-  #runPlaybackTask(run, { preservePlayer = false } = {}) {
+  #runPlaybackTask(run, { preservePlayer = false, keepRefusedProxies = false } = {}) {
     const traceId = waitTrace.current?.wait;
     let epoch = this.#playbackEpoch;
     return this.#playbackTasks.replace(async () => {
-      epoch = this.#beginPlaybackAttempt();
+      epoch = this.#beginPlaybackAttempt({ keepRefusedProxies });
       this.#cancelRequested = false;
       await run();
     }, () => {
@@ -1968,15 +2018,21 @@ export class Loading extends StateDerivedView {
    * passes this epoch to #failPlayback so a failure that arrives after the
    * attempt was superseded/cancelled is ignored.
    *
+   * @param {{ keepRefusedProxies?: boolean }} [options] - A move to another
+   *   proxy keeps the proxies that refused, or two of them would send the viewer
+   *   to each other; any other attempt starts a new viewing.
    * @returns {number}
    */
-  #beginPlaybackAttempt() {
+  #beginPlaybackAttempt({ keepRefusedProxies = false } = {}) {
     this.#playbackEpoch += 1;
     this.#openingFileIndex = null;
     this.#browserBufferLimitSeconds = null;
     this.#hasPlayedOnce = false;
     this.#waitingModel.reset();
-    this.#refusedProxiesForThisOpen.clear();
+    if (!keepRefusedProxies) {
+      this.#refusedProxiesForThisOpen.clear();
+    }
+    this.#anotherProxyMayServe = true;
     return this.#playbackEpoch;
   }
 
@@ -2830,22 +2886,49 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<void>}
    */
   async #rebuildGoneSession() {
-    if (this.#rebuildingSession || this.#isProcessing) {
+    await this.#rebuildAtPosition("session gone");
+  }
+
+  /**
+   * Whether `#rebuildAtPosition` can start: no rebuild under way, no playback
+   * task running, a file on screen.
+   *
+   * @returns {boolean}
+   */
+  #canRebuildAtPosition() {
+    return !this.#rebuildingSession && !this.#isProcessing &&
+      Number.isInteger(this.#activeFileIndex) && this.#activeFileIndex >= 0;
+  }
+
+  /**
+   * Open the file on screen again at the position it stands at, outside a
+   * playback task. Shared by a vanished session and by a move to another proxy.
+   *
+   * @param {string} why - What the log says started it.
+   * @param {{ afterMove?: boolean }} [options] - A move to another proxy shows
+   *   the switching overlay, as picking a file does, and keeps the proxies that
+   *   refused (`#beginPlaybackAttempt`).
+   * @returns {Promise<void>}
+   */
+  async #rebuildAtPosition(why, { afterMove = false } = {}) {
+    if (!this.#canRebuildAtPosition()) {
       return;
     }
     const fileIndex = this.#activeFileIndex;
-    if (!Number.isInteger(fileIndex) || fileIndex < 0) {
-      return;
-    }
     const video = this.#videoElement;
     const position = video instanceof HTMLVideoElement ? video.currentTime : 0;
     this.#rebuildingSession = true;
-    this.#logEvt(`session gone — rebuilding at ${position.toFixed(1)}s`);
+    this.#logEvt(`${why} — rebuilding at ${position.toFixed(1)}s`);
+    if (afterMove) {
+      document.dispatchEvent(new CustomEvent(LOADING_EVENTS.SHOW, {
+        detail: { status: Loading.MESSAGES.switchingToSelectedFile }
+      }));
+    }
     try {
       await this.#runPlaybackTask(async () => {
         this.#pendingCurrentTime = position > 0 ? position : null;
         await this.#switchToVideoFile(fileIndex);
-      });
+      }, { keepRefusedProxies: afterMove });
     } catch (error) {
       this.#logEvt(`session rebuild failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -3828,6 +3911,51 @@ export class Loading extends StateDerivedView {
   }
 
   /**
+   * The proxy refused a wait the viewer is in (`no-capacity`): find another proxy
+   * for them. The refuser is noted for this viewing, the pool is asked which
+   * proxies can serve the file, those that refused are left out, and the next
+   * connection is limited to the rest. The caller opens the file again: the
+   * opening and the start wait inside their task, a hold or a stall by
+   * `#rebuildAtPosition` (`outsideTask`).
+   *
+   * Nothing is released or closed unless the viewer can be moved: not when
+   * the viewer has moved on while the pool was asked, nor, outside a task, when
+   * the file cannot be opened again now.
+   *
+   * @param {{ reason?: string, figures?: object | null }} refusal
+   * @param {{ outsideTask?: boolean }} [options] - The caller opens the file again
+   *   by `#rebuildAtPosition`, which must be able to start.
+   * @returns {Promise<"moved" | "no other proxy" | "moved on">} "no other proxy"
+   *   also sets `#anotherProxyMayServe` false, so the waits go on asking.
+   */
+  async #moveToAnotherProxy(refusal, { outsideTask = false } = {}) {
+    if (outsideTask && !this.#canRebuildAtPosition()) {
+      return "moved on";
+    }
+    this.#debug("proxy has no place for this video", { why: refusal.reason, figures: refusal.figures });
+    const refuser = this.#proxy?.proxyId;
+    const epoch = this.#playbackEpoch;
+    if (refuser) {
+      this.#refusedProxiesForThisOpen.add(refuser);
+    }
+    const elsewhere = (await this.#proxiesThatCanServe(this.#mediaInfoForOffer, { process: "A16" }))
+      .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+    if (epoch !== this.#playbackEpoch || this.#proxy?.proxyId !== refuser ||
+        (outsideTask && !this.#canRebuildAtPosition())) {
+      return "moved on";
+    }
+    if (elsewhere.length === 0) {
+      this.#anotherProxyMayServe = false;
+      return "no other proxy";
+    }
+    this.#debug("retrying the file on another proxy that can serve it", { candidates: elsewhere });
+    // Released on the refuser while its connection is still open.
+    this.#session.releaseActiveTranscodeSessions({ reason: "switch-file" });
+    this.#restrictProxiesToPool(elsewhere);
+    return "moved";
+  }
+
+  /**
    * Limit the next transport to proxies that answered they can serve this file.
    *
    * @param {string[]} proxyIds
@@ -4172,6 +4300,9 @@ export class Loading extends StateDerivedView {
     // never polled for. See #onSubtitleCuesPush.
     proxy.onSubtitleCues = (event) => this.#subtitlePlayback.onCues(event);
     proxy.onChaptersChanged = (event) => this.#chapters.changed(event);
+    // The proxy's state of a session, pushed when it changes, never polled for.
+    proxy.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
+    proxy.onSessionGone = (message) => this.#onSessionGone(message);
     if (this.#chapters.selection) void this.#chapters.refresh();
     // Stamp the forwarded log with the connection that is about to carry the
     // session. The connection announces itself as soon as it has an id, which
@@ -4967,7 +5098,9 @@ export class Loading extends StateDerivedView {
           // Liveness + session-exists probe over the NEW channel (routes
           // through the swapped transport). Non-null → the warm transcode
           // session is still there; resume fetching seamlessly.
-          const progress = await this.#session.fetchActiveTranscodeProgress();
+          // A refusal is an answer: the session is there, and the next wait meets it.
+          const progress = await this.#session.fetchActiveTranscodeProgress()
+            .catch((error) => (error?.outcome === "no-capacity" ? error : Promise.reject(error)));
           this.#throwIfCancelled();
           if (progress) {
             // The proxy let go of this viewer when the old connection closed,
@@ -5133,9 +5266,15 @@ export class Loading extends StateDerivedView {
           if (!this.#rotationLive(rotation)) {
             break;
           }
+          // The proxy pushes its advice once the viewer is named, before this
+          // connection is adopted (`#adoptProxy` assigns the same callbacks).
+          trial.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
+          trial.onSessionGone = (message) => this.#onSessionGone(message);
           trial.identifyViewer(this.#session.consumerId);
           const via = ProxyTransport.fromWebRtc(trial);
-          const progress = await this.#session.fetchActiveTranscodeProgressVia(via);
+          // A refusal is an answer: the session is there, and the next wait meets it.
+          const progress = await this.#session.fetchActiveTranscodeProgressVia(via)
+            .catch((error) => (error?.outcome === "no-capacity" ? error : Promise.reject(error)));
           if (!progress) {
             throw new Error("the session did not answer on the second connection");
           }
@@ -5454,21 +5593,50 @@ export class Loading extends StateDerivedView {
       // moved to a proxy that says it can serve the file instead of being left
       // on one that would stall — the same question the plan's refusal asks.
       if (error?.outcome === "no-capacity") {
-        this.#debug("proxy has no place for this video", { fileIndex, why: error.reason, figures: error.figures });
-        if (this.#proxy?.proxyId) {
-          this.#refusedProxiesForThisOpen.add(this.#proxy.proxyId);
-        }
-        const elsewhere = (await this.#proxiesThatCanServe(this.#mediaInfoForOffer, { process: "A16" }))
-          .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
-        if (elsewhere.length > 0) {
-          this.#debug("retrying the file on another proxy that can serve it", { fileIndex, candidates: elsewhere });
-          this.#restrictProxiesToPool(elsewhere);
+        const result = await this.#moveToAnotherProxy(error);
+        this.#throwIfCancelled(playerEpoch);
+        if (result === "moved") {
           return await this.#playVideoFile(fileIndex);
         }
         throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp);
       }
       throw error;
     }
+    try {
+      await this.#waitForStart(playerEpoch);
+    } catch (error) {
+      // The proxy took the file and then refused the wait for its start. Another
+      // proxy is tried as for a refused opening; with none, the waits go on.
+      if (error?.outcome !== "no-capacity") {
+        throw error;
+      }
+      const result = await this.#moveToAnotherProxy(error);
+      this.#throwIfCancelled(playerEpoch);
+      if (result === "moved") {
+        // The player holds the refuser's stream, which is closed.
+        this.#hlsPlayer.clear();
+        this.#subtitlePlayback.clear();
+        return await this.#playVideoFile(fileIndex);
+      }
+      if (result === "moved on") {
+        // The viewer left or the opening was replaced while the server was asked: this one
+        // ends silently (an abort), with no error and no Retry.
+        const handedOver = new Error("The opening was handed to another recovery.");
+        handedOver.name = "AbortError";
+        throw handedOver;
+      }
+      await this.#waitForStart(playerEpoch);
+    }
+  }
+
+  /**
+   * The start's two waits, once the output is open: the first segment's
+   * production, then the pre-buffer cushion.
+   *
+   * @param {number} playerEpoch
+   * @returns {Promise<void>}
+   */
+  async #waitForStart(playerEpoch) {
     // Transcoded HLS is always browser-compatible (proxy outputs H.264/AAC), so
     // a codec-decodability check is unnecessary. More importantly, waiting for a
     // presented frame here deadlocks on iOS because the player view is still
@@ -5586,6 +5754,11 @@ export class Loading extends StateDerivedView {
           const stats = await this.#fetchBufferingStats(cachedProgress?.playbackReadiness?.operations);
           if (stats) this.#lastDownloadStats = stats;
         } catch (error) {
+          // The proxy refuses the wait: the start moves the viewer (`#playVideoFile`).
+          if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe) {
+            finishSubtitleHold("error");
+            throw error;
+          }
           // The estimate and the quality menu are built from these readings; a
           // run of failures freezes both at their last value with no sign why.
           // Said on the edge — this poll runs about once a second.
@@ -5773,7 +5946,8 @@ export class Loading extends StateDerivedView {
             this.#renderTranscodeProgress(progress);
           }
         } catch (error) {
-          if (error?.outcome === "output-failed") {
+          if (error?.outcome === "output-failed" ||
+              (error?.outcome === "no-capacity" && this.#anotherProxyMayServe)) {
             onFailure(error);
             return;
           }
@@ -6395,6 +6569,56 @@ export class Loading extends StateDerivedView {
     }
     this.#logEvt(`player rebuilding its media source at ${Number(position).toFixed(1)}s`);
     void this.#showBuffering();
+  }
+
+  /**
+   * The last advice logged for each session held, so a repeated message adds no
+   * line.
+   *
+   * @type {Map<string, string>}
+   */
+  #loggedAdvice = new Map();
+
+  /**
+   * The proxy's viewing advice for a session. Ignored for a session this page
+   * does not hold.
+   *
+   * @param {{ sessionId: string, requestedHeight: number, requestedUrgent: boolean,
+   *   minimumBufferSeconds: number, servingVerdict: object }} advice
+   * @returns {void}
+   */
+  #onViewingAdvice(advice) {
+    if (!this.#session.activeTranscodeSessions.has(advice?.sessionId)) {
+      return;
+    }
+    for (const id of this.#loggedAdvice.keys()) {
+      if (!this.#session.activeTranscodeSessions.has(id)) {
+        this.#loggedAdvice.delete(id);
+      }
+    }
+    const { requestedHeight, requestedUrgent, minimumBufferSeconds, servingVerdict } = advice;
+    const summary = JSON.stringify({ requestedHeight, requestedUrgent, minimumBufferSeconds, servingVerdict });
+    if (summary !== this.#loggedAdvice.get(advice.sessionId)) {
+      this.#loggedAdvice.set(advice.sessionId, summary);
+      this.#logEvt(`proxy advice: ${summary}`);
+    }
+    this.#noteEffectiveQuality(advice);
+  }
+
+  /**
+   * The proxy no longer has a session this page holds: forget it; the listener
+   * of `SESSION_EVENTS.GONE` rebuilds playback.
+   *
+   * @param {{ sessionId: string }} message
+   * @returns {void}
+   */
+  #onSessionGone(message) {
+    const sessionId = message?.sessionId;
+    if (!this.#session.activeTranscodeSessions.delete(sessionId)) {
+      return;
+    }
+    this.#logEvt(`transcode-session gone id=${sessionId.slice(0, 8)}`);
+    document.dispatchEvent(new CustomEvent(SESSION_EVENTS.GONE, { detail: { sessionId } }));
   }
 
   #noteEffectiveQuality(progress) {

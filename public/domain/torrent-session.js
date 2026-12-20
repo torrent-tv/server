@@ -4,16 +4,10 @@ import { PLAYER_EVENTS } from "../shared/events.js";
 import { browserCaptureAgeRange, progressSnapshotAgeRange, proxyInputAgeRange } from "./progress-snapshot-age.js";
 import { pauseWithoutIntent, viewerHasStopped } from "./playback-intent.js";
 import { pickWebSeedUrl, probeWebSeed } from "./webseed.js";
-import { SESSION_EVENTS } from "../shared/events.js";
 import { bufferedAheadSeconds as measureBufferedAheadSeconds } from "./buffer-metrics.js";
 import { getEstimatedLinkMbps, getLatestLinkReading, startNetReporter, stopNetReporter } from "./net-report.js";
 import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
-
-// How often the browser re-asserts that it is still watching. Must sit well
-// below the proxy's ten-minute session timeout — 30 s leaves twenty chances to
-// be heard before it expires, and each one costs a 44-byte response.
-const SESSION_KEEPALIVE_MS = 30_000;
 
 function fileAtIndex(files, fileIndex) {
   return Array.isArray(files)
@@ -49,20 +43,6 @@ export class TorrentSession {
     return this.#viewGeneration;
   }
 
-  /**
-   * Sessions whose keepalive answer could not be read, and sessions whose
-   * keepalive request failed outright. Both are kept so each condition is
-   * reported once per run of it rather than every thirty seconds — which is
-   * how often this ping goes out. Entries are dropped when the session is
-   * released or reported gone, so neither set outlives the sessions it names.
-   *
-   * @type {Set<string>}
-   */
-  #unreadableProgress = new Set();
-
-  /** @type {Set<string>} */
-  #pingFailing = new Set();
-
   constructor(onLog) {
     this.onLog = onLog;
     this.current = null;
@@ -74,8 +54,6 @@ export class TorrentSession {
      * @type {Map<string, import("./proxy-transport.js").ProxyTransport>}
      */
     this.activeTranscodeSessions = new Map();
-    /** Timer that re-asserts presence; see #keepSessionsAlive. */
-    this.keepAliveTimer = null;
     /**
      * How to poll the most recently created transcode session's progress.
      * @type {{ progressUrl: string, fetchFn: (url: string, options?: object) => Promise<Response> } | null}
@@ -173,6 +151,7 @@ export class TorrentSession {
    * The progress of the session on screen, read through the given connection
    * rather than the one the page is using — how a connection raised beside a
    * silent one proves the session is still there before it is adopted.
+   * Rejects with `NoCapacityError` when the proxy refuses the wait.
    *
    * @param {import("./proxy-transport.js").ProxyTransport} transport
    * @returns {Promise<object | null>}
@@ -220,6 +199,7 @@ export class TorrentSession {
    * Fetch the latest progress snapshot for the most recently created transcode
    * session. Lets callers keep updating the UI while the first segment is being
    * produced/buffered, after `waitForHlsPlaylist` has already returned.
+   * Rejects with `NoCapacityError` when the proxy refuses the wait.
    *
    * @returns {Promise<object | null>}
    */
@@ -444,168 +424,17 @@ export class TorrentSession {
     this.abortController = new AbortController();
   }
 
-  /**
-   * Keep telling the proxy that this viewer is still here, for as long as the
-   * browser holds a session.
-   *
-   * The proxy disposes a transcode session after ten minutes with no request
-   * naming it, and that is correct — but it was the ONLY signal of presence,
-   * while the browser asserts presence once, at creation, and never again. The
-   * two agree by accident during playback, because fetching segments keeps the
-   * timer alive; they part the moment the viewer PAUSES. Measured 2026-08-06:
-   * after a pause the browser sent nothing at all for thirteen minutes — 39,
-   * 17, 11, 4, 5 requests in the last five active minutes, then zero — the
-   * session was disposed on schedule, and every request after the resume
-   * answered 404 while the player sat frozen on a spinner. Reproducible at
-   * will: pause and wait ten minutes.
-   *
-   * **Presence is no longer what this is for.** Since 2026-09-05 the proxy
-   * learns that a viewer is here from the CONNECTION — the page names itself on
-   * the control channel when it opens — and learns that they have gone when
-   * that connection closes. A paused viewer's connection stays open, so the
-   * failure this loop was written against cannot recur through silence.
-   *
-   * What it is for now is the READING it brings back, which is a genuine
-   * sample of something that changes continuously with nothing to announce it:
-   * the height the proxy has settled on, and the rest of the progress detail.
-   * It is the only such reading during steady playback — everything else polls
-   * only while the picture is stopped. It stops on its own when the last
-   * session is released.
-   *
-   * @returns {void}
-   */
-  #keepSessionsAlive() {
-    if (this.keepAliveTimer) {
-      return;
-    }
-    this.keepAliveTimer = setInterval(() => {
-      if (this.activeTranscodeSessions.size === 0) {
-        clearInterval(this.keepAliveTimer);
-        this.keepAliveTimer = null;
-        return;
-      }
-      for (const [sessionId, transport] of this.activeTranscodeSessions) {
-        transport
-          .fetch(
-            `/api/transcode-sessions/${encodeURIComponent(sessionId)}/progress` +
-            `?consumer=${encodeURIComponent(this.consumerId)}`
-          )
-          .then(async (response) => {
-            // The answer was being thrown away. It is the only reading of the
-            // proxy's state during steady playback — everything else polls only
-            // while the picture is stopped — and it carries the height the
-            // proxy is producing, which is what tells the viewer what automatic
-            // quality has settled on.
-            if (response?.ok) {
-              /** @type {object | null} */
-              let detail = null;
-              try {
-                // ONLY the reading is inside, and the dispatch below is outside
-                // on purpose: the quality menu and the estimate both listen for
-                // this event, so a listener that throws would be reported here
-                // as "the proxy's progress cannot be read" — a catch standing
-                // for one condition while covering another, which is the shape
-                // that cost release 2.9.124 its whole product.
-                detail = await response.json();
-              } catch (error) {
-                // Said on the EDGE, not on every poll: this runs about every
-                // one and a half seconds for as long as the picture moves, and
-                // a line per poll would be the flood the rule forbids. What is
-                // worth knowing is that the readings stopped being readable —
-                // the quality menu and the viewer's estimate are built from
-                // them, and both would simply freeze with no explanation.
-                if (!this.#unreadableProgress.has(sessionId)) {
-                  this.#unreadableProgress.add(sessionId);
-                  console.warn(
-                    `[torrent-tv][progress] the proxy's progress for session ${sessionId.slice(0, 8)} ` +
-                    `cannot be read: ${error instanceof Error ? error.message : String(error)}`
-                  );
-                }
-              }
-              if (detail !== null) {
-                document.dispatchEvent(new CustomEvent(SESSION_EVENTS.PROGRESS, { detail }));
-                // Readable again: the next failure is a new episode and is
-                // worth saying once more.
-                this.#unreadableProgress.delete(sessionId);
-                this.#pingFailing.delete(sessionId);
-              }
-              return;
-            }
-            // Any other refusal: not "this session is gone", so the poll goes
-            // on — but a session answering 500 twice a minute for the rest of
-            // the film left nothing at all in the log, and the branch that
-            // abandons a reading must say what it decided from.
-            if (response && response.status !== 404) {
-              if (!this.#pingFailing.has(sessionId)) {
-                this.#pingFailing.add(sessionId);
-                console.warn(
-                  `[torrent-tv][keepalive] the proxy answered ${response.status} for session ` +
-                  `${sessionId.slice(0, 8)}; still polling`
-                );
-              }
-              return;
-            }
-            // 404 is the proxy saying this session no longer exists — it was
-            // disposed, or the proxy restarted. Nothing that polls it will ever
-            // succeed again, so stop holding it and say so once; the player
-            // rebuilds a session for the same file at the same position.
-            if (response?.status !== 404 || !this.activeTranscodeSessions.has(sessionId)) {
-              return;
-            }
-            this.activeTranscodeSessions.delete(sessionId);
-            this.#forgetSessionComplaints(sessionId);
-            console.debug(`[evt] ${nowHms()} transcode-session gone id=${sessionId.slice(0, 8)}`);
-            document.dispatchEvent(new CustomEvent(SESSION_EVENTS.GONE, { detail: { sessionId } }));
-          })
-          .catch((error) => {
-            // A single failure says nothing on its own — the transport may be
-            // reconnecting — so it is said once per run of them, not every
-            // thirty seconds. But it must be said: twenty of these in a row is
-            // the session about to expire on the proxy, and the viewer meets
-            // that as a spinner with nothing in the log between the last
-            // segment and the first 404.
-            if (!this.#pingFailing.has(sessionId)) {
-              this.#pingFailing.add(sessionId);
-              console.warn(
-                `[torrent-tv][keepalive] the proxy is not hearing this session ` +
-                `(${sessionId.slice(0, 8)}): ${error instanceof Error ? error.message : String(error)}`
-              );
-            }
-          });
-      }
-    }, SESSION_KEEPALIVE_MS);
-  }
-
-  /**
-   * Forget what has been complained about for a session that is over.
-   *
-   * Without it the sets grow for the life of the page — one entry per episode
-   * of a season pack — and nothing owns them.
-   *
-   * @param {string} sessionId
-   * @returns {void}
-   */
-  #forgetSessionComplaints(sessionId) {
-    this.#unreadableProgress.delete(sessionId);
-    this.#pingFailing.delete(sessionId);
-  }
-
   releaseActiveTranscodeSessions(options = {}) {
     const preferBeacon = options?.preferBeacon === true;
     const reason = typeof options?.reason === "string" ? options.reason : "";
     // The viewer net reporter lives exactly as long as the session it feeds.
     stopNetReporter();
-    if (this.keepAliveTimer) {
-      clearInterval(this.keepAliveTimer);
-      this.keepAliveTimer = null;
-    }
     if (this.activeTranscodeSessions.size === 0) {
       return;
     }
     const sessions = Array.from(this.activeTranscodeSessions.entries());
     this.activeTranscodeSessions.clear();
     for (const [sessionId, transport] of sessions) {
-      this.#forgetSessionComplaints(sessionId);
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
       console.debug(`[evt] ${nowHms()} transcode-session release id=${sessionId.slice(0, 8)} reason=${reason || "(none)"}`);
       // WebRTC transport: fire-and-forget is unreliable on unload events,
@@ -1262,7 +1091,6 @@ export class TorrentSession {
           Number.isInteger(options.audioTrackIndex) && options.audioTrackIndex > 0 ? options.audioTrackIndex : 0,
         transcode: options.transcodeAudio !== false
       };
-      this.#keepSessionsAlive();
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
       console.debug(`[evt] ${nowHms()} transcode-session create id=${sessionId.slice(0, 8)} fileIndex=${fileIndex}`);
       // Viewer net reporter (adaptive bitrate): feed the proxy's link-deficit
@@ -1560,7 +1388,14 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
     const requestStartedAt = performance.now();
     const requestStartedAtBrowser = performance.timeOrigin + requestStartedAt;
     const response = await fetchFn(progressUrl, { cache: "no-store", signal: signal ?? undefined });
-    if (response.status === 409) return null; // The seek replaced this request's generation.
+    if (response.status === 409) {
+      // This proxy cannot take the wait the page is in: the same answer the
+      // opening raises, so the page can move the viewer. Any other 409 means the
+      // seek replaced this request's generation.
+      const body = await response.json().catch(() => null);
+      if (body?.outcome === "no-capacity") throw new NoCapacityError(body);
+      return null;
+    }
     if (!response.ok) {
       noteProgressUnreadable(progressUrl, `the proxy answered ${response.status}`);
       return null;
@@ -1619,7 +1454,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
     }
     return payload;
   } catch (error) {
-    if (isAbortError(error)) {
+    if (isAbortError(error) || error instanceof NoCapacityError) {
       throw error;
     }
     noteProgressUnreadable(progressUrl, error instanceof Error ? error.message : String(error));

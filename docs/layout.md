@@ -19,7 +19,11 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   audio track). Pure, tested, and the source of `FRAME_BLOCKED`.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
-  a private candidate is seen. Signalling is
+  a private candidate is seen. It hands the proxy's pushed `viewing-advice` and
+  `session-gone` messages to `components/loading/loading.js`
+  (`onViewingAdvice`, `onSessionGone`); wire format in the proxy's
+  [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md).
+  Signalling is
   `domain/transport/signalling-session.js`; the permission request is
   `domain/local-network-permission.js`.
 - `domain/tunnel-watch.js` — on `visibilitychange` to visible and `online` (no timer)
@@ -29,6 +33,13 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   opens and closes each request (id, attempt, link, bytes, outcome), and
   `inFlightStreamsOf` reads the hls.js stream states; the net report sends both
   as `requestDemand` at the append snapshot moment.
+- `components/loading/loading.js` moves the viewer to another proxy when the
+  proxy answers a progress request `409` with `outcome: "no-capacity"` during
+  the start wait, a seek hold or a stall (`#moveToAnotherProxy`): the file is
+  opened again at the position it stands at, with every proxy that refused
+  left out. With no other proxy that can serve it, or while the file cannot be
+  opened again (a rebuild or a playback task is running), the wait goes on
+  asking.
 
 ## Subtitles and track menus
 
