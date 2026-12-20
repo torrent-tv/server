@@ -14,6 +14,7 @@ import { handleApiProxyClientsRegisterPost } from "./routes/api/proxy-clients/re
 import { handleApiProxyClientsGet } from "./routes/api/proxy-clients/get.js";
 import { handleApiProxyClientsHealthGet } from "./routes/api/proxy-clients/health/get.js";
 import { handleApiProxyClientsChoosePost } from "./routes/api/proxy-clients/choose/post.js";
+import { handleApiProxyClientsSeenPost } from "./routes/api/proxy-clients/seen/post.js";
 import { handleApiProxyClientsCanServePost } from "./routes/api/proxy-clients/can-serve/post.js";
 import { handleApiClientLogsPost } from "./routes/api/client-logs/post.js";
 import { handleWsProxyTunnel, judgePublicHost, publicHostProblem } from "./routes/ws/proxy-tunnel/get.js";
@@ -208,6 +209,11 @@ app.get("/api/proxy-clients/health", async (req, reply) =>
 // one proxy (torrent-tv/meta#36).
 app.post("/api/proxy-clients/choose", async (req, reply) =>
   handleApiProxyClientsChoosePost(req, reply, { clientsStore, tunnelServer })
+);
+// Whether this server holds a tunnel for a proxy id, asked by a page that watches
+// through that proxy (torrent-tv/meta#541).
+app.post("/api/proxy-clients/seen", async (req, reply) =>
+  handleApiProxyClientsSeenPost(req, reply, { tunnelServer })
 );
 // Which proxies could sustain a file the browser already has a description of.
 // Asked only after one has refused it, so the viewer is sent somewhere that

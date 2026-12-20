@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.0
+
+### Minor Changes
+
+- When a viewer comes back to the tab or the network returns, the page asks the server whether it still lists the proxy the film plays through, and tells that proxy if it does not.
+
 ## 0.68.4
 
 ### Patch Changes
