@@ -86,26 +86,36 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
       store's `listClients()` are what they were; the handler took no `clientsStore`.
    5. no leak: the answer for a connected proxy that has a store record carries no name, base URL or
       state (the text of the answer is the two keys).
-2. AC-12 (the checks). Decision of 2026-12-20: events only, no timer (design, "Why no timer"). The
-   tests of the rounds before this decision used a `timing` seam and a period; they are being
-   rewritten, and the test writer owns the detailed list. The cases are:
-   1. positive: with an open proxy, `visibilitychange` to visible asks once about that proxy's id;
-      `{ seen: true }` sends nothing; `{ seen: false }` calls `reportTunnelUnseen()` once.
-   2. events: `hidden` asks nothing; `online` asks; no event, no question.
+2. AC-12 (the checks), 48 tests of `test/tunnel-watch.test.js`. Decision of 2026-12-20: events only,
+   no timer (design, "Why no timer"). The module is run alone; the two `EventTarget`s record every
+   registration and removal. The cases are:
+   1. positive: with an open proxy, `visibilitychange` to visible asks once about that proxy's id with
+      an `AbortSignal`; `{ seen: true }` sends nothing; `{ seen: false }` calls `reportTunnelUnseen()`
+      once; each answered `false` of later events sends one hint (three events, three hints).
+   2. events: `hidden` asks nothing, also after an answer; `online` asks; no event, no question; the
+      next event after an answer asks again; an event asks about the proxy in hand at that event.
    3. latest event wins: a second event while the first answer is out aborts the first question (its
-      signal aborts), asks a second, and the first answer, if it arrives later, sends nothing; one
-      question is in flight at any time.
-   4. stale answer: the proxy changes (`getProxy` returns another) while the answer is out: dropped,
-      nothing sent; `{ seen: false }` for a proxy that is no longer open sends nothing.
-   5. failures: `ask` rejects; answers `{}`; `{ seen: "yes" }`; `null`: nothing sent, the next event
-      asks again, one "could not ask" line for a run of failures.
-   6. no proxy: `getProxy()` null or not open at an event: no question.
-   7. logs: true, false, false, true gives two lines (the first false, with "told the proxy"; the
-      return, with the elapsed time read from `Date.now`, which the test mocks); true, true gives none; the id is the first 8
-      characters; failure after success gives one line.
-   8. `start()` twice registers each listener once; `stop()` removes both.
-   9. the question carries the proxy's id and an `AbortSignal`.
-   10. no timer exists: the module has no `setTimeout`, `setInterval`, `clearTimeout` or `now` seam.
+      signal aborts), asks a second; at most one unaborted question exists after each of four events;
+      the first answer, if it arrives later, sends nothing and logs nothing; the second answer
+      sends its hint; an event that finds no proxy in hand while a question is out asks nothing.
+   4. stale answer: the proxy changes (`getProxy` returns another, or null) while the answer is out:
+      dropped, nothing sent to either proxy, nothing logged; `{ seen: false }` for a proxy that is no
+      longer open sends nothing.
+   5. failures: `ask` rejects; answers `{}`; `{ seen: "yes" }`, `0`, `undefined`, `"false"`, `null`; a
+      null answer; a text answer: nothing sent and the next event asks again (a second, unaborted
+      question); a failure does not stop the hint of the next question; after an answer, a non-boolean
+      answer logs one "could not ask" line, as a failure does.
+   6. no proxy: `getProxy()` null or not open at an event: no question; a question is asked at the
+      next event once a proxy is in hand.
+   7. logs (`Date.now` is mocked by the test): true, false, false, true gives two lines (the first false,
+      with "told the proxy"; the return, with the time since the first false); true, true, true gives
+      none; the id is the first 8 characters; a run of failures after success gives one line.
+   8. `start()` twice registers each listener once (and one event asks once); `stop()` removes both,
+      the very functions `start()` registered; nothing is registered before `start()`.
+   9. no timer exists: `globalThis.setTimeout` and `setInterval` are replaced by counters and never
+      called over events, answers, failures and hints; the module's code (comments removed) names no
+      `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `requestAnimationFrame`,
+      `setImmediate` and no `timing` option.
 3. AC-13 (never touches the player, one-way):
    1. the module's source has no `import` (static, re-export or dynamic) of the player, session,
       transport, ledger, wait trace or component files (a check of the file's import specifiers; a rule
@@ -129,34 +139,41 @@ Procedure: skill `writing-tests`. Tests are marked `{ todo: "AC-n" }` until the 
 ### 4. Rules and exit
 
 1. Before the code exists every test fails for the missing seam its AC names; each appears as a
-   failing `todo` test with its `# AC-n`, from the three commands of part 2 (measured 2026-12-19, before the decision of 2026-12-20: the counts of the watch file
-   change with its rewrite):
+   failing `todo` test with its `# AC-n`, from the three commands of part 2 (route and sender measured
+   2026-12-19; the watch file measured 2026-12-20, after the decision, on its rewrite):
    1. `test/proxy-clients-seen.test.js`, 20 tests, AC-11: `ERR_MODULE_NOT_FOUND`
       `routes/api/proxy-clients/seen/post.js`. The test registers the handler itself, so the failure
       is the missing module, not a 404; the module is imported inside the test, so one test fails and
       not the file.
-   2. `test/tunnel-watch.test.js`, 33 tests (29 AC-12, 4 AC-13, the import-lines test among them):
-      `ERR_MODULE_NOT_FOUND` `public/domain/tunnel-watch.js` in 32; the import-lines test fails with
-      `ENOENT` of the same file.
+   2. `test/tunnel-watch.test.js`, 52 tests (48 AC-12, 4 AC-13, the import-lines test among them):
+      `ERR_MODULE_NOT_FOUND` `public/domain/tunnel-watch.js` in 50; the import-lines test and the
+      test of the module's code for timer names fail with `ENOENT` of the same file.
    3. `test/webrtc-proxy-tunnel-unseen.test.js`, 6 tests, AC-13:
       `TypeError: proxy.reportTunnelUnseen is not a function` (the three that expect no throw fail with
       `Got unwanted exception` carrying the same TypeError).
-   A test against a reference written for the run (not committed) passes all 59: they fail for the
+   A test against a reference written for the run (not committed) passes all 78: they fail for the
    missing code only.
-2. No real timers (the watch has none; `t.mock.method` only counts calls in the connection test); no network (the route runs through `inject()`); a test waits for
+2. No real timers (the watch has none; `t.mock.method` only counts calls of `setTimeout` and `setInterval` in the watch test and of the timers in the connection test); no network (the route runs through `inject()`); a test waits for
    the event it is about and shows that something did NOT happen by checking the fake `ask` after the events; every test has a `timeout` bound as a backstop (5 s).
 3. Test tasks:
    - [x] AC-11 tests written, each failing for its AC's reason, mutation tested.
    - [x] AC-12 and AC-13 tests written, each failing for its AC's reason, mutation tested.
    - [ ] AC-14 checks of part 2.4, run by the reviewer on the pull request.
-4. Mutation test (test writer only, new tests only). The figures below are of the rounds before the
-   decision of 2026-12-20 (the watch tests used `timing`); they are being rewritten and the test
-   writer replaces this part with its own run. Before it: 58 mutants of a reference written for the run
-   (route 11, watch 39, `reportTunnelUnseen` 8), each run against its file. Killed: 54. Survived: 4, none a
-   defect in the tests: removing `if (inflight) return;` (the spacing rule already refuses every
-   trigger while a question is out, until the timer abandons it); the `aborted` guard in the failure
-   path, the arm at `start()` with no proxy and the `start()` guard (the spec leaves these open, part
-   3.4). An `Array.isArray` guard in the route is an equivalent mutant (`[].id` is `undefined`) and was not run.
+4. Mutation test (test writer only, new tests only: the rewritten `test/tunnel-watch.test.js`; the route and
+   sender tests were mutation tested in the earlier rounds and are unchanged). 38 mutants of a reference
+   written for the run (not committed) in a scratch copy: no abort of the earlier question, abort not
+   done, answer of an aborted or a stale question acted on, hint on `true` or on any boolean or twice
+   or never or for a closed proxy, a thrown hint left uncaught, hidden not ignored or visible never
+   asked, `online` ignored or not registered, the `visibilitychange` listener not registered, the open
+   and the null checks, a wrong id or no signal in the question, `start()` guard removed, `stop()` not
+   removing either listener, a log at each answer, the full id or 9 characters, the texts "told the
+   proxy" and "again after", "could not ask" not logged or logged at each failure or not logged for a
+   non-boolean answer, a failure that keeps the old state, a log on a stale drop, a log of the first
+   `true`, a `setTimeout` or a `setInterval` added, a property of the proxy read besides the three.
+   Killed: 37. Survived: 1, not a defect of the tests: a rejection of an aborted or stale question is
+   logged as "could not ask" (the spec leaves it open, part 3.4, so a test would pin a guess). One
+   survivor of the first run, a non-boolean `seen` that is not `undefined` logging as "sees", and one
+   more, no log for a non-boolean answer, were killed by the tests of part 3.2.5 added after it.
 5. Exit: `npm test` (lint plus every test), run by CI as `Required checks`. The test writer runs only
    the three files above and `npm run lint`.
 
