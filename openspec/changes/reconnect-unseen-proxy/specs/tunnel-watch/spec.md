@@ -5,12 +5,11 @@
 ### Requirement: The page asks whether the server sees the proxy it watches through
 
 While the page holds an open connection to a proxy, it SHALL ask `POST /api/proxy-clients/seen`
-with that proxy's id, in these cases only: the tab becomes visible, the network comes back
-(`online`), and a timer of `TUNNEL_CHECK_INTERVAL_MS` that runs while a proxy is in hand and
-stops when none is. One check is in flight at a time, and a check is not started within
-`TUNNEL_CHECK_INTERVAL_MS` of the start of the previous one, whatever started it. A check that
-has no answer when the next is due is abandoned. The question is a plain `fetch` to the server;
-it SHALL NOT go through the proxy transport, the request ledger or the wait trace.
+with that proxy's id on two events only: the tab becomes visible (`visibilitychange` with
+`document.visibilityState` `visible`) and the network comes back (`online`). No timer exists. At most
+one question is in flight: a newer event aborts the earlier unanswered question through its
+`AbortController`, and an aborted question's answer is dropped. The question is a plain `fetch` to the
+server; it SHALL NOT go through the proxy transport, the request ledger or the wait trace.
 
 #### Scenario: The server sees the proxy
 - **WHEN** the answer is `{ seen: true }`
@@ -21,20 +20,33 @@ it SHALL NOT go through the proxy transport, the request ledger or the wait trac
 - **THEN** the page sends that proxy one `{ type: "tunnel-unseen" }` on its control channel and waits for no answer
 
 #### Scenario: The question fails
-- **WHEN** the request fails, times out, or answers anything but a boolean `seen`
-- **THEN** nothing is sent to the proxy and the next check goes ahead as scheduled
+- **WHEN** the request fails or answers anything but a boolean `seen`
+- **THEN** nothing is sent to the proxy and the next event asks again
 
 #### Scenario: The proxy changed while the question was out
 - **WHEN** the proxy in hand is another connection when the answer arrives
 - **THEN** the answer is dropped
 
-#### Scenario: Checks in a row
-- **WHEN** the tab becomes visible, the network returns and the timer fires within one interval
-- **THEN** one question is asked
+#### Scenario: A newer event while a question is out
+- **WHEN** the tab becomes visible while the question of an earlier event has no answer
+- **THEN** the earlier question is aborted, its answer (if it comes) sends nothing, and one new
+  question is asked
+
+#### Scenario: The tab becomes hidden
+- **WHEN** `visibilitychange` fires with the tab not visible
+- **THEN** no question is asked
 
 #### Scenario: No proxy in hand
-- **WHEN** the page holds no open connection to a proxy
-- **THEN** no question is asked and no timer runs
+- **WHEN** the page holds no open connection to a proxy at an event
+- **THEN** no question is asked
+
+#### Scenario: No timer
+- **WHEN** a proxy is in hand and no event occurs
+- **THEN** no question is asked, however long that lasts
+
+#### Scenario: Started twice, stopped
+- **WHEN** `start()` is called twice, then `stop()`
+- **THEN** each of the two listeners was registered once, and both are removed
 
 ### Requirement: The hint never touches the player
 
