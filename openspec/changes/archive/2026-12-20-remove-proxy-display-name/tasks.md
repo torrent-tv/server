@@ -59,7 +59,7 @@ checkout this change was written against (found with `grep -n`).
       (the case "a proxy that sent no name is not in `left`" becomes the
       reverse), `test/proxy-tunnel-identity.test.js:72,126`; new cases for AC-3,
       AC-4 and AC-5 (design.md decisions 1 to 3).
-- [ ] 12. After the release: the `install` job puts the image into infra; only
+- [x] 12. After the release: the `install` job puts the image into infra; only
       then the proxy change may be released.
 
 ## Acceptance criteria
