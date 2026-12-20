@@ -68,6 +68,7 @@ graph TB
 
 Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 
+- **Messages from the proxy to the page** — the proxy pushes `viewing-advice` (the height and cushion it asks for and its serving verdict, for one session) and `session-gone` (it no longer has the session) on the connection, when they change; in playback and in pause the page does not poll for them, and the waits (the start, a seek, a stall) still read the same fields from the progress answers they ask for. Wire format: the proxy's [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md). The server itself does not carry them.
 - **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
 - **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`). The films a proxy holds never leave the server.
 - **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.

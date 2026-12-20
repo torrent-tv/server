@@ -60,7 +60,7 @@ async function startOn(readiness) {
     "document", "CustomEvent", "waitTrace", "setTimeout", "Date", "performance", "harness", `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = null;
-    #browserBufferLimitSeconds = null; #progressPollFailing = false;
+    #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
     #waitingModel = { update: (facts) => { harness.modelUpdates.push(facts); return { cushionPercent: 0 }; } };
     #hlsPlayer = { resumeLoadAt() { return false; } };
     #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
@@ -108,7 +108,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
   const Component = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "seekHoldAnswer",
     "nextSeekHoldAsk", "waitTrace", "setTimeout", "performance", "harness", `
     return class {
-    #playbackEpoch = 0; #progressPollFailing = false; #videoElement = null;
+    #playbackEpoch = 0; #progressPollFailing = false; #anotherProxyMayServe = true; #videoElement = null;
     #holds = harness.holds;
     #waitingModel = { update: (facts) => { harness.modelUpdates.push(facts); return {}; } };
     #session = { fetchActiveTranscodeProgress: async () => {
@@ -124,6 +124,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
     } };
     #publishTranscodeMeasurements(progress) { harness.published.push(progress); }
     #logEvt() {}
+    #moveToAnotherProxy() {} #rebuildAtPosition() {}
     #untilMediaArrivesOr(ms) { harness.waits.push(ms); return Promise.resolve(); }
     #failWith(epoch, error) { harness.failures.push({ epoch, error }); }
     ${seekMethod}

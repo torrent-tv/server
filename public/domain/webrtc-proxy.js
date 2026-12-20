@@ -314,6 +314,24 @@ export class WebRtcProxy {
   onSubtitleCues = null;
   onChaptersChanged = null;
 
+  /**
+   * Called on every unsolicited `viewing-advice` message: the proxy's state for
+   * one session (`sessionId`, `requestedHeight`, `requestedUrgent`,
+   * `minimumBufferSeconds`, `servingVerdict`), sent when it changes.
+   *
+   * @type {((message: { sessionId: string, requestedHeight: number, requestedUrgent: boolean,
+   *   minimumBufferSeconds: number, servingVerdict: object }) => void) | null}
+   */
+  onViewingAdvice = null;
+
+  /**
+   * Called on every unsolicited `session-gone` message: the proxy no longer has
+   * the session.
+   *
+   * @type {((message: { sessionId: string }) => void) | null}
+   */
+  onSessionGone = null;
+
   /** Fire onConnectionLost once, only for losses of an established connection. */
   #fireConnectionLost() {
     if (!this.#connected || this.#closedByUser || this.#lostFired) {
@@ -988,6 +1006,14 @@ export class WebRtcProxy {
     // and drop it).
     if (msg.type === "chapters-changed") {
       try { this.onChaptersChanged?.(msg); } catch (error) { console.warn("[webrtc-proxy] chapter notification failed:", error); }
+      return;
+    }
+    if (msg.type === "viewing-advice") {
+      try { this.onViewingAdvice?.(msg); } catch (error) { console.warn("[webrtc-proxy] viewing advice handler failed:", error); }
+      return;
+    }
+    if (msg.type === "session-gone") {
+      try { this.onSessionGone?.(msg); } catch (error) { console.warn("[webrtc-proxy] session-gone handler failed:", error); }
       return;
     }
     if (msg.type === "subtitle-cues") {

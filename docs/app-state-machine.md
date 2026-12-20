@@ -74,7 +74,7 @@ stateDiagram-v2
 |---|---|---|
 | IDLE | no source open | start, or closing one |
 | CHOOSING_FILE | a source is open, nothing is being built, the viewer is picking a file | a multi-file source is listed, or "Back to episodes" from the error screen |
-| OPENING | source open, no playable stream yet | cold open; rebuild after an audio switch, a reconnect, or a Retry |
+| OPENING | source open, no playable stream yet | cold open; rebuild after an audio switch, a reconnect, a move to another proxy (the proxy refused a wait, `no-capacity`), or a Retry |
 | STALLED | a frame is wanted now and is not available | a seek into data that is not here, a scrub while paused, starvation mid-playback. NOT every `waiting` the element reports — see below |
 | ADVANCING | the picture is moving | enough media buffered |
 | SWITCHING | the viewer asked for a change and the picture is held until it is ready | picking a soundtrack that is published as its own rendition (server 0.24.2); a seek, until the proxy forecasts it can play on from there (server 0.50.10, torrent-tv/meta#178) |

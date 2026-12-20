@@ -70,8 +70,14 @@ test("unresolved source byte ranges are not described as unknown media positions
     /Arrival times for required source data are not available/);
 });
 
-test("a start the proxy cannot hold on its disk says why it goes on waiting", () => {
-  const text = formatWaitingText({ readinessReason: "cushion-exceeds-storage" });
-  assert.match(text, /downloads slower than it plays/);
-  assert.doesNotMatch(text, /until playback/);
+test("both reasons that stood for the proxy's room give the generic text and name no disk", () => {
+  for (const readinessReason of ["cushion-exceeds-storage", "download-slower-than-playback"]) {
+    const text = formatWaitingText({ readinessReason });
+    assert.equal(text.split("\n").at(-1), "Required playback measurements are unavailable", readinessReason);
+    assert.doesNotMatch(text, /disk|storage|free space|hold/i, readinessReason);
+  }
+});
+
+test("the page has no line of its own for a start the proxy cannot hold on its disk", () => {
+  assert.doesNotMatch(formatWaitingText({ readinessReason: "cushion-exceeds-storage" }), /downloads slower than it plays/);
 });
