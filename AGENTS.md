@@ -92,18 +92,17 @@ detail goes to the log (`public/domain/viewer-failure.js`).
 ## Checks and release path
 
 `npm test` runs `biome lint .` and `node --test`. `scripts/check.sh` runs the
-same checks as CI one by one: `tools` (Node and npm are the versions of
-`.node-version` and `packageManager`), `pins` (every dependency is an exact
-version), `test`, `image` (`docker build`; the image runs `server.js --check`
-in its last stage), `copies` and `changeset-format` (a pull request carries no
-copy of a commit on `main` and every changeset it adds is plain text), `commit-changesets` (refuses a commit of a pull request that adds no changeset, a commit whose paths are all under `openspec/` or a `.changeset/` folder, and a merge commit; `.githooks/pre-push` runs it before a push, `Checks` runs it on every pull request),
-`changesets-selftest` (all three and the hook on bad input), `workflow-pins` (every action, image, Node version and npm or docker install in a workflow is an exact
-version), `workflow-tokens` (the dependency job `update` gives no token to package code, and each job
-that pushes holds the App token with the permissions it needs, listed in `WORKFLOW_PUSHES`; it reads the
-workflows with the yq that `yq-install` installs at `YQ_VERSION`, its SHA-256 checked against the digest in
-`check.sh`), `commit-msg-bot` (the dependency job runs the commit-msg hook on each commit
-it prepares), `workflow-refs` (the checkouts of the dependency job `update` are at `main`, so a run
-queued behind another starts from the tip of `main`), `workflow-selftest` (all four on bad input) and `all`.
+product checks of CI one by one: `tools` (Node and npm are the versions of
+`.node-version` and `packageManager`), `test`, `image` (`docker build`; the image
+runs `server.js --check` in its last stage), `yq-install` (installs yq at
+`YQ_VERSION`, its SHA-256 checked against the digest in `check.sh`; job `install`
+of `main.yml` uses it) and `all` (`tools`, `test` and `image`;
+`dependencies.yml` runs it on each commit it prepares). `dependencies.yml` also runs
+`scripts/commit-msg.sh` on the message of each commit the App prepares, because the
+App bypasses the rulesets. The names of branches and commits are checked by GitHub
+rulesets, and the agent checks of the process (atomic commits, a changeset in each
+commit, exact versions) run in the hook of Claude and Codex (`meta/bots/claude-hook.mjs`),
+not in CI or in a git hook; the repository has no `.githooks/` folder.
 `.github/workflows/main.yml` runs the checks, the tests and an image build on
 every pull request; `npm ci --ignore-scripts` installs, and no dependency has an
 install script.
