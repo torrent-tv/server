@@ -19,8 +19,8 @@ whether the proxy is listed.
 1. `POST /api/proxy-clients/seen` with `{ id }` answers `{ seen }`: whether the server holds
    an open tunnel connection for that proxy id (`tunnelServer.isConnected`). It keeps no
    state, reads no store and reveals only what the page can already learn (see design).
-2. The page asks it about the proxy it watches through: when a tab becomes visible, when the
-   network comes back, and on one timer while a proxy is in hand. When the answer is that the
+2. The page asks it about the proxy it watches through on two events only: the tab becomes
+   visible and the network comes back. There is no timer. When the answer is that the
    server does not see the proxy, the page sends that proxy `{ type: "tunnel-unseen" }` over the
    data channel it already holds and expects no answer. The proxy verifies by itself.
 3. The check lives in one new module of the page, `public/domain/tunnel-watch.js`. It never

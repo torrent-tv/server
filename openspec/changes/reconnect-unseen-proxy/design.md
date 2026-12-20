@@ -51,24 +51,28 @@ adding one is not part of this change.
 
 ## The page
 
-`public/domain/tunnel-watch.js` (new), `createTunnelWatch({ getProxy, ask, timing, env, log })`:
+`public/domain/tunnel-watch.js` (new), `createTunnelWatch({ getProxy, ask, env, log })`:
 
 - `getProxy()` returns the current `WebRtcProxy` or null. `ask(id, signal)` returns `{ seen }` and
   is the plain `fetch` (headers from `shared/request-headers.js`), supplied by the component so the
-  module has no global. `timing` carries `setTimeout`, `clearTimeout`, `now`, and `env` carries the `document` and `window` that
-  receive the two events (both default to the globals).
-- `start()` registers `visibilitychange` (acting when `document.visibilityState === "visible"`) and
-  `online` on `window`/`document` once and arms the timer only when `getProxy()` returns an open
-  proxy; calling `start()` again registers nothing twice and arms the timer if none is armed and a
-  proxy is in hand; `stop()` removes all. The component calls `start()` at every `#adoptProxy`, so a
-  watch whose timer stopped for lack of a proxy runs again when the next proxy is adopted. The timer
-  re-arms itself only while `getProxy()` returns an open proxy, and stops otherwise, so no proxy in
-  hand means no timer.
-- `check()`: skip when a check is in flight or the previous one began less than
-  `TUNNEL_CHECK_INTERVAL_MS` ago; skip when there is no open proxy; ask with an `AbortSignal` that fires at
-  the next due check (the period bounds the wait, so there is no second number); drop the answer when
-  `getProxy()` is no longer the same proxy; `seen === false` calls `proxy.reportTunnelUnseen()` once;
-  anything but a boolean `seen`, or a failure, counts as "could not be asked" and sends nothing.
+  module has no global. `env` carries the `document` and `window` that receive the two events (both
+  default to the globals). There is no `timing` option, no period and no `setTimeout`,
+  `clearTimeout` or `now`: the module has no clock.
+- `start()` registers `visibilitychange` on `env.document` (acting only when
+  `document.visibilityState === "visible"`) and `online` on `env.window`, once: a second call
+  registers nothing twice. `stop()` removes both. The component calls `start()` once, at its first
+  adopted proxy (target; today `#adoptProxy` is at `loading.js:4119`). With no timer nothing needs
+  re-arming: the proxy in hand is read by `getProxy()` at the event.
+- `check()`, run on each event: no open proxy in hand: nothing. Otherwise a NEW question replaces an
+  unanswered one: the earlier question is aborted through its `AbortController` (the latest event
+  wins, so exactly one question is ever in flight and a hung request cannot block later ones; there is
+  no timeout number). The question is `ask(id, signal)` returning `{ seen }`. The answer is dropped
+  if its question was aborted or if `getProxy()` is no longer the same proxy. `seen === false` calls
+  `proxy.reportTunnelUnseen()` once for that answer. Anything but a boolean `seen`, or a failure,
+  counts as "could not be asked" and sends nothing.
+- Rate: the events are the browser's (a visibility change, a network return) and each aborts the
+  previous question. The proxy bounds the pings that hints start by itself: one per keepalive
+  interval for the whole proxy (proxy design, "The hint").
 - Logs at the edges only (spec): `[tunnel-watch] the server does not see proxy <id8>; told the proxy`,
   `[tunnel-watch] the server sees proxy <id8> again after <ms>ms`,
   `[tunnel-watch] could not ask whether the server sees proxy <id8>: <reason>`.
@@ -81,26 +85,26 @@ The component (`loading.js`) owns the watch as a field made with the component, 
 `#adoptProxy`, and its `getProxy` reads `#proxy`. It adds no other code: `components/` do not import
 each other, and the watch is a `domain/` module (`AGENTS.md`, "Layout").
 
-### Why a timer, and the period
+### Why no timer
 
-Events cover a returning viewer (`visibilitychange`, `online`). Nothing tells the page that the server
-lost the proxy while the viewer watches (fact 7), so one timer is the only way to ask during playback.
-Its period is a named constant, `TUNNEL_CHECK_INTERVAL_MS`, **chosen, value awaiting the owner**: there
-is no measurement that gives it. What bounds it: the proxy alone detects a dead tunnel within one
-keepalive plus its deadline (30 s, proxy `tunnel-client.js:87`, plus the derived deadline); a viewer's check
-speeds that up only when it runs more often than 30 s. Its cost is one request of about
-a hundred bytes per viewer per period to an O(1) route. The tests use the exported constant, so the
-value changes nothing in them. See the open question in the issue plan.
+The decision of the owner's session of 2026-12-20, taken from the owner's rule of the same day on
+meta#539, "лишних запросов в процессе быть НЕ ДОЛЖНО" (a decision of the session by that rule, not an
+answer of the owner to a question): a periodic request per viewer during playback is an extra request. It
+rests on the measurement of AC-15 on the Home Assistant host (issue comment of the AC-15 result on
+meta#541): the proxy's own verdict came 19.4 s after the drop (deadline 561.3 ms, the larger of the
+handshake 313.7 ms and the slowest reply 561.3 ms), the replacement was connected in 129 ms and
+playback was unaffected. A timer would only shorten an interval the viewer does not see. Events cover
+the viewer who comes back (`visibilitychange` to visible, `online`); the proxy alone covers the viewer
+who only watches.
 
 ### Failure cases
 
-1. The server is unreachable or answers an error: "could not be asked", nothing sent, next check on
-   schedule. A viewer's own network fault is not a reason to ask a proxy to reconnect.
+1. The server is unreachable or answers an error: "could not be asked", nothing sent, the next event asks again. A viewer's own network fault is not a reason to ask a proxy to reconnect.
 2. A release is in progress and the answering instance does not hold the proxy yet: the page sends
    the hint; the proxy pings, is answered by the instance that holds it, and does nothing. The hint
    is never a fact for the proxy (proxy change).
 3. The proxy is old: the hint is ignored (fact 6), the log line "told the proxy" is still written.
-4. Many viewers: each sends at most one hint per period; the proxy answers at most one ping per
+4. Many viewers: each event of each viewer sends at most one hint; the proxy answers at most one ping per
    keepalive for all of them (proxy change).
 
 ## Alternatives compared
@@ -109,12 +113,12 @@ value changes nothing in them. See the open question in the issue plan.
    is "in the store and connected", which depends on the store record that meta#538 changes, carries
    every proxy's name and address on each poll, and is not the fact the page needs. Rejected.
 2. The server pushes "proxy gone" to the viewers of that proxy on their signalling sockets: an event,
-   no timer, no period. A restarted server has no departure to announce and keeps no subscriptions of
+   an event for the page. A restarted server has no departure to announce and keeps no subscriptions of
    the browsers it had, which is the case the check must cover. The owner chose the ask (variant 1).
    Not done; it may be revisited with the field result.
-3. No timer, events only: no period to choose, but a viewer who only watches never asks, so the hint
-   adds nothing for the viewer that matters. Kept as the answer to the open question if the owner
-   prefers it (the timer and the spacing rule go; the rest stays).
+3. A timer (a periodic ask while a proxy is in hand): rejected, with the basis of "Why no timer":
+   a periodic request per viewer is an extra request, and the measured gain is an interval the
+   viewer does not see.
 
 ## Overlap with other open work
 
