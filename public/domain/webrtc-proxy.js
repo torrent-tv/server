@@ -1504,6 +1504,25 @@ export class WebRtcProxy {
   }
 
   /**
+   * Tell the proxy that the server does not list it (torrent-tv/meta#541).
+   *
+   * One message on the control channel if it is open, nothing awaited: the proxy
+   * verifies by itself, and one that does not know the message ignores it. It
+   * makes no pending request and arms no timer.
+   *
+   * @returns {void}
+   */
+  reportTunnelUnseen() {
+    const channel = this.#controlChannelFor();
+    if (channel?.readyState !== "open") return;
+    try {
+      channel.send(JSON.stringify({ type: "tunnel-unseen" }));
+    } catch (error) {
+      console.debug(`[dc] could not tell the proxy it is unseen: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
    * Send the name, if there is one and there is somewhere to send it.
    *
    * Silent when the control channel is not open: the open handler sends it, so

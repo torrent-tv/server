@@ -5,19 +5,19 @@ server criteria of the issue's plan (AC-1 to AC-10 belong to the proxy change; A
 are the field checks on the Home Assistant host). This change merges after the add-on release
 that carries the proxy change.
 
-- [ ] 1. `routes/api/proxy-clients/seen/post.js` (new) and its registration in `server.js` beside
+- [x] 1. `routes/api/proxy-clients/seen/post.js` (new) and its registration in `server.js` beside
       `choose`: `handleApiProxyClientsSeenPost(req, reply, { tunnelServer })`; the body checks and
       `{ seen: tunnelServer.isConnected(id) }`. AC-11.
-- [ ] 2. `public/domain/webrtc-proxy.js`: `reportTunnelUnseen()` beside `identifyViewer`. AC-13.
-- [ ] 3. `public/domain/tunnel-watch.js` (new): `createTunnelWatch({ getProxy, ask, env, log })`: events only
+- [x] 2. `public/domain/webrtc-proxy.js`: `reportTunnelUnseen()` beside `identifyViewer`. AC-13.
+- [x] 3. `public/domain/tunnel-watch.js` (new): `createTunnelWatch({ getProxy, ask, env, log })`: events only
       (`visibilitychange` to visible, `online`), no timer and no timing seam, one question in flight
       with the earlier one aborted by a newer event. AC-12, AC-13.
-- [ ] 4. `public/components/loading/loading.js`: the watch as a field, `start()` once, at the first
+- [x] 4. `public/components/loading/loading.js`: the watch as a field, `start()` once, at the first
       adopted proxy (`#adoptProxy`), `getProxy` reading `#proxy`, the `ask` function (plain `fetch` of the route with
       `requestHeaders()`). No other change in the component. AC-12.
-- [ ] 5. `README.md` (the route list), `docs/layout.md` (`domain/tunnel-watch.js`), a changeset for
+- [x] 5. `README.md` (the route list), `docs/layout.md` (`domain/tunnel-watch.js`), a changeset for
       `"@torrent-tv/server"`. AC-14.
-- [ ] 6. Remove the `todo` markers of the new tests in the commit that makes them pass (the unmark
+- [x] 6. Remove the `todo` markers of the new tests in the commit that makes them pass (the unmark
       patch of the test writer).
 - [ ] 7. After the release and the `install` job: the field checks AC-15 and AC-16 (the coordinator).
 

@@ -112,7 +112,7 @@ async function connect(t) {
   return { ...state, media, control };
 }
 
-test("the hint is exactly one tunnel-unseen message on the open control channel, and nothing is awaited", { ...BOUND, todo: "AC-13" }, async (t) => {
+test("the hint is exactly one tunnel-unseen message on the open control channel, and nothing is awaited", BOUND, async (t) => {
   const { proxy, media, control } = await connect(t);
   const mediaBefore = media.sent.length;
   const controlBefore = control.sent.length;
@@ -122,7 +122,7 @@ test("the hint is exactly one tunnel-unseen message on the open control channel,
   assert.equal(media.sent.length, mediaBefore);
 });
 
-test("the hint arms no timer", { ...BOUND, todo: "AC-13" }, async (t) => {
+test("the hint arms no timer", BOUND, async (t) => {
   const { proxy } = await connect(t);
   const calls = [];
   for (const name of ["setTimeout", "setInterval"]) {
@@ -133,7 +133,7 @@ test("the hint arms no timer", { ...BOUND, todo: "AC-13" }, async (t) => {
   assert.deepEqual(calls, []);
 });
 
-test("a request in flight on the control channel still completes after the hint", { ...BOUND, todo: "AC-13" }, async (t) => {
+test("a request in flight on the control channel still completes after the hint", BOUND, async (t) => {
   const { proxy, control } = await connect(t);
   const forecast = proxy.fetch("/api/viewers/viewer/forecast");
   forecast.catch(() => {});
@@ -146,7 +146,7 @@ test("a request in flight on the control channel still completes after the hint"
   assert.equal(await (await forecast).text(), "ok");
 });
 
-test("a closed control channel gets no hint and the call does not throw", { ...BOUND, todo: "AC-13" }, async (t) => {
+test("a closed control channel gets no hint and the call does not throw", BOUND, async (t) => {
   const { proxy, media, control, debugLines } = await connect(t);
   control.close();
   const mediaBefore = media.sent.length;
@@ -158,13 +158,13 @@ test("a closed control channel gets no hint and the call does not throw", { ...B
   assert.equal(media.sent.length, mediaBefore);
 });
 
-test("a connection that never opened gets no hint and the call does not throw", { ...BOUND, todo: "AC-13" }, (t) => {
+test("a connection that never opened gets no hint and the call does not throw", BOUND, (t) => {
   const { proxy, sockets } = setup(t);
   assert.doesNotThrow(() => proxy.reportTunnelUnseen());
   assert.deepEqual(sockets.flatMap((socket) => socket.sent), []);
 });
 
-test("a send that throws is caught and debug-logged, and the call does not throw", { ...BOUND, todo: "AC-13" }, async (t) => {
+test("a send that throws is caught and debug-logged, and the call does not throw", BOUND, async (t) => {
   const { proxy, media, control, debugLines } = await connect(t);
   control.send = () => { throw new Error("send refused"); };
   const mediaBefore = media.sent.length;

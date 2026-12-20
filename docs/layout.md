@@ -22,6 +22,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   a private candidate is seen. Signalling is
   `domain/transport/signalling-session.js`; the permission request is
   `domain/local-network-permission.js`.
+- `domain/tunnel-watch.js` — on `visibilitychange` to visible and `online` (no timer)
+  asks `POST /api/proxy-clients/seen` about the proxy in hand and, when the server
+  does not see it, sends it `tunnel-unseen` (`WebRtcProxy.reportTunnelUnseen`).
 - `domain/request-demand.js` — the page's request ledger: `ProxyTransport.fetch`
   opens and closes each request (id, attempt, link, bytes, outcome), and
   `inFlightStreamsOf` reads the hls.js stream states; the net report sends both
