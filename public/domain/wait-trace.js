@@ -83,7 +83,7 @@ export class WaitTrace {
     try {
       const result = work();
       if (result?.then) return result.then(value => { end({ outcome: "ok" }); return value; },
-        error => { end({ outcome: error?.name === "AbortError" ? "cancelled" : "error", error: String(error?.message ?? error) }); throw error; });
+        error => { end({ outcome: rejectedOutcome(error), error: String(error?.message ?? error) }); throw error; });
       end({ outcome: "ok" });
       return result;
     } catch (error) {
@@ -270,6 +270,12 @@ export function observeHlsWait(instance, Events) {
         parent: data?.parent ?? undefined });
     });
   }
+}
+
+/** How a rejected span ended: the proxy's answer that its output cannot be made is not the viewer's cancel. */
+function rejectedOutcome(error) {
+  if (error?.outcome === "output-failed") return "output-failed";
+  return error?.name === "AbortError" ? "cancelled" : "error";
 }
 
 function trackForHlsType(type, parent = null) {

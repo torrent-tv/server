@@ -136,6 +136,9 @@ export class Loading extends StateDerivedView {
     startingDirectPlayback: "Starting direct playback...",
     probingDirectPlayback: "Verifying direct playback before transcoding...",
     noVideoFile: "No video file found in this torrent.",
+    // The proxy said this file's output cannot be made, so waiting and Retry
+    // change nothing: the viewer is told which file and what is left to do.
+    outputCannotBeMade: (name) => `"${name}" couldn't be prepared for playback. Choose another file or torrent.`,
     torrentContentsNotStated:
       "This proxy could not say what is in this torrent. Try again — another proxy may answer.",
     noProxyAndNoWebseed: "No proxy is available and this torrent has no webseed video source.",
@@ -563,6 +566,37 @@ export class Loading extends StateDerivedView {
    */
   #pendingCurrentTime = null;
   #openingFileIndex = null;
+  /** The running first-segment wait of `#waitForStart`; the proxy's terminal answer aborts it. */
+  #preparationAbort = null;
+  /**
+   * Whether the proxy has said that this attempt's output cannot be made, and
+   * the viewer has been told. A wait that ends at `#throwIfCancelled` then ends
+   * at its next check: the gap before `#waitForStart` at its start and the
+   * pre-buffer loop at its next turn; the first segment's wait is aborted
+   * through `#preparationAbort`. Waits that read `#cancelRequested` directly
+   * (`#waitForActionClick`, the reconnect loop) do not see it. Reset when an
+   * attempt begins.
+   */
+  #outputCannotBeMade = false;
+  /**
+   * Whether the page is moving the viewer off the proxy the attempt was on
+   * (`#moveToAnotherProxy`): set when the move starts, cleared when it ends
+   * without moving the viewer, when the next proxy's player is made, and when
+   * an attempt begins. While it is set the player in hand, if any, plays the
+   * proxy being left, and its terminal answer ends nothing: it is held in
+   * `#heldTerminalAnswer`. A move whose attempt was replaced returns without
+   * clearing it: the next attempt began with it cleared and may have set it for
+   * its own move.
+   */
+  #leavingProxy = false;
+  /**
+   * The player's report (hls.js's `details`) that the output of the proxy being
+   * left cannot be made, received while `#leavingProxy` was set, or null. The
+   * player says it once, so it is kept until the move ends: told when the
+   * viewer stays on that proxy, dropped when the viewer is moved. Cleared when
+   * a move starts and when an attempt begins.
+   */
+  #heldTerminalAnswer = null;
   #seekPosition = new SeekPosition();
   #seekEventPosition = null;
 
@@ -1731,9 +1765,14 @@ export class Loading extends StateDerivedView {
         this.#subtitlePlayback.clear();
       }
     }).catch((error) => {
-      if (!this.#isAbortError(error) && traceId && waitTrace.current?.wait === traceId) waitTrace.finish("error", {
-        error: String(error?.message ?? error) });
-      if (this.#isAbortError(error)) return;
+      const traced = traceId && waitTrace.current?.wait === traceId;
+      if (this.#isAbortError(error)) {
+        // The viewer was told the output cannot be made (`#onPlayerUnrecoverable`):
+        // the wait ends on the proxy's answer, not on a cancel.
+        if (error.outcome === "output-failed" && traced) waitTrace.finish("output-failed");
+        return;
+      }
+      if (traced) waitTrace.finish("error", { error: String(error?.message ?? error) });
       const message = error instanceof Error ? error.message : String(error);
       console.error("[torrent-tv] playback failed:", message, error);
       this.#failWith(epoch, error);
@@ -2001,16 +2040,35 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Throw a silent AbortError when the user cancelled the in-flight flow.
-   * Called at the await boundaries of the loading pipeline.
+   * Throw a silent AbortError when the user cancelled the in-flight flow, or
+   * when the proxy said its output cannot be made and the viewer was told
+   * (`#outputCannotBeMade`). Called at the await boundaries of the loading
+   * pipeline.
    */
   #throwIfCancelled(epoch = this.#playbackEpoch) {
-    if (!this.#cancelRequested && epoch === this.#playbackEpoch) {
+    const cancelled = this.#cancelRequested || epoch !== this.#playbackEpoch;
+    if (!cancelled && !this.#outputCannotBeMade) {
       return;
+    }
+    if (!cancelled) {
+      throw this.#outputCannotBeMadeAbort();
     }
     const error = new Error("Loading cancelled by the user.");
     error.name = "AbortError";
     throw error;
+  }
+
+  /**
+   * The silent AbortError that ends the waits of an attempt whose viewer was
+   * told the output cannot be made (`#outputCannotBeMade`). Its `outcome` keeps
+   * it apart from the viewer's cancel in the wait trace and the subtitle hold.
+   *
+   * @returns {Error & { outcome: "output-failed" }}
+   */
+  #outputCannotBeMadeAbort() {
+    const error = new Error("The proxy said the output cannot be made; the viewer was told.");
+    error.name = "AbortError";
+    return Object.assign(error, { outcome: "output-failed" });
   }
 
   /**
@@ -2025,6 +2083,9 @@ export class Loading extends StateDerivedView {
    */
   #beginPlaybackAttempt({ keepRefusedProxies = false } = {}) {
     this.#playbackEpoch += 1;
+    this.#outputCannotBeMade = false;
+    this.#leavingProxy = false;
+    this.#heldTerminalAnswer = null;
     this.#openingFileIndex = null;
     this.#browserBufferLimitSeconds = null;
     this.#hasPlayedOnce = false;
@@ -3922,6 +3983,15 @@ export class Loading extends StateDerivedView {
    * the viewer has moved on while the pool was asked, nor, outside a task, when
    * the file cannot be opened again now.
    *
+   * From the start of the move until the next proxy's player is made, a
+   * terminal answer of the proxy being left ends nothing (`#leavingProxy`) and
+   * is held. Before the move returns with the viewer still on that proxy ("no
+   * other proxy", or "moved on" when the file cannot be opened again now) the
+   * held answer tells the viewer, so the caller's next cancel check ends the
+   * attempt; when the viewer is moved, or left that proxy, it is dropped. A
+   * move whose attempt was replaced leaves both to the next attempt, which
+   * began with them cleared (`#beginPlaybackAttempt`).
+   *
    * @param {{ reason?: string, figures?: object | null }} refusal
    * @param {{ outsideTask?: boolean }} [options] - The caller opens the file again
    *   by `#rebuildAtPosition`, which must be able to start.
@@ -3938,21 +4008,52 @@ export class Loading extends StateDerivedView {
     if (refuser) {
       this.#refusedProxiesForThisOpen.add(refuser);
     }
+    // Only what the proxy being left says during this move is held.
+    this.#leavingProxy = true;
+    this.#heldTerminalAnswer = null;
     const elsewhere = (await this.#proxiesThatCanServe(this.#mediaInfoForOffer, { process: "A16" }))
       .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
-    if (epoch !== this.#playbackEpoch || this.#proxy?.proxyId !== refuser ||
-        (outsideTask && !this.#canRebuildAtPosition())) {
+    if (epoch !== this.#playbackEpoch) {
+      // The attempt was replaced; what it held is not the next one's.
+      return "moved on";
+    }
+    const stays = this.#proxy?.proxyId === refuser;
+    if (!stays || (outsideTask && !this.#canRebuildAtPosition())) {
+      this.#endMoveWithoutMoving(epoch, stays);
       return "moved on";
     }
     if (elsewhere.length === 0) {
       this.#anotherProxyMayServe = false;
+      this.#endMoveWithoutMoving(epoch, true);
       return "no other proxy";
     }
+    this.#heldTerminalAnswer = null;
     this.#debug("retrying the file on another proxy that can serve it", { candidates: elsewhere });
     // Released on the refuser while its connection is still open.
     this.#session.releaseActiveTranscodeSessions({ reason: "switch-file" });
     this.#restrictProxiesToPool(elsewhere);
     return "moved";
+  }
+
+  /**
+   * End a move to another proxy that did not move the viewer
+   * (`#moveToAnotherProxy`). The answers of the proxy the attempt is on count
+   * again; a terminal answer held during the move tells the viewer now if the
+   * viewer `stays` on the proxy that gave it, and is dropped otherwise.
+   *
+   * @param {number} epoch - The attempt of the move, still the live one.
+   * @param {boolean} stays - The viewer is still on the proxy that refused.
+   * @returns {void}
+   */
+  #endMoveWithoutMoving(epoch, stays) {
+    this.#leavingProxy = false;
+    const held = this.#heldTerminalAnswer;
+    this.#heldTerminalAnswer = null;
+    if (held === null || !stays) {
+      return;
+    }
+    this.#logEvt(`the move ended on the proxy that cannot make the output (${held}) — telling the viewer`);
+    this.#onPlayerUnrecoverable(held, epoch, { outputTerminal: true });
   }
 
   /**
@@ -5569,8 +5670,11 @@ export class Loading extends StateDerivedView {
         getBufferLimitSeconds: () => this.#browserBufferLimitSeconds,
         getBufferedRanges: () => this.#hlsPlayer.getBufferedRanges(this.#videoElement),
         getRequestStreams: (now) => this.#hlsPlayer.requestStreams(now),
-        playHls: (videoElement, manifestUrl, playOptions = {}) =>
-          this.#hlsPlayer.play(videoElement, manifestUrl, {
+        playHls: (videoElement, manifestUrl, playOptions = {}) => {
+          // This player is the proxy's the attempt is now on; `play` destroys the
+          // one being left before it makes it.
+          this.#leavingProxy = false;
+          return this.#hlsPlayer.play(videoElement, manifestUrl, {
             ...(hlsLoader ? { loader: hlsLoader } : {}),
             startPosition: this.#seekPosition.value ?? 0,
             getStartPositionSeconds: () => this.#seekPosition.value,
@@ -5580,11 +5684,12 @@ export class Loading extends StateDerivedView {
             // it would always equal the current one, which is the same as having
             // no guard: a fault from an abandoned attempt's player would then be
             // able to kill the live one.
-            onUnrecoverable: (details) => this.#onPlayerUnrecoverable(details, playerEpoch),
+            onUnrecoverable: (details, flags) => this.#onPlayerUnrecoverable(details, playerEpoch, flags),
             onMediaRebuild: (position) => this.#onMediaRebuild(playerEpoch, position),
             ...playOptions,
             attemptId: playerEpoch
-          }),
+          });
+        },
         onTranscodeProgress: (progress) => this.#renderTranscodeProgress(progress)
       }));
     } catch (error) {
@@ -5637,6 +5742,9 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<void>}
    */
   async #waitForStart(playerEpoch) {
+    // The proxy may have said the output cannot be made between the manifest
+    // reaching the player and this wait: nothing is left to wait for.
+    this.#throwIfCancelled(playerEpoch);
     // Transcoded HLS is always browser-compatible (proxy outputs H.264/AAC), so
     // a codec-decodability check is unnecessary. More importantly, waiting for a
     // presented frame here deadlocks on iOS because the player view is still
@@ -5649,6 +5757,7 @@ export class Loading extends StateDerivedView {
     // Phase 1 — first segment production: the progress poll writes the loading
     // status ("Preparing first segment… / ETA").
     const preparation = new AbortController();
+    this.#preparationAbort = preparation;
     const stopProgressPoll = this.#startTranscodeProgressPoll(error => preparation.abort(error));
     try {
       await waitTrace.run("B11.metadata", () => this.#ensureVideoReady({ requireDecodedFrame: false,
@@ -5659,6 +5768,7 @@ export class Loading extends StateDerivedView {
       // pre-buffer every 250 ms) and the text flickers between "ETA…" and
       // "Buffering…".
       stopProgressPoll();
+      this.#preparationAbort = null;
     }
     // Phase 2 — pre-buffer: don't reveal the player until a cushion of video is
     // buffered ahead, so a transient production/delivery dip right after start
@@ -5712,11 +5822,14 @@ export class Loading extends StateDerivedView {
       endSubtitleHold?.({ outcome });
       endSubtitleHold = null;
     };
+    // The proxy's answer that the output cannot be made is not the viewer's cancel.
+    const endedBy = (error) => error?.outcome === "output-failed" ? "output-failed"
+      : error?.name === "AbortError" ? "cancelled" : "error";
     while (true) {
       try {
         this.#throwIfCancelled(epoch);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        finishSubtitleHold(endedBy(error));
         throw error;
       }
       if (videoElement.error) {
@@ -5774,13 +5887,13 @@ export class Loading extends StateDerivedView {
       try {
         this.#throwIfCancelled(epoch);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        finishSubtitleHold(endedBy(error));
         throw error;
       }
       try {
         this.#assertTranscodeProgress(cachedProgress);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        finishSubtitleHold(endedBy(error));
         throw error;
       }
       // The published reading, not a fresh one of our own — see the listener.
@@ -6020,9 +6133,36 @@ export class Loading extends StateDerivedView {
   }
 
 
+  /**
+   * Ends the preparation when the proxy says the output cannot be made: a
+   * progress answer with `state: "failed"` throws the error of
+   * `#outputFailedError`.
+   *
+   * @param {{ state?: string, error?: string } | null} progress
+   * @returns {void}
+   */
   #assertTranscodeProgress(progress) {
     if (progress?.state !== "failed") return;
-    throw Object.assign(new Error(progress.error || "The proxy could not prepare playback."), { outcome: "output-failed" });
+    throw this.#outputFailedError(progress.error || "The proxy could not prepare playback.");
+  }
+
+  /**
+   * The error for an output the proxy says cannot be made. It names the file
+   * being opened and offers no Retry; `reason` goes to the log only. Without a
+   * name it is a plain error, so the general final message of
+   * `viewer-failure.js` is shown.
+   *
+   * @param {string} reason
+   * @returns {Error & { outcome: "output-failed" }}
+   */
+  #outputFailedError(reason) {
+    this.#logEvt(`the proxy cannot make the output: ${reason}`);
+    const fileIndex = this.#openingFileIndex ?? this.#activeFileIndex;
+    const name = this.#session.current?.files?.find(file => file.index === fileIndex)?.name;
+    const error = typeof name === "string" && name.length > 0
+      ? viewerError(Loading.MESSAGES.outputCannotBeMade(name))
+      : new Error(reason);
+    return Object.assign(error, { outcome: "output-failed" });
   }
 
   /**
@@ -6485,10 +6625,45 @@ export class Loading extends StateDerivedView {
    * while every layer reported success. A viewer looking at a dead player must
    * be told, and given the button that starts it again.
    *
+   * Two outcomes. While the page is preparing playback and the proxy's answer
+   * says the output cannot be made (`outputTerminal`), the viewer is told at
+   * once, naming the file and with no button (waiting or retrying changes
+   * nothing), and the waits of the attempt end. That holds only for the proxy
+   * the attempt is on: during a move to another proxy (`#leavingProxy`) the
+   * answer shows and ends nothing and is held until the move ends
+   * (`#endMoveWithoutMoving`). Otherwise, while preparing,
+   * the loading flow reports the failure and this only logs it; after playback
+   * started, the viewer is offered the button that starts it again.
+   *
    * @param {string} details - hls.js's own name for what failed.
+   * @param {number} epoch - The playback attempt the reporting player belongs
+   *   to; a report from a replaced attempt's player never ends the live one.
+   * @param {{ outputTerminal?: boolean }} [flags] - `outputTerminal`: the
+   *   proxy's answer says this output cannot be made.
    * @returns {void}
    */
-  #onPlayerUnrecoverable(details, epoch) {
+  #onPlayerUnrecoverable(details, epoch, { outputTerminal = false } = {}) {
+    if (this.#isProcessing && outputTerminal && epoch === this.#playbackEpoch) {
+      if (this.#leavingProxy) {
+        // The answer is of the proxy being left. Another proxy may serve the
+        // file, so the move goes on and the viewer is told nothing yet; the
+        // player says it once, so the move's end decides (`#endMoveWithoutMoving`).
+        this.#heldTerminalAnswer = details;
+        this.#logEvt(`player cannot continue (${details}) — from the proxy being left, held until the move ends`);
+        return;
+      }
+      // Told once: a second fatal, or a failed progress answer that is already
+      // being reported by the loading flow, adds nothing.
+      if (this.#outputCannotBeMade || this.#preparationAbort?.signal.aborted) {
+        return;
+      }
+      this.#logEvt(`player cannot continue (${details}) — ending the preparation`);
+      this.#outputCannotBeMade = true;
+      this.#failWith(epoch, this.#outputFailedError(`the player's fatal error ${details}`));
+      // The first-segment wait awaits this signal, not `#throwIfCancelled`.
+      this.#preparationAbort?.abort(this.#outputCannotBeMadeAbort());
+      return;
+    }
     // While the loading flow is still running it owns the failure path, and it
     // reports with the context this handler does not have. Same division as
     // `#onTransportLost`.
