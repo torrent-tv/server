@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.4
+
+### Patch Changes
+
+- The download speed and peers shown while a film is being prepared now keep updating until playback starts.
+
 ## 0.69.3
 
 ### Patch Changes
