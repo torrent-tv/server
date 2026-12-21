@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.5
+
+### Patch Changes
+
+- The page log now shows one line for every source stats request the page sends to the proxy, so the time the viewer waits on each request can be read from the log.
+
 ## 0.69.4
 
 ### Patch Changes

@@ -333,3 +333,62 @@ test("a subtitle push reaches the page with the cues it takes back and the detec
   assert.deepEqual(events[0].detectedLanguage, { code: "en", name: "English" });
   assert.equal(events[0].cursor, 7);
 });
+
+async function answerRequest(proxy, media, control, path) {
+  const pending = proxy.fetch(path);
+  await flush();
+  const { pathname, search } = new URL(path, "http://proxy");
+  const request = [...media.sent, ...control.sent].find(message =>
+    message.type === "request" && message.path === pathname && (message.query ?? "") === search.slice(1));
+  assert.ok(request, `no request was sent for ${path}`);
+  (media.sent.includes(request) ? media : control).answer(request.requestId);
+  assert.equal(await (await pending).text(), "ok");
+  return request;
+}
+
+const loadLines = debugLines => debugLines.filter(line => line.startsWith("[dc-load]"));
+
+test("a source stats request writes a data channel load line with its path and request id", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  const path = "/api/sources/torrent%3Aabc/stats?fileIndex=0";
+  const request = await answerRequest(proxy, media, control, path);
+  const lines = loadLines(debugLines).filter(line => line.includes("/stats"));
+  assert.equal(lines.length, 1, debugLines.join("\n"));
+  assert.ok(lines[0].startsWith(`[dc-load] ${path} requestId=${request.requestId}`), lines[0]);
+});
+
+test("a source stats request with the metadata-wait query writes a line with the full path", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  const path = "/api/sources/torrent%3Aabc/stats?fileIndex=0&consumer=viewer&generation=1";
+  await answerRequest(proxy, media, control, path);
+  const lines = loadLines(debugLines).filter(line => line.includes("/stats"));
+  assert.equal(lines.length, 1, debugLines.join("\n"));
+  assert.ok(lines[0].startsWith(`[dc-load] ${path} `), lines[0]);
+});
+
+test("a source stats request without a query writes a line with its path", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  const path = "/api/sources/torrent%3Aabc/stats";
+  await answerRequest(proxy, media, control, path);
+  const lines = loadLines(debugLines).filter(line => line.includes("/stats"));
+  assert.equal(lines.length, 1, debugLines.join("\n"));
+  assert.ok(lines[0].startsWith(`[dc-load] ${path} `), lines[0]);
+});
+
+test("small requests of other paths and near stats paths write no data channel load line", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  for (const path of ["/api/viewers/viewer/forecast", "/api/sources/torrent%3Aabc/stats/extra", "/api/sources/torrent%3Aabc/statsx",
+    "/api/sources/torrent%3Aabc/nested/stats", "/api/viewers/viewer/stats", "/api/sources//stats"]) {
+    await answerRequest(proxy, media, control, path);
+  }
+  assert.deepEqual(loadLines(debugLines), [], debugLines.join("\n"));
+});
+
+test("progress and media requests still write their data channel load lines", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  const progress = await answerRequest(proxy, media, control, "/api/transcode-sessions/session-1/progress");
+  const segment = await answerRequest(proxy, media, control, "/transcode/output/seg0.m4s");
+  const lines = loadLines(debugLines);
+  assert.ok(lines.some(line => line.startsWith(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progress.requestId}`)), lines.join("\n"));
+  assert.ok(lines.some(line => line.startsWith(`[dc-load] /transcode/output/seg0.m4s requestId=${segment.requestId}`)), lines.join("\n"));
+});
