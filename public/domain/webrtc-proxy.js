@@ -106,6 +106,9 @@ const REQUEST_BUFFERED_HIGH_BYTES = 1 * 1024 * 1024; // pause sending above this
 // The answers a held picture waits for: a seek's acknowledgement and the
 // start forecast. Each is logged on arrival with its request id.
 const HELD_ANSWER_PATH = /\/api\/transcode-sessions\/[^/?]+\/(?:progress|seek)(?:\?|$)/u;
+// A source's download statistics, logged too so a field check can count them
+// against the progress requests.
+const STATS_PATH = /\/api\/sources\/[^/?]+\/stats(?:\?|$)/u;
 const MEDIA_TRANSFER_PATH = /\/transcode\//u;
 const REQUEST_BUFFERED_LOW_BYTES = 256 * 1024; // resume once drained to this
 const REQUEST_BUFFER_DRAIN_TIMEOUT_MS = 5_000; // fallback so a missed drain event cannot deadlock
@@ -1154,7 +1157,8 @@ export class WebRtcProxy {
 
   #logDataChannelLoad(entry, requestId, totalBytes, waitMs, transferMs) {
     if (waitMs === null || transferMs === null) return;
-    if (HELD_ANSWER_PATH.test(entry.path ?? "") || MEDIA_TRANSFER_PATH.test(entry.path ?? "")) {
+    const path = entry.path ?? "";
+    if (HELD_ANSWER_PATH.test(path) || STATS_PATH.test(path) || MEDIA_TRANSFER_PATH.test(path)) {
       console.debug(`[dc-load] ${entry.path} requestId=${requestId} bytes=${totalBytes} ` +
         `waitMs=${waitMs.toFixed(0)} transferMs=${transferMs.toFixed(0)}`);
     } else if (totalBytes > 65536) {
