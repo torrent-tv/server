@@ -7,16 +7,17 @@ import { waitForMediaReady } from "../public/domain/media-ready.js";
 import { describeFailure, VIEWER_FAILURE_MESSAGES, viewerError } from "../public/domain/viewer-failure.js";
 
 // Execute the production lifecycle methods without constructing a browser,
-// transport or media player. The source's private fields remain private.
+// transport or media player. The source's private fields remain private. The
+// methods the listed ones call are found by name and added, so a private method
+// the source adds later does not have to be added here.
 const source = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8");
 function method(name) {
-  const start = source.indexOf(`  ${name}(`);
-  assert.ok(start >= 0, name);
-  return source.slice(start, source.indexOf("\n  }", start) + 4);
+  const header = new RegExp(`^  (?:async )?${name}\\(`, "m").exec(source);
+  if (!header) return null;
+  return source.slice(header.index, source.indexOf("\n  }", header.index) + 4);
 }
 
-function loading(events, logged = []) {
-  const create = new Function("PlaybackTasks", "document", "CustomEvent", "LOADING_EVENTS", "PLAYER_EVENTS", "waitForMediaReady", "describeFailure", "lastProxyRefusal", "logged", "waitTrace", `return class {
+const HARNESS_FIELDS = `
     #playbackEpoch = 0;
     #playbackTasks = new PlaybackTasks();
     #cancelRequested = false;
@@ -36,8 +37,6 @@ function loading(events, logged = []) {
     #anotherProxyMayServe = true;
     #lastProgressEstimateTraceKey = null;
     #renderTranscodeProgress(progress) { this.#assertTranscodeProgress(progress); }
-    ${["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
-      "#assertTranscodeProgress", "#startTranscodeProgressPoll"].map(method).join("\n")}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }
     waitForFailedOutput() { return this.start(async () => {
       const controller = new AbortController();
@@ -46,7 +45,32 @@ function loading(events, logged = []) {
       try { await waitForMediaReady(media, { signal: controller.signal }); }
       finally { stop(); }
     }); }
-  }`);
+`;
+const SOURCE_METHODS = ["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback",
+  "#isAbortError", "#assertTranscodeProgress", "#startTranscodeProgressPoll"];
+
+function classSource() {
+  const declared = new Set(HARNESS_FIELDS.match(/(?<![\w.])#\w+/g));
+  const included = new Map();
+  const fields = [];
+  const queue = [...SOURCE_METHODS];
+  while (queue.length > 0) {
+    const name = queue.shift();
+    if (included.has(name) || declared.has(name)) continue;
+    const text = method(name);
+    if (text === null) { fields.push(name); declared.add(name); continue; }
+    included.set(name, text);
+    for (const [, ref] of text.matchAll(/this\.(#\w+)/g)) queue.push(ref);
+  }
+  return `return class {
+    ${HARNESS_FIELDS}
+    ${fields.map(name => `${name};`).join("\n")}
+    ${[...included.values()].join("\n")}
+  }`;
+}
+
+function loading(events, logged = []) {
+  const create = new Function("PlaybackTasks", "document", "CustomEvent", "LOADING_EVENTS", "PLAYER_EVENTS", "waitForMediaReady", "describeFailure", "lastProxyRefusal", "logged", "waitTrace", classSource());
   return new (create(PlaybackTasks, { dispatchEvent: event => { events.push(event); } },
     CustomEvent, { PLAYBACK_FAILED: "failed" }, {}, waitForMediaReady, describeFailure, () => "", logged, waitTrace))();
 }
