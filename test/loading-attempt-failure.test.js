@@ -36,6 +36,8 @@ function loading(events, logged = []) {
     #anotherProxyMayServe = true;
     #lastProgressEstimateTraceKey = null;
     #renderTranscodeProgress(progress) { this.#assertTranscodeProgress(progress); }
+    #fetchBufferingStats() { return null; }
+    #lastDownloadStats = null;
     ${["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
       "#assertTranscodeProgress", "#startTranscodeProgressPoll"].map(method).join("\n")}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }

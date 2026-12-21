@@ -1167,7 +1167,7 @@ export class Loading extends StateDerivedView {
       let transcodeProgress = null;
       try {
         transcodeProgress = await this.#session.fetchActiveTranscodeProgress();
-        downloadStats = await this.#fetchBufferingStats(transcodeProgress?.playbackReadiness?.operations);
+        downloadStats = await this.#fetchBufferingStats(this.#activeFileIndex, transcodeProgress?.playbackReadiness?.operations);
       } catch (error) {
         // Aborted when the session is torn down under the wait — a failure
         // that ends playback does exactly that — and then there is nothing
@@ -1525,7 +1525,7 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Live stats for the active file (peers + download speed). Reuses the cached
+   * Live stats for the file the caller names (peers + download speed). Reuses the cached
    * sourceKey (no re-registration), so it is a single cheap stats fetch.
    * Returns null on any failure — the pill then stays with just the spinner.
    *
@@ -1535,11 +1535,14 @@ export class Loading extends StateDerivedView {
    * computes "bytes needed" against a fixed target instead of the live read
    * position (see the field's doc comment).
    *
+   * @param {number} fileIndex - The file to read the stats of; anything but a
+   *   non-negative integer answers null with no request.
+   * @param {object[]} [operations]
    * @returns {Promise<{ numPeers: number, downloadSpeed: number } | null>}
    */
-  async #fetchBufferingStats(operations = []) {
+  async #fetchBufferingStats(fileIndex, operations = []) {
     try {
-      if (!this.#transport || this.#activeFileIndex < 0) {
+      if (!this.#transport || !Number.isInteger(fileIndex) || fileIndex < 0) {
         return null;
       }
       const sourceKey = await this.#session.registerSourceOnProxy(this.#transport);
@@ -1554,7 +1557,7 @@ export class Loading extends StateDerivedView {
         ? ""
         : "";
       const requiredFileIndexes = sourceFileIndexesForOperations(operations);
-      const fileIndexes = new Set([this.#activeFileIndex, ...(requiredFileIndexes ?? [])]);
+      const fileIndexes = new Set([fileIndex, ...(requiredFileIndexes ?? [])]);
       const entries = await Promise.all([...fileIndexes].map(async fileIndex => {
         const response = await this.#transport.fetch(
           `/api/sources/${encodeURIComponent(sourceKey)}/stats?fileIndex=${fileIndex}${anchorParam}`,
@@ -1562,7 +1565,7 @@ export class Loading extends StateDerivedView {
         );
         return response.ok ? { fileIndex, stats: await response.json() } : { fileIndex, stats: null };
       }));
-      const stats = entries.find(entry => entry.fileIndex === this.#activeFileIndex)?.stats;
+      const stats = entries.find(entry => entry.fileIndex === fileIndex)?.stats;
       if (!stats) return null;
       // Capture the anchor ONCE per episode (first successful poll) — later
       // polls keep sending that same value above, so we must not overwrite it
@@ -5603,7 +5606,7 @@ export class Loading extends StateDerivedView {
       throw error;
     }
     try {
-      await this.#waitForStart(playerEpoch);
+      await this.#waitForStart(playerEpoch, fileIndex);
     } catch (error) {
       // The proxy took the file and then refused the wait for its start. Another
       // proxy is tried as for a refused opening; with none, the waits go on.
@@ -5625,7 +5628,7 @@ export class Loading extends StateDerivedView {
         handedOver.name = "AbortError";
         throw handedOver;
       }
-      await this.#waitForStart(playerEpoch);
+      await this.#waitForStart(playerEpoch, fileIndex);
     }
   }
 
@@ -5634,9 +5637,10 @@ export class Loading extends StateDerivedView {
    * production, then the pre-buffer cushion.
    *
    * @param {number} playerEpoch
+   * @param {number} fileIndex The file being opened; `#activeFileIndex` is set only after this wait.
    * @returns {Promise<void>}
    */
-  async #waitForStart(playerEpoch) {
+  async #waitForStart(playerEpoch, fileIndex) {
     // Transcoded HLS is always browser-compatible (proxy outputs H.264/AAC), so
     // a codec-decodability check is unnecessary. More importantly, waiting for a
     // presented frame here deadlocks on iOS because the player view is still
@@ -5649,7 +5653,7 @@ export class Loading extends StateDerivedView {
     // Phase 1 — first segment production: the progress poll writes the loading
     // status ("Preparing first segment… / ETA").
     const preparation = new AbortController();
-    const stopProgressPoll = this.#startTranscodeProgressPoll(error => preparation.abort(error));
+    const stopProgressPoll = this.#startTranscodeProgressPoll(error => preparation.abort(error), fileIndex);
     try {
       await waitTrace.run("B11.metadata", () => this.#ensureVideoReady({ requireDecodedFrame: false,
         signal: AbortSignal.any([this.#session.abortController.signal, preparation.signal]) }));
@@ -5665,7 +5669,7 @@ export class Loading extends StateDerivedView {
     // doesn't immediately stall. The video stays paused (player hidden) so hls.js
     // fills the buffer without draining it; #waitForPrebuffer is the only status
     // writer here.
-    await waitTrace.run("C1.prebuffer", () => this.#waitForPrebuffer(this.#videoElement, playerEpoch));
+    await waitTrace.run("C1.prebuffer", () => this.#waitForPrebuffer(this.#videoElement, playerEpoch, fileIndex));
   }
 
   /**
@@ -5673,9 +5677,12 @@ export class Loading extends StateDerivedView {
    * without exhausting the measured client buffer.
    *
    * @param {HTMLVideoElement} videoElement
+   * @param {number} [epoch]
+   * @param {number} fileIndex - The file being opened; its supply line is read
+   *   during the wait.
    * @returns {Promise<void>}
    */
-  async #waitForPrebuffer(videoElement, epoch = this.#playbackEpoch) {
+  async #waitForPrebuffer(videoElement, epoch = this.#playbackEpoch, fileIndex) {
     if (!(videoElement instanceof HTMLVideoElement)) {
       return;
     }
@@ -5750,8 +5757,11 @@ export class Loading extends StateDerivedView {
           // stood for the whole wait: "1.7 MB/s • 0 B of 2 B needed" for
           // twelve minutes while the swarm went from 1.7 to 0.6 MB/s and the
           // 2 bytes, a header read, had long been satisfied (Home Assistant
-          // 2026-10-26, Despicable Me 3 BDRemux, torrent-tv/meta#239).
-          const stats = await this.#fetchBufferingStats(cachedProgress?.playbackReadiness?.operations);
+          // 2026-10-26, Despicable Me 3 BDRemux, torrent-tv/meta#239). The
+          // reading also stood still because `#activeFileIndex` is set only
+          // after this wait, so the stats reader answered null: the index of
+          // the file being opened comes from the caller.
+          const stats = await this.#fetchBufferingStats(fileIndex, cachedProgress?.playbackReadiness?.operations);
           if (stats) this.#lastDownloadStats = stats;
         } catch (error) {
           // The proxy refuses the wait: the start moves the viewer (`#playVideoFile`).
@@ -5934,15 +5944,22 @@ export class Loading extends StateDerivedView {
    * already available.
    *
    * @param {(error: Error) => void} onFailure
+   * @param {number} fileIndex - The file being opened; its supply line is read
+   *   with each progress answer.
    * @returns {() => void} Stop function.
    */
-  #startTranscodeProgressPoll(onFailure) {
+  #startTranscodeProgressPoll(onFailure, fileIndex) {
     let stopped = false;
     const tick = async () => {
       while (!stopped) {
         try {
           const progress = await this.#session.fetchActiveTranscodeProgress();
           if (!stopped && progress) {
+            // The supply row follows each progress read, for the file being
+            // opened (`#activeFileIndex` is set only after the start wait).
+            const stats = await this.#fetchBufferingStats(fileIndex, progress.playbackReadiness?.operations);
+            if (stopped) break;
+            if (stats) this.#lastDownloadStats = stats;
             this.#renderTranscodeProgress(progress);
           }
         } catch (error) {
