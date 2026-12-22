@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.8
+
+### Patch Changes
+
+- The download speed and peers shown while a film is being prepared now also update during the wait for the playlist, not only after it.
+
 ## 0.69.7
 
 ### Patch Changes

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
+import { waitForHlsPlaylist } from "../public/domain/torrent-session.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
 
@@ -42,7 +43,9 @@ const suppliedBy = answer => ({ numPeers: answer.numPeers, downloadSpeed: answer
 // The page with the production methods named, and fakes at every boundary.
 // `env.session`, `env.activeFileIndex`, `env.initialStats` and `env.render`
 // are the fixtures; the timers run on the next macrotask, not on the clock.
-function pageWith(names, env, published = []) {
+function pageWith(requested, env, published = []) {
+  // The first-segment poll hands each progress to the shared handler once the page has one.
+  const names = requested.includes("#startTranscodeProgressPoll") ? [...new Set([...requested, "#showWaitProgress"])] : requested;
   const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
     "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "sourceFileIndexesForOperations", "PROXY_EVENTS",
     "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "env", `${pageHelpers}
@@ -64,6 +67,7 @@ function pageWith(names, env, published = []) {
     grow(seconds) { this.#lastBufferedAhead += seconds; }
     ${names.includes("#waitForPrebuffer") ? "wait(video, fileIndex) { return this.#waitForPrebuffer(video, 0, fileIndex); }" : ""}
     ${names.includes("#startTranscodeProgressPoll") ? "poll(fileIndex) { return this.#startTranscodeProgressPoll(() => {}, fileIndex); }" : ""}
+    ${names.includes("#showWaitProgress") ? "show(progress, fileIndex, isStopped) { return this.#showWaitProgress(progress, fileIndex, isStopped); }" : ""}
     stats(...args) { return this.#fetchBufferingStats(...args); }
     held() { return this.#lastDownloadStats; }
   }`)(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict,
@@ -183,6 +187,21 @@ test("a progress poll stopped during its supply read publishes and renders nothi
     assert.deepEqual(page.held(), { numPeers: 1, downloadSpeed: 50 }, "the stopped poll's reading is not kept");
   });
 
+test("a handler whose stop check turns true during the stats read keeps no stats and renders nothing",
+  async () => {
+    const calls = [];
+    const before = { numPeers: 1, downloadSpeed: 50 };
+    const env = { activeFileIndex: -1, initialStats: before, render: () => calls.push({ what: "render" }) };
+    Object.assign(env, fakes(calls, { forecasts: [] }));
+    let stopped = false;
+    const answering = env.transport.fetch;
+    env.transport.fetch = async path => { stopped = true; return answering(path); };
+    const page = pageWith(["#showWaitProgress", "#fetchBufferingStats"], env);
+    await page.show(readiness(false), OPENING, () => stopped);
+    assert.deepEqual(calls.map(call => call.what), ["stats"], "the stats were read, nothing rendered");
+    assert.deepEqual(page.held(), before, "the cancelled wait's reading is not kept");
+  });
+
 test("the start wait hands the file being opened to both of its waits",
   async () => {
     const seen = [];
@@ -205,3 +224,95 @@ test("every call of the start wait names the file being opened",
     assert.equal(calls?.length, 2, "the opening and its retry on another proxy");
     for (const call of calls) assert.equal(call, "this.#waitForStart(playerEpoch, fileIndex)");
   });
+
+// The playlist wait of the session reads progress through the page's handler. Each request is recorded in `calls`;
+// the mocked clock moves 500 ms per step, so two progress reads fall in a wait of two 202 answers.
+const SEGMENT_PLAYLIST = "#EXTM3U\n#EXTINF:4,\nsegment.m4s";
+async function playlistWait(t, calls, page, fileIndex) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  let playlistAnswers = 0;
+  let progressAnswers = 0;
+  const fetchFn = async url => {
+    if (url === "/progress") {
+      calls.push({ what: "progress" });
+      progressAnswers += 1;
+      return Response.json({ ...readiness(false), sequence: progressAnswers });
+    }
+    calls.push({ what: "playlist" });
+    playlistAnswers += 1;
+    return playlistAnswers <= 2 ? new Response(null, { status: 202 }) : new Response(SEGMENT_PLAYLIST, { status: 200 });
+  };
+  let done = false;
+  const waiting = waitForHlsPlaylist("/playlist", { progressUrl: "/progress", fetchFn,
+    onProgress: progress => page.show(progress, fileIndex) });
+  waiting.then(() => { done = true; }, () => { done = true; });
+  while (!done) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(500);
+  }
+  await waiting;
+}
+
+test("each progress read of the playlist wait is followed by a supply read for the file being opened, before the next request",
+  { timeout: 10_000 }, async (t) => {
+    const calls = [];
+    const env = { activeFileIndex: -1, initialStats: null, render: (progress, held) => calls.push({ what: "render", held,
+      sequence: progress.sequence }) };
+    Object.assign(env, fakes(calls, { forecasts: [] }));
+    await playlistWait(t, calls, pageWith(["#showWaitProgress", "#fetchBufferingStats"], env), OPENING);
+    assert.deepEqual(calls.map(call => call.what),
+      ["progress", "stats", "render", "playlist", "playlist", "progress", "stats", "render", "playlist"]);
+    assert.deepEqual(calls.filter(call => call.what === "stats").map(call => call.path),
+      Array(2).fill(`${SOURCE_PATH}${OPENING}`));
+    assert.deepEqual(calls.filter(call => call.what === "render").map(call => [call.sequence, call.held]),
+      [[1, suppliedBy(statsAnswers[0])], [2, suppliedBy(statsAnswers[1])]],
+      "each render holds the answer read after its own progress");
+  });
+
+test("the first-segment poll and the playlist wait make the same requests for the same progress",
+  { timeout: 10_000 }, async (t) => {
+    const polled = [];
+    const pollEnv = { activeFileIndex: -1, initialStats: null };
+    let rendered;
+    const oneRender = new Promise(resolve => { rendered = resolve; });
+    pollEnv.render = () => { polled.push({ what: "render" }); rendered(); };
+    Object.assign(pollEnv, fakes(polled, { forecasts: [readiness(false)] }));
+    const stop = pageWith(["#startTranscodeProgressPoll", "#showWaitProgress", "#fetchBufferingStats"], pollEnv).poll(OPENING);
+    await oneRender;
+    stop();
+    const waited = [];
+    const waitEnv = { activeFileIndex: -1, initialStats: null, render: () => waited.push({ what: "render" }) };
+    Object.assign(waitEnv, fakes(waited, { forecasts: [] }));
+    await playlistWait(t, waited, pageWith(["#showWaitProgress", "#fetchBufferingStats"], waitEnv), OPENING);
+    const firstProgress = list => list.slice(0, list.findIndex(call => call.what === "render") + 1)
+      .map(call => call.what === "ask" ? "progress" : call.what);
+    assert.deepEqual(firstProgress(waited), firstProgress(polled));
+    assert.deepEqual(firstProgress(polled), ["progress", "stats", "render"]);
+  });
+
+test("a failing supply read leaves the previous answer, the progress is rendered and the wait ends",
+  { timeout: 10_000 }, async (t) => {
+    const calls = [];
+    const before = { numPeers: 1, downloadSpeed: 50 };
+    const env = { activeFileIndex: -1, initialStats: before,
+      render: (_progress, held) => calls.push({ what: "render", held }) };
+    env.transport = { fetch: async path => { calls.push({ what: "stats", path }); throw new Error("proxy unreachable"); } };
+    env.session = { registerSourceOnProxy: async () => "torrent:abc" };
+    await playlistWait(t, calls, pageWith(["#showWaitProgress", "#fetchBufferingStats"], env), OPENING);
+    assert.deepEqual(calls.map(call => call.what),
+      ["progress", "stats", "render", "playlist", "playlist", "progress", "stats", "render", "playlist"]);
+    assert.deepEqual(calls.filter(call => call.what === "render").map(call => call.held), [before, before]);
+  });
+
+for (const [label, fileIndex] of [["-1", -1], ["undefined", undefined]]) {
+  test(`a progress of the playlist wait for file index ${label} is rendered without a supply read`,
+    { timeout: 10_000 }, async (t) => {
+      const calls = [];
+      // A file is playing, so a request could only come from the page's own index.
+      const env = { activeFileIndex: 2, initialStats: null, render: () => calls.push({ what: "render" }) };
+      Object.assign(env, fakes(calls, { forecasts: [] }));
+      await playlistWait(t, calls, pageWith(["#showWaitProgress", "#fetchBufferingStats"], env), fileIndex);
+      assert.deepEqual(calls.map(call => call.what),
+        ["progress", "render", "playlist", "playlist", "progress", "render", "playlist"]);
+    });
+}
