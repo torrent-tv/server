@@ -220,6 +220,41 @@ function describeEncodingRun(run) {
 }
 
 /**
+ * What the overlay says for an answer that is not ready and has no reason text
+ * of its own: the contract says `ready: false` is a wait, so a reason this page
+ * has no wording for reads as a wait that is not confirmed.
+ */
+export const UNCONFIRMED_TEXT = "Playback readiness has not been confirmed";
+
+/** The wording of each readiness reason the page has text for. */
+const REASON_TEXT = new Map([
+  ["forecast-not-received", "Playback measurements have not arrived"],
+  ["incomplete-state", "Media duration or required tracks are not available"],
+  ["separate-audio-not-observed", "The selected audio track has not reached the playhead"],
+  ["timeline-unavailable", "Media segment times are not available"],
+  ["link-rate-unavailable", "The client connection has not been measured"],
+  ["segment-size-unavailable", "Output segment sizes are not available"],
+  ["download-rate-unavailable", "The source download has not been measured"],
+  ["minimum-safe-delay", UNCONFIRMED_TEXT],
+  ["source-input-ranges-unavailable", "The source byte ranges needed by upcoming segments are not available yet"],
+  ["source-measurement-unavailable", "Source measurements are not available"],
+  ["media-continuity-unavailable", "A gap in the required media timeline prevents playback"],
+  ["service-not-advancing", "A required data service is not progressing"],
+  ["subtitles-pending", "The subtitles this film opens with are being read"]
+]);
+
+/**
+ * Whether the page has wording for a readiness reason; the overlay logs a
+ * reason it has none for.
+ *
+ * @param {string} reason
+ * @returns {boolean}
+ */
+export function hasReasonText(reason) {
+  return REASON_TEXT.has(reason);
+}
+
+/**
  * The overlay's entire text, one line per thing worth saying, in pipeline
  * order: what step it is on, where the data is coming from, how close the
  * picture is to moving, and finally the one end-to-end time.
@@ -262,25 +297,8 @@ export function formatWaitingText(measurements = {}) {
   // playback is ready.
   // Keep zero visible: it reports that the measured readiness condition has
   // been met, rather than using a missing line to imply that nothing is known.
-  const unavailable = new Map([
-    ["forecast-not-received", "Playback measurements have not arrived"],
-    ["incomplete-state", "Media duration or required tracks are not available"],
-    ["separate-audio-not-observed", "The selected audio track has not reached the playhead"],
-    ["timeline-unavailable", "Media segment times are not available"],
-    ["link-rate-unavailable", "The client connection has not been measured"],
-    ["segment-size-unavailable", "Output segment sizes are not available"],
-    ["encode-rate-unavailable", "This processing configuration has not been measured"],
-    ["download-rate-unavailable", "The source download has not been measured"],
-    ["download-schedule-unavailable", "Arrival times for required source data are not available"],
-    ["minimum-safe-delay", "Playback readiness has not been confirmed"],
-    ["source-input-ranges-unavailable", "The source byte ranges needed by upcoming segments are not available yet"],
-    ["source-measurement-unavailable", "Source measurements are not available"],
-    ["media-continuity-unavailable", "A gap in the required media timeline prevents playback"],
-    ["service-not-advancing", "A required data service is not progressing"],
-    ["subtitles-pending", "The subtitles this film opens with are being read"]
-  ]);
   const timing = measurements.readinessUnavailable === true ? "This proxy needs an update before playback can start" :
     isNumber(measurements.etaSeconds) ? `${formatDuration(measurements.etaSeconds)} until playback` :
-      unavailable.get(measurements.readinessReason ?? "forecast-not-received") ?? "Required playback measurements are unavailable";
+      REASON_TEXT.get(measurements.readinessReason ?? "forecast-not-received") ?? UNCONFIRMED_TEXT;
   return [stage, details.join(" • ") || "Waiting for media measurements", timing].join("\n");
 }

@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.13
+
+### Patch Changes
+
+- While the film is being prepared, the waiting screen now says that playback readiness has not been confirmed whenever the proxy gives a reason the page has no wording for, instead of saying that the required measurements are unavailable.
+
 ## 0.69.12
 
 ### Patch Changes
