@@ -26,6 +26,7 @@ const SOURCE_REPORT_PATH = "/api/sources/torrent%3Aabc/files/3/viewer";
 function fakeTransport(sent, label) {
   return {
     baseUrl: `http://${label}.invalid/`,
+    connection: { label },
     isHttp: false,
     url: path => `http://${label}.invalid${path}`,
     requestDemandSnapshot: () => LEDGER,

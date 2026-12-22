@@ -42,10 +42,13 @@ this change's scope to reword.)
 
 ## Seamless success signal (design refinement)
 
-The design's "re-affirm the source registration" step does NOT work as a
-liveness probe: `registerSourceOnProxy` is cached per `transport.baseUrl`
-(a constant fake host for WebRTC), so a second call returns the cached key
-with no round-trip. And `videoElement.currentTime` cannot signal success —
+The design's "re-affirm the source registration" step did NOT work as a
+liveness probe when this was written: `registerSourceOnProxy` was cached per
+`transport.baseUrl` (a constant fake host for WebRTC), so a second call
+returned the cached key with no round-trip. Since torrent-tv/meta#247 the
+registration is kept per connection (spec `transport-recovery`), so the call
+over a swapped-in connection does register again, but it is a registration,
+not a measure of whether the channel serves. And `videoElement.currentTime` cannot signal success —
 the video keeps advancing from its buffer regardless of whether the new
 channel serves anything, and `FRAG_LOADED` timing is unreliable while the
 buffer is full.

@@ -46,7 +46,12 @@ export class TorrentSession {
   constructor(onLog) {
     this.onLog = onLog;
     this.current = null;
-    this.proxySourceKeyCache = new Map();
+    /**
+     * The source keys the page registered, per connection: the proxy keeps a registration in its process memory, so it
+     * holds for the connection it was made over and for no other.
+     * @type {Map<import("./webrtc-proxy.js").WebRtcProxy | string, Map<string, string>>}
+     */
+    this.registeredSourceKeys = new Map();
     this.consumerId = buildConsumerId();
     this.abortController = new AbortController();
     /**
@@ -187,9 +192,8 @@ export class TorrentSession {
     if (!keepSource) {
       this.current = null;
     }
-    // The source-key cache is keyed by the (now closed) transport's baseUrl, so
-    // it is always dropped — a re-pick reconnects a fresh proxy and re-registers.
-    this.proxySourceKeyCache.clear();
+    // The registrations of every connection are dropped — a re-pick reconnects a fresh proxy and re-registers.
+    this.registeredSourceKeys.clear();
     this.activeProgressPoll = null;
     this.currentTranscodeSession = null;
     this.statedSoundtrack = null;
@@ -554,7 +558,7 @@ export class TorrentSession {
         this.onLog("Webseed does not report Accept-Ranges: bytes.");
       }
 
-      this.onLog(`Streaming from webseed: ${fileUrl}`);
+      this.onLog(`Streaming from webseed: ${new URL(fileUrl).origin}`);
       videoElement.pause();
       videoElement.src = fileUrl;
       videoElement.load();
@@ -1168,8 +1172,11 @@ export class TorrentSession {
       throw new Error("Torrent source is not loaded.");
     }
 
-    const cacheKey = `${transport.baseUrl}|${this.current.sourceType}|${this.current.sourceValue}`;
-    const existing = this.proxySourceKeyCache.get(cacheKey);
+    // The connection is read once, before the request: a registration that finishes after the transport swapped its
+    // connection is the old connection's, and does not count for the new one.
+    const connection = transport.connection;
+    const sourceId = `${this.current.sourceType}|${this.current.sourceValue}`;
+    const existing = this.registeredSourceKeys.get(connection)?.get(sourceId);
     if (existing) {
       return existing;
     }
@@ -1198,7 +1205,10 @@ export class TorrentSession {
     if (!sourceKey) {
       throw new Error("Proxy did not return sourceKey.");
     }
-    this.proxySourceKeyCache.set(cacheKey, sourceKey);
+    const onConnection = this.registeredSourceKeys.get(connection) ?? new Map();
+    onConnection.set(sourceId, sourceKey);
+    this.registeredSourceKeys.set(connection, onConnection);
+    this.onLog(`source ${sourceKey} registered on connection ${connection?.signalSessionId ?? transport.baseUrl}`);
     return sourceKey;
   }
 

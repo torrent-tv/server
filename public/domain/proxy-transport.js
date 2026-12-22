@@ -132,6 +132,18 @@ export class ProxyTransport {
   }
 
   /**
+   * The connection requests go over now: the `WebRtcProxy` a WebRTC transport holds at this moment, which a reconnect
+   * replaces, and the base URL for an HTTP transport, which has no connection to replace. Every WebRTC transport has the
+   * same `baseUrl`, so a fact the proxy process holds in memory (a registered source) is told apart by this value, not by
+   * the base URL.
+   *
+   * @returns {WebRtcProxy | string}
+   */
+  get connection() {
+    return this.#webRtcProxy ?? this.#baseUrl;
+  }
+
+  /**
    * Fetch a path on the proxy.
    *
    * @param {string} path    - Absolute path on the proxy, e.g. `"/api/sources"`.
