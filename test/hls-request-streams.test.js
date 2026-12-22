@@ -28,11 +28,33 @@ for (const state of ["IDLE", "FRAG_LOADING", "PARSING", "PARSED", "WAITING_LEVEL
   });
 }
 
-for (const state of ["KEY_LOADING", "WAITING_TRACK", "WAITING_INIT_PTS", "FRAG_LOADING_WAITING_RETRY", "NOT_A_STATE"]) {
+for (const state of ["KEY_LOADING", "FRAG_LOADING_WAITING_RETRY", "NOT_A_STATE"]) {
   test(`state ${state} is reported as OTHER`, async () => {
     const inFlightStreamsOf = await load();
     const result = inFlightStreamsOf({ maxBufferLength: 30, inFlightFragments: { audio: fragment(state, 1, 1) } }, 10);
     assert.equal(result.streams.audio.state, "OTHER");
+  });
+}
+
+// The audio stream's waits: hls.js 1.7.5 gives it WAITING_TRACK and WAITING_INIT_PTS besides the main stream's states.
+test("an audio fragment waiting for the picture's timestamps is reported as WAITING_INIT_PTS with its number and release age",
+  async () => {
+    const inFlightStreamsOf = await load();
+    const hls = { maxBufferLength: 30, inFlightFragments: { audio: fragment("WAITING_INIT_PTS", 0, 900) } };
+    assert.deepEqual(inFlightStreamsOf(hls, 1_000).streams.audio, { state: "WAITING_INIT_PTS", sn: 0, releasedAgeMs: 100 });
+  });
+
+test("an audio stream waiting for its track is reported as WAITING_TRACK", async () => {
+  const inFlightStreamsOf = await load();
+  const result = inFlightStreamsOf({ maxBufferLength: 30, inFlightFragments: { audio: fragment("WAITING_TRACK", 1, 1) } }, 10);
+  assert.equal(result.streams.audio.state, "WAITING_TRACK");
+});
+
+for (const state of ["WAITING_INIT_PTS", "WAITING_TRACK"]) {
+  test(`${state} carries no stop reason, though one is given`, async () => {
+    const inFlightStreamsOf = await load();
+    const hls = { maxBufferLength: 30, inFlightFragments: { audio: fragment(state, 0, 1) } };
+    assert.deepEqual(inFlightStreamsOf(hls, 10, "seek-restatement").streams.audio, { state, sn: 0, releasedAgeMs: 9 });
   });
 }
 

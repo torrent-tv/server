@@ -43,7 +43,7 @@ could repeat). When the page has no hls.js instance it SHALL say
   `forwardLimitSeconds` is 30
 
 #### Scenario: A state the wire does not name (S-AC-2)
-- **GIVEN** a stream in `WAITING_TRACK`
+- **GIVEN** a stream in `KEY_LOADING`
 - **THEN** its state is `OTHER`
 
 #### Scenario: The cap (S-AC-4)
