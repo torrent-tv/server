@@ -107,6 +107,12 @@ function pageClass(names, members, scope, { recorded = null } = {}) {
   return new Function(...Object.keys(scope), body)(...Object.values(scope));
 }
 
+// The page's two loops read the progress through one method once the page has it (`#readProgressInTurn`), and the
+// poll reads nothing while a seek hold loop runs (`#seekHoldLoops`).
+const READ_IN_TURN = /^  (?:async )?#readProgressInTurn\(/m.test(source) ? ["#readProgressInTurn"] : [];
+const READ_IN_TURN_MEMBERS = ["#seekHoldLoops", "#waitProgressRead"];
+const READ_IN_TURN_FIELDS = "#seekHoldLoops = 0; #waitProgressRead = Promise.resolve();";
+
 class HTMLVideoElement { constructor() { this.paused = true; this.error = null; } }
 class FakeEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
 
@@ -211,10 +217,10 @@ async function seekHoldRead(error) {
   const seq = holds.beginSeek();
   const harness = newHarness({ holds, seq, clock: 100, error });
   harness.returns["#moveToAnotherProxy"] = () => {};
-  const Page = pageClass(["#holdSeekUntilReady"], {
+  const Page = pageClass(["#holdSeekUntilReady", ...READ_IN_TURN], {
     names: ["#session", "#holds", "#playbackEpoch", "#progressPollFailing", "#videoElement", "#waitingModel", "#untilMediaArrivesOr",
-      "#publishTranscodeMeasurements", "#logEvt", "#failWith"],
-    text: `#playbackEpoch = 0; #progressPollFailing = false; #videoElement = null; #holds = harness.holds;
+      "#publishTranscodeMeasurements", "#logEvt", "#failWith", ...READ_IN_TURN_MEMBERS],
+    text: `${READ_IN_TURN_FIELDS} #playbackEpoch = 0; #progressPollFailing = false; #videoElement = null; #holds = harness.holds;
       #waitingModel = { update: () => ({}) };
       #session = { fetchActiveTranscodeProgress: async () => {
         harness.asks += 1;
@@ -233,10 +239,11 @@ async function stallRead(error, t) {
   t.mock.method(console, "warn", () => {});
   const harness = newHarness({ error });
   harness.returns["#moveToAnotherProxy"] = () => {};
-  const Page = pageClass(["#showBuffering"], {
+  const Page = pageClass(["#showBuffering", ...READ_IN_TURN], {
     names: ["#session", "#bufferingEpoch", "#stallStartedAt", "#bufferingShown", "#bufferingResumeAnchorByteStart", "#bufferingPollTimer",
-      "#progressPollFailing", "#lastDownloadStats", "#dispatchBuffering", "#fetchBufferingStats", "#noteEffectiveQuality"],
-    text: `#bufferingEpoch = 0; #stallStartedAt = null; #bufferingShown = false; #bufferingResumeAnchorByteStart = null;
+      "#progressPollFailing", "#lastDownloadStats", "#dispatchBuffering", "#fetchBufferingStats", "#noteEffectiveQuality",
+      ...READ_IN_TURN_MEMBERS],
+    text: `${READ_IN_TURN_FIELDS} #bufferingEpoch = 0; #stallStartedAt = null; #bufferingShown = false; #bufferingResumeAnchorByteStart = null;
       #bufferingPollTimer = null; #progressPollFailing = false; #lastDownloadStats = null;
       #session = { fetchActiveTranscodeProgress: async () => {
         harness.asks += 1;
@@ -399,13 +406,13 @@ function movingPage(entry, { reads, ask }) {
       clearInterval: id => { harness.timers.delete(id); }
     }
   });
-  const Page = pageClass(entry.names, {
-    names: ["#session", "#proxy", "#playbackEpoch", "#bufferingEpoch", "#refusedProxiesForThisOpen", "#mediaInfoForOffer", "#isProcessing",
+  const Page = pageClass([...entry.names, ...READ_IN_TURN], {
+    names: [...READ_IN_TURN_MEMBERS, "#session", "#proxy", "#playbackEpoch", "#bufferingEpoch", "#refusedProxiesForThisOpen", "#mediaInfoForOffer", "#isProcessing",
       "#rebuildingSession", "#activeFileIndex", "#videoElement", "#pendingCurrentTime", "#anotherProxyMayServe", "#holds", "#progressPollFailing",
       "#stallStartedAt", "#bufferingShown", "#bufferingResumeAnchorByteStart", "#bufferingPollTimer", "#lastDownloadStats", "#waitingModel",
       "#proxiesThatCanServe", "#restrictProxiesToPool", "#runPlaybackTask", "#switchToVideoFile", "#debug", "#logEvt", "#dispatchBuffering",
       "#fetchBufferingStats", "#noteEffectiveQuality", "#untilMediaArrivesOr", "#publishTranscodeMeasurements", "#failWith"],
-    text: `#playbackEpoch = 0; #bufferingEpoch = 0; #refusedProxiesForThisOpen = new Set(); #mediaInfoForOffer = {};
+    text: `${READ_IN_TURN_FIELDS} #playbackEpoch = 0; #bufferingEpoch = 0; #refusedProxiesForThisOpen = new Set(); #mediaInfoForOffer = {};
       #isProcessing = false; #rebuildingSession = false; #activeFileIndex = 0; #videoElement = null; #pendingCurrentTime = null;
       #anotherProxyMayServe = true; #holds = harness.holds; #progressPollFailing = false; #stallStartedAt = null; #bufferingShown = false;
       #bufferingResumeAnchorByteStart = null; #bufferingPollTimer = null; #lastDownloadStats = null;

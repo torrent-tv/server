@@ -553,6 +553,24 @@ export class Loading extends StateDerivedView {
   /** Same, for the transcode-progress polls. */
   #progressPollFailing = false;
 
+  /**
+   * How many seek hold loops run (`#holdSeekUntilReady`). While there is one,
+   * it is the page's only reader of the progress and the buffering poll reads
+   * nothing. A count, not `holdsSeek`: the hold is taken at `beginSeek`, before
+   * the loop starts, and between the two nobody would read.
+   */
+  #seekHoldLoops = 0;
+
+  /**
+   * Ends when the latest progress read of `#readProgressInTurn` has ended, so a
+   * read waits for the one in flight. It carries who asked (`reader`), when
+   * (`askedAt`) and whether the read has ended (`ended`): the poll skips its
+   * tick while the latest read has not, and a read that waits names it.
+   *
+   * @type {Promise<void> & { reader?: string, askedAt?: number, ended?: boolean }}
+   */
+  #waitProgressRead = Promise.resolve();
+
   /** Same, for the metadata poll under the waiting interface. */
   #metadataPollFailing = false;
   /**
@@ -1167,13 +1185,18 @@ export class Loading extends StateDerivedView {
     let moving = false;
     let moved = false;
     const poll = async () => {
-      if (moving || moved) {
+      // While a seek hold loop runs it is the one reader of the progress (it
+      // applies the rule for answers asked before the seek was reported, and
+      // it asks again when the forecast says); the poll reads nothing.
+      // Nor does it while a read holds or waits for the turn: that read's answer
+      // is the one this tick would ask for.
+      if (moving || moved || this.#seekHoldLoops > 0 || this.#waitProgressRead.ended === false) {
         return;
       }
       let downloadStats = null;
       let transcodeProgress = null;
       try {
-        transcodeProgress = await this.#session.fetchActiveTranscodeProgress();
+        ({ progress: transcodeProgress } = await this.#readProgressInTurn("poll"));
         downloadStats = await this.#fetchBufferingStats(this.#activeFileIndex, transcodeProgress?.playbackReadiness?.operations);
       } catch (error) {
         // Aborted when the session is torn down under the wait — a failure
@@ -1395,82 +1418,98 @@ export class Loading extends StateDerivedView {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
     this.#anotherProxyMayServe = true;
     let loggedReason = "";
-    while (current()) {
-      let progress = null;
-      let requestedAt = -Infinity;
-      let unread = false;
-      try {
-        requestedAt = performance.now();
-        progress = await waitTrace.run("S2.1.read-proxy-readiness", () =>
-          this.#session.fetchActiveTranscodeProgress(), { process: "S2.1" });
-      } catch (error) {
-        if (error?.name === "AbortError") break;
-        // The proxy refuses the wait: the viewer moves to another one, at this
-        // position, and the hold ends with the picture it held.
-        if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe && current()) {
-          const result = await this.#moveToAnotherProxy(error, { outsideTask: true });
-          if (result === "moved") {
-            void this.#rebuildAtPosition("proxy has no place for this video", { afterMove: true });
-            break;
+    this.#seekHoldLoops += 1;
+    try {
+      while (current()) {
+        let progress = null;
+        let requestedAt = -Infinity;
+        let unread = false;
+        try {
+          ({ progress, requestedAt } = await waitTrace.run("S2.1.read-proxy-readiness", () =>
+            this.#readProgressInTurn("seek hold"), { process: "S2.1" }));
+        } catch (error) {
+          if (error?.name === "AbortError") break;
+          // The proxy refuses the wait: the viewer moves to another one, at this
+          // position, and the hold ends with the picture it held.
+          if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe && current()) {
+            const result = await this.#moveToAnotherProxy(error, { outsideTask: true });
+            if (result === "moved") {
+              void this.#rebuildAtPosition("proxy has no place for this video", { afterMove: true });
+              break;
+            }
+          }
+          unread = true;
+          // Said on the edge, as the start's own wait does: this poll runs
+          // every 1.5 s while the picture is held.
+          if (!this.#progressPollFailing) {
+            this.#progressPollFailing = true;
+            console.warn(
+              `[torrent-tv] the forecast after a seek could not be read; asking again: ` +
+              `${error instanceof Error ? error.message : String(error)}`
+            );
           }
         }
-        unread = true;
-        // Said on the edge, as the start's own wait does: this poll runs
-        // every 1.5 s while the picture is held.
-        if (!this.#progressPollFailing) {
-          this.#progressPollFailing = true;
-          console.warn(
-            `[torrent-tv] the forecast after a seek could not be read; asking again: ` +
-            `${error instanceof Error ? error.message : String(error)}`
-          );
+        if (!current()) break;
+        if (unread) {
+          await waitTrace.run("S2.6.wait-before-readiness-retry",
+            () => new Promise(resolve => setTimeout(resolve, 1500)), { process: "S2.6" });
+          continue;
         }
+        const answeredAt = performance.now();
+        const readiness = progress?.playbackReadiness;
+        const { verdict, reason } = waitTrace.run("S2.2.evaluate-readiness", () =>
+          readinessVerdict({ readiness, requestedAt, reportedAt }),
+        { process: "S2.2" });
+        if (verdict === "stale") continue;
+        // What the buffering poll does with each answer, done here from the
+        // same answer: the poll reads nothing while this loop runs.
+        this.#noteEffectiveQuality(progress);
+        const ahead = waitTrace.run("S2.3.read-buffer", () => {
+          const video = this.#videoElement;
+          return video instanceof HTMLVideoElement ? bufferedAheadSeconds(video) : 0;
+        }, { process: "S2.3" });
+        if (verdict === "wait") {
+          // The supply line follows each read that keeps the wait; an answer
+          // that releases or fails reads none, so its release is not delayed.
+          const stats = await this.#fetchBufferingStats(this.#activeFileIndex, readiness?.operations);
+          if (!current()) break;
+          if (stats) this.#lastDownloadStats = stats;
+        }
+        waitTrace.run("S2.4.update-browser-readiness", () => this.#waitingModel.update({
+          playbackReadiness: readiness ?? null,
+          bufferedAhead: ahead
+        }), { process: "S2.4" });
+        waitTrace.run("S2.5.publish-transcode-readings", () => this.#publishTranscodeMeasurements(progress),
+          { process: "S2.5" });
+        if (verdict === "release") {
+          this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
+            `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
+          break;
+        }
+        if (verdict === "fail") {
+          this.#logEvt("seek hold: media continuity unavailable");
+          this.#failWith(epoch, new Error("Prepared media contains a timestamp gap; playback cannot start."));
+          break;
+        }
+        if (reason !== loggedReason) {
+          loggedReason = reason;
+          this.#logEvt(`seek hold: waiting ahead=${ahead.toFixed(1)}s ` +
+            `delay=${Number.isFinite(readiness?.delaySeconds) ? `${readiness.delaySeconds.toFixed(2)}s` : "unknown"} reason=${reason}`);
+        }
+        // Asked again when the forecast says it may be ready, or at the start's
+        // own cadence for the same forecast (`#waitForPrebuffer`) — or at once
+        // when the element says the position's media has arrived, which is what
+        // the forecast was waiting for. Back to 30 s in r69 the media arrived at
+        // 22.01 and the hold asked again only at 23.52 (torrent-tv/meta#178).
+        await waitTrace.run("S2.6.wait-for-media-or-readiness-poll",
+          () => this.#untilMediaArrivesOr(Math.max(0, nextSeekHoldAsk(readiness, 1500) - (performance.now() - answeredAt))),
+        { process: "S2.6" });
       }
-      if (!current()) break;
-      if (unread) {
-        await waitTrace.run("S2.6.wait-before-readiness-retry",
-          () => new Promise(resolve => setTimeout(resolve, 1500)), { process: "S2.6" });
-        continue;
-      }
-      const readiness = progress?.playbackReadiness;
-      const { verdict, reason } = waitTrace.run("S2.2.evaluate-readiness", () =>
-        readinessVerdict({ readiness, requestedAt, reportedAt }),
-      { process: "S2.2" });
-      if (verdict === "stale") continue;
-      const ahead = waitTrace.run("S2.3.read-buffer", () => {
-        const video = this.#videoElement;
-        return video instanceof HTMLVideoElement ? bufferedAheadSeconds(video) : 0;
-      }, { process: "S2.3" });
-      waitTrace.run("S2.4.update-browser-readiness", () => this.#waitingModel.update({
-        playbackReadiness: readiness ?? null,
-        bufferedAhead: ahead
-      }), { process: "S2.4" });
-      waitTrace.run("S2.5.publish-transcode-readings", () => this.#publishTranscodeMeasurements(progress),
-        { process: "S2.5" });
-      if (verdict === "release") {
-        this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
-          `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
-        break;
-      }
-      if (verdict === "fail") {
-        this.#logEvt("seek hold: media continuity unavailable");
-        this.#failWith(epoch, new Error("Prepared media contains a timestamp gap; playback cannot start."));
-        break;
-      }
-      if (reason !== loggedReason) {
-        loggedReason = reason;
-        this.#logEvt(`seek hold: waiting ahead=${ahead.toFixed(1)}s ` +
-          `delay=${Number.isFinite(readiness?.delaySeconds) ? `${readiness.delaySeconds.toFixed(2)}s` : "unknown"} reason=${reason}`);
-      }
-      // Asked again when the forecast says it may be ready, or at the start's
-      // own cadence for the same forecast (`#waitForPrebuffer`) — or at once
-      // when the element says the position's media has arrived, which is what
-      // the forecast was waiting for. Back to 30 s in r69 the media arrived at
-      // 22.01 and the hold asked again only at 23.52 (torrent-tv/meta#178).
-      await waitTrace.run("S2.6.wait-for-media-or-readiness-poll",
-        () => this.#untilMediaArrivesOr(nextSeekHoldAsk(readiness, 1500)), { process: "S2.6" });
+      waitTrace.run("S2.7.release-seek-hold", () => this.#holds.releaseSeek(seq),
+        { process: "S2.7", outcome: current() ? "released" : "cancelled" });
+    } finally {
+      this.#seekHoldLoops -= 1;
     }
-    waitTrace.run("S2.7.release-seek-hold", () => this.#holds.releaseSeek(seq),
-      { process: "S2.7", outcome: current() ? "released" : "cancelled" });
   }
 
   /**
@@ -1529,6 +1568,43 @@ export class Loading extends StateDerivedView {
     signalApp(active ? APP_EVENT.FRAME_BLOCKED : APP_EVENT.FRAME_AVAILABLE, {
       viewerWantsPlayback: this.#viewerWantsPlayback()
     });
+  }
+
+  /**
+   * Read the progress of the session on screen, after the read in flight has
+   * ended: the buffering poll and a seek hold loop (or the loops of two seeks)
+   * never have two progress requests in flight. `previous` never rejects, as
+   * each read resolves it in a `finally`. A read ends by its answer, by the
+   * rejection a lost connection gives every request outstanding on it
+   * (`webrtc-proxy.js` `#fireConnectionLost`, `#rejectChannel`, `close`) or by
+   * the session's abort; the page puts no time limit on a proxy that is
+   * connected and does not answer.
+   *
+   * @returns {Promise<{ progress: object | null, requestedAt: number }>}
+   *   `requestedAt` is taken when the request is sent, after the turn.
+   */
+  async #readProgressInTurn(reader) {
+    const previous = this.#waitProgressRead;
+    let ended;
+    const askedAt = performance.now();
+    const ahead = previous.ended === false ? previous : null;
+    const read = new Promise(resolve => { ended = resolve; });
+    this.#waitProgressRead = Object.assign(read, { reader, askedAt, ended: false });
+    try {
+      if (ahead !== null) {
+        console.debug(`[progress] ${reader} read waits for the read in flight, asked ` +
+          `${Math.round(askedAt - ahead.askedAt)} ms ago by ${ahead.reader}`);
+      }
+      await previous;
+      if (ahead !== null) {
+        console.debug(`[progress] ${reader} read got its turn after ${Math.round(performance.now() - askedAt)} ms`);
+      }
+      const requestedAt = performance.now();
+      return { progress: await this.#session.fetchActiveTranscodeProgress(), requestedAt };
+    } finally {
+      read.ended = true;
+      ended();
+    }
   }
 
   /**
