@@ -3406,10 +3406,10 @@ export class Loading extends StateDerivedView {
    * loading request was in flight — as opposed to a content/logic error.
    * Field-diagnosed: ICE connects, then the channel dies ~6s later while
    * source registration or the playback-plan request is still in flight.
-   * `#onTransportLost`'s automatic reconnect ladder deliberately bails out
-   * while a loading flow is running (`#isProcessing`), on the assumption that
-   * the loading flow's own failure path handles it — this is that path. Not
-   * permanent: a retry acquires a FRESH proxy (`#acquireTransport` never
+   * Both callers run with the file already chosen (`#openingFileIndex` is set).
+   * For the same loss `#onTransportLost` starts the reconnect of that opening,
+   * which replaces this flow's task (epoch bump): the failure raised from this
+   * error is then dropped as stale (`#failPlayback`). Not permanent: a retry acquires a FRESH proxy (`#acquireTransport` never
    * reuses a dead one), so callers should treat it like the data-starvation
    * stall (retryable), not a dead end.
    *
@@ -5053,7 +5053,13 @@ export class Loading extends StateDerivedView {
    * The proxy connection died after being established (not closed by us).
    * With a file playing, capture everything recovery needs BEFORE anything
    * clears the session, then start the automatic reconnect loop. While a
-   * loading flow is in flight its own failure path reports instead.
+   * file is being opened the same loop runs for that opening: the running
+   * wait cannot be answered over a lost transport, so the new playback task
+   * replaces it (epoch bump, pending requests aborted). That cancelled the
+   * opening flow that would finish the start, so the loop rebuilds playback of
+   * the opening's file from its start position and never resumes the player
+   * from its buffer, even when the proxy still holds the session. A loading
+   * flow with no file chosen yet keeps its own failure path.
    *
    * @returns {void}
    */
@@ -5067,11 +5073,14 @@ export class Loading extends StateDerivedView {
     if (this.#rotation) {
       this.#rotation.cancelled = true;
     }
-    if (this.#isProcessing) {
+    const current = this.#session.current;
+    // A file being opened: `#activeFileIndex` is still the previous file (-1 on a
+    // cold start) and the video element stands at 0, so neither says what to resume.
+    const opening = this.#isProcessing && Boolean(current) && this.#openingFileIndex !== null;
+    if (this.#isProcessing && !opening) {
       return;
     }
-    const current = this.#session.current;
-    if (!current || this.#activeFileIndex < 0) {
+    if (!current || (!opening && this.#activeFileIndex < 0)) {
       this.#abandonTransportAcquisition();
       this.#proxy = null;
       this.#transport = null;
@@ -5086,14 +5095,23 @@ export class Loading extends StateDerivedView {
       clearTimeout(this.#stableTimer);
       this.#stableTimer = null;
     }
-    const position =
+    let fileIndex = this.#activeFileIndex;
+    let position =
       this.#videoElement instanceof HTMLVideoElement && Number.isFinite(this.#videoElement.currentTime)
         ? this.#videoElement.currentTime
         : 0;
+    if (opening) {
+      fileIndex = this.#openingFileIndex;
+      position = Number.isFinite(this.#seekPosition.value) ? this.#seekPosition.value : 0;
+      this.#logEvt(
+        `transport lost during loading — reconnecting (file ${fileIndex}, from ${Math.round(position)}s)`
+      );
+    }
     const resume = {
-      fileIndex: this.#activeFileIndex,
+      fileIndex,
       positionSeconds: position,
-      sessionCurrent: current
+      sessionCurrent: current,
+      opening
     };
     this.#resumeState = resume;
     void this.#runPlaybackTask(async () => {
@@ -5107,7 +5125,8 @@ export class Loading extends StateDerivedView {
    * Automatic recovery ladder (see the auto-reconnect OpenSpec change):
    * - Level 1 (seamless): keep the player running from its buffer, rebuild
    *   the connection to the SAME proxy, swap the transport underneath and
-   *   resume fetching — no visible interruption.
+   *   resume fetching — no visible interruption. Never for an opening: its
+   *   flow was cancelled, and only the rebuild finishes the start.
    * - Level 2 (rebuild): re-select (possibly a different proxy) and replay
    *   the file-switch flow with a server-side seek to the captured position.
    * - Level 3 (manual): the error screen with Retry, only after all attempts
@@ -5116,7 +5135,8 @@ export class Loading extends StateDerivedView {
    * Never throws (called from an event callback); cancellation ends it
    * silently. Every attempt is logged on the [torrent-tv] channel.
    *
-   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object }} resume
+   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean }} resume
+   *   `opening` is set when the transport was lost while the file was being opened.
    * @returns {Promise<void>}
    */
   async #autoReconnect(resume) {
@@ -5154,8 +5174,11 @@ export class Loading extends StateDerivedView {
     this.#proxy = null;
 
     // Seamless is only possible over a live hls.js WebRTC transport with a
-    // known proxy to dial back.
+    // known proxy to dial back, and not for an opening: its flow (the wait for
+    // the first segment, the ready signal, the active file) was cancelled by
+    // the loss, so resuming the player from its buffer would leave it unfinished.
     let seamlessPossible =
+      !resume.opening &&
       !!this.#lastProxyDescriptor &&
       !!this.#transport &&
       !this.#transport.isHttp &&

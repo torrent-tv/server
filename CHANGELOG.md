@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.19
+
+### Patch Changes
+
+- When the connection to the proxy is lost while a film is starting, the page now reconnects by itself and carries on from the same place, instead of waiting for ever.
+
 ## 0.69.18
 
 ### Patch Changes
