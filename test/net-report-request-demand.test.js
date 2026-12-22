@@ -172,7 +172,7 @@ function seekRig(t) {
     restated: () => reportNow(),
     startLoad: target => { calls.push(["startLoad", target]); stoppedStreams("FRAG_LOADING"); }
   };
-  return { position, actions, calls, bodies };
+  return { position, actions, calls, bodies, raiseGeneration: () => { generation += 1; return generation; } };
 }
 
 test("a seek calls stopLoad, gets the proxy's answer, sends one net report and only then restarts loading", async (t) => {
@@ -224,3 +224,82 @@ test("a seek that a reset replaced sends no net report and restarts nothing", as
   assert.deepEqual(bodies, []);
   assert.deepEqual(calls, ["stopLoad"]);
 });
+
+// The seek's own messages (torrent-tv/meta#239, AC-53): the `/seek` raises the generation and is handed to the transport
+// before its first `await`; `announced` then sends the report of the new viewing in the same step, so no request of that
+// viewing is ahead of it.
+function announcingSeek(t) {
+  const rig = seekRig(t);
+  let acknowledge;
+  const held = {
+    ...rig.actions,
+    reportSeek: () => {
+      rig.calls.push(`/seek(${rig.raiseGeneration()})`);
+      return new Promise(resolve => { acknowledge = resolve; });
+    },
+    announced: () => reportNow()
+  };
+  return { ...rig, held, answer: () => acknowledge() };
+}
+
+test("after a seek the transport is handed the `/seek`, the net report of the same generation, then the first request of it, then the report at the answer before the load restart",
+  async (t) => {
+    const { position, held, calls, bodies, answer } = announcingSeek(t);
+    const moved = position.move(300, held);
+    await Promise.resolve();
+    calls.push("progress(2)");
+    answer();
+    await moved;
+
+    assert.deepEqual(calls, ["stopLoad", "/seek(2)", "net-report", "progress(2)", "net-report", ["startLoad", 300]]);
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies.map(body => body.generation), [2, 2]);
+  });
+
+test("the report sent with the `/seek` names every stopped stream as stopped for the seek's restatement",
+  async (t) => {
+    const { position, held, bodies, answer } = announcingSeek(t);
+    const moved = position.move(300, held);
+
+    assert.equal(bodies.length, 1, "sent before the answer");
+    assert.deepEqual(bodies[0].requestDemand.streams, {
+      video: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" },
+      audio: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" }
+    });
+    answer();
+    await moved;
+  });
+
+test("of two seeks whose answers arrive second first, each has sent its report with its own generation, and only the later restarts loading",
+  async (t) => {
+    const { position, actions, calls, bodies, raiseGeneration } = seekRig(t);
+    const replies = [];
+    const held = {
+      ...actions,
+      reportSeek: () => { raiseGeneration(); return new Promise(resolve => replies.push(resolve)); },
+      announced: () => reportNow()
+    };
+    const first = position.move(100, held);
+    const second = position.move(500, held);
+    replies[1]();
+    await second;
+    replies[0]();
+    await first;
+
+    assert.deepEqual(bodies.map(body => body.generation), [2, 3, 3], "the two announcements, then the later seek's report at its answer");
+    assert.deepEqual(calls.filter(call => Array.isArray(call)), [["startLoad", 500]]);
+  });
+
+test("a seek whose report to the proxy failed has sent its announcement and restarts nothing",
+  async (t) => {
+    const { position, actions, calls, bodies } = seekRig(t);
+    const failure = new Error("proxy refused");
+    await assert.rejects(position.move(300, {
+      ...actions,
+      reportSeek: async () => { throw failure; },
+      announced: () => reportNow()
+    }), failure);
+
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(calls, ["stopLoad", "net-report"]);
+  });

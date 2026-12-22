@@ -246,3 +246,117 @@ test("a move given no restated calls stopLoad, reportSeek and startLoad, and res
     assert.deepEqual(calls, [["stopLoad"], ["reportSeek", true], ["startLoad", true]]);
     assert.equal(position.restating, false);
   });
+
+/** Lets every promise chain that needs no timer run to its end. */
+async function turns() {
+  for (let turn = 0; turn < 3; turn += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+// `announced` is the page's moment to state the demand of the new viewing: in the same synchronous step that starts
+// `reportSeek`, before the answer is awaited (torrent-tv/meta#239, AC-53).
+test("announced runs with the target in the step that starts reportSeek, inside the window, before any answer",
+  async () => {
+    const position = new SeekPosition();
+    const calls = [];
+    let acknowledge;
+    const moved = position.move(300, {
+      stopLoad: () => calls.push("stopLoad"),
+      reportSeek: async target => {
+        calls.push(["reportSeek begins", target]);
+        await new Promise(resolve => { acknowledge = resolve; });
+        calls.push("reportSeek answered");
+      },
+      announced: target => calls.push(["announced", target, position.restating]),
+      restated: target => calls.push(["restated", target]),
+      startLoad: target => calls.push(["startLoad", target])
+    });
+    assert.deepEqual(calls, ["stopLoad", ["reportSeek begins", 300], ["announced", 300, true]],
+      "all of it before `move` returns its promise");
+    acknowledge();
+    await moved;
+    assert.deepEqual(calls.slice(3), ["reportSeek answered", ["restated", 300], ["startLoad", 300]]);
+    assert.equal(position.restating, false);
+  });
+
+test("a superseded move has announced its own target, and only the later move is restated and restarted",
+  async () => {
+    const position = new SeekPosition();
+    const replies = [];
+    const announced = [];
+    const restated = [];
+    const starts = [];
+    const actions = {
+      stopLoad: idle,
+      reportSeek: () => new Promise(resolve => replies.push(resolve)),
+      announced: target => announced.push(target),
+      restated: target => restated.push(target),
+      startLoad: target => starts.push(target)
+    };
+    const first = position.move(100, actions);
+    const second = position.move(500, actions);
+    replies[1]();
+    await second;
+    replies[0]();
+    await first;
+    assert.deepEqual(announced, [100, 500]);
+    assert.deepEqual(restated, [500]);
+    assert.deepEqual(starts, [500]);
+  });
+
+test("a move whose reportSeek fails has announced once before the rejection, and restating ends", async () => {
+  const position = new SeekPosition();
+  const failure = new Error("proxy refused");
+  const announced = [];
+  await assert.rejects(position.move(300, {
+    stopLoad: idle,
+    reportSeek: async () => { throw failure; },
+    announced: target => announced.push(target),
+    restated: () => assert.fail("a failed seek states nothing more"),
+    startLoad: () => assert.fail("a failed seek restarts nothing")
+  }), failure);
+  assert.deepEqual(announced, [300]);
+  assert.equal(position.restating, false);
+});
+
+test("a throwing announced rejects the move with its error, ends the window, and the later failure of reportSeek is not unhandled",
+  async () => {
+    const unhandled = [];
+    const watch = reason => unhandled.push(reason);
+    process.on("unhandledRejection", watch);
+    try {
+      const position = new SeekPosition();
+      const failure = new Error("announced failed");
+      let failReport;
+      const moved = position.move(300, {
+        stopLoad: idle,
+        reportSeek: () => new Promise((_resolve, reject) => { failReport = reject; }),
+        announced: () => { throw failure; },
+        restated: () => assert.fail("a move that threw states nothing more"),
+        startLoad: () => assert.fail("a move that threw restarts nothing")
+      });
+      // Followed without waiting for it, so a move that never settles fails the assertion instead of hanging.
+      const outcome = { settled: false, error: null };
+      moved.then(() => { outcome.settled = true; }, error => { outcome.settled = true; outcome.error = error; });
+      await turns();
+      assert.equal(outcome.error, failure);
+      assert.equal(position.restating, false);
+      failReport?.(new Error("reportSeek failed later"));
+      await turns();
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", watch);
+    }
+  });
+
+test("a move given no announced is as before: stopLoad, reportSeek, restated, startLoad, restating true to the last", async () => {
+  const position = new SeekPosition();
+  const calls = [];
+  await position.move(300, {
+    stopLoad: () => calls.push(["stopLoad"]),
+    reportSeek: async () => { calls.push(["reportSeek", position.restating]); },
+    restated: () => calls.push(["restated", position.restating]),
+    startLoad: () => calls.push(["startLoad", position.restating])
+  });
+  assert.deepEqual(calls, [["stopLoad"], ["reportSeek", true], ["restated", true], ["startLoad", true]]);
+  assert.equal(position.restating, false);
+});
