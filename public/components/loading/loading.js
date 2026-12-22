@@ -1434,10 +1434,12 @@ export class Loading extends StateDerivedView {
       while (current()) {
         let progress = null;
         let requestedAt = -Infinity;
+        let superseded = false;
         let unread = false;
         try {
-          ({ progress, requestedAt } = await waitTrace.run("S2.1.read-proxy-readiness", () =>
-            this.#readProgressInTurn("seek hold"), { process: "S2.1" }));
+          ({ progress, requestedAt, superseded } = await waitTrace.run("S2.1.read-proxy-readiness", () =>
+            this.#readProgressInTurn("seek hold", current), { process: "S2.1" }));
+          if (superseded) break;
         } catch (error) {
           if (error?.name === "AbortError") break;
           // The proxy refuses the wait: the viewer moves to another one, at this
@@ -1591,10 +1593,17 @@ export class Loading extends StateDerivedView {
    * the session's abort; the page puts no time limit on a proxy that is
    * connected and does not answer.
    *
-   * @returns {Promise<{ progress: object | null, requestedAt: number }>}
+   * The read's right to be sent is checked at its turn, not only when it is
+   * asked for: the wait for the turn can outlast the reason for the read. A read
+   * that `stillWanted` no longer wants sends no request, hands the turn on and
+   * answers `superseded`. The poll asks nothing of it and is never dropped.
+   *
+   * @param {string} reader - Who asks, for the log.
+   * @param {() => boolean} [stillWanted] - Asked at the turn.
+   * @returns {Promise<{ progress: object | null, requestedAt: number, superseded?: boolean }>}
    *   `requestedAt` is taken when the request is sent, after the turn.
    */
-  async #readProgressInTurn(reader) {
+  async #readProgressInTurn(reader, stillWanted = () => true) {
     const previous = this.#waitProgressRead;
     let ended;
     const askedAt = performance.now();
@@ -1607,8 +1616,13 @@ export class Loading extends StateDerivedView {
           `${Math.round(askedAt - ahead.askedAt)} ms ago by ${ahead.reader}`);
       }
       await previous;
+      const waitedMs = Math.round(performance.now() - askedAt);
+      if (!stillWanted()) {
+        console.debug(`[progress] ${reader} read dropped at its turn after ${waitedMs} ms: its seek is no longer held`);
+        return { progress: null, requestedAt: -Infinity, superseded: true };
+      }
       if (ahead !== null) {
-        console.debug(`[progress] ${reader} read got its turn after ${Math.round(performance.now() - askedAt)} ms`);
+        console.debug(`[progress] ${reader} read got its turn after ${waitedMs} ms`);
       }
       const requestedAt = performance.now();
       return { progress: await this.#session.fetchActiveTranscodeProgress(), requestedAt };
