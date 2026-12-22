@@ -158,3 +158,91 @@ test("a throwing stopLoad leaves restating false", async () => {
   }), failure);
   assert.equal(position.restating, false);
 });
+
+// `restated` is the page's moment to state its demand: the proxy has answered the seek, loading has not resumed.
+test("restated runs once, with the target, between the seek's answer and its load restart, still inside the window",
+  async () => {
+    const position = new SeekPosition();
+    const calls = [];
+    await position.move(300, {
+      stopLoad: () => calls.push("stopLoad"),
+      reportSeek: async target => { calls.push(["reportSeek", target]); },
+      restated: target => calls.push(["restated", target, position.restating]),
+      startLoad: target => calls.push(["startLoad", target])
+    });
+    assert.deepEqual(calls, ["stopLoad", ["reportSeek", 300], ["restated", 300, true], ["startLoad", 300]]);
+  });
+
+test("restated is not called when the seek's report failed", async () => {
+  const position = new SeekPosition();
+  const failure = new Error("proxy refused");
+  await assert.rejects(position.move(300, {
+    stopLoad: idle,
+    reportSeek: async () => { throw failure; },
+    restated: () => assert.fail("a failed seek states nothing"),
+    startLoad: () => assert.fail("a failed seek restarts nothing")
+  }), failure);
+  assert.equal(position.restating, false);
+});
+
+test("a superseded seek's late answer calls neither restated nor startLoad, and only the later seek is restated",
+  async () => {
+    const position = new SeekPosition();
+    const replies = [];
+    const restated = [];
+    const starts = [];
+    const actions = {
+      stopLoad: idle,
+      reportSeek: () => new Promise(resolve => replies.push(resolve)),
+      restated: target => restated.push(target),
+      startLoad: target => starts.push(target)
+    };
+    const first = position.move(100, actions);
+    const second = position.move(500, actions);
+    replies[1]();
+    await second;
+    replies[0]();
+    await first;
+    assert.deepEqual(restated, [500]);
+    assert.deepEqual(starts, [500]);
+  });
+
+test("restated is not called after a reset in the window, and the late answer starts no load", async () => {
+  const position = new SeekPosition();
+  let acknowledge;
+  const moved = position.move(500, {
+    stopLoad: idle,
+    reportSeek: () => new Promise(resolve => { acknowledge = resolve; }),
+    restated: () => assert.fail("a reset seek states nothing"),
+    startLoad: () => assert.fail("a reset seek restarts nothing")
+  });
+  position.reset(0);
+  acknowledge();
+  await moved;
+  assert.equal(position.restating, false);
+});
+
+test("a throwing restated ends the window", async () => {
+  const position = new SeekPosition();
+  const failure = new Error("restated failed");
+  await assert.rejects(position.move(100, {
+    stopLoad: idle,
+    reportSeek: async () => {},
+    restated: () => { throw failure; },
+    startLoad: idle
+  }), failure);
+  assert.equal(position.restating, false);
+});
+
+test("a move given no restated calls stopLoad, reportSeek and startLoad, and restating holds from the first to the last",
+  async () => {
+    const position = new SeekPosition();
+    const calls = [];
+    await position.move(300, {
+      stopLoad: () => calls.push(["stopLoad"]),
+      reportSeek: async () => { calls.push(["reportSeek", position.restating]); },
+      startLoad: () => calls.push(["startLoad", position.restating])
+    });
+    assert.deepEqual(calls, [["stopLoad"], ["reportSeek", true], ["startLoad", true]]);
+    assert.equal(position.restating, false);
+  });

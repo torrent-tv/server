@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.9
+
+### Patch Changes
+
+- After a seek, the player now tells the proxy what it still needs as soon as the proxy has answered the seek, before it resumes loading.
+
 ## 0.69.8
 
 ### Patch Changes

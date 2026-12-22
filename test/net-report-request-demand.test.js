@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { SeekPosition } from "../public/domain/seek-position.js";
 import { inFlightStreamsOf } from "../public/domain/request-demand.js";
 import { reportNow, startNetReporter, stopNetReporter } from "../public/domain/net-report.js";
 
@@ -135,4 +136,91 @@ test("the report carries why a stopped stream stopped, as the player states it",
   const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "STOPPED", frag: null } } };
   const { reports } = start(t, { getRequestStreams: now => inFlightStreamsOf(hls, now, "seek-restatement") });
   assert.equal(reports.at(-1).requestDemand.streams.video.stoppedFor, "seek-restatement");
+});
+
+// A seek on the real SeekPosition and the real reporter, with a fake transport and a fake hls. `calls` is the order of
+// what the page, the proxy's answer and the transport did; `bodies` are the net-report bodies sent after the reporter started.
+function seekRig(t) {
+  t.mock.method(performance, "now", () => 12_345);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.after(stopNetReporter);
+  const calls = [];
+  const bodies = [];
+  let generation = 1;
+  const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "FRAG_LOADING", frag: { sn: 7 } },
+    audio: { state: "FRAG_LOADING", frag: { sn: 7 } } } };
+  const position = new SeekPosition();
+  startNetReporter({
+    transport: {
+      fetch: async (_path, request) => { calls.push("net-report"); bodies.push(JSON.parse(request.body)); },
+      requestDemandSnapshot: () => LEDGER
+    },
+    sessionId: "seek-session",
+    getBufferedAheadSec: () => 0,
+    getGeneration: () => generation,
+    getRequestStreams: now => inFlightStreamsOf(hls, now, position.restating ? "seek-restatement" : null)
+  });
+  calls.length = 0;
+  bodies.length = 0;
+  const stoppedStreams = state => {
+    hls.inFlightFragments.main = { state, frag: null };
+    hls.inFlightFragments.audio = { state, frag: null };
+  };
+  const actions = {
+    stopLoad: () => { calls.push("stopLoad"); stoppedStreams("STOPPED"); },
+    reportSeek: async () => { generation += 1; calls.push("reportSeek answered"); },
+    restated: () => reportNow(),
+    startLoad: target => { calls.push(["startLoad", target]); stoppedStreams("FRAG_LOADING"); }
+  };
+  return { position, actions, calls, bodies };
+}
+
+test("a seek calls stopLoad, gets the proxy's answer, sends one net report and only then restarts loading", async (t) => {
+  const { position, actions, calls } = seekRig(t);
+  await position.move(300, actions);
+  assert.deepEqual(calls, ["stopLoad", "reportSeek answered", "net-report", ["startLoad", 300]]);
+});
+
+test("the report of a seek carries the raised generation and the seek's reason on every stopped stream", async (t) => {
+  const { position, actions, bodies } = seekRig(t);
+  await position.move(300, actions);
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].generation, 2);
+  assert.deepEqual(bodies[0].requestDemand.streams, {
+    video: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" },
+    audio: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" }
+  });
+});
+
+test("a seek whose report to the proxy failed sends no net report and restarts nothing", async (t) => {
+  const { position, actions, calls, bodies } = seekRig(t);
+  const failure = new Error("proxy refused");
+  await assert.rejects(position.move(300, { ...actions, reportSeek: async () => { throw failure; } }), failure);
+  assert.deepEqual(bodies, []);
+  assert.deepEqual(calls, ["stopLoad"]);
+});
+
+test("of two seeks whose answers arrive second first, one net report is sent, for the later seek", async (t) => {
+  const { position, actions, calls, bodies } = seekRig(t);
+  const replies = [];
+  const held = { ...actions, reportSeek: () => new Promise(resolve => replies.push(resolve)) };
+  const first = position.move(100, held);
+  const second = position.move(500, held);
+  replies[1]();
+  await second;
+  replies[0]();
+  await first;
+  assert.equal(bodies.length, 1);
+  assert.deepEqual(calls.filter(call => call !== "stopLoad"), ["net-report", ["startLoad", 500]]);
+});
+
+test("a seek that a reset replaced sends no net report and restarts nothing", async (t) => {
+  const { position, actions, calls, bodies } = seekRig(t);
+  let acknowledge;
+  const moved = position.move(300, { ...actions, reportSeek: () => new Promise(resolve => { acknowledge = resolve; }) });
+  position.reset(0);
+  acknowledge();
+  await moved;
+  assert.deepEqual(bodies, []);
+  assert.deepEqual(calls, ["stopLoad"]);
 });

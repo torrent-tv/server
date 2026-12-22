@@ -625,6 +625,13 @@ export class Loading extends StateDerivedView {
             reportedAt = performance.now();
             return answer;
           },
+          restated: () => {
+            try {
+              reportNow();
+            } catch (error) {
+              console.warn(`[torrent-tv][seek] report at the seek answer failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          },
           startLoad: (target) => waitTrace.run("S1.6.restart-hls-at-target",
             () => this.#hlsPlayer.seekTo(target, this.#videoElement),
             { process: "S1.6", targetSeconds: target })
