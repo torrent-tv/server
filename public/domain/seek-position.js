@@ -20,7 +20,13 @@ export class SeekPosition {
     this.#revision += 1;
   }
 
-  async move(position, { stopLoad, reportSeek, startLoad }) {
+  /**
+   * Moves to `position`: stops loading, has the proxy answer the seek, then
+   * resumes loading. `restated(position)` is optional and runs once between the
+   * answer and `startLoad`, still inside the restating window, only for a move
+   * that is still the latest: the page states its demand there.
+   */
+  async move(position, { stopLoad, reportSeek, restated, startLoad }) {
     if (!Number.isFinite(position) || position < 0) return;
     this.value = position;
     const revision = ++this.#revision;
@@ -35,6 +41,7 @@ export class SeekPosition {
     }
     if (revision !== this.#revision) return;
     try {
+      restated?.(position);
       startLoad(position);
     } finally {
       this.#restatingRevision = null;
