@@ -51,3 +51,110 @@ test("changing the file invalidates an outstanding seek", async () => {
   assert.deepEqual(starts, []);
   assert.equal(position.value, 960);
 });
+
+// The window between a seek's stopLoad and its end is what the report states as "seek-restatement".
+const idle = () => {};
+
+test("restating is false before a seek, true while its report waits, false after its load restarted", async () => {
+  const position = new SeekPosition();
+  assert.equal(position.restating, false);
+  let acknowledge;
+  let atReport;
+  const starts = [];
+  const moved = position.move(300, {
+    stopLoad: idle,
+    reportSeek: () => { atReport = position.restating; return new Promise(resolve => { acknowledge = resolve; }); },
+    startLoad: target => starts.push(target)
+  });
+  assert.equal(atReport, true, "true when the report is sent, after stopLoad");
+  assert.equal(position.restating, true);
+  acknowledge();
+  await moved;
+  assert.deepEqual(starts, [300]);
+  assert.equal(position.restating, false);
+});
+
+test("restating is false after the seek's report failed", async () => {
+  const position = new SeekPosition();
+  let fail;
+  const moved = position.move(300, {
+    stopLoad: idle,
+    reportSeek: () => new Promise((_resolve, reject) => { fail = reject; }),
+    startLoad: () => assert.fail("a failed seek restarts nothing")
+  });
+  assert.equal(position.restating, true);
+  fail(new Error("proxy refused"));
+  await assert.rejects(moved, { message: "proxy refused" });
+  assert.equal(position.restating, false);
+});
+
+test("restating is false after a reset in the window, and the late answer starts no load", async () => {
+  const position = new SeekPosition();
+  let acknowledge;
+  const starts = [];
+  const moved = position.move(500, {
+    stopLoad: idle,
+    reportSeek: () => new Promise(resolve => { acknowledge = resolve; }),
+    startLoad: target => starts.push(target)
+  });
+  assert.equal(position.restating, true);
+  position.reset(0);
+  assert.equal(position.restating, false);
+  acknowledge();
+  await moved;
+  assert.deepEqual(starts, []);
+  assert.equal(position.restating, false);
+});
+
+test("a later seek keeps its own window until its own answer, whichever answer comes first", async () => {
+  const position = new SeekPosition();
+  const replies = [];
+  const starts = [];
+  const actions = {
+    stopLoad: idle,
+    reportSeek: () => new Promise(resolve => replies.push(resolve)),
+    startLoad: target => starts.push(target)
+  };
+  const first = position.move(100, actions);
+  const second = position.move(500, actions);
+  assert.equal(position.restating, true, "true between the second stopLoad and the second answer");
+  replies[1]();
+  await second;
+  assert.equal(position.restating, false);
+  replies[0]();
+  await first;
+  assert.deepEqual(starts, [500], "the first's late answer starts no load");
+  assert.equal(position.restating, false);
+});
+
+test("the earlier seek's answer does not end the window of the later seek", async () => {
+  const position = new SeekPosition();
+  const replies = [];
+  const starts = [];
+  const actions = {
+    stopLoad: idle,
+    reportSeek: () => new Promise(resolve => replies.push(resolve)),
+    startLoad: target => starts.push(target)
+  };
+  const first = position.move(100, actions);
+  const second = position.move(500, actions);
+  replies[0]();
+  await first;
+  assert.equal(position.restating, true, "the second seek still waits for its answer");
+  assert.deepEqual(starts, []);
+  replies[1]();
+  await second;
+  assert.equal(position.restating, false);
+  assert.deepEqual(starts, [500]);
+});
+
+test("a throwing stopLoad leaves restating false", async () => {
+  const position = new SeekPosition();
+  const failure = new Error("stopLoad failed");
+  await assert.rejects(position.move(100, {
+    stopLoad: () => { throw failure; },
+    reportSeek: async () => {},
+    startLoad: () => {}
+  }), failure);
+  assert.equal(position.restating, false);
+});

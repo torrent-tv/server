@@ -15,6 +15,9 @@ const MAX_PATH_LENGTH = 200;
 const OUTCOMES = new Set(["completed", "cancelled", "failed", "replaced"]);
 // The hls.js stream states the wire names; any other is reported as `OTHER`.
 const WIRE_STATES = new Set(["STOPPED", "IDLE", "FRAG_LOADING", "PARSING", "PARSED", "ENDED", "ERROR", "WAITING_LEVEL"]);
+// Why the page stopped loading; the proxy reads the same closed set, any other value is dropped.
+export const STOPPED_FOR_SEEK = "seek-restatement";
+const STOPPED_FOR = new Set([STOPPED_FOR_SEEK]);
 const noStreams = () => ({ forwardLimitSeconds: null, streams: { video: null, audio: null } });
 
 /**
@@ -163,14 +166,16 @@ export const requestDemand = new RequestDemand();
 let streamsUnreadable = false;
 const finite = value => typeof value === "number" && Number.isFinite(value);
 
-function streamOf(entry, now) {
+function streamOf(entry, now, stoppedFor) {
   if (!entry || typeof entry !== "object") return null;
   const frag = entry.frag;
   const start = frag?.stats?.loading?.start;
+  const state = WIRE_STATES.has(entry.state) ? entry.state : "OTHER";
   return {
-    state: WIRE_STATES.has(entry.state) ? entry.state : "OTHER",
+    state,
     sn: Number.isSafeInteger(frag?.sn) ? frag.sn : null,
-    releasedAgeMs: finite(start) && now - start > 0 ? now - start : null
+    releasedAgeMs: finite(start) && now - start > 0 ? now - start : null,
+    ...(state === "STOPPED" && STOPPED_FOR.has(stoppedFor) ? { stoppedFor } : {})
   };
 }
 
@@ -179,9 +184,12 @@ function streamOf(entry, now) {
  *
  * @param {object} hls - The hls.js instance.
  * @param {number} [now] - Same clock as `frag.stats.loading.start`.
+ * @param {string | null} [stoppedFor] - Why the page stopped loading
+ *   (`STOPPED_FOR_SEEK`); carried by each `STOPPED` stream entry; any value
+ *   outside `STOPPED_FOR` is dropped.
  * @returns {{ forwardLimitSeconds: number|null, streams: { video: object|null, audio: object|null } }}
  */
-export function inFlightStreamsOf(hls, now = performance.now()) {
+export function inFlightStreamsOf(hls, now = performance.now(), stoppedFor = null) {
   let read;
   try {
     const inFlight = hls?.inFlightFragments;
@@ -191,7 +199,7 @@ export function inFlightStreamsOf(hls, now = performance.now()) {
       const limit = hls.maxBufferLength;
       read = {
         forwardLimitSeconds: finite(limit) && limit > 0 ? limit : null,
-        streams: { video: streamOf(inFlight.main, now), audio: streamOf(inFlight.audio, now) }
+        streams: { video: streamOf(inFlight.main, now, stoppedFor), audio: streamOf(inFlight.audio, now, stoppedFor) }
       };
     }
   } catch (error) {

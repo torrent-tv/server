@@ -130,3 +130,9 @@ test("stream ages and request ages are both measured at snapshotAt", async (t) =
   assert.equal(reported.open[0].releasedAgeMs, expected);
   assert.equal(reported.streams.video.releasedAgeMs, expected);
 });
+
+test("the report carries why a stopped stream stopped, as the player states it", (t) => {
+  const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "STOPPED", frag: null } } };
+  const { reports } = start(t, { getRequestStreams: now => inFlightStreamsOf(hls, now, "seek-restatement") });
+  assert.equal(reports.at(-1).requestDemand.streams.video.stoppedFor, "seek-restatement");
+});

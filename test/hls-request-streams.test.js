@@ -143,3 +143,42 @@ test("a completed read warns nothing", async (t) => {
   const lines = await warnings(t, (read) => { read(readable, 10); });
   assert.deepEqual(lines, []);
 });
+
+const SEEK = "seek-restatement";
+const stopped = { state: "STOPPED", frag: null };
+
+test("a stopped stream says why it stopped when the reason is given", async () => {
+  const inFlightStreamsOf = await load();
+  const hls = { maxBufferLength: 30, inFlightFragments: { main: stopped, audio: { state: "IDLE", frag: null } } };
+  const { streams } = inFlightStreamsOf(hls, 1_000, SEEK);
+  assert.deepEqual(streams.video, { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: SEEK });
+  assert.deepEqual(streams.audio, { state: "IDLE", sn: null, releasedAgeMs: null });
+  assert.equal("stoppedFor" in streams.audio, false);
+});
+
+test("both streams say why they stopped when both are stopped", async () => {
+  const inFlightStreamsOf = await load();
+  const { streams } = inFlightStreamsOf({ maxBufferLength: 30, inFlightFragments: { main: stopped, audio: stopped } }, 1_000, SEEK);
+  assert.equal(streams.video.stoppedFor, SEEK);
+  assert.equal(streams.audio.stoppedFor, SEEK);
+});
+
+test("a stopped stream without a given reason has no stoppedFor", async () => {
+  const inFlightStreamsOf = await load();
+  const { streams } = inFlightStreamsOf({ maxBufferLength: 30, inFlightFragments: { main: stopped } }, 1_000);
+  assert.deepEqual(streams.video, { state: "STOPPED", sn: null, releasedAgeMs: null });
+});
+
+test("an unknown stoppedFor value is dropped from the entry and the known one is kept", async () => {
+  const inFlightStreamsOf = await load();
+  const hls = { maxBufferLength: 30, inFlightFragments: { main: stopped } };
+  const unknown = inFlightStreamsOf(hls, 1_000, "something-else").streams.video;
+  assert.deepEqual(unknown, { state: "STOPPED", sn: null, releasedAgeMs: null });
+  assert.equal(inFlightStreamsOf(hls, 1_000, SEEK).streams.video.stoppedFor, SEEK);
+});
+
+test("a stream that is not stopped has no stoppedFor even when a reason is given", async () => {
+  const inFlightStreamsOf = await load();
+  const { streams } = inFlightStreamsOf({ maxBufferLength: 30, inFlightFragments: { main: fragment("PARSED", 7, 900) } }, 1_000, SEEK);
+  assert.deepEqual(streams.video, { state: "PARSED", sn: 7, releasedAgeMs: 100 });
+});
