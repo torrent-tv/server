@@ -40,16 +40,14 @@ export function demandPathOf(path) {
 export class RequestDemand {
   #records = [];
   #attempts = new Map();
-  #identityCut = false;
   // The cut said last, so a log line is written on the edge and not per report.
-  #said = { open: false, closed: false, identity: false };
+  #said = { open: false, closed: false };
 
   /** Start a new reporter epoch: nothing of the earlier one is reported. */
   reset() {
     this.#records = [];
     this.#attempts = new Map();
-    this.#identityCut = false;
-    this.#said = { open: false, closed: false, identity: false };
+    this.#said = { open: false, closed: false };
   }
 
   /**
@@ -64,9 +62,7 @@ export class RequestDemand {
     const demandPath = demandPathOf(path);
     const key = `${method} ${demandPath}`;
     const attempt = (this.#attempts.get(key) ?? 0) + 1;
-    this.#attempts.delete(key); // re-insert last, so the oldest key is dropped first
     this.#attempts.set(key, attempt);
-    if (this.#attempts.size > MAX_ENTRIES) this.#dropKey(key);
     const handle = { id: `${key} #${attempt}`, demand: { bytes: 0, link: null } };
     this.#records.push({ handle, key, method, path: demandPath, attempt, openedAt: now, closedAt: null, outcome: null,
       bytes: 0, link: null });
@@ -96,11 +92,10 @@ export class RequestDemand {
    * The open requests and those closed in the last `SAMPLE_WINDOW_MS`, each in
    * the order they were opened. `open` keeps the first `MAX_ENTRIES` opened,
    * `closed` the `MAX_ENTRIES` closed most recently; `cut` counts what each
-   * list dropped, and `identity` says an `id` could repeat (first snapshot after
-   * the drop only).
+   * list dropped.
    *
    * @param {number} now
-   * @returns {{ open: object[], closed: object[], cut: { open: number, closed: number, identity: boolean } }}
+   * @returns {{ open: object[], closed: object[], cut: { open: number, closed: number } }}
    */
   snapshot(now) {
     this.#forget(now);
@@ -118,12 +113,10 @@ export class RequestDemand {
     }
     const cut = {
       open: Math.max(0, open.length - MAX_ENTRIES),
-      closed: Math.max(0, closed.length - MAX_ENTRIES),
-      identity: this.#identityCut
+      closed: Math.max(0, closed.length - MAX_ENTRIES)
     };
     // The kept ones are the most recently closed; they stay listed in opening order.
     const kept = new Set([...closed].sort((a, b) => a.closedAgeMs - b.closedAgeMs).slice(0, MAX_ENTRIES));
-    this.#identityCut = false; // an identity cut is reported once, by the report after it
     this.#sayCut(cut);
     return { open: open.slice(0, MAX_ENTRIES), closed: closed.filter(entry => kept.has(entry)), cut };
   }
@@ -137,29 +130,18 @@ export class RequestDemand {
       console.debug("[torrent-tv][demand] closed list no longer cut");
     }
     if (cut.open > 0 && !said.open) console.warn(`[torrent-tv][demand] open list cut: dropped=${cut.open}`);
-    if (cut.identity && !said.identity) console.warn("[torrent-tv][demand] ids may repeat: a live key was dropped");
     said.closed = cut.closed > 0;
     said.open = cut.open > 0;
-    said.identity = cut.identity;
   }
 
-  // A key with no record open or in the window can go without a trace: its next
-  // attempt cannot repeat an id. Only when every key is live is one dropped, and
-  // then an id could repeat, so that is an identity cut.
-  #dropKey(newest) {
-    const live = new Set(this.#records.map(record => record.key));
-    const dead = [...this.#attempts.keys()].find(key => key !== newest && !live.has(key));
-    if (dead !== undefined) {
-      this.#attempts.delete(dead);
-      return;
-    }
-    this.#attempts.delete(this.#attempts.keys().next().value);
-    this.#identityCut = true;
-  }
-
-  // Closed records leave when they are older than the window.
+  // Closed records leave when they are older than the window; a key lives as long as a record of it does, so
+  // `#attempts` is bounded by the records and no number is chosen for it.
   #forget(now) {
     this.#records = this.#records.filter(record => record.closedAt === null || now - record.closedAt <= SAMPLE_WINDOW_MS);
+    const live = new Set(this.#records.map(record => record.key));
+    for (const key of this.#attempts.keys()) {
+      if (!live.has(key)) this.#attempts.delete(key);
+    }
   }
 }
 

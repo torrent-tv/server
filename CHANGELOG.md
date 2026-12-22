@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.11
+
+### Patch Changes
+
+- The player no longer makes the proxy discard its request report when many different segments are requested within half a minute at the start of a film.
+
 ## 0.69.10
 
 ### Patch Changes

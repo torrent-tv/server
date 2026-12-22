@@ -50,7 +50,7 @@ export class RequestDemand {
   reset()                                         // new reporter epoch
   open({ method, path, now })  -> { id, demand }  // demand = { bytes: 0, link: null } filled by WebRtcProxy
   close(id, outcome, now)                          // idempotent; outcome "completed"|"cancelled"|"failed"|"replaced"
-  snapshot(now)  -> { open: Request[], closed: Request[], cut: { open: number, closed: number, identity: boolean } }
+  snapshot(now)  -> { open: Request[], closed: Request[], cut: { open: number, closed: number } }
 }
 export const requestDemand = new RequestDemand();
 export function demandPathOf(path)                // strips `consumer`, keeps `generation`, ≤ 200 chars
@@ -62,10 +62,8 @@ export function inFlightStreamsOf(hls, now = performance.now())
    that method+path in this epoch, whether or not an earlier one is still open
    (identical requests in flight together are separate records with separate
    ids, §7 D3). The map drops a key only when no record of
-   it is open or inside the `closed` window; dropping such a key is not a cut.
-   `cut.identity` is `true` only when a key with a live record must be dropped
-   (an `id` could then repeat), in the first snapshot after that drop and not
-   after it, as the one-shot `truncated` was; the edge log warns once for it.
+   it is open or inside the `closed` window, so it is bounded by the records and
+   no `id` repeats (`live-request-key-kept`; the earlier `cut.identity` is gone).
    (Coordinator amendment 2026-12-19, review round 1
    of server#48: the earlier rule marked normal long sessions as cut; field
    amendment 2026-12-19: the one `truncated` flag became `cut`, §7 D1.)
@@ -87,7 +85,7 @@ export function inFlightStreamsOf(hls, now = performance.now())
    `MAX_ENTRIES` are in the window, the ones kept are the `MAX_ENTRIES` closed
    most recently and `cut.closed` is the number dropped; likewise `open` keeps
    the first `MAX_ENTRIES` opened and `cut.open` is the number dropped. No entry
-   is invented or reordered; `cut` is `{ open: 0, closed: 0, identity: false }`
+   is invented or reordered; `cut` is `{ open: 0, closed: 0 }`
    when nothing was dropped. The constant is defined twice already (`append-service.js`
    L8, `fragment-service.js` L5); the ledger does not add a third: the implementer
    exports it from `fragment-service.js` and imports it in the ledger (the
@@ -171,16 +169,16 @@ npm run lint && node --test test/request-demand.test.js test/proxy-transport-req
 | S-AC-1 | `webrtc-proxy-request-demand.test.js` | the fake channel: `demand.bytes` follows JSON and binary chunks, `link` is `media` for a segment path and a large body and `control` for `/api/…/progress`, abort sends `request-cancel` and the entry closes `cancelled` once with the bytes so far | local + CI |
 | S-AC-2 | `hls-request-streams.test.js` | `inFlightStreamsOf` with a fake `hls`: each wire state by name, `OTHER` for `KEY_LOADING`/`FRAG_LOADING_WAITING_RETRY` and an unknown name (`WAITING_TRACK` and `WAITING_INIT_PTS` are wire names since `audio-waits-reported`), `sn` (0 valid; fraction, string, NaN, beyond safe integer, missing are null), age (null when 0, negative, missing or not a number), `forwardLimitSeconds` (null for 0, negative, infinite, NaN, missing), absent audio, missing `inFlightFragments`; a throw in the read (the `inFlightFragments` getter or a stream's `frag`) gives no streams and logs `hls.js streams could not be read` once per outage: two failed reads warn once for each throw site, failed / completed / failed reads warn twice, a completed read warns nothing | local + CI |
 | S-AC-2 | `net-report-request-demand.test.js` | body has `requestDemand` with `epoch` = `appendEpoch` and `snapshotAt` = `appendSnapshotAt`, the transport snapshot taken at that moment and again on each report, `available:false` without `getRequestStreams` or with a null result, the `http-transport` reason passed on, a new reporter has a new epoch and clears the ledger | local + CI |
-| S-AC-4 | `request-demand.test.js` | `cut` per list: 64 closed whole (`cut.closed` 0); 65 and 90 (the field count) closed in the window give `cut.closed` 1 and 26 and `cut.open` 0, `cut.identity` false; the kept 64 are the ones closed most recently, listed in opening order, none invented or reordered (a long request opened first and closed last is kept); 65 open give `cut.open` 1; more than `MAX_ENTRIES` live keys give `cut.identity` true; a session with many dead keys gives all zero; the snapshot has no `truncated` member | local + CI |
+| S-AC-4 | `request-demand.test.js` | `cut` per list: 64 closed whole (`cut.closed` 0); 65 and 90 (the field count) closed in the window give `cut.closed` 1 and 26 and `cut.open` 0; the kept 64 are the ones closed most recently, listed in opening order, none invented or reordered (a long request opened first and closed last is kept); 65 open give `cut.open` 1; more than `MAX_ENTRIES` live keys are numbered apart and give no `cut.identity`; a session with many dead keys gives all zero; the snapshot has no `truncated` member | local + CI |
 | S-AC-4 | `proxy-transport-request-demand.test.js`, `net-report-request-demand.test.js` | the transport's snapshot and the report body carry `cut` and no `truncated` (the existing assertions on `truncated` at L148, L181, L229-232 and L18, L47, L95 are migrated); an HTTP transport is still exactly `{ available: false, reason: "http-transport" }` | local + CI |
-| S-AC-5 | `request-demand.test.js` | cut log edges with a recording `console`: `closed` cut rising from 0 logs one `console.debug` line naming the dropped count, `MAX_ENTRIES` and the window; the next snapshots with the same cut log nothing; falling to 0 logs one "no longer cut" line; `open` or `identity` cut logs one `console.warn`; `reset` forgets the state; no line when nothing was ever cut | local + CI |
+| S-AC-5 | `request-demand.test.js` | cut log edges with a recording `console`: `closed` cut rising from 0 logs one `console.debug` line naming the dropped count, `MAX_ENTRIES` and the window; the next snapshots with the same cut log nothing; falling to 0 logs one "no longer cut" line; an `open` cut logs one `console.warn`; `reset` forgets the state; no line when nothing was ever cut | local + CI |
 | S-AC-5 | `request-demand.test.js` | two requests of one method and path open together: both are in `open` with ids `#1` and `#2` and one `attempt` each (characterisation of the code today; not marked `todo`, it passes before the change) | local + CI |
 | S-AC-3 | `proxy-transport-request-demand.test.js` | an HTTP transport's real `fetch` receives no `demand` and the response is unchanged | local + CI |
 | S-AC-3 | existing `net-report-*.test.js`, `hls-loader-cancellation.test.js`, `webrtc-control-connection.test.js` | unchanged results; changeset present; `npm run lint` clean | local + CI; CI `Checks` |
 
 3. Not covered, with the reason: a synchronous throw of `fetchFn` (the spec states
    only rejected promises); the eviction of the attempt map beyond `MAX_ENTRIES`
-   (observable only through `cut.identity`, which the cap tests cover); the net
+   (a key now lives as long as a record of it, `live-request-key-kept`); the net
    report's own earlier request listed as `control` (it is an ordinary `fetch`
    of the transport, covered by the control-link test).
 4. Rules and exit. Each new test is marked `{ todo: "S-AC-n" }` and fails before
@@ -233,13 +231,13 @@ Field check: visible tab, 13:00-13:04 UTC, `logs/meta-259-field-20261219T130022Z
    because the `closed` list of a 30 s window held more than 64 entries; it held
    them because control requests close about twice a second and the window is
    time-based; the cut invalidates everything because one flag stood for two
-   different things: a cut of what the schedule needs (`open`, the identity map)
+   different things: a cut of what the schedule needs (`open`)
    and a trim of old history (`closed`), which the proxy reads only to check
    that ids are unique and to take the newest completed size of a control route
    (proxy `request-demand.js` L273, L419-421). A trim of old history cannot
    make an id repeat and cannot hide a live request.
 3. Rule. The page states what it cut, per list, and the proxy decides what is
-   fatal: `cut: { open, closed, identity }` replaces `truncated`. A `closed` cut
+   fatal: `cut: { open, closed }` replaces `truncated`. A `closed` cut
    keeps the `MAX_ENTRIES` records closed most recently, so the newest completed
    size of a frequent route (progress, net report) is kept; it is a count, not
    an invalidity. `MAX_ENTRIES` is not raised: any bound is passed at some

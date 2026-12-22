@@ -145,7 +145,7 @@ test("a WebRTC transport reports the ledger, not an unavailable marker", async (
   assert.notEqual(snapshot.available, false);
   assert.equal(Array.isArray(snapshot.open), true);
   assert.equal(Array.isArray(snapshot.closed), true);
-  assert.deepEqual(snapshot.cut, { open: 0, closed: 0, identity: false });
+  assert.deepEqual(snapshot.cut, { open: 0, closed: 0 });
   assert.equal("truncated" in snapshot, false);
 });
 
@@ -182,7 +182,7 @@ test("a long session of more than 64 distinct paths, each closed record past the
     reported.push(transport.requestDemandSnapshot(clock.now).cut);
   }
   assert.equal(reported.length, 70);
-  assert.deepEqual(reported.filter(cut => cut === undefined || cut.open !== 0 || cut.closed !== 0 || cut.identity), []);
+  assert.deepEqual(reported.filter(cut => cut === undefined || cut.open !== 0 || cut.closed !== 0), []);
 });
 
 test("with waitTrace enabled a client-logs request is in the ledger but writes no trace line", async (t) => {
@@ -218,7 +218,7 @@ test("after a reset the page's new request of the same id stays open when the ol
   calls[1].resolve({ status: 200 });
 });
 
-test("more than 64 distinct paths with a live record each, none cut from open or closed, is an identity cut", async (t) => {
+test("more than 64 distinct paths with a live record each, none cut from open or closed, give a cut of zero", async (t) => {
   const clock = clockAt(t);
   requestDemand.reset();
   const { transport, calls } = pendingTransport();
@@ -231,6 +231,24 @@ test("more than 64 distinct paths with a live record each, none cut from open or
   const { open, closed, cut, truncated } = transport.requestDemandSnapshot(clock.now);
   assert.equal(open.length, 40);
   assert.equal(closed.length, 40);
-  assert.deepEqual(cut, { open: 0, closed: 0, identity: true });
+  assert.deepEqual(cut, { open: 0, closed: 0 });
   assert.equal(truncated, undefined);
+});
+
+test("a path whose records all left the window restarts at attempt 1, one still in the window keeps counting", async (t) => {
+  const clock = clockAt(t);
+  requestDemand.reset();
+  const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: async () => ({ status: 200 }) });
+  const gone = "/transcode/ptd-gone/seg1.m4s";
+  const kept = "/transcode/ptd-kept/seg1.m4s";
+  await transport.fetch(gone);
+  clock.now += 20_000;
+  await transport.fetch(kept);
+  clock.now += 15_000;
+  transport.requestDemandSnapshot(clock.now);
+  const again = [];
+  transport.fetch(gone).catch(() => {});
+  transport.fetch(kept).catch(() => {});
+  for (const entry of transport.requestDemandSnapshot(clock.now).open) again.push(entry.id);
+  assert.deepEqual(again.sort(), [`GET ${gone} #1`, `GET ${kept} #2`]);
 });

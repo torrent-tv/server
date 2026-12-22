@@ -16,7 +16,7 @@ const LEDGER = {
   open: [{ id: "GET /transcode/a/seg7.m4s #1", path: "/transcode/a/seg7.m4s", method: "GET", link: "media",
     attempt: 1, releasedAgeMs: 1_200, receivedBytes: 4_096 }],
   closed: [],
-  cut: { open: 0, closed: 0, identity: false }
+  cut: { open: 0, closed: 0 }
 };
 
 function start(t, { transportExtra, ...options } = {}) {
@@ -94,7 +94,7 @@ test("a new reporter has a new epoch and clears the page's request ledger", asyn
   requestDemand.open({ method: "GET", path: "/api/nr-leftover", now: 0 });
   const second = start(t, { getRequestStreams: () => STREAMS });
   assert.notEqual(second.reports.at(-1).requestDemand.epoch, first.reports.at(-1).requestDemand.epoch);
-  assert.deepEqual(requestDemand.snapshot(1), { open: [], closed: [], cut: { open: 0, closed: 0, identity: false } });
+  assert.deepEqual(requestDemand.snapshot(1), { open: [], closed: [], cut: { open: 0, closed: 0 } });
 });
 
 test("an HTTP transport's requestDemand is exactly the unavailable marker", (t) => {

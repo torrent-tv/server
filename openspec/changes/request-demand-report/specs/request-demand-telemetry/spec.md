@@ -55,16 +55,17 @@ could repeat). When the page has no hls.js instance it SHALL say
 - **GIVEN** 90 requests closed within the last 30 s and `MAX_ENTRIES` 64
 - **THEN** `closed` holds the 64 closed most recently, in the order they were
   opened (a request opened first and closed last is kept), `cut.closed` is 26,
-  `cut.open` is 0, `cut.identity` is `false`, and the report has no `truncated`
+  `cut.open` is 0, and the report has no `truncated`
 
 #### Scenario: Exactly the cap is whole (S-AC-4)
 - **GIVEN** exactly `MAX_ENTRIES` open and exactly `MAX_ENTRIES` closed requests
-- **THEN** `cut` is `{ open: 0, closed: 0, identity: false }`
+- **THEN** `cut` is `{ open: 0, closed: 0 }`
 
-#### Scenario: The identity cut (S-AC-4)
+#### Scenario: Many live keys are numbered apart (S-AC-4)
 - **GIVEN** more than `MAX_ENTRIES` distinct method-and-path keys, every one with a
   record open or inside the 30 s window
-- **THEN** `cut.identity` is `true`, because a key was dropped whose `id` could repeat
+- **THEN** every `id` is unique and `cut` has no `identity` member, because a key is
+  forgotten only when no record of it is live (`live-request-key-kept`)
 
 #### Scenario: A long session is not a cut (S-AC-4)
 - **GIVEN** more than `MAX_ENTRIES` distinct paths opened over time, each closed
@@ -84,7 +85,7 @@ could repeat). When the page has no hls.js instance it SHALL say
   the next, then by 0
 - **THEN** one `[torrent-tv][demand] closed list cut: dropped=26 …` line is
   written at the first, nothing at the second, one `closed list no longer cut`
-  line at the third; an `open` or `identity` cut writes one `console.warn` on its
+  line at the third; an `open` cut writes one `console.warn` on its
   rise; a new reporter epoch starts with no memory of an earlier cut
 
 #### Scenario: Identical requests in flight together (S-AC-5)
