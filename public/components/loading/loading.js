@@ -2027,7 +2027,8 @@ export class Loading extends StateDerivedView {
       throw new Error(Loading.MESSAGES.missingDomNodes);
     }
 
-    this.#session = new TorrentSession(() => undefined);
+    // The session's log lines carry values the proxy sent; control characters are escaped so one value stays one line.
+    this.#session = new TorrentSession((line) => this.#logEvt(line.replace(/\p{Cc}/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)));
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
