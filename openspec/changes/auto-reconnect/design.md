@@ -170,8 +170,10 @@ one exists (references held by torrent-session etc. stay valid).
 
 ## The loss handler
 
-Keep the existing early returns exactly as today (`#isProcessing`, no
-current session / no active file) and the snapshot code (position,
+Keep the existing early returns as written here (`#isProcessing`, no
+current session / no active file; since torrent-tv/meta#247 a loss while a
+file is being opened is not one of them: it reconnects with that opening's
+file and start position, see the spec `transport-recovery`) and the snapshot code (position,
 fileIndex, sessionCurrent → `#resumeState`). Then, instead of dispatching
 `PLAYBACK_FAILED`, call `void this.#autoReconnect(resume)` (async; must
 never throw — catches everything):
@@ -254,8 +256,10 @@ reached today); do not invent a parallel one.
   timeouts.
 - Do NOT remove or bypass the manual Retry path — its event contract
   (`PLAYBACK_FAILED`, `canRetry: true`, `#resumeState`) is unchanged.
-- Do NOT run the loop when the loss arrives while `#isProcessing` or with
-  no active file — the existing early returns stay first.
+- Do NOT run the loop when the loss arrives while `#isProcessing` with no
+  file chosen yet, or with no active file and nothing being opened — the
+  existing early returns stay first. A loss while a file is being opened runs
+  the loop for that opening (torrent-tv/meta#247, spec `transport-recovery`).
 - Do NOT tear down the hls player or clear the video element on the
   same-proxy path — that is the whole point of Level 1.
 - All new user-facing strings live in `Loading.MESSAGES`, English, same
