@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { forecastRunning, viewerNotWaiting } from "./fixtures/forecast-stub.js";
 import { readinessTable } from "./fixtures/readiness-table.js";
 
 // One reading of the proxy's playback forecast (`playbackReadiness`) decides
@@ -17,6 +18,12 @@ function verdictOf(answer) {
   assert.equal(gate.missing, undefined, `public/domain/readiness-gate.js does not load: ${gate.missing?.message}`);
   assert.equal(typeof gate.readinessVerdict, "function", "public/domain/readiness-gate.js exports readinessVerdict");
   return answer === undefined ? gate.readinessVerdict() : gate.readinessVerdict(answer);
+}
+
+function carriesForecast(answer) {
+  assert.equal(gate.missing, undefined, `public/domain/readiness-gate.js does not load: ${gate.missing?.message}`);
+  assert.equal(typeof gate.carriesForecast, "function", "public/domain/readiness-gate.js exports carriesForecast");
+  return gate.carriesForecast(answer);
 }
 
 const ready = { version: 1, ready: true, reason: "trajectory-safe-now", delaySeconds: 0 };
@@ -118,6 +125,25 @@ test("the answer it reads is left as it was", () => {
 
 test("called with nothing it waits as missing", () => {
   assert.deepEqual(verdictOf(undefined), { verdict: "wait", reason: "forecast-missing" });
+});
+
+// The proxy's two answers that carry no forecast are named in one place (torrent-tv/meta#239, AC-49).
+test("a forecast of any other reason carries a forecast", () => {
+  for (const readiness of [ready, notReady, { ...notReady, reason: "init-size-unavailable" },
+    { ...notReady, reason: "not-a-known-reason" }, { version: 1, ready: false }]) {
+    assert.equal(carriesForecast(readiness), true, JSON.stringify(readiness));
+  }
+});
+
+test("each of the two answers that carry no forecast says so", () => {
+  assert.equal(carriesForecast(forecastRunning()), false);
+  assert.equal(carriesForecast(viewerNotWaiting()), false);
+});
+
+test("null, nothing and a string carry no forecast", () => {
+  for (const answer of [null, undefined, "minimum-safe-delay", "forecast-running"]) {
+    assert.equal(carriesForecast(answer), false, String(answer));
+  }
 });
 
 // AC-1: no other page code reads the forecast's version. The chapter answer

@@ -2,7 +2,7 @@ import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS
 import { APP_STATE, isWaiting } from "../../domain/app-state.js";
 import { formatWaitingText, hasReasonText, UNCONFIRMED_TEXT } from "../../domain/waiting-text.js";
 import { WaitingModel } from "../../domain/waiting-model.js";
-import { readinessVerdict } from "../../domain/readiness-gate.js";
+import { carriesForecast, readinessVerdict } from "../../domain/readiness-gate.js";
 
 /**
  * The waiting overlay's text.
@@ -55,6 +55,10 @@ export class WaitingOverlay {
   #lastRenderedText = null;
   /** Reasons already said in the current wait to have no text of their own. @type {Set<string>} */
   #unmappedReasonsSaid = new Set();
+  /** @type {number | null} When the last forecast of the current wait arrived. */
+  #forecastHeldAt = null;
+  /** True once the current run of answers without a forecast has been said. */
+  #noForecastSaid = false;
 
   /**
    * The step the pipeline named, if it named one. A seek runs no pipeline step,
@@ -96,8 +100,13 @@ export class WaitingOverlay {
     const downloadStats = detail?.downloadStats ?? null;
     const transcodeProgress = detail?.transcodeProgress ?? null;
     const readiness = detail?.playbackReadiness;
+    // The proxy says an answer carries no forecast (`forecast-running`,
+    // `viewer-not-waiting`): the overlay keeps the forecast it holds, with its
+    // reason, cushion and output paths, rather than reading the stub as one.
+    const noForecast = readiness !== null && typeof readiness === "object" && !carriesForecast(readiness);
+    const forecastGiven = detail !== null && Object.hasOwn(detail, "playbackReadiness") && !noForecast;
     const unified = this.#model.update({
-      ...(detail && Object.hasOwn(detail, "playbackReadiness") ? { playbackReadiness: readiness } : {}),
+      ...(forecastGiven ? { playbackReadiness: readiness } : {}),
       bufferedAhead: this.#bufferedAhead ?? undefined
     });
     const needed = downloadStats?.resumeNeededBytes;
@@ -114,7 +123,7 @@ export class WaitingOverlay {
       seeders: downloading ? downloadStats?.trackerSeeders : undefined,
       neededBytes: downloading ? needed : undefined,
       downloadedBytes: downloading ? got : undefined,
-      operations: detail && Object.hasOwn(detail, "playbackReadiness") ? readiness?.operations : this.#measurements.operations,
+      operations: forecastGiven ? readiness?.operations : this.#measurements.operations,
       downloadBytesPerSecond: downloading ? downloadStats?.downloadSpeed : undefined,
       remainingBytes: downloading && typeof needed === "number" && typeof got === "number"
         ? Math.max(0, needed - got)
@@ -125,6 +134,17 @@ export class WaitingOverlay {
       readinessReason: unified.reason,
       readinessUnavailable
     });
+    if (forecastGiven) {
+      // `null` is a superseded action: the model holds nothing after it.
+      this.#forecastHeldAt = carriesForecast(readiness) ? performance.now() : null;
+      this.#noForecastSaid = false;
+    } else if (noForecast && !this.#noForecastSaid) {
+      this.#noForecastSaid = true;
+      console.debug(this.#forecastHeldAt === null
+        ? `[wait-text] no forecast held: the answer carries none (${readiness.reason})`
+        : `[wait-text] kept the forecast held for ${((performance.now() - this.#forecastHeldAt) / 1000).toFixed(1)}s: ` +
+          `the answer carries none (${readiness.reason})`);
+    }
     // The line is said only for an answer that keeps the wait and whose line is
     // the unconfirmed text: a ready answer releases the wait (its text is not a
     // wait the overlay explains), and the update text, an estimate or a text of
@@ -185,6 +205,8 @@ export class WaitingOverlay {
     if (waiting && !this.#wasWaiting && !this.#awaitingFirstPresentedFrame) {
       this.#waitSequence += 1;
       this.#unmappedReasonsSaid.clear();
+      this.#forecastHeldAt = null;
+      this.#noForecastSaid = false;
       this.#waitStartedAt = performance.now();
       this.#waitFileIndex = null;
       this.#awaitingFirstPresentedFrame = true;
@@ -217,6 +239,8 @@ export class WaitingOverlay {
       return;
     }
     this.#model.reset();
+    this.#forecastHeldAt = null;
+    this.#noForecastSaid = false;
     this.#bufferedAhead = null;
     this.#measurements = {};
     this.#pipelineStep = "";
@@ -236,6 +260,8 @@ export class WaitingOverlay {
     this.#pipelineStep = "";
     this.#waitSequence += 1;
     this.#unmappedReasonsSaid.clear();
+    this.#forecastHeldAt = null;
+    this.#noForecastSaid = false;
     this.#waitStartedAt = Number.isFinite(detail?.startedAt) ? detail.startedAt : performance.now();
     this.#waitFileIndex = fileIndex;
     this.#awaitingFirstPresentedFrame = true;

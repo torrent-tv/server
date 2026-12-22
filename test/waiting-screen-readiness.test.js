@@ -4,10 +4,11 @@ import test from "node:test";
 import { APP_STATE, isWaiting } from "../public/domain/app-state.js";
 import { WaitingModel } from "../public/domain/waiting-model.js";
 import { formatWaitingText } from "../public/domain/waiting-text.js";
+import { forecastRunning, viewerNotWaiting } from "./fixtures/forecast-stub.js";
 
 // The overlay reads an unsupported forecast version through the readiness gate
 // (torrent-tv/meta#289); the handler is given it like its other imports.
-const { readinessVerdict } = await import("../public/domain/readiness-gate.js").catch(() => ({}));
+const { readinessVerdict, carriesForecast } = await import("../public/domain/readiness-gate.js").catch(() => ({}));
 
 // The overlay says which reason it has no text of its own for (torrent-tv/meta#239, AC-48);
 // the handler is given the page's answer to that and the text it shows instead.
@@ -40,8 +41,10 @@ function fakeConsole() {
 function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
   const shown = [];
   const console = fakeConsole();
-  const Overlay = new Function("CustomEvent", "WaitingModel", "readinessVerdict", "hasReasonText", "UNCONFIRMED_TEXT",
-    "isWaiting", "APP_STATE", "console", "setTimeout", "clearTimeout", "shown", `
+  const clock = { now: 100 };
+  const performance = { now: () => clock.now };
+  const Overlay = new Function("CustomEvent", "WaitingModel", "readinessVerdict", "carriesForecast", "hasReasonText",
+    "UNCONFIRMED_TEXT", "isWaiting", "APP_STATE", "console", "performance", "setTimeout", "clearTimeout", "shown", `
     return class {
       #awaitingFirstPresentedFrame = ${awaitingFirstPresentedFrame};
       #waitSequence = ${waitSequence};
@@ -56,6 +59,8 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
       #measurements = {};
       #model = new WaitingModel();
       #unmappedReasonsSaid = new Set();
+      #forecastHeldAt = null;
+      #noForecastSaid = false;
       #applyStep() {}
       #render() { shown.push({ ...this.#measurements }); }
       ${handler}
@@ -65,11 +70,12 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
       chooseFile(event) { this.#onFileChosen(event); }
       changeState(event) { this.#onStateChanged(event); }
     };
-  `)(FakeCustomEvent, WaitingModel, readinessVerdict, hasReasonText, UNCONFIRMED_TEXT, isWaiting, APP_STATE, console,
-    () => 1, () => {}, shown);
+  `)(FakeCustomEvent, WaitingModel, readinessVerdict, carriesForecast, hasReasonText, UNCONFIRMED_TEXT, isWaiting,
+    APP_STATE, console, performance, () => 1, () => {}, shown);
   const instance = new Overlay();
   return {
     shown,
+    at: milliseconds => { clock.now = milliseconds; },
     said: () => console.lines.filter(line => line.text.startsWith("[wait-text]")),
     receive: detail => instance.receive(new FakeCustomEvent("measured", { detail })),
     chooseFile: detail => instance.chooseFile(new FakeCustomEvent("file-chosen", { detail })),
@@ -176,4 +182,125 @@ test("a new wait after the state turns to waiting says the first reason again", 
   screen.receive(answer("not-a-known-reason"));
 
   assert.deepEqual(screen.said().map(line => line.text), [said("not-a-known-reason"), said("not-a-known-reason")]);
+});
+
+// An answer that carries no forecast leaves the forecast the overlay holds, with its output paths
+// (torrent-tv/meta#239, AC-50).
+const operations = [
+  { track: "video", operation: "copy", inputCodec: "h264", speed: 12 },
+  { track: "audio", operation: "encode", inputCodec: "ac3", outputCodec: "aac", speed: 2 }
+];
+const running = { state: "running" };
+const forecast = () => ({ transcodeProgress: running, playbackReadiness: { ...readiness, operations } });
+const stub = (make = forecastRunning) => ({ transcodeProgress: running, playbackReadiness: make() });
+const kept = (age, reason = "forecast-running") =>
+  `[wait-text] kept the forecast held for ${age}s: the answer carries none (${reason})`;
+const noneHeld = (reason = "forecast-running") =>
+  `[wait-text] no forecast held: the answer carries none (${reason})`;
+
+for (const [name, make] of [["forecast-running", forecastRunning], ["viewer-not-waiting", viewerNotWaiting]]) {
+  test(`the ${name} answer leaves both output path lines and the reason in the text`, () => {
+    const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+    screen.receive(forecast());
+    const held = screen.shown.at(-1);
+    screen.receive(stub(make));
+
+    const measurements = screen.shown.at(-1);
+    assert.deepEqual(measurements.operations, operations);
+    assert.equal(measurements.readinessReason, "minimum-safe-delay");
+    assert.equal(measurements.cushionPercent, held.cushionPercent);
+    assert.equal(measurements.cushionRemainingSeconds, held.cushionRemainingSeconds);
+    const text = formatWaitingText(measurements);
+    assert.match(text, /Video output path: copy h264/);
+    assert.match(text, /Audio output path: encode ac3 to aac/);
+    assert.equal(text.split("\n").at(-1), "Playback readiness has not been confirmed");
+  });
+}
+
+test("the stub's verdict is still a wait", () => {
+  for (const make of [forecastRunning, viewerNotWaiting]) {
+    const answer = make();
+    assert.deepEqual(readinessVerdict({ readiness: answer }), { verdict: "wait", reason: answer.reason });
+  }
+});
+
+test("a stub after a forecast logs one line for the run of stubs, and another after the next forecast", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.at(1000);
+  screen.receive(forecast());
+  screen.at(3400);
+  screen.receive(stub());
+  screen.at(4000);
+  screen.receive(stub());
+  screen.at(5000);
+  screen.receive(forecast());
+  screen.at(5100);
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said(), [{ level: "debug", text: kept("2.4") }, { level: "debug", text: kept("0.1") }]);
+});
+
+test("the line names the reason of the stub that arrived", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.at(0);
+  screen.receive(forecast());
+  screen.at(1500);
+  screen.receive(stub(viewerNotWaiting));
+
+  assert.deepEqual(screen.said().map(line => line.text), [kept("1.5", "viewer-not-waiting")]);
+});
+
+test("a stub as the first answer says that no forecast is held and shows no reason of its own", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said().map(line => line.text), [noneHeld()]);
+  assert.equal(screen.shown.at(-1).readinessReason, "forecast-not-received");
+});
+
+test("a forecast answer is not said", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.receive(forecast());
+  screen.receive(forecast());
+
+  assert.deepEqual(screen.said(), []);
+});
+
+test("a stub after a superseded action's null answer says that no forecast is held", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.receive(forecast());
+  screen.receive({ transcodeProgress: running, playbackReadiness: null });
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said().map(line => line.text), [noneHeld()]);
+});
+
+test("a stub after a file is chosen says that no forecast is held", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: true, waitSequence: 1 });
+  screen.receive(forecast());
+  screen.receive(stub());
+  screen.chooseFile({ fileIndex: 1, originalOpen: true });
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said().map(line => line.text), [kept("0.0"), noneHeld()]);
+});
+
+test("a stub in a new wait after the state turns to waiting says that no forecast is held", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: false, waitSequence: 1 });
+  screen.receive(forecast());
+  screen.receive(stub());
+  screen.changeState(APP_STATE.STALLED);
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said().map(line => line.text), [kept("0.0"), noneHeld()]);
+});
+
+test("a stub after the model is reset says that no forecast is held", () => {
+  const screen = overlay({ awaitingFirstPresentedFrame: false, waitSequence: 1 });
+  screen.receive(forecast());
+  screen.receive(stub());
+  screen.changeState(APP_STATE.ADVANCING);
+  screen.receive(stub());
+
+  assert.deepEqual(screen.said().map(line => line.text), [kept("0.0"), noneHeld()]);
 });
