@@ -3,7 +3,7 @@ import test from "node:test";
 
 const load = () => import("../public/domain/request-demand.js");
 const ledger = async () => new (await load()).RequestDemand();
-const NO_CUT = { open: 0, closed: 0, identity: false };
+const NO_CUT = { open: 0, closed: 0 };
 const WINDOW_MS = 30_000;
 const reportedIds = list => list.map(entry => entry.id);
 
@@ -143,7 +143,7 @@ test("one open request more than MAX_ENTRIES is counted in cut.open and invents 
     opened.push(demand.open({ method: "GET", path: "/api/m", now: index }).id);
   }
   const snapshot = demand.snapshot(1_000);
-  assert.deepEqual(snapshot.cut, { open: 1, closed: 0, identity: false });
+  assert.deepEqual(snapshot.cut, { open: 1, closed: 0 });
   assert.equal(snapshot.open.length, MAX_ENTRIES);
   assert.deepEqual(reportedIds(snapshot.open), opened.slice(0, MAX_ENTRIES));
   const reported = reportedIds(snapshot.open);
@@ -181,23 +181,46 @@ for (const [total, dropped] of [[65, 1], [90, 26]]) {
     }
     demand.close(first, "completed", 1_000);
     const snapshot = demand.snapshot(1_001);
-    assert.deepEqual(snapshot.cut, { open: 0, closed: dropped, identity: false });
+    assert.deepEqual(snapshot.cut, { open: 0, closed: dropped });
     assert.deepEqual(reportedIds(snapshot.closed), [first.id, ...others.slice(dropped)]);
     assert.equal(snapshot.closed.length, MAX_ENTRIES);
     assert.deepEqual(snapshot.open, []);
   });
 }
 
-test("exactly MAX_ENTRIES live keys are not an identity cut", async () => {
+test("exactly MAX_ENTRIES live keys are not cut", async () => {
   const { RequestDemand, MAX_ENTRIES } = await load();
   const demand = new RequestDemand();
   for (let index = 0; index < MAX_ENTRIES; index += 1) demand.open({ method: "GET", path: `/api/k${index}`, now: 0 });
   assert.deepEqual(demand.snapshot(1).cut, NO_CUT);
 });
 
-test("more than MAX_ENTRIES live keys, with no list cut, set cut.identity", async () => {
-  const { RequestDemand } = await load();
-  const demand = new RequestDemand();
+// A key is numbered while any record of it is open or inside the window; 100 keys are more than the lists keep (64).
+const LIVE_KEYS = 100;
+const openKeys = (demand, count, now) => Array.from({ length: count }, (_, index) =>
+  demand.open({ method: "GET", path: `/api/live${index}`, now }));
+
+test("100 live keys, none closed, are all numbered apart, and the first key's next request is #2", async () => {
+  const demand = await ledger();
+  const opened = openKeys(demand, LIVE_KEYS, 0);
+  const again = demand.open({ method: "GET", path: "/api/live0", now: 1 });
+  assert.equal(again.id, "GET /api/live0 #2");
+  assert.equal(new Set([...opened, again].map(handle => handle.id)).size, LIVE_KEYS + 1, "no id repeats");
+});
+
+test("100 live keys give a cut of the lists only: open holds 64, cut.open is 36 and cut has no identity member",
+  async () => {
+    const { MAX_ENTRIES } = await load();
+    const demand = await ledger();
+    openKeys(demand, LIVE_KEYS, 0);
+    const snapshot = demand.snapshot(1);
+    assert.equal(snapshot.open.length, MAX_ENTRIES);
+    assert.deepEqual(snapshot.cut, { open: LIVE_KEYS - MAX_ENTRIES, closed: 0 });
+    assert.equal("identity" in snapshot.cut, false);
+  });
+
+test("live keys in both lists, with no list cut, give a cut of zero and no identity member", async () => {
+  const demand = await ledger();
   for (let index = 0; index < 40; index += 1) {
     demand.close(demand.open({ method: "GET", path: `/api/done${index}`, now: 0 }), "completed", 1);
   }
@@ -205,7 +228,45 @@ test("more than MAX_ENTRIES live keys, with no list cut, set cut.identity", asyn
   const snapshot = demand.snapshot(3);
   assert.equal(snapshot.open.length, 40);
   assert.equal(snapshot.closed.length, 40);
-  assert.deepEqual(snapshot.cut, { open: 0, closed: 0, identity: true });
+  assert.deepEqual(snapshot.cut, NO_CUT);
+});
+
+test("a key whose records all left the window starts again at #1", async () => {
+  const demand = await ledger();
+  demand.close(demand.open({ method: "GET", path: "/api/gone", now: 0 }), "completed", 0);
+  assert.equal(demand.open({ method: "GET", path: "/api/gone", now: 40_000 }).id, "GET /api/gone #1");
+});
+
+test("a key still counts at the last instant of the window of its last record and starts again one millisecond after",
+  async () => {
+    const demand = await ledger();
+    demand.close(demand.open({ method: "GET", path: "/api/edge", now: 0 }), "completed", 1_000);
+    const atTheEdge = demand.open({ method: "GET", path: "/api/edge", now: 1_000 + WINDOW_MS });
+    assert.equal(atTheEdge.id, "GET /api/edge #2");
+    demand.close(atTheEdge, "completed", 1_000 + WINDOW_MS);
+    demand.close(demand.open({ method: "GET", path: "/api/past", now: 0 }), "completed", 1_000);
+    assert.equal(demand.open({ method: "GET", path: "/api/past", now: 1_001 + WINDOW_MS }).id, "GET /api/past #1");
+  });
+
+test("a key with an open request is never forgotten, however long it stays open", async () => {
+  const demand = await ledger();
+  demand.open({ method: "GET", path: "/api/long", now: 0 });
+  assert.equal(demand.open({ method: "GET", path: "/api/long", now: 5 * WINDOW_MS }).id, "GET /api/long #2");
+});
+
+test("a key with a record in the window keeps counting while 100 other keys come and go", async () => {
+  const demand = await ledger();
+  demand.close(demand.open({ method: "GET", path: "/api/kept", now: 0 }), "completed", 10_000);
+  for (const handle of openKeys(demand, LIVE_KEYS, 12_000)) demand.close(handle, "completed", 13_000);
+  assert.equal(demand.open({ method: "GET", path: "/api/kept", now: 20_000 }).id, "GET /api/kept #2");
+});
+
+test("reset forgets every live key: each restarts at #1", async () => {
+  const demand = await ledger();
+  openKeys(demand, LIVE_KEYS, 0);
+  demand.reset();
+  assert.deepEqual([0, 50, LIVE_KEYS - 1].map(index => demand.open({ method: "GET", path: `/api/live${index}`, now: 1 }).id),
+    ["GET /api/live0 #1", "GET /api/live50 #1", `GET /api/live${LIVE_KEYS - 1} #1`]);
 });
 
 test("a session of many distinct paths, each closed past the window, never reports a cut", async () => {
@@ -218,7 +279,7 @@ test("a session of many distinct paths, each closed past the window, never repor
     now += WINDOW_MS + 1_000;
     reported.push(demand.snapshot(now).cut);
   }
-  assert.deepEqual(reported.filter(cut => cut.open !== 0 || cut.closed !== 0 || cut.identity), []);
+  assert.deepEqual(reported.filter(cut => cut.open !== 0 || cut.closed !== 0), []);
   assert.equal(reported.length, MAX_ENTRIES + 6);
   assert.deepEqual(reported[0], NO_CUT);
 });
@@ -293,7 +354,7 @@ test("an open list cut warns once on its rise", async (t) => {
   assert.deepEqual(lines.debug, []);
 });
 
-test("an identity cut warns once on its rise", async (t) => {
+test("many live keys with no list cut are said nowhere: no line says ids may repeat", async (t) => {
   const { RequestDemand } = await load();
   const lines = recordConsole(t);
   const demand = new RequestDemand();
@@ -301,11 +362,9 @@ test("an identity cut warns once on its rise", async (t) => {
     demand.close(demand.open({ method: "GET", path: `/api/done${index}`, now: 0 }), "completed", 1);
   }
   for (let index = 0; index < 40; index += 1) demand.open({ method: "GET", path: `/api/open${index}`, now: 2 });
-  assert.equal(demand.snapshot(3).cut.identity, true);
+  demand.snapshot(3);
   demand.snapshot(4);
-  assert.equal(lines.warn.length, 1);
-  assert.match(lines.warn[0], /ids may repeat: a live key was dropped/);
-  assert.deepEqual(lines.debug, []);
+  assert.deepEqual(lines, { debug: [], warn: [] });
 });
 
 test("reset forgets the cut: the same cut in the next epoch is said again", async (t) => {
