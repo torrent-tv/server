@@ -3,8 +3,24 @@
  * that decides whether the picture may move, at start and after a seek
  * (torrent-tv/meta#289). The contract says a missing forecast, or one of a
  * version the page does not know, does not authorise playback; the proxy sends
- * `null` for a superseded action.
+ * `null` for a superseded action. It also sends two answers that carry no
+ * forecast at all (`forecast-running` and `viewer-not-waiting`, proxy
+ * `docs/browser-proxy-contract.md`); `carriesForecast` names them.
  */
+
+/** The reasons of the proxy's two answers that carry no forecast. */
+const ANSWERS_WITHOUT_FORECAST = new Set(["forecast-running", "viewer-not-waiting"]);
+
+/**
+ * Whether an answer is a forecast, as opposed to one of the two answers the
+ * proxy sends when it has none to give.
+ *
+ * @param {unknown} readiness
+ * @returns {boolean}
+ */
+export function carriesForecast(readiness) {
+  return readiness !== null && typeof readiness === "object" && !ANSWERS_WITHOUT_FORECAST.has(readiness.reason);
+}
 
 /**
  * What one answer of the proxy's forecast means for the picture.

@@ -1,3 +1,5 @@
+import { carriesForecast } from "./readiness-gate.js";
+
 /** Present measured playback readiness and buffer facts. */
 export class WaitingModel {
   #readiness = null;
@@ -13,7 +15,12 @@ export class WaitingModel {
       const next = facts.playbackReadiness && typeof facts.playbackReadiness === "object"
         ? facts.playbackReadiness
         : null;
-      this.#readiness = next;
+      // An answer that carries no forecast leaves the forecast held; `null`
+      // (a superseded action) still replaces it, as the held one describes the
+      // old action.
+      if (next === null || carriesForecast(next)) {
+        this.#readiness = next;
+      }
     }
     if (typeof facts.bufferedAhead === "number" && Number.isFinite(facts.bufferedAhead) && facts.bufferedAhead >= 0) {
       this.#bufferedAhead = facts.bufferedAhead;
