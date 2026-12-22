@@ -5589,7 +5589,8 @@ export class Loading extends StateDerivedView {
             ...playOptions,
             attemptId: playerEpoch
           }),
-        onTranscodeProgress: (progress) => this.#renderTranscodeProgress(progress)
+        onTranscodeProgress: (progress) =>
+          this.#showWaitProgress(progress, fileIndex, () => playerEpoch !== this.#playbackEpoch)
       }));
     } catch (error) {
       // THIS MACHINE HAS NO PLACE FOR IT NOW (roadmap item 97, step 14). Found
@@ -5955,14 +5956,7 @@ export class Loading extends StateDerivedView {
       while (!stopped) {
         try {
           const progress = await this.#session.fetchActiveTranscodeProgress();
-          if (!stopped && progress) {
-            // The supply row follows each progress read, for the file being
-            // opened (`#activeFileIndex` is set only after the start wait).
-            const stats = await this.#fetchBufferingStats(fileIndex, progress.playbackReadiness?.operations);
-            if (stopped) break;
-            if (stats) this.#lastDownloadStats = stats;
-            this.#renderTranscodeProgress(progress);
-          }
+          if (!stopped && progress) await this.#showWaitProgress(progress, fileIndex, () => stopped);
         } catch (error) {
           if (error?.outcome === "output-failed" ||
               (error?.outcome === "no-capacity" && this.#anotherProxyMayServe)) {
@@ -5989,6 +5983,24 @@ export class Loading extends StateDerivedView {
     return () => {
       stopped = true;
     };
+  }
+
+  /**
+   * Show one transcode progress read of a wait: the supply row follows it, for
+   * the file being opened (`#activeFileIndex` is set only after the start
+   * wait), then the progress is rendered. Both waits for the output (the
+   * playlist and the first segment) use it.
+   *
+   * @param {object} progress
+   * @param {number} fileIndex - The file being opened.
+   * @param {() => boolean} [isStopped] - True when the wait ended during the stats read.
+   * @returns {Promise<void>}
+   */
+  async #showWaitProgress(progress, fileIndex, isStopped = () => false) {
+    const stats = await this.#fetchBufferingStats(fileIndex, progress.playbackReadiness?.operations);
+    if (isStopped()) return;
+    if (stats) this.#lastDownloadStats = stats;
+    this.#renderTranscodeProgress(progress);
   }
 
   /**

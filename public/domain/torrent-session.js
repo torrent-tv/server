@@ -585,7 +585,7 @@ export class TorrentSession {
    *   transport: ProxyTransport,
    *   sourceKey?: string,
    *   playHls: (videoElement: HTMLVideoElement, manifestUrl: string) => Promise<void>,
-   *   onTranscodeProgress?: (progress: object) => void,
+   *   onTranscodeProgress?: (progress: object) => void | Promise<void>,
    *   transcodeVideo?: boolean,
    *   transcodeAudio?: boolean,
    *   visiblePicture?: { width: number, height: number } | null,
@@ -875,7 +875,7 @@ export class TorrentSession {
    * @param {import("./proxy-transport.js").ProxyTransport} transport
    * @param {string} sourceKey
    * @param {number} fileIndex
-   * @param {((progress: object) => void) | null} onTranscodeProgress
+   * @param {((progress: object) => void | Promise<void>) | null} onTranscodeProgress
    * @param {boolean} transcodeVideo
    * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: (now: number) => object | null }} options
    * @returns {Promise<{ playlistUrl: string, variantHeight: number, offeredHeights: number[] | null, lookaheadSeconds: number, mediaPlaylistUrl: string }>}
@@ -1256,7 +1256,7 @@ function readOfferedHeights(value) {
  * @param {{
  *   progressUrl?: string,
  *   fetchFn?: (url: string, options?: object) => Promise<Response>,
- *   onProgress?: ((progress: object) => void) | null,
+ *   onProgress?: ((progress: object) => void | Promise<void>) | null,
  *   signal?: AbortSignal | null
  * }} telemetry
  */
@@ -1284,7 +1284,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
     if (progressUrl && onProgress && now - lastProgressPollMs >= 1000) {
       const progress = await fetchTranscodeProgress(progressUrlForGeneration(progressUrl), signal, fetchFn, getGeneration);
       if (progress) {
-        onProgress(progress);
+        await onProgress(progress);
       }
       lastProgressPollMs = now;
     }

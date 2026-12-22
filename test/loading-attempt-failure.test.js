@@ -10,8 +10,9 @@ import { describeFailure, VIEWER_FAILURE_MESSAGES, viewerError } from "../public
 // transport or media player. The source's private fields remain private.
 const source = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8");
 function method(name) {
-  const start = source.indexOf(`  ${name}(`);
-  assert.ok(start >= 0, name);
+  const match = new RegExp(`^  (async )?${name}\\(`, "m").exec(source);
+  assert.ok(match, name);
+  const start = match.index;
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
 
@@ -36,10 +37,10 @@ function loading(events, logged = []) {
     #anotherProxyMayServe = true;
     #lastProgressEstimateTraceKey = null;
     #renderTranscodeProgress(progress) { this.#assertTranscodeProgress(progress); }
-    #fetchBufferingStats() { return null; }
+    async #fetchBufferingStats() { return null; }
     #lastDownloadStats = null;
     ${["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
-      "#assertTranscodeProgress", "#startTranscodeProgressPoll"].map(method).join("\n")}
+      "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress"].map(method).join("\n")}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }
     waitForFailedOutput() { return this.start(async () => {
       const controller = new AbortController();
