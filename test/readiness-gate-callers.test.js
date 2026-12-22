@@ -26,6 +26,8 @@ function method(signature) {
 const pageHelpers = [...source.matchAll(/^function \w*[wW]aitEstimate\w*\(.*?^}$/gms)].map(match => match[0]).join("\n");
 const startMethod = method("async #waitForPrebuffer(");
 const seekMethod = method("async #holdSeekUntilReady(");
+// The seek reads the progress through the method the page's two loops share, once the page has it.
+const readInTurnMethod = source.includes("  async #readProgressInTurn(") ? method("async #readProgressInTurn(") : "";
 
 class HTMLVideoElement { constructor() { this.paused = true; this.error = null; } }
 const waitTrace = { event() {}, open() { return () => {}; }, run(_name, action) { return action(); } };
@@ -110,6 +112,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
     return class {
     #playbackEpoch = 0; #progressPollFailing = false; #anotherProxyMayServe = true; #videoElement = null;
     #holds = harness.holds;
+    #seekHoldLoops = 0; #waitProgressRead = Promise.resolve(); #activeFileIndex = 0; #lastDownloadStats = null;
     #waitingModel = { update: (facts) => { harness.modelUpdates.push(facts); return {}; } };
     #session = { fetchActiveTranscodeProgress: async () => {
       harness.asks.push({ held: harness.holds.holdsSeek(harness.seq) });
@@ -124,9 +127,11 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
     } };
     #publishTranscodeMeasurements(progress) { harness.published.push(progress); }
     #logEvt() {}
+    #noteEffectiveQuality() {} async #fetchBufferingStats() { return null; }
     #moveToAnotherProxy() {} #rebuildAtPosition() {}
     #untilMediaArrivesOr(ms) { harness.waits.push(ms); return Promise.resolve(); }
     #failWith(epoch, error) { harness.failures.push({ epoch, error }); }
+    ${readInTurnMethod}
     ${seekMethod}
     hold(seq, reportedAt) { return this.#holdSeekUntilReady(seq, 0, reportedAt); }
   }`)(HTMLVideoElement, () => 0, consulted.readinessVerdict, pictureHolds.seekHoldAnswer, nextSeekHoldAsk, waitTrace,
