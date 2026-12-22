@@ -830,10 +830,11 @@ export function createHlsPlayer(onLog) {
      * `null` without an hls.js instance (native HLS).
      *
      * @param {number} now - The report's snapshot moment.
+     * @param {string | null} [stoppedFor] - Why the page stopped loading, carried by each stopped stream.
      * @returns {ReturnType<typeof inFlightStreamsOf> | null}
      */
-    requestStreams(now) {
-      return hlsInstance ? inFlightStreamsOf(hlsInstance, now) : null;
+    requestStreams(now, stoppedFor = null) {
+      return hlsInstance ? inFlightStreamsOf(hlsInstance, now, stoppedFor) : null;
     },
     /**
      * The quality variants this stream offers, in the player's own order.

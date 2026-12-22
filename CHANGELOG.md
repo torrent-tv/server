@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.7
+
+### Patch Changes
+
+- The page now says when a video stream is stopped only because it waits for the answer to a seek, so the playback forecast no longer reports that wait as an unknown.
+
 ## 0.69.6
 
 ### Patch Changes
