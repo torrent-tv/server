@@ -5663,6 +5663,8 @@ export class Loading extends StateDerivedView {
     // status ("Preparing first segment… / ETA").
     const preparation = new AbortController();
     const stopProgressPoll = this.#startTranscodeProgressPoll(error => preparation.abort(error), fileIndex);
+    // The poll's progress read still in flight when it stops; the pre-buffer wait takes it as its first read.
+    let handedOver = null;
     try {
       await waitTrace.run("B11.metadata", () => this.#ensureVideoReady({ requireDecodedFrame: false,
         signal: AbortSignal.any([this.#session.abortController.signal, preparation.signal]) }));
@@ -5671,14 +5673,15 @@ export class Loading extends StateDerivedView {
       // status during the cushion fill. Otherwise both write it (poll every ~1 s,
       // pre-buffer every 250 ms) and the text flickers between "ETA…" and
       // "Buffering…".
-      stopProgressPoll();
+      handedOver = stopProgressPoll();
     }
     // Phase 2 — pre-buffer: don't reveal the player until a cushion of video is
     // buffered ahead, so a transient production/delivery dip right after start
     // doesn't immediately stall. The video stays paused (player hidden) so hls.js
     // fills the buffer without draining it; #waitForPrebuffer is the only status
     // writer here.
-    await waitTrace.run("C1.prebuffer", () => this.#waitForPrebuffer(this.#videoElement, playerEpoch, fileIndex));
+    await waitTrace.run("C1.prebuffer",
+      () => this.#waitForPrebuffer(this.#videoElement, playerEpoch, fileIndex, handedOver));
   }
 
   /**
@@ -5689,9 +5692,13 @@ export class Loading extends StateDerivedView {
    * @param {number} [epoch]
    * @param {number} fileIndex - The file being opened; its supply line is read
    *   during the wait.
+   * @param {{ read: Promise<object|null>, requestedAt: number }|null} [handedOver] - The
+   *   progress read the first-segment poll had in flight when it stopped, with
+   *   the time (`performance.now()`) it was asked; the wait's first read, so
+   *   that read is not asked twice and keeps its ask time.
    * @returns {Promise<void>}
    */
-  async #waitForPrebuffer(videoElement, epoch = this.#playbackEpoch, fileIndex) {
+  async #waitForPrebuffer(videoElement, epoch = this.#playbackEpoch, fileIndex, handedOver = null) {
     if (!(videoElement instanceof HTMLVideoElement)) {
       return;
     }
@@ -5723,6 +5730,7 @@ export class Loading extends StateDerivedView {
     // that forecast could have weighed the subtitle reported since.
     let cachedProgressRequestedAt = -Infinity;
     let saidProxyUnaware = false;
+    let handed = handedOver;
     let endSubtitleHold = null;
     const finishSubtitleHold = (outcome) => {
       endSubtitleHold?.({ outcome });
@@ -5757,9 +5765,12 @@ export class Loading extends StateDerivedView {
         lastProgressFetchAt = now;
         aheadAtFetch = aheadNow;
         try {
-          const requestedAt = performance.now();
+          // The first read is the poll's own when it had one in flight; used once, a failure included.
+          const taken = handed;
+          handed = null;
+          const requestedAt = taken?.requestedAt ?? performance.now();
           cachedProgress = await waitTrace.run("C1.1.read-proxy-readiness", () =>
-            this.#session.fetchActiveTranscodeProgress(), { process: "C1.1" });
+            taken?.read ?? this.#session.fetchActiveTranscodeProgress(), { process: "C1.1" });
           cachedProgressRequestedAt = requestedAt;
           // The supply row is read at the same cadence, from the same call
           // the buffering wait uses. Taken once while the file opened, it
@@ -5955,14 +5966,25 @@ export class Loading extends StateDerivedView {
    * @param {(error: Error) => void} onFailure
    * @param {number} fileIndex - The file being opened; its supply line is read
    *   with each progress answer.
-   * @returns {() => void} Stop function.
+   * @returns {() => ({ read: Promise<object|null>, requestedAt: number }|null)} Stop
+   *   function; it returns the progress read still in flight with the time it
+   *   was asked (`performance.now()`), or null, so the next wait can take that
+   *   read as its own instead of asking again.
    */
   #startTranscodeProgressPoll(onFailure, fileIndex) {
     let stopped = false;
+    let reading = null;
     const tick = async () => {
       while (!stopped) {
         try {
-          const progress = await this.#session.fetchActiveTranscodeProgress();
+          let progress;
+          try {
+            reading = { requestedAt: performance.now(), read: null };
+            reading.read = this.#session.fetchActiveTranscodeProgress();
+            progress = await reading.read;
+          } finally {
+            reading = null;
+          }
           if (!stopped && progress) await this.#showWaitProgress(progress, fileIndex, () => stopped);
         } catch (error) {
           if (error?.outcome === "output-failed" ||
@@ -5989,6 +6011,7 @@ export class Loading extends StateDerivedView {
     void tick();
     return () => {
       stopped = true;
+      return reading;
     };
   }
 

@@ -55,9 +55,11 @@ function pageWith(requested, env, published = []) {
     #statsUnreadable = false; #bufferingResumeAnchorByteStart = null; #activeFileIndex = env.activeFileIndex;
     #waitingModel = { update: () => ({ cushionPercent: 0 }) };
     #hlsPlayer = { resumeLoadAt() {} };
-    #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
+    #subtitlePlayback = { startSelection: () => env.startSelection?.() ?? { state: "none" } };
     #transport = env.transport;
     #session = env.session;
+    #videoElement = env.videoElement;
+    #ensureVideoReady(options) { return env.ensureVideoReady(options); }
     #throwIfCancelled() {}
     #logEvt() {}
     #logColdStart() {}
@@ -65,7 +67,8 @@ function pageWith(requested, env, published = []) {
     #renderTranscodeProgress(progress) { env.render(progress, this.#lastDownloadStats); }
     ${names.map(method).join("\n")}
     grow(seconds) { this.#lastBufferedAhead += seconds; }
-    ${names.includes("#waitForPrebuffer") ? "wait(video, fileIndex) { return this.#waitForPrebuffer(video, 0, fileIndex); }" : ""}
+    ${names.includes("#waitForPrebuffer") ? "wait(video, fileIndex, handedOver) { return this.#waitForPrebuffer(video, 0, fileIndex, handedOver); }" : ""}
+    ${names.includes("#waitForStart") ? "start(epoch, fileIndex) { return this.#waitForStart(epoch, fileIndex); }" : ""}
     ${names.includes("#startTranscodeProgressPoll") ? "poll(fileIndex) { return this.#startTranscodeProgressPoll(() => {}, fileIndex); }" : ""}
     ${names.includes("#showWaitProgress") ? "show(progress, fileIndex, isStopped) { return this.#showWaitProgress(progress, fileIndex, isStopped); }" : ""}
     stats(...args) { return this.#fetchBufferingStats(...args); }
@@ -74,7 +77,7 @@ function pageWith(requested, env, published = []) {
     sourceFileIndexesForOperations, { MEASURED: "measured" }, 60_000,
     { dispatchEvent(event) { published.push(event.detail); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-    { event() {}, run(_name, action) { return action(); } }, (resolve) => setImmediate(resolve), env);
+    { event() {}, open() { return () => {}; }, run(_name, action) { return action(); } }, (resolve) => setImmediate(resolve), env);
   return new Component();
 }
 
@@ -316,3 +319,120 @@ for (const [label, fileIndex] of [["-1", -1], ["undefined", undefined]]) {
         ["progress", "render", "playlist", "playlist", "progress", "render", "playlist"]);
     });
 }
+
+// The hand-over between the two start waits. The first-segment poll has a progress read in flight (held by the test)
+// when the player's metadata resolves; the start wait stops the poll and starts the pre-buffer wait. Every request
+// is recorded in `calls`; the first progress answer is the held one, the later ones are `later`.
+function heldFirstRead(calls, later) {
+  let release;
+  let fail;
+  const held = new Promise((resolve, reject) => { release = resolve; fail = reject; });
+  let asked = 0;
+  const { transport } = fakes(calls, { forecasts: [] });
+  const session = {
+    abortController: new AbortController(),
+    registerSourceOnProxy: async () => "torrent:abc",
+    fetchActiveTranscodeProgress: () => {
+      calls.push({ what: "ask" });
+      asked += 1;
+      return asked === 1 ? held : Promise.resolve(later[Math.min(asked - 2, later.length - 1)]);
+    }
+  };
+  return { transport, session, release, fail };
+}
+
+const nextTask = () => new Promise(resolve => setImmediate(resolve));
+const STARTS = ["#waitForStart", "#startTranscodeProgressPoll", "#waitForPrebuffer", "#fetchBufferingStats"];
+
+// Opens the file, lets the poll ask and hold its read, then resolves the metadata while that read is in flight.
+async function metadataDuringPollRead(calls, later, extra = {}, beforeMetadata = async () => {}) {
+  const env = Object.assign(extra, { activeFileIndex: -1, initialStats: null, videoElement: new HTMLVideoElement(),
+    render: () => calls.push({ what: "render" }),
+    startSelection: () => extra.reportedAt === undefined ? { state: "none" } :
+      { state: "reported", trackIndex: 1, reportedAt: extra.reportedAt } });
+  let metadata;
+  env.ensureVideoReady = () => new Promise(resolve => { metadata = resolve; });
+  const read = heldFirstRead(calls, later);
+  Object.assign(env, { transport: read.transport, session: read.session });
+  const page = pageWith(STARTS, env);
+  const starting = page.start(0, OPENING);
+  await nextTask();
+  await beforeMetadata();
+  metadata();
+  await nextTask();
+  return { page, read, starting };
+}
+
+test("metadata resolving while the poll's progress read is in flight: that read is the pre-buffer wait's first read, followed by its supply read before the next progress read",
+  { timeout: 10_000 }, async () => {
+    const calls = [];
+    const { page, read, starting } = await metadataDuringPollRead(calls, [readiness(true)]);
+    read.release(readiness(false));
+    // The page's buffer grows meanwhile, so the next read is asked at once.
+    page.grow(2);
+    await starting;
+    assert.deepEqual(calls.map(call => call.what), ["ask", "stats", "ask", "stats"]);
+    assert.deepEqual(calls.filter(call => call.what === "stats").map(call => call.path),
+      Array(2).fill(`${SOURCE_PATH}${OPENING}`));
+  });
+
+test("the stopped poll renders nothing of the handed-over read's answer",
+  { timeout: 10_000 }, async () => {
+    const calls = [];
+    const { page, read, starting } = await metadataDuringPollRead(calls, [readiness(true)]);
+    read.release(readiness(false));
+    page.grow(2);
+    await starting;
+    assert.deepEqual(calls.filter(call => call.what === "render"), []);
+  });
+
+test("a handed-over read that fails with no-capacity is the pre-buffer wait's failure, with no second progress request",
+  { timeout: 10_000 }, async () => {
+    const calls = [];
+    const { read, starting } = await metadataDuringPollRead(calls, [readiness(true)]);
+    const refusal = Object.assign(new Error("no capacity"), { outcome: "no-capacity" });
+    read.fail(refusal);
+    await assert.rejects(starting, refusal);
+    assert.deepEqual(calls.map(call => call.what), ["ask"]);
+  });
+
+test("a poll stopped between its reads returns null", { timeout: 10_000 }, async () => {
+  const calls = [];
+  const env = { activeFileIndex: -1, initialStats: null };
+  let stop;
+  let stopped = "never stopped";
+  env.render = () => { stopped = stop(); };
+  Object.assign(env, fakes(calls, { forecasts: [readiness(false)] }));
+  stop = pageWith(["#startTranscodeProgressPoll", "#fetchBufferingStats"], env).poll(OPENING);
+  while (stopped === "never stopped") await nextTask();
+  assert.equal(stopped, null);
+});
+
+test("a pre-buffer wait given no read sends its own first progress request, then its supply read", { timeout: 10_000 }, async () => {
+  const calls = [];
+  const env = { activeFileIndex: -1, initialStats: null, render() {} };
+  Object.assign(env, fakes(calls, { forecasts: [readiness(true)] }));
+  await pageWith(["#waitForPrebuffer", "#fetchBufferingStats"], env).wait(new HTMLVideoElement(), OPENING, null);
+  assert.deepEqual(calls.map(call => call.what), ["ask", "stats"]);
+});
+
+test("the handed-over read keeps the time the poll asked it: a subtitle answered after that is not weighed by it",
+  { timeout: 10_000 }, async () => {
+    const calls = [];
+    const env = {};
+    // The poll asks its read; the subtitle is answered after that; the metadata resolves after the answer.
+    const { page, read, starting } = await metadataDuringPollRead(calls, [readiness(true, { subtitles: [] })], env, async () => {
+      await nextTask();
+      env.reportedAt = performance.now();
+      await nextTask();
+    });
+    let ended = false;
+    void starting.then(() => { ended = true; });
+    read.release(readiness(true, { subtitles: [] }));
+    for (let turn = 0; turn < 20; turn += 1) await nextTask();
+    assert.equal(ended, false, "the wait ended on a read that was asked before the subtitle was answered");
+    // A read asked after the answer has weighed it: the wait ends on that one.
+    page.grow(2);
+    await starting;
+    assert.equal(calls.filter(call => call.what === "ask").length, 2);
+  });
