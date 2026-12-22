@@ -1,6 +1,6 @@
 import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS } from "../../shared/events.js";
 import { APP_STATE, isWaiting } from "../../domain/app-state.js";
-import { formatWaitingText } from "../../domain/waiting-text.js";
+import { formatWaitingText, hasReasonText, UNCONFIRMED_TEXT } from "../../domain/waiting-text.js";
 import { WaitingModel } from "../../domain/waiting-model.js";
 import { readinessVerdict } from "../../domain/readiness-gate.js";
 
@@ -53,7 +53,8 @@ export class WaitingOverlay {
   #wasWaiting = false;
   #awaitingFirstPresentedFrame = false;
   #lastRenderedText = null;
-
+  /** Reasons already said in the current wait to have no text of their own. @type {Set<string>} */
+  #unmappedReasonsSaid = new Set();
 
   /**
    * The step the pipeline named, if it named one. A seek runs no pipeline step,
@@ -102,6 +103,8 @@ export class WaitingOverlay {
     const needed = downloadStats?.resumeNeededBytes;
     const got = downloadStats?.resumeDownloadedBytes;
     const usable = transcodeProgress && transcodeProgress.state !== "failed";
+    const readinessUnavailable = usable &&
+      readinessVerdict({ readiness }).reason === "forecast-version-unsupported";
     // Download and processing can be active concurrently.
     const downloading = typeof needed === "number" && typeof got === "number"
       ? got < needed
@@ -120,9 +123,18 @@ export class WaitingOverlay {
       cushionRemainingSeconds: usable ? unified.cushionRemainingSeconds ?? undefined : undefined,
       etaSeconds: unified.etaSeconds ?? undefined,
       readinessReason: unified.reason,
-      readinessUnavailable: usable &&
-        readinessVerdict({ readiness }).reason === "forecast-version-unsupported"
+      readinessUnavailable
     });
+    // The line is said only for an answer that keeps the wait and whose line is
+    // the unconfirmed text: a ready answer releases the wait (its text is not a
+    // wait the overlay explains), and the update text, an estimate or a text of
+    // the reason's own take the line otherwise.
+    const showsUnconfirmed = readiness?.ready !== true && !readinessUnavailable && typeof unified.etaSeconds !== "number" &&
+      !hasReasonText(unified.reason);
+    if (showsUnconfirmed && !this.#unmappedReasonsSaid.has(unified.reason)) {
+      this.#unmappedReasonsSaid.add(unified.reason);
+      console.debug(`[wait-text] reason ${unified.reason} has no text of its own; shown as "${UNCONFIRMED_TEXT}"`);
+    }
     this.#applyStep();
     this.#render();
   };
@@ -172,6 +184,7 @@ export class WaitingOverlay {
     const waiting = isWaiting(state);
     if (waiting && !this.#wasWaiting && !this.#awaitingFirstPresentedFrame) {
       this.#waitSequence += 1;
+      this.#unmappedReasonsSaid.clear();
       this.#waitStartedAt = performance.now();
       this.#waitFileIndex = null;
       this.#awaitingFirstPresentedFrame = true;
@@ -222,6 +235,7 @@ export class WaitingOverlay {
     this.#measurements = {};
     this.#pipelineStep = "";
     this.#waitSequence += 1;
+    this.#unmappedReasonsSaid.clear();
     this.#waitStartedAt = Number.isFinite(detail?.startedAt) ? detail.startedAt : performance.now();
     this.#waitFileIndex = fileIndex;
     this.#awaitingFirstPresentedFrame = true;
