@@ -26,18 +26,18 @@ test("the playlist wait shows each progress read through the shared handler for 
   });
 
 // The seek method cut out of the page over fakes, with the real SeekPosition. `reportNow` is the fake under test.
-function seekingPage(reportNow, calls, logged) {
+function seekingPage(reportNow, calls, logged, session = { reportSeek: async () => { calls.push("reportSeek"); return {}; } }) {
   const start = source.indexOf("  async #moveToPosition(");
   assert.ok(start >= 0, "#moveToPosition");
   const method = source.slice(start, source.indexOf("\n  }\n", start) + 4);
-  const Component = new Function("SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", `return class {
+  const Component = new Function("SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", "session", `return class {
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
     #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #activeFileIndex = -1;
     #videoElement = {}; #holds = { beginSeek: () => null, releaseSeek() {} };
     #waitingModel = { reset() {} };
     #hlsPlayer = { isActive: () => false, stopLoad: () => calls.push("stopLoad"), seekTo: () => calls.push("startLoad") };
-    #session = { reportSeek: async () => { calls.push("reportSeek"); return {}; } };
+    #session = session;
     #writeHistory() {}
     #holdSeekUntilReady() {}
     #logEvt(line) { logged.push(line); }
@@ -47,18 +47,65 @@ function seekingPage(reportNow, calls, logged) {
     move(position) { return this.#moveToPosition(position); }
   }`);
   return { page: new (Component(SeekPosition, reportNow,
-    { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged))() };
+    { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged, session))() };
 }
 
-test("a failing report at the seek answer is logged once and does not stop loading",
+/** Every line the page said about the seek, whichever way it writes it. */
+function saidLines(t, logged) {
+  const lines = [];
+  for (const level of ["debug", "log", "info", "warn"]) t.mock.method(console, level, text => { lines.push(String(text)); });
+  return () => [...logged, ...lines];
+}
+
+test("a failing report with the seek and a failing report at its answer are each logged once and neither stops loading",
   { timeout: 10_000 }, async (t) => {
     const calls = [];
     const logged = [];
-    const warned = t.mock.method(console, "warn", () => {});
+    const said = saidLines(t, logged);
     const { page } = seekingPage(() => { calls.push("reportNow"); throw new Error("net reporter is down"); }, calls, logged);
     await page.move(30);
-    assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "startLoad"]);
-    const said = [...logged, ...warned.mock.calls.map(call => String(call.arguments[0]))]
-      .filter(line => line.includes("report at the seek answer failed"));
-    assert.deepEqual(said, ["[torrent-tv][seek] report at the seek answer failed: net reporter is down"]);
+    assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "reportNow", "startLoad"]);
+    assert.deepEqual(said().filter(line => line.includes("failed: net reporter is down")), [
+      "[torrent-tv][seek] report with the seek failed: net reporter is down",
+      "[torrent-tv][seek] report at the seek answer failed: net reporter is down"
+    ]);
+  });
+
+test("the page announces its demand with the seek, before the answer, and says which generation it stated",
+  { timeout: 10_000 }, async (t) => {
+    const calls = [];
+    const logged = [];
+    const said = saidLines(t, logged);
+    let answer;
+    const session = {
+      viewGeneration: 4,
+      reportSeek: () => { calls.push("reportSeek"); return new Promise(resolve => { answer = resolve; }); }
+    };
+    const { page } = seekingPage(() => calls.push("reportNow"), calls, logged, session);
+    const moved = page.move(30.5);
+
+    assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow"], "announced in the step that sends the /seek");
+    assert.deepEqual(said().filter(line => line.includes("seek announced")),
+      ["seek announced: net report sent with the /seek to 30.5s, generation 4"]);
+    answer({});
+    await moved;
+    assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "reportNow", "startLoad"]);
+    assert.equal(said().filter(line => line.includes("seek announced")).length, 1, "the report at the answer is not an announcement");
+  });
+
+test("a failing report with the seek is logged once and the seek still restarts loading, with no announcement line",
+  { timeout: 10_000 }, async (t) => {
+    const calls = [];
+    const logged = [];
+    const said = saidLines(t, logged);
+    let reports = 0;
+    const { page } = seekingPage(() => { reports += 1; calls.push("reportNow"); if (reports === 1) throw new Error("net reporter is down"); },
+      calls, logged);
+    await page.move(30);
+
+    assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "reportNow", "startLoad"]);
+    assert.deepEqual(said().filter(line => line.includes("report with the seek failed")),
+      ["[torrent-tv][seek] report with the seek failed: net reporter is down"]);
+    assert.equal(said().some(line => line.includes("seek announced")), false);
+    assert.equal(said().some(line => line.includes("report at the seek answer failed")), false);
   });

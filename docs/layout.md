@@ -35,9 +35,11 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   `WAITING_INIT_PTS` and `WAITING_TRACK` among them (a stopped stream carries
   `stoppedFor` while `SeekPosition.restating` holds, during a seek's
   restatement); the net report sends both as `requestDemand` at the append
-  snapshot moment. A seek also sends a net report at the proxy's `/seek` answer,
-  before `startLoad` (`SeekPosition.move`'s `restated`), so the proxy reads the
-  raised generation's demand before the first request of the new loading.
+  snapshot moment. A seek also sends a net report in the step that sends the
+  `/seek`, before the page waits for the answer (`SeekPosition.move`'s
+  `announced`), so the proxy reads the raised generation's demand before any
+  request of it, and another at the proxy's `/seek` answer, before `startLoad`
+  (`restated`).
 - `components/loading/loading.js` moves the viewer to another proxy when the
   proxy answers a progress request `409` with `outcome: "no-capacity"` during
   the start wait, a seek hold or a stall (`#moveToAnotherProxy`): the file is

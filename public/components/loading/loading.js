@@ -643,6 +643,17 @@ export class Loading extends StateDerivedView {
             reportedAt = performance.now();
             return answer;
           },
+          // In the step that sends the `/seek`, so the proxy reads the demand of the new
+          // generation before any request of it.
+          announced: (target) => {
+            try {
+              reportNow();
+            } catch (error) {
+              console.warn(`[torrent-tv][seek] report with the seek failed: ${error instanceof Error ? error.message : String(error)}`);
+              return;
+            }
+            this.#logEvt(`seek announced: net report sent with the /seek to ${target.toFixed(1)}s, generation ${this.#session.viewGeneration}`);
+          },
           restated: () => {
             try {
               reportNow();
