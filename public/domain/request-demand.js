@@ -14,7 +14,9 @@ export const MAX_ENTRIES = 64;
 const MAX_PATH_LENGTH = 200;
 const OUTCOMES = new Set(["completed", "cancelled", "failed", "replaced"]);
 // The hls.js stream states the wire names; any other is reported as `OTHER`.
-const WIRE_STATES = new Set(["STOPPED", "IDLE", "FRAG_LOADING", "PARSING", "PARSED", "ENDED", "ERROR", "WAITING_LEVEL"]);
+// WAITING_INIT_PTS and WAITING_TRACK are the audio stream's waits.
+const WIRE_STATES = new Set(["STOPPED", "IDLE", "FRAG_LOADING", "PARSING", "PARSED", "ENDED", "ERROR", "WAITING_LEVEL",
+  "WAITING_INIT_PTS", "WAITING_TRACK"]);
 // Why the page stopped loading; the proxy reads the same closed set, any other value is dropped.
 export const STOPPED_FOR_SEEK = "seek-restatement";
 const STOPPED_FOR = new Set([STOPPED_FOR_SEEK]);

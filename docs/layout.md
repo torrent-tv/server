@@ -31,7 +31,8 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   does not see it, sends it `tunnel-unseen` (`WebRtcProxy.reportTunnelUnseen`).
 - `domain/request-demand.js` — the page's request ledger: `ProxyTransport.fetch`
   opens and closes each request (id, attempt, link, bytes, outcome), and
-  `inFlightStreamsOf` reads the hls.js stream states (a stopped stream carries
+  `inFlightStreamsOf` reads the hls.js stream states, the audio stream's waits
+  `WAITING_INIT_PTS` and `WAITING_TRACK` among them (a stopped stream carries
   `stoppedFor` while `SeekPosition.restating` holds, during a seek's
   restatement); the net report sends both as `requestDemand` at the append
   snapshot moment. A seek also sends a net report at the proxy's `/seek` answer,
