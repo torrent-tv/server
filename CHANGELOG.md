@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.16
+
+### Patch Changes
+
+- One click on the time bar now sends one seek to the proxy instead of two, because the player no longer reports the position it sets itself when it restarts loading at the seek target as a second seek by the viewer.
+
 ## 0.69.15
 
 ### Patch Changes

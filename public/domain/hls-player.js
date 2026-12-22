@@ -34,29 +34,42 @@ function isNativeHlsSupported(videoElement) {
 }
 
 /**
- * Put the element back where it was after a recovery rebuilt its source.
+ * Put the element at a position: back where it was after a recovery rebuilt its
+ * source, or at the target of a seek whose loading restarts.
  *
  * The position cannot simply be assigned: at the moment of recovery the media
  * has no duration yet — `readyState` is 0 — and an assignment is discarded. It
  * is applied as soon as the element knows its duration, and only if it has
  * actually landed somewhere else.
  *
+ * A seek's restart passes `onSeekRestart`, called with the position just before
+ * the assignment, so that the player's own move is recorded before the element
+ * fires the `seeking` it causes; its log line names the seek restart, with the
+ * element's value and the target unrounded. The rebuild passes nothing.
+ *
  * @param {HTMLVideoElement} videoElement
  * @param {number} seconds
+ * @param {((seconds: number) => void) | null} [onSeekRestart]
  * @returns {void}
  */
 const pendingRestores = new WeakMap();
 
-function restorePosition(videoElement, seconds) {
+function restorePosition(videoElement, seconds, onSeekRestart = null) {
   if (!(videoElement instanceof HTMLVideoElement)) {
     return;
   }
   pendingRestores.get(videoElement)?.();
   const apply = () => {
     pendingRestores.delete(videoElement);
-    if (videoElement.currentTime !== seconds) {
+    const was = videoElement.currentTime;
+    if (was !== seconds) {
+      onSeekRestart?.(seconds);
       videoElement.currentTime = seconds;
-      console.debug(`[torrent-tv][hls] position restored to ${seconds.toFixed(1)}s after recovery`);
+      console.debug(
+        onSeekRestart === null
+          ? `[torrent-tv][hls] position restored to ${seconds.toFixed(1)}s after recovery`
+          : `[torrent-tv][hls] seek restart: position set to ${seconds}s, the element was at ${was}s`,
+      );
     }
   };
   if (videoElement.readyState >= 1) {
@@ -1079,7 +1092,16 @@ export function createHlsPlayer(onLog) {
     seekTo(position, videoElement) {
       if (!hlsInstance || !Number.isFinite(position) || position < 0) return false;
       hlsInstance.stopLoad();
-      restorePosition(videoElement, position);
+      restorePosition(videoElement, position, seconds => {
+        ownMove = {
+          from: seconds,
+          to: seconds,
+          at: Date.now(),
+          withinMs: null,
+          consume: true,
+          reason: `restarted loading at the seek target ${seconds.toFixed(1)}s`,
+        };
+      });
       hlsInstance.startLoad(position);
       return true;
     },
