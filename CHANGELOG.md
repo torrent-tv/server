@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.18
+
+### Patch Changes
+
+- When a second seek follows closely after the first, the waiting screen no longer sends the first seek's queued progress request, so the second seek gets its forecast without waiting for a request nobody uses.
+
 ## 0.69.17
 
 ### Patch Changes

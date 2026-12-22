@@ -141,6 +141,7 @@ function page(env) {
       hold(seq, reportedAt = 0) { return this.#holdSeekUntilReady(seq, 0, reportedAt); }
       show() { return this.#showBuffering(); }
       held() { return this.#lastDownloadStats; }
+      newPlayback() { this.#playbackEpoch += 1; }
     };
   `)(HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, sourceFileIndexesForOperations,
     { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
@@ -462,3 +463,124 @@ test("a read that waits for the turn says so on its edges, and a read that finds
     "[progress] seek hold read got its turn after 200 ms"
   ]);
 });
+
+// A seek hold loop that a later seek replaced sends no progress request at its turn (torrent-tv/meta#239, AC-54): the
+// read's right to be sent is checked when it gets the turn, not only when it is asked for.
+const DROPPED = /^\[progress\] seek hold read dropped at its turn after (\d+) ms: its seek is no longer held$/;
+const droppedIn = lines => lines.filter(line => line.includes("dropped"));
+
+test("a queued read of a replaced loop sends nothing at its turn, and the later loop's read follows at once",
+  { timeout: BOUND }, async t => {
+    const pollRead = deferred();
+    const env = environment({ progress: [{ answer: waiting(), hold: pollRead.promise }, releasing(), releasing()] });
+    const logged = progressLines(t, env);
+    const screen = page(env);
+    const poll = track(screen.show());
+    await settle();
+    const earlier = track(screen.hold(env.holds.beginSeek()));
+    await settle();
+    const later = track(screen.hold(env.holds.beginSeek()));
+    await settle();
+    assert.equal(env.count("progress"), 1, "only the poll's read is in flight");
+    env.clock.now = 1599;
+    pollRead.resolve();
+    await settle();
+
+    assert.equal(env.count("progress"), 2, "the poll's, then the later loop's; the replaced loop sent none");
+    assert.equal(env.maxInFlight, 1, "at most one progress request in flight at any time");
+    assert.equal(earlier.ended && later.ended && poll.ended, true);
+    assert.equal(env.count("stats"), 1, "only the poll's pass reads the supply line");
+    const dropped = droppedIn(logged());
+    assert.equal(dropped.length, 1);
+    assert.match(dropped[0], DROPPED);
+    assert.equal(DROPPED.exec(dropped[0])[1], "599", "the wait of the field case, on the fake clock");
+  });
+
+test("a read already sent when a later seek takes the hold ends with its answer and logs no `dropped` line",
+  { timeout: BOUND }, async t => {
+    const earlierRead = deferred();
+    const env = environment({ progress: [{ answer: waiting(), hold: earlierRead.promise }, releasing()] });
+    const logged = progressLines(t, env);
+    const screen = page(env);
+    const earlier = track(screen.hold(env.holds.beginSeek()));
+    await settle();
+    const later = track(screen.hold(env.holds.beginSeek()));
+    await settle();
+    assert.equal(env.count("progress"), 1);
+    earlierRead.resolve();
+    await settle();
+
+    assert.equal(env.count("progress"), 2, "the later loop's first request follows the answer");
+    assert.equal(env.count("stats"), 0, "the earlier loop reads no supply line and the later one is released");
+    assert.equal(earlier.ended && later.ended, true);
+    assert.deepEqual(droppedIn(logged()), []);
+  });
+
+test("a read whose loop still holds the seek is sent at its turn, with no `dropped` line", { timeout: BOUND }, async t => {
+  const pollRead = deferred();
+  const env = environment({ progress: [{ answer: waiting(), hold: pollRead.promise }, releasing()] });
+  const logged = progressLines(t, env);
+  const screen = page(env);
+  const poll = track(screen.show());
+  await settle();
+  const loop = track(screen.hold(env.holds.beginSeek()));
+  await settle();
+  env.clock.now = 1200;
+  pollRead.resolve();
+  await settle();
+
+  assert.equal(env.count("progress"), 2);
+  assert.equal(loop.ended && poll.ended, true);
+  assert.deepEqual(droppedIn(logged()), []);
+  assert.equal(logged().includes("[progress] seek hold read got its turn after 200 ms"), true);
+});
+
+test("a read whose playback epoch changed while it waited is dropped at its turn", { timeout: BOUND }, async t => {
+  const pollRead = deferred();
+  const env = environment({ progress: [{ answer: waiting(), hold: pollRead.promise }, releasing()] });
+  const logged = progressLines(t, env);
+  const screen = page(env);
+  track(screen.show());
+  await settle();
+  const loop = track(screen.hold(env.holds.beginSeek()));
+  await settle();
+  screen.newPlayback();
+  env.clock.now = 1300;
+  pollRead.resolve();
+  await settle();
+
+  assert.equal(env.count("progress"), 1, "the poll's read only");
+  assert.equal(loop.ended, true);
+  const dropped = droppedIn(logged());
+  assert.equal(dropped.length, 1);
+  assert.match(dropped[0], DROPPED);
+});
+
+test("the poll's read is sent at its turn even when a seek has taken the picture's hold, and no `dropped` line names it",
+  { timeout: BOUND }, async t => {
+    const env = environment({ progress: [waiting(), waiting()] });
+    const logged = progressLines(t, env);
+    const screen = page(env);
+    await screen.show();
+    env.forget();
+    env.tick();
+    env.holds.beginSeek();
+    await settle();
+
+    assert.equal(env.count("progress"), 1);
+    assert.deepEqual(droppedIn(logged()), []);
+  });
+
+test("a loop that asks with the turn free and loses the hold in the same step sends nothing and logs only the `dropped` line",
+  { timeout: BOUND }, async t => {
+    const env = environment({ progress: [waiting()] });
+    const logged = progressLines(t, env);
+    const screen = page(env);
+    const loop = track(screen.hold(env.holds.beginSeek()));
+    env.holds.beginSeek();
+    await settle();
+
+    assert.equal(env.count("progress"), 0);
+    assert.equal(loop.ended, true);
+    assert.deepEqual(logged(), ["[progress] seek hold read dropped at its turn after 0 ms: its seek is no longer held"]);
+  });
