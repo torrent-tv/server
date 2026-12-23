@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.22
+
+### Patch Changes
+
+- After the page gives up reconnecting a lost playback, pressing Retry now lets it try to reconnect again if the playback is lost once more, instead of showing the connection-lost screen straight away.
+
 ## 0.69.21
 
 ### Patch Changes
