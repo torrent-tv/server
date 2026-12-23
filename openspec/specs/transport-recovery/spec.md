@@ -251,7 +251,7 @@ registration.
 
 #### Scenario: A rebuild after a proxy restart registers before it plans (AC-9)
 - **GIVEN** a proxy that forgets its registrations when its connection is lost, and a file being opened from 754 s, or
-  playing at 321.5 s
+  playing at 321.5 s with an element that holds no media (so no player is kept to start the session again under)
 - **WHEN** the transport is lost and the proxy is back, as a restarted proxy with its transcode session gone, as another proxy
   of the pool after the same proxy could not be reached, or, after every attempt failed and the error screen came up, by the
   manual Retry
@@ -305,3 +305,74 @@ file-switch flow has started, the address SHALL keep its value.
 - **GIVEN** the reconnect ladder rebuilding file 2
 - **WHEN** the element fires `timeupdate` at 2 s after the file-switch flow started
 - **THEN** the address keeps the position it named when that flow started
+
+### Requirement: A session the proxy lost is recreated under the kept player
+
+When the reconnect ladder of a playback (not of an opening) reaches a proxy that no longer holds the session, at a
+same-proxy attempt or at the rebuild step, while the player is active and the element holds media, the page SHALL first
+register the source over the new connection and create the session for the playing file from the live playhead, stating
+the current generation (amended after review round 1 of server#76: the proxy moves a viewer back to the playhead on its first
+net report and plans its encoder from there, so a start at the buffered edge is not kept). At the rebuild step it SHALL keep
+the transport object the player's loader holds and connect a new connection into it, never one adopted by a failed
+same-proxy attempt. Whether the player is kept SHALL be read again at each attempt: once a rebuild has cleared the player, a
+later attempt SHALL rebuild over a new transport. When the new session's id equals the player's, the page SHALL keep the
+player: no `clear()`, no `switch-file` release, no overlay; it SHALL restate the soundtrack, call `startLoad()` once and log
+`reconnect: session <id> recreated under the kept player from <t>s, <ahead>s still buffered`. When the id differs, the page
+SHALL release the new session, log `reconnect: new session <id2> differs from the player's <id1>; rebuilding from <t>s` with
+`<t>` the live playhead, and rebuild from the live playhead with the overlay. A failed recreate SHALL rebuild the same way; an
+abort SHALL end the reconnect as it does today. Without a kept player the rebuild step SHALL be unchanged. A session id in
+these lines is the proxy's answer and SHALL be written escaped for a log line (AGENTS.md "Security" rule 5): an id holding a
+line break gives one line.
+
+#### Scenario: Same proxy, session gone, recreated with the same id (AC-41)
+- **GIVEN** the production ladder over the production `TorrentSession` and `ProxyTransport`; file 2 playing, its session
+  `e79bbd3ac3a5bcba` on screen, generation 2, the player holding 0-132 s; the transport lost at 9 s
+- **WHEN** the element reaches 43 s while attempt 1 reconnects to the same proxy, restarted without the session, which makes
+  the same output with the same id
+- **THEN** the player is not cleared, no `switch-file` release is sent, no overlay is shown, `startLoad()` is called once, the
+  one `POST /api/transcode-sessions` carries `startPositionSeconds` 43 and `generation` 2, the soundtrack of
+  `e79bbd3ac3a5bcba` is restated, and the page logs `recreated under the kept player`
+
+#### Scenario: The rebuild step with the player kept keeps the loader's transport object (AC-42)
+- **GIVEN** the playback of the scenario above
+- **WHEN** both same-proxy attempts time out and the rebuild step reaches the restarted proxy
+- **THEN** the page's transport is the object the player's loader held, now over the new connection, the player is not
+  rebuilt and `startLoad()` is called once
+
+#### Scenario: The rebuild step does not reuse the connection of a failed same-proxy attempt (AC-48)
+- **GIVEN** the playback of the first scenario
+- **WHEN** attempt 1 adopts an open connection whose progress probe then rejects, attempt 2 times out, and the rebuild step
+  runs
+- **THEN** the page's transport ends over a connection made at the rebuild step, not the one adopted at attempt 1
+
+#### Scenario: A rebuild that cleared the player and failed is followed by a rebuild over a new transport (AC-48)
+- **GIVEN** the playback of the first scenario, the restarted proxy making another output with another id
+- **WHEN** attempt 1 rebuilds the player, which clears it, and the rebuild fails
+- **THEN** the next attempt rebuilds the player over a transport object other than the one the cleared player's loader held
+
+#### Scenario: A session id holding a line break is logged on one line (AC-49)
+- **GIVEN** the playback of the first scenario, the session ids holding a line break
+- **WHEN** the session is recreated with the player's id, and, in a second run, with another id
+- **THEN** the `recreated under the kept player` line, and in the second run the `differs` line, are each one line
+
+#### Scenario: The rebuild step without a kept player rebuilds (AC-42)
+- **GIVEN** the playback of the scenario above with the player not active
+- **WHEN** the transport is lost
+- **THEN** the player is rebuilt for file 2 once, with the overlay
+
+#### Scenario: A recreated session with another id is released and the player rebuilt (AC-43)
+- **GIVEN** the playback of the first scenario, the restarted proxy making another output with another id
+- **WHEN** the session is recreated
+- **THEN** the new session is released before the player is rebuilt, the page logs `differs` and `rebuilding from 43s`, and
+  the player is rebuilt once from 43 s with the overlay
+
+#### Scenario: A failed recreate rebuilds (AC-43)
+- **GIVEN** the playback of the first scenario, the restarted proxy refusing the first session start
+- **WHEN** the session is recreated
+- **THEN** the player is rebuilt once from 43 s with the overlay, its start succeeds and no playback failure is raised
+
+#### Scenario: An abort ends the reconnect (AC-43)
+- **GIVEN** the playback of the first scenario, the restarted proxy holding the session start
+- **WHEN** the viewer cancels while the start is out
+- **THEN** the page logs `reconnect abandoned`, the player is not rebuilt, and neither the connection-lost screen nor a
+  playback failure is raised

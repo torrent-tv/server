@@ -15,7 +15,7 @@ commit of `resume-from-live-playhead`.
 
 1. [x] Test writer (skill `writing-tests`): this change and the test plan below; the AC-41 to AC-43 cases marked `todo`,
        each shown failing for its reason.
-2. [ ] Implementer (fresh, from the test commit): `public/components/loading/loading.js` as in the proposal; one atomic
+2. [x] Implementer (fresh, from the test commit): `public/components/loading/loading.js` as in the proposal; one atomic
        commit with the applied unmark patch, this change archived and its changeset (`fix`).
 3. [ ] Reviewer: one reviewer, every lens.
 4. [ ] Coordinator: merge by rebase; the release App publishes.
@@ -62,7 +62,7 @@ Cases 1-10 are those of `resume-from-live-playhead`.
 | 12 | same: no release with reason `switch-file` reaches the proxy | positive | `todo: AC-41` | the rebuild releases `e79bbd3ac3a5bcba` with `switch-file` |
 | 13 | same: no overlay | positive | `todo: AC-41` | the overlay is shown: `1 !== 0` |
 | 14 | same: `startLoad()` once | positive | `todo: AC-41` | `0 !== 1` |
-| 15 | same: the one session start carries `startPositionSeconds` 132 and `generation` 2 | positive, boundary (edge of the range holding the playhead) | `todo: AC-41` | the rebuild starts at the captured 9 s: `9 !== 132` |
+| 15 | same: the one session start carries `startPositionSeconds` 43 (the live playhead; amended after review round 1 of server#76) and `generation` 2 | positive | `todo: AC-41` | on 058bcc4 the start is at the buffered edge: `132 !== 43` |
 | 16 | same: the soundtrack (track 1) of `e79bbd3ac3a5bcba` is restated once | positive | `todo: AC-41` | no restatement: `[]` |
 | 17 | same: `recreated under the kept player` is logged once | positive | `todo: AC-41` | `0 !== 1` |
 | 18 | rebuild step (both same-proxy attempts time out), player kept: the page's transport is the loader's object, over the new connection | positive | `todo: AC-42` | the step sets the transport to null and makes a new object |
@@ -73,6 +73,10 @@ Cases 1-10 are those of `resume-from-live-playhead`.
 | 23 | another id: two starts (recreate, rebuild), one rebuild from 43 s, one overlay | negative | `todo: AC-43` | one start, the rebuild from 9 s |
 | 24 | the proxy refuses the first start (500, not retryable): two starts, one rebuild from 43 s, one overlay, no failure | negative (failing dependency) | `todo: AC-43` | the rebuild's own start takes the refusal and the playback fails |
 | 25 | the start is held and the viewer cancels: `reconnect abandoned`, no rebuild, no connection-lost screen, no failure | negative (abort) | `todo: AC-43` | the held start is the rebuild's: `switches 1 !== 0` |
+| 26 | review round 1 of server#76: attempt 1 adopts an open connection whose progress probe rejects, attempt 2 times out: the rebuild step's connection is not the one adopted at attempt 1 | negative (failing dependency) | `todo: AC-48` | on 058bcc4 the rebuild step reuses the adopted connection |
+| 27 | another id at attempt 1; its rebuild clears the player and fails: the next rebuild runs over another transport object | negative | `todo: AC-48` | on 058bcc4 the player counts as kept for the whole ladder, so the second rebuild runs over the cleared player's object |
+| 28 | session ids holding a line break, same id: the `recreated under the kept player` line is one line | negative (untrusted input) | `todo: AC-49` | on 058bcc4 the id is written raw: the line holds `\n` |
+| 29 | same, another id: the `differs` line is one line | negative (untrusted input) | `todo: AC-49` | as case 28 |
 
 Not covered, with the reason: a recreate over an HTTP transport (no kept transport object to swap into; the ladder
 rebuilds at attempt 1 there); an element whose playhead lies outside every buffered range (the plan names only the range
