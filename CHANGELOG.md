@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.21
+
+### Patch Changes
+
+- When the connection to the proxy ends while a film is opening or before a file is chosen, the page now starts a new connection and goes on instead of showing a playback failure.
+
 ## 0.69.20
 
 ### Patch Changes
