@@ -298,7 +298,7 @@ test("session-gone says in the log which session is gone", async t => {
   const page = pageHolding(t, ["abcdef0123456789"], connection.proxy, ["onSessionGone"]);
   connection.media.receive({ type: "session-gone", sessionId: "abcdef0123456789" });
   assert.equal(page.gone.length, 1);
-  assert.equal(debugLines.filter(line => /^\[evt\] .*transcode-session gone id=abcdef01$/.test(line)).length, 1, debugLines.join("\n"));
+  assert.equal(debugLines.filter(line => /^\[evt\] .*transcode-session gone id="abcdef01"$/.test(line)).length, 1, debugLines.join("\n"));
 });
 
 /** A transport that answers a session create and a playlist and records every request. */

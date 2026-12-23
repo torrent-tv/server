@@ -7179,7 +7179,7 @@ export class Loading extends StateDerivedView {
     if (!this.#session.activeTranscodeSessions.delete(sessionId)) {
       return;
     }
-    this.#logEvt(`transcode-session gone id=${sessionId.slice(0, 8)}`);
+    this.#logEvt(`transcode-session gone id=${JSON.stringify(sessionId.slice(0, 8))}`);
     document.dispatchEvent(new CustomEvent(SESSION_EVENTS.GONE, { detail: { sessionId } }));
   }
 

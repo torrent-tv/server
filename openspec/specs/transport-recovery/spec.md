@@ -376,3 +376,19 @@ line break gives one line.
 - **WHEN** the viewer cancels while the start is out
 - **THEN** the page logs `reconnect abandoned`, the player is not rebuilt, and neither the connection-lost screen nor a
   playback failure is raised
+
+### Requirement: A session id from the proxy is written escaped in the page's session log lines
+
+The session id in the answer to `POST /api/transcode-sessions` is the proxy's and untrusted (AGENTS.md "Security" rules 1
+and 5). The page's `transcode-session create` and `transcode-session release` lines, and its `transcode-session gone` line of a
+proxy-pushed loss, SHALL write it escaped for a log line: an id holding a line break gives one line.
+
+#### Scenario: A created and a released session with a forged id are each logged on one line (AC-49)
+- **GIVEN** the production `TorrentSession` over a fake transport whose session start answers the id `e79b\n[evt] forged`
+- **WHEN** the session is created, and then released
+- **THEN** the `transcode-session create` line and the `transcode-session release` line are each one line
+
+#### Scenario: A pushed session-gone message for a forged id is logged on one line (AC-49)
+- **GIVEN** the page holding an active session whose id, answered by the proxy, is `e79b\n[evt] forged`
+- **WHEN** the proxy pushes a session-gone message for that id
+- **THEN** the `transcode-session gone` line is one line
