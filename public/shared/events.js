@@ -128,7 +128,16 @@ export const APP_EVENTS = {
    * single entry point, so "who can move the app" is answerable by grepping for
    * one name.
    */
-  SIGNAL: "APP:SIGNAL"
+  SIGNAL: "APP:SIGNAL",
+  /**
+   * A question the machine asks on the `SIGNAL` channel, not an event type:
+   * `{ ask: APP_EVENTS.PLAY_AWAITS_FORECAST, answer: false }`, carrying no
+   * `event`. The page owns the fact and sets `answer` to true when a play now
+   * would start from a position whose seek hold ended on its frame, which no
+   * forecast has cleared (torrent-tv/meta#247). Asked on the channel the page
+   * already listens to, so the machine keeps no copy of the fact.
+   */
+  PLAY_AWAITS_FORECAST: "APP:PLAY_AWAITS_FORECAST"
 };
 
 /**

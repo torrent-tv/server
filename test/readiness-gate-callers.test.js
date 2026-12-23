@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as playbackIntent from "../public/domain/playback-intent.js";
 import * as pictureHolds from "../public/domain/picture-holds.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { readinessTable } from "./fixtures/readiness-table.js";
@@ -30,6 +31,11 @@ const seekMethod = method("async #holdSeekUntilReady(");
 const readInTurnMethod = source.includes("  async #readProgressInTurn(") ? method("async #readProgressInTurn(") : "";
 
 class HTMLVideoElement { constructor() { this.paused = true; this.error = null; } }
+// The seek hold and the seek ask whether a seek of a picture the viewer stopped is done (torrent-tv/meta#247, item 9):
+// the export, read at run time, or a stand-in that answers false while the module has none. It reads
+// `HTMLVideoElement` from the global scope, which Node lacks: the harness's own class stands in there.
+globalThis.HTMLVideoElement ??= HTMLVideoElement;
+const pausedSeekDone = playbackIntent.pausedSeekDone ?? (() => false);
 const waitTrace = { event() {}, open() { return () => {}; }, run(_name, action) { return action(); } };
 class FakeEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
 
@@ -107,10 +113,10 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
   const holds = new PictureHolds({ held: () => signals.push("held"), released: () => signals.push("released") });
   const seq = holds.beginSeek();
   const harness = { clock: firstRequestAt, asks: [], waits: [], failures: [], modelUpdates: [], published: [], holds, seq };
-  const Component = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "seekHoldAnswer",
+  const Component = new Function("pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "seekHoldAnswer",
     "nextSeekHoldAsk", "waitTrace", "setTimeout", "performance", "harness", `
     return class {
-    #playbackEpoch = 0; #progressPollFailing = false; #anotherProxyMayServe = true; #videoElement = null;
+    #playbackEpoch = 0; #playAwaitsForecast = null; #progressPollFailing = false; #anotherProxyMayServe = true; #videoElement = null;
     #holds = harness.holds;
     #seekHoldLoops = 0; #waitProgressRead = Promise.resolve(); #activeFileIndex = 0; #lastDownloadStats = null;
     #waitingModel = { update: (facts) => { harness.modelUpdates.push(facts); return {}; } };
@@ -134,7 +140,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
     ${readInTurnMethod}
     ${seekMethod}
     hold(seq, reportedAt) { return this.#holdSeekUntilReady(seq, 0, reportedAt); }
-  }`)(HTMLVideoElement, () => 0, consulted.readinessVerdict, pictureHolds.seekHoldAnswer, nextSeekHoldAsk, waitTrace,
+  }`)(pausedSeekDone, HTMLVideoElement, () => 0, consulted.readinessVerdict, pictureHolds.seekHoldAnswer, nextSeekHoldAsk, waitTrace,
     (callback) => { queueMicrotask(callback); return 0; }, { now: () => harness.clock }, harness);
   harness.answers = answers;
   await new Component().hold(seq, reportedAt);

@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 
 // The page builds the transcode wait inside one large method that needs a
 // browser, so these two joins are read from its source, as
 // test/prebuffer-supply-line.test.js cuts the page's methods out of it
 // (torrent-tv/meta#239).
+class HTMLVideoElement {}
+// The seek hold and the seek ask whether a seek of a picture the viewer stopped is done (torrent-tv/meta#247, item 9):
+// the export, read at run time, or a stand-in that answers false while the module has none. It reads
+// `HTMLVideoElement` from the global scope, which Node lacks: the harness's own class stands in there.
+globalThis.HTMLVideoElement ??= HTMLVideoElement;
+const pausedSeekDone = playbackIntent.pausedSeekDone ?? (() => false);
+
 const source = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 test("the request report names the seek's restating window as the reason streams stopped", () => {
@@ -30,10 +38,10 @@ function seekingPage(reportNow, calls, logged, session = { reportSeek: async () 
   const start = source.indexOf("  async #moveToPosition(");
   assert.ok(start >= 0, "#moveToPosition");
   const method = source.slice(start, source.indexOf("\n  }\n", start) + 4);
-  const Component = new Function("SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", "session", `return class {
+  const Component = new Function("pausedSeekDone", "SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", "session", `return class {
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
-    #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #activeFileIndex = -1;
+    #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null; #activeFileIndex = -1;
     #videoElement = {}; #holds = { beginSeek: () => null, releaseSeek() {} };
     #waitingModel = { reset() {} };
     #hlsPlayer = { isActive: () => false, stopLoad: () => calls.push("stopLoad"), seekTo: () => calls.push("startLoad") };
@@ -46,7 +54,7 @@ function seekingPage(reportNow, calls, logged, session = { reportSeek: async () 
     ${method}
     move(position) { return this.#moveToPosition(position); }
   }`);
-  return { page: new (Component(SeekPosition, reportNow,
+  return { page: new (Component(pausedSeekDone, SeekPosition, reportNow,
     { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged, session))() };
 }
 

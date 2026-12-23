@@ -53,6 +53,7 @@ stateDiagram-v2
             ADVANCING --> PAUSED : PAUSED_BY_VIEWER
             STALLED --> PAUSED : PAUSED_BY_VIEWER
             PAUSED --> ADVANCING : RESUMED
+            PAUSED --> SWITCHING : RESUMED [page: play awaits forecast]
             PAUSED --> STALLED : FRAME_BLOCKED
             SWITCHING --> ADVANCING : SWITCH_FINISHED [wants playback]
             SWITCHING --> PAUSED : SWITCH_FINISHED [paused]
@@ -77,7 +78,7 @@ stateDiagram-v2
 | OPENING | source open, no playable stream yet | cold open; rebuild after an audio switch, a reconnect, a move to another proxy (the proxy refused a wait, `no-capacity`), or a Retry |
 | STALLED | a frame is wanted now and is not available | a seek into data that is not here, a scrub while paused, starvation mid-playback. NOT every `waiting` the element reports — see below |
 | ADVANCING | the picture is moving | enough media buffered |
-| SWITCHING | the viewer asked for a change and the picture is held until it is ready | picking a soundtrack that is published as its own rendition (server 0.24.2); a seek, until the proxy forecasts it can play on from there (server 0.50.10, torrent-tv/meta#178) |
+| SWITCHING | the viewer asked for a change and the picture is held until it is ready | picking a soundtrack that is published as its own rendition (server 0.24.2); a seek, until the proxy forecasts it can play on from there (server 0.50.10, torrent-tv/meta#178), or, when the viewer has paused, until its frame is shown (torrent-tv/meta#247); a play from a position whose seek ended on its frame, until the forecast (torrent-tv/meta#247) |
 | PAUSED | the viewer stopped playback; no frame is wanted | the element's own `pause`, when it was not one of ours |
 | ERROR | unrecoverable | a failure the pipeline declares fatal |
 
@@ -101,6 +102,28 @@ picture is one set of owners (`domain/picture-holds.js`): the audio pick and
 the latest seek; the picture moves again only when none holds it, and a later
 seek takes the hold over so an earlier seek's answer releases nothing. No edge
 was added or removed.
+
+**A seek of a stopped picture ends on its frame (torrent-tv/meta#247).** The
+proxy gives no forecast to a viewer who has paused (`viewer-not-waiting`), so
+the seek hold of a picture the viewer stopped ended never and the page stayed
+in `SWITCHING`. The page owns that fact: the hold ends when the element shows
+the frame at the new position (`pausedSeekDone`, `domain/playback-intent.js`),
+and `SWITCH_FINISHED` lands in `PAUSED` through the existing guard. No forecast
+has cleared that position. The page alone owns that fact (`#playAwaitsForecast`,
+counted only while it names the current playback and playback is live); the
+machine keeps no copy. The machine's listener is added before the page's, and
+the player applies each state to the element as the machine enters it, so a
+play there through `ADVANCING` would start the element before the page took
+its hold. So when `RESUMED` arrives in `PAUSED` the machine asks the page,
+synchronously on the `SIGNAL` channel (`APP_EVENTS.PLAY_AWAITS_FORECAST`), and
+on yes goes to `SWITCHING`; the page takes a seek hold in the same synchronous
+dispatch, the player reads `SWITCHING` and prevents the element's play, and the
+picture moves when the forecast says `ready: true` (`SWITCHING -> ADVANCING`).
+On no, as after a new playback or once playback is not live, the play goes
+`PAUSED -> ADVANCING` with no hold, so `SWITCHING` is never left without an
+owner. The machine records `viewerWantsPlayback` on every event it accepts, a
+self-transition included, so the same holds when the page's listener runs first
+and `RESUMED` reaches the machine already in `SWITCHING`.
 
 Reported 2026-09-03: choosing an external soundtrack stopped the picture, the
 viewer could press play and watch on in the old language, and the new one then

@@ -246,6 +246,10 @@ export const APP_EVENT = Object.freeze({
  * @property {boolean} [viewerWantsPlayback] - Whether the viewer wants the
  *   picture to move — their own last decision, not `!video.paused`. Defaults
  *   to true.
+ * @property {() => boolean} [playAwaitsForecast] - Asks the owner of the
+ *   fact whether a play now starts from a position whose seek hold ended on
+ *   its frame, which no forecast has cleared (torrent-tv/meta#247). A question,
+ *   not a copy: the driver keeps no such flag. Absent reads as false.
  */
 
 /**
@@ -296,9 +300,10 @@ const TRANSITIONS = deepFreeze({
   [APP_STATE.SWITCHING]: {
     [APP_EVENT.PAUSED_BY_VIEWER]: APP_STATE.SWITCHING,
     [APP_EVENT.RESUMED]: APP_STATE.SWITCHING,
-    // Where the hold ends is decided by what the viewer wanted BEFORE it began.
-    // The pause that holds the picture is one of ours and is marked as such, so
-    // `viewerWantsPlayback` still carries their last real decision — which is
+    // Where the hold ends is decided by the viewer's last real decision: what
+    // they wanted before it began, or a play or pause they made during it (the
+    // self-transitions above record it). The pause that holds the picture is
+    // one of ours and is marked as such, so it never counts as theirs — which is
     // the whole reason the hold is a state here rather than a pause of the
     // element: read from `!video.paused`, this answer would always be "no".
     [APP_EVENT.SWITCH_FINISHED]: (context) =>
@@ -307,7 +312,12 @@ const TRANSITIONS = deepFreeze({
 
   [APP_STATE.PAUSED]: {
     [APP_EVENT.PAUSED_BY_VIEWER]: APP_STATE.PAUSED,
-    [APP_EVENT.RESUMED]: APP_STATE.ADVANCING,
+    // A play from a position whose seek hold ended on its frame waits for the
+    // forecast: the proxy gives none to a viewer who has paused, so nothing has
+    // cleared it. Through ADVANCING the player would start the element before
+    // the page's hold is taken (torrent-tv/meta#247).
+    [APP_EVENT.RESUMED]: (context) =>
+      context.playAwaitsForecast?.() === true ? APP_STATE.SWITCHING : APP_STATE.ADVANCING,
     // Scrubbing while paused DOES want a frame — the target one — so it is a
     // stall like any other. This is why the predicate is "a frame is wanted and
     // unavailable" rather than "playback is running and starved", and why the

@@ -161,3 +161,19 @@ export function noteViewerStopped(video, stopped) {
 export function viewerHasStopped(video) {
   return video instanceof HTMLVideoElement && stoppedByViewer.has(video);
 }
+
+/**
+ * Whether a seek of a picture the viewer has stopped is done: the element
+ * shows the frame at its new position.
+ *
+ * The proxy gives no forecast to a viewer who has paused, so the page owns
+ * this fact and the seek hold of a stopped picture ends on it
+ * (torrent-tv/meta#247). No target position is compared: a later seek takes
+ * the hold over, so the frame asked about is always the current seek's.
+ *
+ * @param {HTMLVideoElement} video
+ * @returns {boolean}
+ */
+export function pausedSeekDone(video) {
+  return viewerHasStopped(video) && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+}
