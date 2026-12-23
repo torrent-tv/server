@@ -34,8 +34,8 @@ playback was using (same candidate policy, short per-attempt timeout, one
 short-backoff repeat, no permission UI, no player teardown) and swap the
 transport under the live player; only then SHALL it fall back to the
 standard full re-selection with the loading view and an automated replay of
-the manual-Retry flow (player rebuild + server-side seek to the captured
-position). The manual Retry path and its event contract SHALL remain
+the manual-Retry flow (player rebuild + server-side seek to the live
+playhead, the position captured at the loss when the element holds nothing). The manual Retry path and its event contract SHALL remain
 unchanged as the final fallback.
 
 #### Scenario: Same proxy alive, warm sessions
@@ -48,7 +48,7 @@ unchanged as the final fallback.
 - **WHEN** the same proxy no longer answers but another pool proxy is
   available
 - **THEN** the final attempt re-selects, the loading view explains the
-  reconnect, and playback resumes near the captured position on the new
+  reconnect, and playback resumes near the live playhead on the new
   proxy
 
 ### Requirement: Recovery is offline-aware and loop-guarded
