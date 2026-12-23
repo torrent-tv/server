@@ -116,7 +116,7 @@ Each proxy client opens one persistent WebSocket to this endpoint after starting
 
 - **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity-challenge` with a random nonce and is listed and relayed, and its record stored, only after an `identity-proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the server's own host from `SERVER_PUBLIC_HOST` (the request's `Host` header is not used); a wrong proof, or any proof while `SERVER_PUBLIC_HOST` is unset, closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A `SERVER_PUBLIC_HOST` that is set but is not a host (whitespace, `/`, `\`, `?`, `#` or `@` in it, or not parseable) is reported as invalid, quoted, at startup and on each refusal, and refuses every `k1-` proof like an unset one. A verified connection is never replaced by an unverified one. A replaced open connection logs `[tunnel] Proxy <id> replaced its connection (previous: <key proved|no proof>, new: <key proved|no proof>)`. A proxy with another id is accepted as legacy without a proof.
 - **Proxy state** — a proxy sends `proxy-state` (`metrics`, `holds`) when it changes and on every new connection; the server answers its keepalive `ping` with `rtt-probe`, and the proxy's `rtt-echo` gives the tunnel round trip on the server's own clock. Nothing is asked of a proxy when a viewer is placed.
-- **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser.
+- **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser. A proxy without an open tunnel gets nothing and the server keeps nothing: see "A proxy without a tunnel" below.
 
 ### WebRTC Signalling Flow
 
@@ -153,6 +153,15 @@ sequenceDiagram
   Note over B,P: P2P data channel opens (STUN-assisted)
   B-->>P: WebRTC data channel (direct, no server relay)
 ```
+
+#### A proxy without a tunnel
+
+After a restart a proxy measures its host for tens of seconds before it opens its tunnel. The server keeps no browser signal for a proxy without an open tunnel (`services/proxy-tunnel-server.js`, `routes/ws/browser-signal/get.js`):
+
+- An `offer` for it is answered `{ type: "proxy-offline", waiting }`, with the offer's `connectionId` when it is a string. `waiting` is `true` when the server recorded that proxy leaving (an entry of `departures`) and then holds one listener for the browser's socket; a later offer on the socket replaces it and the socket's close removes it. For an id the server never recorded as departed `waiting` is `false` and nothing is kept. A `candidate` for such a proxy is dropped with no reply.
+- When the proxy's tunnel registers, each waiting browser gets `{ type: "proxy-connected" }` once. The page keeps the offer and the candidates it sent until the answer is applied and sends them again, in order, on the same socket within the same attempt (`public/domain/transport/signalling-session.js`); the attempt's timer is unchanged.
+
+Log lines: `[signal] session <id8> told proxy <id8> connected <ms> ms after its offer found no tunnel` (server, `console.log`); `[signal] waiting listener for proxy <id8> failed: <message>` (server, when a listener throws); `[signal] proxy <id8> has no tunnel yet (waiting: <true|false>)`, `[signal] proxy <id8> connected, offer and <k> candidate(s) sent again <ms> ms after it had no tunnel` and `[signal] proxy <id8> connected but the signalling socket is closed; the attempt ends when the socket closes` (page, `console.debug`). Every id is written with `JSON.stringify(id.slice(0, 8))`, so one id gives one line.
 
 ### Health Poll Flow
 
