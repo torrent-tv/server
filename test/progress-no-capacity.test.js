@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as playbackIntent from "../public/domain/playback-intent.js";
 import { NoCapacityError } from "../public/domain/proxy-outcome.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
@@ -114,6 +115,11 @@ const READ_IN_TURN_MEMBERS = ["#seekHoldLoops", "#waitProgressRead"];
 const READ_IN_TURN_FIELDS = "#seekHoldLoops = 0; #waitProgressRead = Promise.resolve();";
 
 class HTMLVideoElement { constructor() { this.paused = true; this.error = null; } }
+// The seek hold and the seek ask whether a seek of a picture the viewer stopped is done (torrent-tv/meta#247, item 9):
+// the export, read at run time, or a stand-in that answers false while the module has none. It reads
+// `HTMLVideoElement` from the global scope, which Node lacks: the harness's own class stands in there.
+globalThis.HTMLVideoElement ??= HTMLVideoElement;
+const pausedSeekDone = playbackIntent.pausedSeekDone ?? (() => false);
 class FakeEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
 
 function newHarness(extra = {}) {
@@ -122,7 +128,7 @@ function newHarness(extra = {}) {
 
 function scopeOf(harness) {
   return {
-    NoCapacityError, HTMLVideoElement, FakeEvent, CustomEvent: FakeEvent, harness, nextSeekHoldAsk, subtitleStartHold, readinessVerdict,
+    NoCapacityError, HTMLVideoElement, pausedSeekDone, FakeEvent, CustomEvent: FakeEvent, harness, nextSeekHoldAsk, subtitleStartHold, readinessVerdict,
     reportNow: () => {}, bufferedAheadSeconds: () => 0, bufferedEndSeconds: () => 0, pauseWithoutIntent: () => {},
     PROXY_EVENTS: { MEASURED: "measured" }, PREBUFFER_NUDGE_AFTER_MS: 60_000,
     RECONNECT_BACKOFF_MS: 0, RECONNECT_CONNECT_TIMEOUT_MS: 0, ProxyTransport: { fromWebRtc: proxy => ({ via: proxy }) },

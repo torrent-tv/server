@@ -66,11 +66,13 @@ class TorrentTV {
    *
    * @param {string} event - One of `APP_EVENT`.
    * @param {object} [context] - Extended state for guards.
-   * @returns {boolean} Whether the state changed.
+   * @returns {boolean} Whether the machine accepted the event: an edge exists,
+   *   whether it changes the state or leads back to it.
    */
   #send(event, context = {}) {
     const target = nextState(this.#state, event, {
       viewerWantsPlayback: this.#viewerWantsPlayback,
+      playAwaitsForecast: () => this.#askPlayAwaitsForecast(),
       ...context
     });
     if (target === null) {
@@ -81,8 +83,10 @@ class TorrentTV {
       return false;
     }
     if (target === this.#state) {
-      // An edge that leads back to where we already are — today only a rebuild
-      // asked for while one is already running. The state does not change, but
+      // An edge that leads back to where we already are: a rebuild asked for
+      // while one is already running, a second pick during a hold, or the
+      // viewer's play or pause while the picture is held, which the caller
+      // records as their decision (`#onSignal`). The state does not change, but
       // the outputs must still be applied: a view that hid itself imperatively
       // (Cancel, the playlist stepping aside) is otherwise never told to come
       // back, and the next episode built behind a blank player with no sign of
@@ -91,7 +95,7 @@ class TorrentTV {
       document.dispatchEvent(
         new CustomEvent(APP_EVENTS.STATE_CHANGED, { detail: { state: target } })
       );
-      return false;
+      return true;
     }
     const from = this.#state;
     this.#state = target;
@@ -238,6 +242,20 @@ class TorrentTV {
   };
 
   /**
+   * Ask the page, which owns the fact, whether a play now starts from a
+   * position no forecast has cleared (`APP_EVENTS.PLAY_AWAITS_FORECAST`).
+   * Asked synchronously on the `SIGNAL` channel, so the answer is the page's
+   * at this moment and the machine keeps no copy of it (torrent-tv/meta#247).
+   *
+   * @returns {boolean}
+   */
+  #askPlayAwaitsForecast() {
+    const question = { ask: APP_EVENTS.PLAY_AWAITS_FORECAST, answer: false };
+    document.dispatchEvent(new CustomEvent(APP_EVENTS.SIGNAL, { detail: question }));
+    return question.answer === true;
+  }
+
+  /**
    * Anything that is not a domain event feeds the machine through here:
    * the picture blocking and unblocking, the viewer pausing and resuming.
    *
@@ -253,7 +271,9 @@ class TorrentTV {
     // Committed only if the machine ACCEPTS the event. An event it refuses did
     // not happen as far as the application is concerned, and letting a refused
     // one move the extended state is the same fault as the old machine's flags
-    // describing a state it had already left.
+    // describing a state it had already left. A self-transition is accepted: a
+    // play during a hold is the viewer's decision, and where the hold ends
+    // reads it (torrent-tv/meta#247).
     if (this.#send(machineEvent, context) && typeof context.viewerWantsPlayback === "boolean") {
       this.#viewerWantsPlayback = context.viewerWantsPlayback;
     }

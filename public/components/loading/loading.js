@@ -12,6 +12,7 @@ import {
   consumePauseCause,
   noteElementFailed,
   noteElementRecovered,
+  pausedSeekDone,
   viewerHasStopped,
   PAUSE_CAUSE,
   pauseWithoutIntent
@@ -585,6 +586,18 @@ export class Loading extends StateDerivedView {
   #seekHoldLoops = 0;
 
   /**
+   * The playback (`#playbackEpoch`) whose last seek hold ended on the frame of
+   * a picture the viewer had stopped, not on a forecast; null when none. No
+   * forecast has cleared that position, so the viewer's next play there takes
+   * a seek hold (the `APP_EVENTS.SIGNAL` listener). Cleared on a release by a
+   * `ready: true` forecast and on every new seek hold; a new playback has
+   * another epoch, so a mark of an earlier one names nothing.
+   *
+   * @type {number | null}
+   */
+  #playAwaitsForecast = null;
+
+  /**
    * Ends when the latest progress read of `#readProgressInTurn` has ended, so a
    * read waits for the one in flight. It carries who asked (`reader`), when
    * (`askedAt`) and whether the read has ended (`ended`): the poll skips its
@@ -655,6 +668,7 @@ export class Loading extends StateDerivedView {
       const hold = waitTrace.run("S1.4.acquire-seek-hold",
         () => this.#playbackLive ? this.#holds.beginSeek() : null,
         { process: "S1.4", targetSeconds: position });
+      if (hold !== null) this.#playAwaitsForecast = null;
       try {
         let reportedAt = Number.POSITIVE_INFINITY;
         await this.#seekPosition.move(position, {
@@ -873,7 +887,28 @@ export class Loading extends StateDerivedView {
         (Array.isArray(ranges?.audio) && ranges.audio.some(range => mediaTime >= range.start && mediaTime < range.end)) };
     });
     document.addEventListener(APP_EVENTS.SIGNAL, (event) => {
-      if (event.detail?.event === APP_EVENT.PAUSED_BY_VIEWER || event.detail?.event === APP_EVENT.RESUMED) reportNow();
+      const signal = event.detail?.event;
+      // The one owner of the fact that a play now starts from a position whose
+      // seek hold ended on its frame: no forecast has cleared it. The mark
+      // counts only while it names the current playback and playback is live.
+      const playAwaitsForecast = this.#playbackLive && this.#playAwaitsForecast === this.#playbackEpoch;
+      // The machine asks it when a play arrives in PAUSED.
+      if (event.detail?.ask === APP_EVENTS.PLAY_AWAITS_FORECAST) {
+        event.detail.answer = playAwaitsForecast;
+        return;
+      }
+      // Such a play takes a seek hold in this same synchronous dispatch, so
+      // the state is SWITCHING when the player reads acceptsPlaybackInput and
+      // the player prevents the play of the element until a ready forecast.
+      if (signal === APP_EVENT.RESUMED && playAwaitsForecast) {
+        const seq = this.#holds.beginSeek();
+        this.#playAwaitsForecast = null;
+        this.#logEvt(`play after a paused seek: picture held until the forecast at ${videoElement.currentTime.toFixed(1)}s`);
+        reportNow();
+        void this.#holdSeekUntilReady(seq, this.#playbackEpoch, performance.now());
+        return;
+      }
+      if (signal === APP_EVENT.PAUSED_BY_VIEWER || signal === APP_EVENT.RESUMED) reportNow();
     });
     // While playing, the position moves continuously and the address bar has to
     // follow it, or a bookmark taken mid-film reopens at the last discrete
@@ -1437,6 +1472,17 @@ export class Loading extends StateDerivedView {
    * gap fails playback, as at start (`readinessVerdict`).
    * The viewer's own pause is kept (`SWITCHING` decides where the hold ends).
    *
+   * One release reads no forecast: the proxy gives none to a viewer who has
+   * paused (it answers `viewer-not-waiting`), so the seek hold of a picture
+   * the viewer stopped ends on its frame (`pausedSeekDone`), checked before
+   * each progress read, after a read that keeps the wait or cannot be read,
+   * and after each wait for media (torrent-tv/meta#247). The page then goes
+   * to PAUSED and marks the playback (`#playAwaitsForecast`), the one owner of
+   * that fact: the machine asks it when the viewer plays
+   * (`APP_EVENTS.PLAY_AWAITS_FORECAST`) and goes to SWITCHING, and that play
+   * takes a seek hold and waits for a `ready: true` forecast, as any seek
+   * does.
+   *
    * The hold is taken by `#moveToPosition` (`#holds.beginSeek()`); this
    * releases it. A forecast that cannot be read is asked again rather than
    * read as none, and the seek's owner is let go however the wait ends, so a
@@ -1451,11 +1497,20 @@ export class Loading extends StateDerivedView {
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt) {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
+    const frameShown = () => {
+      const video = this.#videoElement;
+      if (!current() || !pausedSeekDone(video)) return false;
+      this.#logEvt(`seek hold released: viewer paused, frame shown at ${video.currentTime.toFixed(1)}s ` +
+        `ahead=${bufferedAheadSeconds(video).toFixed(1)}s`);
+      this.#playAwaitsForecast = epoch;
+      return true;
+    };
     this.#anotherProxyMayServe = true;
     let loggedReason = "";
     this.#seekHoldLoops += 1;
     try {
       while (current()) {
+        if (frameShown()) break;
         let progress = null;
         let requestedAt = -Infinity;
         let superseded = false;
@@ -1488,6 +1543,8 @@ export class Loading extends StateDerivedView {
         }
         if (!current()) break;
         if (unread) {
+          // A frame shown while the read was in flight ends the hold now.
+          if (frameShown()) break;
           await waitTrace.run("S2.6.wait-before-readiness-retry",
             () => new Promise(resolve => setTimeout(resolve, 1500)), { process: "S2.6" });
           continue;
@@ -1498,6 +1555,9 @@ export class Loading extends StateDerivedView {
           readinessVerdict({ readiness, requestedAt, reportedAt }),
         { process: "S2.2" });
         if (verdict === "stale") continue;
+        // A frame shown while the read was in flight ends the hold now, not
+        // after the S2.6 wait; a forecast that releases or fails decides first.
+        if (verdict === "wait" && frameShown()) break;
         // What the buffering poll does with each answer, done here from the
         // same answer: the poll reads nothing while this loop runs.
         this.#noteEffectiveQuality(progress);
@@ -1519,6 +1579,7 @@ export class Loading extends StateDerivedView {
         waitTrace.run("S2.5.publish-transcode-readings", () => this.#publishTranscodeMeasurements(progress),
           { process: "S2.5" });
         if (verdict === "release") {
+          this.#playAwaitsForecast = null;
           this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
             `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
           break;
@@ -1541,6 +1602,7 @@ export class Loading extends StateDerivedView {
         await waitTrace.run("S2.6.wait-for-media-or-readiness-poll",
           () => this.#untilMediaArrivesOr(Math.max(0, nextSeekHoldAsk(readiness, 1500) - (performance.now() - answeredAt))),
         { process: "S2.6" });
+        if (frameShown()) break;
       }
       waitTrace.run("S2.7.release-seek-hold", () => this.#holds.releaseSeek(seq),
         { process: "S2.7", outcome: current() ? "released" : "cancelled" });

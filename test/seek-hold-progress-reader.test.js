@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as playbackIntent from "../public/domain/playback-intent.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
@@ -43,6 +44,11 @@ function productionMethods() {
 const methods = productionMethods();
 
 class HTMLVideoElement {}
+// The seek hold and the seek ask whether a seek of a picture the viewer stopped is done (torrent-tv/meta#247, item 9):
+// the export, read at run time, or a stand-in that answers false while the module has none. It reads
+// `HTMLVideoElement` from the global scope, which Node lacks: the harness's own class stands in there.
+globalThis.HTMLVideoElement ??= HTMLVideoElement;
+const pausedSeekDone = playbackIntent.pausedSeekDone ?? (() => false);
 class FakeEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
 
 // A backstop for a regression that never ends a read or a loop; no test waits for it.
@@ -118,11 +124,11 @@ function environment({ progress, statsMs = 0, activeFileIndex = PLAYING_FILE }) 
 }
 
 function page(env) {
-  const Page = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
+  const Page = new Function("pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
     "sourceFileIndexesForOperations", "PROXY_EVENTS", "document", "CustomEvent", "waitTrace", "setTimeout", "performance",
     "window", "env", `
     return class {
-      #playbackEpoch = 0; #holds = env.holds; #anotherProxyMayServe = true; #progressPollFailing = false;
+      #playbackEpoch = 0; #playAwaitsForecast = null; #holds = env.holds; #anotherProxyMayServe = true; #progressPollFailing = false;
       #videoElement = null; #activeFileIndex = env.activeFileIndex; #lastDownloadStats = env.initialStats;
       #bufferingEpoch = 0; #bufferingPoll = null; #bufferingPollTimer = null; #bufferingShown = false;
       #stallStartedAt = null; #bufferingResumeAnchorByteStart = null; #statsUnreadable = false;
@@ -143,7 +149,7 @@ function page(env) {
       held() { return this.#lastDownloadStats; }
       newPlayback() { this.#playbackEpoch += 1; }
     };
-  `)(HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, sourceFileIndexesForOperations,
+  `)(pausedSeekDone, HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, sourceFileIndexesForOperations,
     { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
     { event() {}, open() { return () => {}; }, run: (_name, action) => action() },
     (callback, ms) => { env.timeouts.push({ ms, fire: callback }); return 0; }, { now: () => env.clock.now },
