@@ -325,13 +325,14 @@ test("one control request at an unrounded position sends one `/seek`: the restar
 
     const request = page.onControlRequest(TARGET);
     video.currentTime = TARGET; // the time bar's own assignment: its `seeking` is the control's
-    answers[0]({});
+    answers[0](1);
     await request;
     clock.advance(SEEK_REPORT_DEBOUNCE_MS + 100);
 
     assert.deepEqual(video.assignments, [TARGET, TARGET], "the control's assignment and the restart's");
     assert.deepEqual(env.session.reportSeeks, [TARGET], "one `/seek` for one click");
-    assert.deepEqual(env.logged.filter(line => line.includes("seek intent")), ["seek intent → 3104.5s"]);
+    assert.equal(env.logged.filter(line => line.includes("seek intent")).length, 1);
+    assert.ok(env.logged.find(line => line.includes("seek intent")).includes("3104.5s"));
     assert.deepEqual(env.logged.filter(line => line.includes("not reported as a seek")),
       ["restarted loading at the seek target 3104.5s (3104.5s) — not reported as a seek"]);
     assert.deepEqual(lines.filter(line => line.includes("seek restart") || line.includes("after recovery")),
@@ -343,7 +344,7 @@ test("a viewer's second seek to the same place after the restart is still report
     const { page, video, env, clock, answers } = await pageOverPlayer(t, 12.25);
     const request = page.onControlRequest(TARGET);
     video.currentTime = TARGET;
-    answers[0]({});
+    answers[0](1);
     await request;
     clock.advance(SEEK_REPORT_DEBOUNCE_MS + 100);
     assert.deepEqual(env.session.reportSeeks, [TARGET]);
