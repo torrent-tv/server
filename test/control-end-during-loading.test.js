@@ -973,6 +973,25 @@ test("a torrent file started by the viewer after a flow that used its restarts g
     assert.equal(scene.env.runs.length, 2 * RECONNECT_MAX_CYCLES + 2);
   });
 
+test("Retry after the reconnect ladder gave up gives the ladder its allowance again for the next playback loss",
+  async t => {
+    const scene = await page(t, { activeFileIndex: 2, videoSeconds: 321.5 });
+    const loseConnection = async () => {
+      const connection = await scene.connect();
+      scene.component.adopt(connection.proxy);
+      connection.media.close();
+      await flush();
+    };
+    for (let cycle = 1; cycle <= RECONNECT_MAX_CYCLES + 1; cycle++) await loseConnection();
+    assert.equal(scene.failures().length, 1, "the ladder gave up past the limit");
+    scene.component.setResume({ fileIndex: 2, positionSeconds: 321.5, sessionCurrent: FILES });
+    scene.component.retry();
+    await flush();
+    await loseConnection();
+    assert.equal(scene.failures().length, 1, "a connection-lost screen came up again after Retry");
+    assert.equal(scene.env.reconnects.length, RECONNECT_MAX_CYCLES + 2, "the ladder was run again");
+  });
+
 test("Retry after a lost playback resumes the playback and does not run a source flow", async t => {
   const scene = await page(t, { activeFileIndex: 2, videoSeconds: 321.5 });
   scene.component.setResume({ fileIndex: 2, positionSeconds: 321.5, sessionCurrent: FILES });

@@ -109,7 +109,8 @@ no second reconnect and no source flow; the reconnect's own request SHALL fail w
 not an abandoned one.
 The restarts of a source flow SHALL be counted apart from the cycles of the playback reconnect ladder: neither SHALL use the
 allowance of the other. The count of source-flow restarts SHALL be reset when the viewer starts a source and when a source flow
-ends without error, and a Retry SHALL reset it too.
+ends without error, and a Retry SHALL reset it too. A Retry SHALL also give the playback reconnect ladder its full allowance
+again.
 
 #### Scenario: A loss while the pre-buffer wait runs ends the wait and reconnects once (AC-4)
 - **GIVEN** the production `#onTransportLost`, `#waitForPrebuffer` and `#runPlaybackTask` over a fake session and clock; file 3
@@ -181,6 +182,12 @@ ends without error, and a Retry SHALL reset it too.
 - **GIVEN** the source flow of the scenario above, past the cycle limit, and `RETRY_PLAYBACK` dispatched once
 - **WHEN** it loses its connection once more
 - **THEN** the source flow runs again and no second `PLAYBACK_FAILED` event is dispatched
+
+#### Scenario: A Retry gives the playback reconnect ladder its allowance again (AC-17)
+- **GIVEN** a playback whose reconnect ladder gave up past `RECONNECT_MAX_CYCLES` (one `PLAYBACK_FAILED` event) and a resume state
+  of file 2 at 321.5 s
+- **WHEN** `RETRY_PLAYBACK` is dispatched and the playback is lost once more
+- **THEN** `#autoReconnect` is called again and no second `PLAYBACK_FAILED` event is dispatched
 
 #### Scenario: Restarts of a source flow that ended do not leak into the playback ladder (AC-16)
 - **GIVEN** a source flow restarted `RECONNECT_MAX_CYCLES` times that then ended without error

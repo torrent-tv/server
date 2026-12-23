@@ -5682,6 +5682,7 @@ export class Loading extends StateDerivedView {
     const resume = this.#resumeState;
     this.#resumeState = null;
     this.#sourceFlowCycles = 0;
+    this.#reconnectCycles = 0;
     if (resume?.restartSource) {
       void this.#startSourceFlow(resume.restartSource);
       return;
