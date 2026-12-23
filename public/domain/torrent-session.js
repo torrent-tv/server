@@ -484,7 +484,10 @@ export class TorrentSession {
     this.activeTranscodeSessions.clear();
     for (const [sessionId, transport] of sessions) {
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
-      console.debug(`[evt] ${nowHms()} transcode-session release id=${sessionId.slice(0, 8)} reason=${reason || "(none)"}`);
+      // The id is the proxy's answer, untrusted: escaped for a log line.
+      console.debug(
+        `[evt] ${nowHms()} transcode-session release id=${JSON.stringify(sessionId.slice(0, 8))} reason=${reason || "(none)"}`
+      );
       // WebRTC transport: fire-and-forget is unreliable on unload events,
       // and the proxy session expires when the data channel closes anyway.
       if (!transport.isHttp) {
@@ -1161,7 +1164,10 @@ export class TorrentSession {
         transcode: options.transcodeAudio !== false
       };
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
-      console.debug(`[evt] ${nowHms()} transcode-session create id=${sessionId.slice(0, 8)} fileIndex=${fileIndex}`);
+      // The id is the proxy's answer, untrusted: escaped for a log line.
+      console.debug(
+        `[evt] ${nowHms()} transcode-session create id=${JSON.stringify(sessionId.slice(0, 8))} fileIndex=${fileIndex}`
+      );
       // Viewer net reporter (adaptive bitrate): feed the proxy's link-deficit
       // downshift trigger with measured throughput + buffer while this
       // session is active. Stopped in releaseActiveTranscodeSessions.

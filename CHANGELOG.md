@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.28
+
+### Patch Changes
+
+- The page's log now writes the video session name it gets from the proxy on a single line, so a malformed name can no longer add lines to the log that look like the page's own.
+
 ## 0.69.27
 
 ### Patch Changes
