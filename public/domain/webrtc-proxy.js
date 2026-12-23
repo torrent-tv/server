@@ -610,6 +610,7 @@ export class WebRtcProxy {
           `${String(raw).slice(0, 200)}`
         );
       },
+      onProxyTunnel: report => this.#logProxyTunnel(report),
       onFail: settle,
       onSocketClosed: () => settle(new Error("WebSocket closed before data channel was established.")),
       onSocketError: () => settle(new Error("WebSocket error during WebRTC signalling."))
@@ -624,6 +625,25 @@ export class WebRtcProxy {
       this.#settleConnected(settle);
     });
     return session;
+  }
+
+  /**
+   * Write what the server said about the proxy's tunnel while the offer waits
+   * (torrent-tv/meta#247, item 11 step 6). The proxy id is the viewer's input
+   * and goes through `JSON.stringify`, so one id gives one line.
+   */
+  #logProxyTunnel(report) {
+    const id = JSON.stringify(this.#proxyId.slice(0, 8));
+    if (report.state === "offline") {
+      console.debug(`[signal] proxy ${id} has no tunnel yet (waiting: ${report.waiting})`);
+    } else if (report.state === "connected") {
+      const after = report.waitedMs === null
+        ? "(no report before that it had no tunnel)"
+        : `${report.waitedMs} ms after it had no tunnel`;
+      console.debug(`[signal] proxy ${id} connected, offer and ${report.resent - 1} candidate(s) sent again ${after}`);
+    } else {
+      console.debug(`[signal] proxy ${id} connected but the signalling socket is closed; the attempt ends when the socket closes`);
+    }
   }
 
   /** Record a handshake step in the wait trace; spans return their end function. */

@@ -63,8 +63,16 @@ function isProxyOwnStop(code, reason) {
  *   tunnel round trip last measured; `null` before it has said anything.
  * @property {(proxyId: string, mediaInfo: object, timeoutMs?: number) => Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>} requestCanServe
  *   Ask a proxy whether it could sustain a file it is only told about.
- * @property {(proxyId: string, sessionId: string, signal: WebRtcSignal) => void} sendSignal
- *   Forward a WebRTC signal from the browser to a proxy.
+ * @property {(proxyId: string, sessionId: string, signal: WebRtcSignal) => boolean} sendSignal
+ *   Forward a WebRTC signal from the browser to a proxy. Returns `true` when it
+ *   was sent and `false` when the proxy has no open tunnel; nothing is kept then.
+ * @property {(proxyId: string, listener: () => void) => (() => void) | null} whenConnected
+ *   Call `listener` once when the tunnel of a proxy that has left registers
+ *   again. Returns the function that removes the listener, or `null` when
+ *   `departures` has no entry for `proxyId` (the id is the browser's, so the
+ *   server keeps a record only for an id it recorded itself). One listener for
+ *   each waiting browser socket; no signal content is kept (torrent-tv/meta#247
+ *   step 6).
  */
 
 /**
@@ -108,6 +116,18 @@ export function createProxyTunnelServer() {
    * @type {Map<string, { code: number, ownStop: boolean }>}
    */
   const departures = new Map();
+  /**
+   * Who waits for a departed proxy's tunnel to register again (`whenConnected`):
+   * one listener for each waiting browser socket, so at most one for each open
+   * socket. A key is added only for an id that is in `departures`, which the
+   * server recorded when a tunnel closed, never for an id a browser chose. It
+   * holds no signal content: the page keeps its offer and candidates and sends
+   * them again (torrent-tv/meta#247 step 6). A set is removed when its
+   * listeners are called and when its last listener is removed.
+   *
+   * @type {Map<string, Set<() => void>>}
+   */
+  const connectWaiters = new Map();
   /**
    * The connections whose proxy follows a move (see `registerConnection`).
    *
@@ -289,6 +309,32 @@ export function createProxyTunnelServer() {
       });
       onConnectionChange?.(proxyId, true);
       for (const resolve of [...firstConnectionWaiters]) resolve();
+      if (socket.readyState === 1 /* OPEN */) {
+        const waiting = connectWaiters.get(proxyId);
+        connectWaiters.delete(proxyId);
+        for (const listener of waiting ?? []) {
+          try {
+            listener();
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.log(`[signal] waiting listener for proxy ${JSON.stringify(proxyId.slice(0, 8))} failed: ${message}`);
+          }
+        }
+      }
+    },
+
+    whenConnected(proxyId, listener) {
+      if (!departures.has(proxyId)) return null;
+      let waiting = connectWaiters.get(proxyId);
+      if (!waiting) {
+        waiting = new Set();
+        connectWaiters.set(proxyId, waiting);
+      }
+      waiting.add(listener);
+      return () => {
+        waiting.delete(listener);
+        if (waiting.size === 0 && connectWaiters.get(proxyId) === waiting) connectWaiters.delete(proxyId);
+      };
     },
 
     connectedProxies() {
@@ -437,13 +483,14 @@ export function createProxyTunnelServer() {
      * @param {string} proxyId
      * @param {string} sessionId
      * @param {object} signal
-     * @returns {void}
+     * @returns {boolean} `true` when it was sent, `false` when the proxy has no
+     *   open tunnel and nothing was kept.
      */
     sendSignal(proxyId, sessionId, signal) {
       const socket = connections.get(proxyId);
-      if (socket && socket.readyState === 1 /* OPEN */) {
-        socket.send(JSON.stringify({ type: "signal", sessionId, signal }));
-      }
+      if (!socket || socket.readyState !== 1 /* OPEN */) return false;
+      socket.send(JSON.stringify({ type: "signal", sessionId, signal }));
+      return true;
     }
   };
 }

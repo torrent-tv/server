@@ -11,6 +11,12 @@
  * - `acceptCandidate(candidate, disposition)` is its remote-candidate filter;
  * - `trace(step, info)` records a step and may return a function that ends it;
  *
+ * The server keeps no signal for a proxy without an open tunnel: it answers the
+ * offer `proxy-offline` and, when the proxy's tunnel registers, `proxy-connected`
+ * (torrent-tv/meta#247, item 11 step 6). The session owns what it sent, so it
+ * keeps its offer and its candidates until the answer is applied and sends them
+ * again on `proxy-connected`, in order, on the same socket and peer connection.
+ *
  * `answered` is a promise the owner may wait on: it resolves once the answer and
  * the buffered candidates are applied, and never settles when the session fails
  * or closes first.
@@ -23,6 +29,12 @@ export class SignallingSession {
   #closed = false;
   #remoteSet = false;
   #candidates = [];
+  /** The SDP the offer message carried, until the answer is applied; `null` before it was sent. */
+  #sentOffer = null;
+  /** Every candidate message sent, in order, until the answer is applied. */
+  #sentCandidates = [];
+  /** `performance.now()` at the last `proxy-offline` of this attempt; `null` when none came. */
+  #offlineAt = null;
   #sessionId = null;
   #resolveAnswered;
   #answered = new Promise(resolve => { this.#resolveAnswered = resolve; });
@@ -38,7 +50,10 @@ export class SignallingSession {
    *   onUnreadable?: (error: unknown, raw: unknown) => void,
    *   onFail: (error: Error) => void,
    *   onSocketClosed?: () => void,
-   *   onSocketError?: () => void
+   *   onSocketError?: () => void,
+   *   onProxyTunnel?: (state: { state: "offline", waiting: boolean }
+   *     | { state: "connected", resent: number, waitedMs: number | null }
+   *     | { state: "socket-closed" }) => void
    * }} options `connectionId`, when given, is sent with every message and required on every one received.
    */
   constructor(options) {
@@ -62,7 +77,9 @@ export class SignallingSession {
   /** Send a local candidate; false when the socket is not open, which is not an error for a late candidate. */
   sendCandidate(candidate) {
     if (this.#socket?.readyState !== WebSocket.OPEN) return false;
-    this.#send({ type: "candidate", candidate: candidate.candidate, mid: candidate.sdpMid ?? "0" });
+    const message = { type: "candidate", candidate: candidate.candidate, mid: candidate.sdpMid ?? "0" };
+    this.#send(message);
+    if (!this.#remoteSet) this.#sentCandidates.push(message);
     return true;
   }
 
@@ -108,6 +125,28 @@ export class SignallingSession {
     if (this.#options.connectionId && message.connectionId !== this.#options.connectionId) return;
     if (message.type === "answer") await this.#applyAnswer(message);
     else if (message.type === "candidate") await this.#onCandidate(message);
+    else if (message.type === "proxy-offline") this.#onProxyOffline(message);
+    else if (message.type === "proxy-connected") this.#onProxyConnected();
+  }
+
+  /** The server has no tunnel for the proxy; `waiting` says whether it tells us when one registers. */
+  #onProxyOffline(message) {
+    this.#offlineAt = performance.now();
+    this.#options.onProxyTunnel?.({ state: "offline", waiting: message.waiting === true });
+  }
+
+  /** The proxy's tunnel registered: send the offer and every candidate again, unless the answer is in. */
+  #onProxyConnected() {
+    if (this.#remoteSet || this.#sentOffer === null) return;
+    if (this.#socket?.readyState !== WebSocket.OPEN) {
+      this.#options.onProxyTunnel?.({ state: "socket-closed" });
+      return;
+    }
+    const waitedMs = this.#offlineAt === null ? null : Math.round(performance.now() - this.#offlineAt);
+    this.#offlineAt = null;
+    this.#send({ type: "offer", sdp: this.#sentOffer });
+    for (const candidate of this.#sentCandidates) this.#send(candidate);
+    this.#options.onProxyTunnel?.({ state: "connected", resent: 1 + this.#sentCandidates.length, waitedMs });
   }
 
   async #sendOffer(pc) {
@@ -129,7 +168,9 @@ export class SignallingSession {
       // wire and the channel dies seconds after DTLS. Without it in the copy we
       // send, the browser falls back to the in-band handshake. The local
       // description keeps it.
-      this.#send({ type: "offer", sdp: offer.sdp.replace(/a=sctp-init:[^\r\n]*\r\n/g, "") });
+      const sent = offer.sdp.replace(/a=sctp-init:[^\r\n]*\r\n/g, "");
+      this.#send({ type: "offer", sdp: sent });
+      this.#sentOffer = sent;
       end?.({ outcome: "sent" });
     } catch (error) {
       end?.({ outcome: "error", error: String(error?.message ?? error) });
@@ -146,6 +187,8 @@ export class SignallingSession {
       end = null;
       if (this.#closed) return;
       this.#remoteSet = true;
+      this.#sentOffer = null;
+      this.#sentCandidates = [];
       for (const candidate of this.#candidates) await this.#applyCandidate(candidate, "buffered");
       if (this.#closed) return;
       this.#candidates = [];
