@@ -250,6 +250,13 @@ export class Loading extends StateDerivedView {
   #proxySelector;
   #hlsPlayer;
   #isProcessing = false;
+  /**
+   * The playback attempt (`#playbackEpoch`) of a reconnect whose player plays on from its buffer: the element still
+   * describes the film on screen, so the address follows it although `#isProcessing` is set. Null once the reconnect
+   * ends or rebuilds the player; a newer attempt does not match it.
+   * @type {number | null}
+   */
+  #reconnectKeepsPlayerIn = null;
   #diagnosticsAttached = false;
   #directPlaybackUnsupportedCache = new Set();
   #directPlaybackHints = new Map();
@@ -3292,7 +3299,8 @@ export class Loading extends StateDerivedView {
     const next = timed("url-state:record", () => playbackStateToRecord(current, {
       magnet,
       fileIndex: this.#activeFileIndex >= 0 ? this.#activeFileIndex : -1,
-      opening: this.#isProcessing || this.#openingFileIndex !== null,
+      opening: (this.#isProcessing && this.#reconnectKeepsPlayerIn !== this.#playbackEpoch) ||
+        this.#openingFileIndex !== null,
       element: video instanceof HTMLVideoElement ? video : null
     }));
     if (
@@ -5271,8 +5279,13 @@ export class Loading extends StateDerivedView {
     this.#resumeState = resume;
     void this.#runPlaybackTask(async () => {
       this.#isProcessing = true;
+      const epoch = this.#playbackEpoch;
+      this.#reconnectKeepsPlayerIn = opening ? null : epoch;
       try { await this.#autoReconnect(resume); }
-      finally { this.#isProcessing = false; }
+      finally {
+        this.#isProcessing = false;
+        if (this.#reconnectKeepsPlayerIn === epoch) this.#reconnectKeepsPlayerIn = null;
+      }
     }, { preservePlayer: true });
   }
 
@@ -5331,7 +5344,10 @@ export class Loading extends StateDerivedView {
    *   resume fetching — no visible interruption. Never for an opening: its
    *   flow was cancelled, and only the rebuild finishes the start.
    * - Level 2 (rebuild): re-select (possibly a different proxy) and replay
-   *   the file-switch flow with a server-side seek to the captured position.
+   *   the file-switch flow with a server-side seek to the live playhead: the
+   *   kept player plays on from its buffer while the ladder runs, so the
+   *   position captured at the loss is only the fallback for an element that
+   *   holds nothing (`#livePlayhead`).
    * - Level 3 (manual): the error screen with Retry, only after all attempts
    *   fail. #resumeState stays set so manual Retry still works.
    *
@@ -5661,24 +5677,59 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Restore the session snapshot and replay the file-switch flow, seeking back
-   * to the captured position (the seek rides the server-side seek machinery).
-   * Shared by the automatic rebuild and the manual Retry so the two paths
-   * cannot drift. Rejects on failure so the caller decides how to surface it.
+   * Restore the session snapshot and replay the file-switch flow, seeking to
+   * the live playhead (`#livePlayhead`; the seek rides the server-side seek
+   * machinery). Shared by the automatic rebuild and the manual Retry so the two
+   * paths cannot drift. Rejects on failure so the caller decides how to surface
+   * it.
    *
-   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object }} resume
+   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean }} resume
    * @returns {Promise<void>}
    */
   async #resumePlayback(resume) {
     this.#cancelRequested = false;
     this.#session.current = resume.sessionCurrent;
+    const playhead = this.#livePlayhead(resume);
+    this.#logEvt(
+      resume.opening
+        ? `rebuild resumes the opening at ${playhead.seconds.toFixed(1)}s`
+        : `rebuild resumes at ${playhead.seconds.toFixed(1)}s (captured ${resume.positionSeconds.toFixed(1)}s ` +
+          `at the loss, element ${playhead.live ? "live" : "holds nothing"})`
+    );
     // Announced BEFORE the load, so it travels the same path a resume from the
     // address does: hls.js begins buffering there and the proxy is told to
     // encode from there. Setting `currentTime` after the reveal instead meant
     // loading the film from the beginning, showing it, and only then seeking —
     // a second wait for something the viewer had already waited through.
-    this.#pendingCurrentTime = resume.positionSeconds > 1 ? resume.positionSeconds : null;
+    this.#pendingCurrentTime = playhead.seconds > 1 ? playhead.seconds : null;
+    // The player is rebuilt from here: the element describes the media being
+    // torn down, so the address keeps its value until the new start.
+    this.#reconnectKeepsPlayerIn = null;
     await this.#switchToVideoFile(resume.fileIndex);
+  }
+
+  /**
+   * Where the viewer is now. The media element owns the position, and the
+   * player a reconnect keeps plays on from its buffer while the ladder runs
+   * (AC-36 run 1: lost at 9 s, at 43 s when the rebuild began), so the
+   * position captured at the loss is only the fallback for an element that
+   * holds no media any more. An opening resumes from its start position: the
+   * element still shows the previous file or nothing.
+   *
+   * @param {{ positionSeconds: number, opening?: boolean }} resume
+   * @returns {{ seconds: number, live: boolean }} `live` when read from the element.
+   */
+  #livePlayhead(resume) {
+    const video = this.#videoElement;
+    if (
+      !resume.opening &&
+      video instanceof HTMLVideoElement &&
+      video.readyState > 0 &&
+      Number.isFinite(video.currentTime)
+    ) {
+      return { seconds: video.currentTime, live: true };
+    }
+    return { seconds: resume.positionSeconds, live: false };
   }
 
   /**

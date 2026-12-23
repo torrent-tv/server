@@ -34,7 +34,7 @@ Three recovery levels, tried in order (design.md is normative):
   proxy) instead of holding the raw `WebRtcProxy`.
 - **Level 2 — automated rebuild (different proxy, or Level 1 failed).**
   The existing manual-Retry flow (re-selection via the standard two-stage
-  acquire, player rebuild, server-side seek to the captured position) runs
+  acquire, player rebuild, server-side seek to the live playhead) runs
   automatically, with the loading view visible.
 - **Level 3 — the error screen with manual Retry**, exactly today's
   behaviour, only after all automatic attempts fail.

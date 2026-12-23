@@ -343,7 +343,10 @@ export function fileOpenState(current, magnet, fileIndex, requestedPosition = nu
   };
 }
 
-/** Element events during an open describe the previous or incomplete media. */
+/**
+ * Element events during an open describe the previous or incomplete media. A reconnect whose player plays on from its
+ * buffer is not an open: the element still describes the film on screen, and the caller passes `opening` false.
+ */
 export function playbackStateToRecord(current, { magnet, fileIndex, opening, element }) {
   if (opening) return current;
   return {
