@@ -58,7 +58,9 @@ const HARNESS = `
     #proxy = env.connection;
     #transport = env.transport;
     #lastProxyDescriptor = { id: "the page's proxy" };
-    #proxySelector = { reconnectTo: async () => env.reconnectTo() };
+    #proxySelector = { reconnectTo: async () => env.reconnectTo(), chooseBestProxy: async () => env.acquire() };
+    #transportAcquisition = null;
+    #restrictProxiesTo = null;
     #reconnectCycles = 0;
     #rotation = null;
     #stableTimer = null;
@@ -86,15 +88,15 @@ const HARNESS = `
       stopLoad() {},
       startLoad() { env.startLoads += 1; },
       resumeLoadAt() {},
-      clear() { env.clears += 1; },
-      play: async (_video, url) => { env.plays.push(url); },
+      clear() { env.clears += 1; env.playerActive = false; },
+      play: async (_video, url) => { env.plays.push(url); env.playerActive = true; },
       getBufferedRanges: (video) => {
         const ranges = video.ranges.map(([start, end]) => ({ start, end }));
         return { media: ranges, video: ranges, audio: ranges, timestampOffsets: {} };
       },
       requestStreams: () => null
     };
-    #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() {} };
+    #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() { env.subtitleReconnects += 1; } };
     setStatus() {}
     #abandonTransportAcquisition() {}
     #connectEarly() {}
@@ -115,11 +117,10 @@ const HARNESS = `
       else this.#transport = ProxyTransport.fromWebRtc(proxy);
       return this.#transport;
     }
-    // The page's own acquisition keeps a transport whose connection is open and connects otherwise.
-    async #acquireTransport() {
-      if (this.#transport && (!this.#proxy || this.#proxy.isOpen)) return this.#transport;
-      return this.#adoptProxy(await env.acquire());
-    }
+    // The page's own acquisition (\`#acquireTransport\`, \`#connectTransport\`) runs; the pool picks the proxy the test
+    // makes reachable, and the local-network permission walk is the browser's.
+    #currentInfoHash() { return "abc"; }
+    async #ensureLocalNetworkPermission() {}
     // The address bar's view of the source and the playlist.
     #currentMagnetUri() { return this.#session.current?.sourceValue ?? ""; }
     #videoFileIndexes() { return [1, 2, 3]; }
@@ -142,11 +143,16 @@ const HARNESS = `
       env.switches.push({ fileIndex, pendingCurrentTime: this.#pendingCurrentTime });
       env.addressAtSwitch = readUrlState(location.search).currentTime;
       env.requestsAtSwitch = env.reachable.requests.length;
+      env.transportsAtSwitch.push(this.#transport);
       this.#isProcessing = true;
       try {
         this.#hlsPlayer.clear();
         this.#session.releaseActiveTranscodeSessions({ reason: "switch-file" });
         env.duringSwitch?.();
+        if (env.switchFailures > 0) {
+          env.switchFailures -= 1;
+          throw new Error("the rebuild could not start the file");
+        }
         await this.#playWithProxyTranscode(fileIndex, { transcodeAudio: true });
         this.#activeFileIndex = fileIndex;
         this.#openingFileIndex = null;
@@ -214,7 +220,10 @@ function moduleScope(env) {
     PREBUFFER_NUDGE_AFTER_MS: 60_000,
     document: { dispatchEvent(event) { env.events.push(event.type); return true; } },
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-    waitTrace: { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
+    waitTrace: { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); },
+      contextForOperation: () => null },
+    window: {},
+    measureLink: async () => null,
     // The clock is the test's: the pre-buffer wait's 250 ms gate is a timer the test fires.
     setTimeout: (resolve) => { env.timers.push(resolve); return env.timers.length; },
     clearTimeout: () => {},
@@ -273,10 +282,17 @@ const abortError = () => Object.assign(new Error("The operation was aborted."), 
 
 /**
  * A proxy process. It answers a session start with `sessionId`, refuses the first `refuseStarts` starts, and holds a
- * start until it is aborted when `holdStarts` is set. It records every request, each start's body and each release.
+ * start until it is aborted when `holdStarts` is set. `answerLater` ("start" or "warm") holds that request whatever its
+ * signal says until `answer()` is called: an answer already on its way when the viewer cancels. `failWarms` answers the
+ * soundtrack restatement 500. It records every request, each start's body and each release.
  */
-function proxyProcess(name, { sessionId = PLAYER_SESSION, refuseStarts = 0, holdStarts = false } = {}) {
-  return { name, sessionId, refuseStarts, holdStarts, requests: [], starts: [], releases: [], warms: [], held: 0 };
+function proxyProcess(name, { sessionId = PLAYER_SESSION, refuseStarts = 0, holdStarts = false, answerLater = null,
+  failWarms = false } = {}) {
+  const running = { name, sessionId, refuseStarts, holdStarts, answerLater, failWarms, requests: [], starts: [], releases: [],
+    warms: [], held: 0, waiting: [] };
+  running.later = () => new Promise(resolve => { running.waiting.push(resolve); });
+  running.answer = () => { for (const resolve of running.waiting.splice(0)) resolve(); };
+  return running;
 }
 
 function connectionTo(running, label) {
@@ -303,6 +319,7 @@ function connectionTo(running, label) {
             signal?.addEventListener("abort", () => reject(abortError()), { once: true });
           });
         }
+        if (running.answerLater === "start") await running.later();
         const id = running.sessionId;
         return answered(200, { sessionId: id, playlistPath: `/transcode/${id}/index.m3u8` });
       }
@@ -314,7 +331,8 @@ function connectionTo(running, label) {
       const warm = /^\/transcode\/([^/]+)\/a\/(\d+)\/warm\?position=([\d.]+)/.exec(path);
       if (warm) {
         running.warms.push({ sessionId: warm[1], trackIndex: Number(warm[2]), position: Number(warm[3]) });
-        return answered(204);
+        if (running.answerLater === "warm") await running.later();
+        return answered(running.failWarms ? 500 : 204, running.failWarms ? { error: "the soundtrack is not known" } : undefined);
       }
       if (path.includes(".m3u8")) return answered(200, PLAYLIST);
       return answered(200, {});
@@ -335,7 +353,8 @@ async function settle() {
  * attempt, what happens while it runs: a function that may move the element and then decides the attempt (a
  * connection or a rejection).
  */
-async function playing(t, { seconds = 9, ranges = [[0, 132]], reachable = proxyProcess("restarted") } = {}) {
+async function playing(t, { seconds = 9, ranges = [[0, 132]], reachable = proxyProcess("restarted"),
+  playerSession = PLAYER_SESSION } = {}) {
   for (const level of ["log", "info", "warn", "error"]) t.mock.method(console, level, () => {});
   const logged = [];
   t.mock.method(console, "debug", (...parts) => { logged.push(parts.map(String).join(" ")); });
@@ -344,7 +363,7 @@ async function playing(t, { seconds = 9, ranges = [[0, 132]], reachable = proxyP
 
   const location = { origin: "https://page.invalid", pathname: "/", search: buildUrlSearch({ magnet: MAGNET, fileIndex: 2, currentTime: seconds }) };
   const write = (url) => { location.search = new URL(url).search; };
-  const before = proxyProcess("before");
+  const before = proxyProcess("before", { sessionId: playerSession });
   const connection = connectionTo(before, "s0");
   const transport = ProxyTransport.fromWebRtc(connection);
   const session = new TorrentSession(() => {});
@@ -354,7 +373,7 @@ async function playing(t, { seconds = 9, ranges = [[0, 132]], reachable = proxyP
   await session.reportSeek(seconds);
   const env = {
     logged, events: [], failures: [], timers: [], switches: [], plays: [],
-    startLoads: 0, clears: 0, connectionLost: 0, playerActive: true,
+    startLoads: 0, subtitleReconnects: 0, clears: 0, transportsAtSwitch: [], switchFailures: 0, probeFailures: 0, connectionLost: 0, playerActive: true,
     progress: null, addressAtSwitch: null, requestsAtSwitch: null, duringSwitch: null,
     video: new HTMLVideoElement({ currentTime: seconds, ranges }),
     location, history: { pushState: (_state, _title, url) => write(url), replaceState: (_state, _title, url) => write(url) },
@@ -366,7 +385,14 @@ async function playing(t, { seconds = 9, ranges = [[0, 132]], reachable = proxyP
     }
   };
   // The proxy's answer to the progress poll of the session on screen: null when it no longer holds it.
-  session.fetchActiveTranscodeProgress = async () => env.progress;
+  // `probeFailures` probes fail first, as a request over a connection that is open but does not answer.
+  session.fetchActiveTranscodeProgress = async () => {
+    if (env.probeFailures > 0) {
+      env.probeFailures -= 1;
+      throw new Error("the progress request failed");
+    }
+    return env.progress;
+  };
   const Component = new Function(...Object.keys(moduleScope(env)), CLASS)(...Object.values(moduleScope(env)));
   const component = new Component();
   return { env, component };
@@ -516,8 +542,8 @@ test("during a rebuild, once the file-switch flow started, a timeupdate of the e
  * player holds 0-132 s and plays on to 43 s while the page reconnects. `reachable` is the proxy the page reaches
  * again; `level2` makes both same-proxy attempts time out, so the page reaches it at attempt 3 by a new connect.
  */
-async function sessionGone(t, { reachable = proxyProcess("restarted"), level2 = false } = {}) {
-  const scene = await playing(t, { reachable });
+async function sessionGone(t, { reachable = proxyProcess("restarted"), level2 = false, playerSession } = {}) {
+  const scene = await playing(t, { reachable, playerSession });
   const { env, component } = scene;
   const advance = (then) => () => {
     env.video.currentTime = 43;
@@ -532,56 +558,56 @@ async function sessionGone(t, { reachable = proxyProcess("restarted"), level2 = 
 }
 
 test("a session the restarted proxy recreates with the player's id leaves the player uncleared",
-  { ...BOUND, todo: "AC-41" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t);
     assert.equal(env.clears, 0);
   });
 
 test("a session the restarted proxy recreates with the player's id is not released as a file switch",
-  { ...BOUND, todo: "AC-41" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t);
     assert.deepEqual(env.reachable.releases.filter(release => release.reason === "switch-file"), []);
   });
 
-test("a session the restarted proxy recreates with the player's id shows no overlay", { ...BOUND, todo: "AC-41" }, async t => {
+test("a session the restarted proxy recreates with the player's id shows no overlay", BOUND, async t => {
   const { env } = await sessionGone(t);
   assert.equal(overlays(env), 0);
 });
 
 test("a session the restarted proxy recreates with the player's id resumes the kept player's loading once",
-  { ...BOUND, todo: "AC-41" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t);
     assert.equal(env.startLoads, 1);
   });
 
-test("a session the restarted proxy recreates is started at the kept player's buffered edge in the current generation",
-  { ...BOUND, todo: "AC-41" }, async t => {
+test("a session the restarted proxy recreates is started at the live playhead in the current generation",
+  BOUND, async t => {
     const { env } = await sessionGone(t);
-    assert.deepEqual(starts(env), [{ startPositionSeconds: 132, generation: 2 }]);
+    assert.deepEqual(starts(env), [{ startPositionSeconds: 43, generation: 2 }]);
   });
 
 test("a session the restarted proxy recreates with the player's id has its soundtrack restated",
-  { ...BOUND, todo: "AC-41" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t);
     assert.deepEqual(env.reachable.warms.map(({ sessionId, trackIndex }) => ({ sessionId, trackIndex })),
       [{ sessionId: PLAYER_SESSION, trackIndex: 1 }]);
   });
 
 test("a session the restarted proxy recreates with the player's id is logged as recreated under the kept player",
-  { ...BOUND, todo: "AC-41" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t);
     assert.equal(lines(env, /recreated under the kept player/).length, 1);
   });
 
 test("a rebuild step reached with the player kept swaps the new connection into the loader's transport object",
-  { ...BOUND, todo: "AC-42" }, async t => {
+  BOUND, async t => {
     const { env, component } = await sessionGone(t, { level2: true });
     assert.equal(component.transport, env.transport, "the transport object the loader holds was replaced");
     assert.equal(env.transport.connection.proxyId, "restarted");
   });
 
 test("a rebuild step reached with the player kept recreates the session under the player instead of rebuilding it",
-  { ...BOUND, todo: "AC-42" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t, { level2: true });
     assert.deepEqual({ switches: env.switches.length, startLoads: env.startLoads }, { switches: 0, startLoads: 1 });
   });
@@ -596,7 +622,7 @@ test("a rebuild step with no kept player rebuilds the player with the overlay", 
 });
 
 test("a recreated session with another id than the player's is released before the player is rebuilt",
-  { ...BOUND, todo: "AC-43" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { sessionId: OTHER_SESSION }) });
     assert.ok(env.requestsAtSwitch !== null, "the player was not rebuilt");
     assert.ok(env.reachable.requests.slice(0, env.requestsAtSwitch)
@@ -604,20 +630,20 @@ test("a recreated session with another id than the player's is released before t
   });
 
 test("a recreated session with another id than the player's is logged as differing, with the rebuild from the live playhead",
-  { ...BOUND, todo: "AC-43" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { sessionId: OTHER_SESSION }) });
     assert.equal(lines(env, /differs.*rebuilding from 43(\.0)?s/).length, 1, lines(env, /reconnect/).join("\n"));
   });
 
 test("a recreated session with another id than the player's is followed by a rebuild from the live playhead with the overlay",
-  { ...BOUND, todo: "AC-43" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { sessionId: OTHER_SESSION }) });
     assert.deepEqual({ starts: env.reachable.starts.length, switches: env.switches, overlays: overlays(env) },
       { starts: 2, switches: [{ fileIndex: 2, pendingCurrentTime: 43 }], overlays: 1 });
   });
 
 test("a recreate the proxy refuses is followed by a rebuild from the live playhead with the overlay",
-  { ...BOUND, todo: "AC-43" }, async t => {
+  BOUND, async t => {
     const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { refuseStarts: 1 }) });
     assert.deepEqual(
       { starts: env.reachable.starts.length, switches: env.switches, overlays: overlays(env), failures: env.failures },
@@ -625,7 +651,7 @@ test("a recreate the proxy refuses is followed by a rebuild from the live playhe
   });
 
 test("a recreate aborted by the viewer's cancel ends the reconnect with no rebuild and no error screen",
-  { ...BOUND, todo: "AC-43" }, async t => {
+  BOUND, async t => {
     const { env, component } = await sessionGone(t, { reachable: proxyProcess("restarted", { holdStarts: true }) });
     assert.equal(env.reachable.held, 1, "a session start is waiting for the proxy");
     component.cancel();
@@ -634,4 +660,106 @@ test("a recreate aborted by the viewer's cancel ends the reconnect with no rebui
       { switches: env.switches.length, abandoned: lines(env, /reconnect abandoned/).length, connectionLost: env.connectionLost,
         failures: env.failures },
       { switches: 0, abandoned: 1, connectionLost: 0, failures: [] });
+  });
+
+test("a session recreated with the player's id lets the subtitles subscribe again once", BOUND, async t => {
+  const { env } = await sessionGone(t);
+  assert.equal(env.subtitleReconnects, 1);
+});
+
+test("a session recreated with the player's id whose soundtrack cannot be restated is followed by a rebuild from the live playhead with the overlay",
+  BOUND, async t => {
+    const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { failWarms: true }) });
+    assert.deepEqual(
+      { startLoads: env.startLoads, switches: env.switches, overlays: overlays(env), failures: env.failures },
+      { startLoads: 0, switches: [{ fileIndex: 2, pendingCurrentTime: 43 }], overlays: 1, failures: [] });
+  });
+
+// The viewer cancels while a request of the recreate is out, and the proxy's answer arrives after the cancel.
+for (const [what, request] of [["its session start", "start"], ["its soundtrack restatement", "warm"]]) {
+  test(`a recreate cancelled by the viewer while ${what} is out ends the reconnect without resuming the player`,
+    BOUND, async t => {
+      const { env, component } = await sessionGone(t, { reachable: proxyProcess("restarted", { answerLater: request }) });
+      assert.equal(env.reachable.waiting.length, 1, `the ${request} request is waiting for the proxy`);
+      component.cancel();
+      env.reachable.answer();
+      await settle();
+      assert.deepEqual(
+        { startLoads: env.startLoads, subtitleReconnects: env.subtitleReconnects, switches: env.switches.length,
+          abandoned: lines(env, /reconnect abandoned/).length, connectionLost: env.connectionLost, failures: env.failures },
+        { startLoads: 0, subtitleReconnects: 0, switches: 0, abandoned: 1, connectionLost: 0, failures: [] });
+    });
+}
+
+test("a recreate cancelled by the viewer while its session start is out restates no soundtrack after the start answers",
+  BOUND, async t => {
+    const { env, component } = await sessionGone(t, { reachable: proxyProcess("restarted", { answerLater: "start" }) });
+    assert.equal(env.reachable.waiting.length, 1, "the session start is waiting for the proxy");
+    component.cancel();
+    env.reachable.answer();
+    await settle();
+    assert.deepEqual(env.reachable.warms, []);
+  });
+
+// --- AC-48: the rebuild step after a failed same-proxy attempt --------------------------------------------------
+
+test("a same-proxy attempt that adopted an open connection and failed its probe is followed by a new connection at the rebuild step",
+  BOUND, async t => {
+    const { env, component } = await playing(t);
+    env.probeFailures = 1;
+    const adopted = connectionTo(env.reachable, "attempt-1");
+    env.attempts.push(() => Promise.resolve(adopted), timedOut);
+    component.lose();
+    await settle();
+    assert.notEqual(component.transport.connection, adopted, "the rebuild step reused the connection of the failed attempt");
+  });
+
+test("a rebuild that cleared the player and failed is followed by a rebuild over a new transport",
+  BOUND, async t => {
+    // Attempt 1 reaches the restarted proxy, which makes another output, so the player is rebuilt; that rebuild clears
+    // the player and fails.
+    const { env, component } = await playing(t, { reachable: proxyProcess("restarted", { sessionId: OTHER_SESSION }) });
+    env.switchFailures = 1;
+    env.attempts.push(() => Promise.resolve(env.acquire()));
+    component.lose();
+    await settle();
+    assert.equal(env.switches.length, 2, "the failed rebuild was followed by another");
+    assert.notEqual(env.transportsAtSwitch[1], env.transport, "the second rebuild ran over the cleared player's transport object");
+  });
+
+// --- AC-49: a proxy-supplied session id is escaped for a log line -----------------------------------------------
+
+const FORGED = "e79b\n[evt] forged";
+
+test("a session recreated under the kept player with an id holding a line break is logged on one line",
+  BOUND, async t => {
+    const { env } = await sessionGone(t, { playerSession: FORGED, reachable: proxyProcess("restarted", { sessionId: FORGED }) });
+    const recreated = lines(env, /recreated under the kept player/);
+    assert.equal(recreated.length, 1, "the session was recreated under the kept player");
+    assert.doesNotMatch(recreated[0], /[\r\n]/);
+  });
+
+test("a recreated session whose other id holds a line break is logged as differing on one line",
+  BOUND, async t => {
+    const { env } = await sessionGone(t, { reachable: proxyProcess("restarted", { sessionId: FORGED }) });
+    const differs = lines(env, /differs from the player/);
+    assert.equal(differs.length, 1, "the other id was logged as differing");
+    assert.doesNotMatch(differs[0], /[\r\n]/);
+  });
+
+test("a recreated session with another id, the player's id holding a line break, is logged as differing on one line",
+  BOUND, async t => {
+    const { env } = await sessionGone(t, { playerSession: FORGED, reachable: proxyProcess("restarted", { sessionId: OTHER_SESSION }) });
+    const differs = lines(env, /differs from the player/);
+    assert.equal(differs.length, 1, "the other id was logged as differing");
+    assert.doesNotMatch(differs[0], /[\r\n]/);
+  });
+
+test("a session recreated with an id holding a line break, whose soundtrack cannot be restated, is logged on one line",
+  BOUND, async t => {
+    const { env } = await sessionGone(t,
+      { playerSession: FORGED, reachable: proxyProcess("restarted", { sessionId: FORGED, failWarms: true }) });
+    const failed = lines(env, /soundtrack could not be restated/);
+    assert.equal(failed.length, 1, "the failed restatement was logged");
+    assert.doesNotMatch(failed[0], /[\r\n]/);
   });

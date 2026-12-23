@@ -33,10 +33,14 @@ The automatic recovery SHALL first rebuild the connection to the proxy the
 playback was using (same candidate policy, short per-attempt timeout, one
 short-backoff repeat, no permission UI, no player teardown) and swap the
 transport under the live player; only then SHALL it fall back to the
-standard full re-selection with the loading view and an automated replay of
-the manual-Retry flow (player rebuild + server-side seek to the live
-playhead, the position captured at the loss when the element holds nothing). The manual Retry path and its event contract SHALL remain
-unchanged as the final fallback.
+standard full re-selection and an automated replay of the manual-Retry flow
+(player rebuild + server-side seek to the live playhead, the position
+captured at the loss when the element holds nothing), with the loading view.
+While the player plays on from its buffer, a proxy that no longer holds the
+session is first asked to start it again under that player, at either step,
+and the player is rebuilt only when that fails (spec `transport-recovery`).
+The manual Retry path and its event contract SHALL remain unchanged as the
+final fallback.
 
 #### Scenario: Same proxy alive, warm sessions
 - **WHEN** the same proxy accepts the new connection within the ffmpeg/

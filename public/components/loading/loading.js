@@ -4434,11 +4434,13 @@ export class Loading extends StateDerivedView {
         }
       }
     };
-    // Close stale proxy if present.
+    // Close stale proxy if present. Its transport object stays: `#adoptProxy`
+    // swaps the new connection into it, so whatever holds it (the loader of a
+    // player the reconnect ladder keeps) goes on over the new one. A caller
+    // that wants a new object drops the old one first.
     if (this.#proxy) {
       this.#proxy.close();
       this.#proxy = null;
-      this.#transport = null;
     }
     let proxy;
     try {
@@ -5342,8 +5344,13 @@ export class Loading extends StateDerivedView {
    * - Level 1 (seamless): keep the player running from its buffer, rebuild
    *   the connection to the SAME proxy, swap the transport underneath and
    *   resume fetching — no visible interruption. Never for an opening: its
-   *   flow was cancelled, and only the rebuild finishes the start.
-   * - Level 2 (rebuild): re-select (possibly a different proxy) and replay
+   *   flow was cancelled, and only the rebuild finishes the start. A proxy
+   *   that no longer holds the session (it restarted) is asked to start it
+   *   again under the kept player (`#recreateSessionUnderPlayer`); only when
+   *   that does not keep the player is it rebuilt, as at Level 2.
+   * - Level 2 (rebuild): re-select (possibly a different proxy). With the
+   *   player kept, connect into the transport object its loader holds and
+   *   start the session again under it first, as above. Otherwise replay
    *   the file-switch flow with a server-side seek to the live playhead: the
    *   kept player plays on from its buffer while the ladder runs, so the
    *   position captured at the loss is only the fallback for an element that
@@ -5366,8 +5373,9 @@ export class Loading extends StateDerivedView {
       return;
     }
 
-    // Freeze fetching but keep the player and its buffer alive (Level 1). Keep
-    // the transport OBJECT (swap target); only drop the dead proxy.
+    // Freeze fetching but keep the player and its buffer alive (Level 1), and
+    // close the dead proxy. The transport OBJECT stays (swap target); the
+    // proxy is dropped below only when the player is not kept.
     try {
       this.#hlsPlayer.stopLoad();
     } catch (error) {
@@ -5390,18 +5398,13 @@ export class Loading extends StateDerivedView {
         `${error instanceof Error ? error.message : String(error)}`
       );
     }
-    this.#proxy = null;
 
-    // Seamless is only possible over a live hls.js WebRTC transport with a
-    // known proxy to dial back, and not for an opening: its flow (the wait for
-    // the first segment, the ready signal, the active file) was cancelled by
-    // the loss, so resuming the player from its buffer would leave it unfinished.
-    let seamlessPossible =
-      !resume.opening &&
-      !!this.#lastProxyDescriptor &&
-      !!this.#transport &&
-      !this.#transport.isHttp &&
-      this.#hlsPlayer.isActive();
+    // A kept player's transport holds the closed connection until a new one is
+    // adopted in its place, so `#acquireTransport` connects anew instead of
+    // handing back the transport of the dead one.
+    if (!this.#keepsPlayer(resume)) {
+      this.#proxy = null;
+    }
     let overlayShown = false;
     const showOverlay = () => {
       if (!overlayShown) {
@@ -5432,7 +5435,12 @@ export class Loading extends StateDerivedView {
           return;
         }
       }
-      const sameProxy = seamlessPossible && attempt <= RECONNECT_SAME_PROXY_ATTEMPTS;
+      // Read again at every attempt: a rebuild that failed may have cleared
+      // the player, and a later attempt must not count on its loader any more.
+      const playerKept = this.#keepsPlayer(resume);
+      // Seamless needs a known proxy to dial back as well.
+      const sameProxy =
+        playerKept && !!this.#lastProxyDescriptor && attempt <= RECONNECT_SAME_PROXY_ATTEMPTS;
       console.debug(
         `[torrent-tv] reconnect attempt ${attempt}/${RECONNECT_TOTAL_ATTEMPTS} ` +
           (sameProxy ? "(same proxy, seamless)" : "(reselect, rebuild)")
@@ -5474,22 +5482,38 @@ export class Loading extends StateDerivedView {
             this.#armStabilityTimer();
             return;
           }
-          // Channel is good but the transcode session expired — rebuild
-          // playback on this (already connected) proxy; no need to re-select.
-          console.debug("[torrent-tv] reconnect: transcode session gone, rebuilding on the new channel");
-          showOverlay();
-          await this.#resumePlayback(resume);
+          // Channel is good but the transcode session is gone (the proxy
+          // restarted). Started again under the kept player on this (already
+          // connected) proxy; rebuilt only when that does not keep the player.
+          console.debug("[torrent-tv] reconnect: transcode session gone, starting it again on the new channel");
+          if (!(await this.#recreateSessionUnderPlayer(resume))) {
+            showOverlay();
+            await this.#resumePlayback(resume);
+          }
           this.#armStabilityTimer();
           return;
         }
 
-        // Level 2 rebuild: drop the dead transport and acquire a fresh one
-        // (standard two-stage flow — may walk the permission UI), then replay
-        // the file with a server-side seek.
-        showOverlay();
-        this.#transport = null;
+        // Level 2: acquire a connection (standard two-stage flow — may walk
+        // the permission UI). A kept player keeps its transport object, which
+        // takes the new connection, and its session is started again under it;
+        // otherwise the dead transport is dropped and the file replayed with a
+        // server-side seek.
+        if (playerKept) {
+          // A same-proxy attempt may have adopted a connection that is open
+          // but failed (its progress probe rejected). Closed and left in place,
+          // so `#acquireTransport` connects anew into the loader's transport
+          // object instead of handing that connection back.
+          this.#proxy?.close();
+        } else {
+          showOverlay();
+          this.#transport = null;
+        }
         await this.#acquireTransport();
-        await this.#resumePlayback(resume);
+        if (!playerKept || !(await this.#recreateSessionUnderPlayer(resume))) {
+          showOverlay();
+          await this.#resumePlayback(resume);
+        }
         this.#armStabilityTimer();
         return;
       } catch (error) {
@@ -5515,6 +5539,25 @@ export class Loading extends StateDerivedView {
     }
 
     this.#dispatchConnectionLost();
+  }
+
+  /**
+   * Whether the reconnect ladder keeps the player on screen and resumes it from
+   * its buffer. The player plays on only over a live hls.js WebRTC transport,
+   * and not for an opening: its flow (the wait for the first segment, the
+   * ready signal, the active file) was cancelled by the loss, so resuming the
+   * player from its buffer would leave it unfinished.
+   *
+   * @param {{ opening?: boolean }} resume
+   * @returns {boolean}
+   */
+  #keepsPlayer(resume) {
+    return (
+      !resume.opening &&
+      !!this.#transport &&
+      !this.#transport.isHttp &&
+      this.#hlsPlayer.isActive()
+    );
   }
 
   /**
@@ -5730,6 +5773,81 @@ export class Loading extends StateDerivedView {
       return { seconds: video.currentTime, live: true };
     }
     return { seconds: resume.positionSeconds, live: false };
+  }
+
+  /**
+   * Start the session again under the player the reconnect kept, on a proxy
+   * that no longer holds it (AC-36 run 1: an add-on restart; the player held
+   * 89 s ahead, and the rebuild cleared it and waited 102 s). The proxy names
+   * a session by a hash of its output's key (proxy `OutputSpec.js`), so the
+   * same output comes back under the same id, with the same playlist and
+   * segment addresses: the player resumes loading after what it holds and the
+   * viewer sees no break. The start is made at the live playhead: the proxy
+   * moves a viewer back to the playhead on its first net report and plans its
+   * encoder from there (proxy `net-report/post.js`, `EncodePlan.js`), so a
+   * start at the buffered edge would not be kept (review round 1 of server#76).
+   * Another id is another encode, whose segments do not join the player's;
+   * that session is released and the caller rebuilds from the live playhead.
+   *
+   * @param {{ positionSeconds: number, opening?: boolean }} resume
+   * @returns {Promise<boolean>} Whether the player was kept. False when there
+   *   is no playing element and session to keep, the id differs, or the start
+   *   failed; rejects only with an abort.
+   */
+  async #recreateSessionUnderPlayer(resume) {
+    const video = this.#videoElement;
+    const playerSession = this.#session.currentTranscodeSession?.sessionId ?? null;
+    if (
+      resume.opening ||
+      !playerSession ||
+      !this.#hlsPlayer.isActive() ||
+      !(video instanceof HTMLVideoElement) ||
+      !(video.readyState > 0)
+    ) {
+      return false;
+    }
+    const from = this.#livePlayhead(resume).seconds;
+    // The ids are the proxy's answer, untrusted: escaped for a log line.
+    const shown = JSON.stringify(playerSession);
+    try {
+      const sourceKey = await this.#session.registerSourceOnProxy(this.#transport);
+      const { sessionId } = await this.#session.startAgain(this.#transport, sourceKey, from);
+      this.#throwIfCancelled();
+      if (sessionId !== playerSession) {
+        this.#session.releaseActiveTranscodeSessions({ reason: "reconnect-other-output" });
+        this.#logEvt(
+          `reconnect: new session ${JSON.stringify(sessionId)} differs from the player's ${shown}; ` +
+            `rebuilding from ${this.#livePlayhead(resume).seconds.toFixed(1)}s`
+        );
+        return false;
+      }
+      // The start stated the soundtrack; said again as on every reconnect,
+      // before the player asks for a single segment.
+      const sound = await this.#session.restateSoundtrack(video.currentTime, this.#transport);
+      this.#throwIfCancelled();
+      if (sound === "failed") {
+        this.#logEvt(`reconnect: session ${shown} recreated, its soundtrack could not be restated; rebuilding`);
+        return false;
+      }
+      this.#logEvt(`reconnect: soundtrack ${sound}`);
+      this.#hlsPlayer.startLoad();
+      // The old channel took the subtitle subscription with it.
+      this.#subtitlePlayback.onTransportReconnected();
+      this.#logEvt(
+        `reconnect: session ${shown} recreated under the kept player from ${from.toFixed(1)}s, ` +
+          `${bufferedAheadSeconds(video).toFixed(1)}s still buffered`
+      );
+      return true;
+    } catch (error) {
+      if (this.#isAbortError(error) || this.#cancelRequested) {
+        throw error;
+      }
+      this.#logEvt(
+        `reconnect: the session could not be started again under the kept player: ` +
+          `${error instanceof Error ? error.message : String(error)}`
+      );
+      return false;
+    }
   }
 
   /**

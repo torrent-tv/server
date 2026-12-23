@@ -80,8 +80,8 @@ export class TorrentSession {
     this.activeProgressPoll = null;
     /**
      * The transcode session the viewer is watching, as opposed to any that have
-     * not been released yet.
-     * @type {{ sessionId: string, transport: import("./proxy-transport.js").ProxyTransport } | null}
+     * not been released yet, and the start that made it (`startAgain`).
+     * @type {{ sessionId: string, transport: import("./proxy-transport.js").ProxyTransport, start?: { fileIndex: number, transcodeVideo: boolean, options: object } } | null}
      */
     this.currentTranscodeSession = null;
     /**
@@ -1150,7 +1150,7 @@ export class TorrentSession {
       // session lingers until it is released or its progress poll 404s — and
       // anything addressed to "the first entry" would then reach the episode
       // the viewer has just left.
-      this.currentTranscodeSession = { sessionId, transport };
+      this.currentTranscodeSession = { sessionId, transport, start: { fileIndex, transcodeVideo, options } };
       // What this page told the proxy about the sound when it opened the file.
       // The proxy keeps it on the viewer's record, and that record goes when
       // the viewer's last connection closes — so a page that reconnects has to
@@ -1230,6 +1230,31 @@ export class TorrentSession {
       // while the start was out is newer and is still to be told.
       statedGeneration
     };
+  }
+
+  /**
+   * Start the session on screen again, as it was started, over `transport`
+   * and from `startPositionSeconds`: a proxy that restarted no longer holds
+   * it. The soundtrack is the one this page stated last, which an in-place
+   * switch may have changed since the start. The proxy names a session by its
+   * output, so the same output comes back under the same id.
+   *
+   * @param {import("./proxy-transport.js").ProxyTransport} transport
+   * @param {string} sourceKey - The source's key on the connection `transport` carries now.
+   * @param {number} startPositionSeconds
+   * @returns {ReturnType<TorrentSession["tryCreateTranscodeSession"]>}
+   */
+  async startAgain(transport, sourceKey, startPositionSeconds) {
+    const start = this.currentTranscodeSession?.start;
+    if (!start) {
+      throw new Error("No transcode session on screen to start again.");
+    }
+    const stated = this.statedSoundtrack;
+    return this.tryCreateTranscodeSession(transport, sourceKey, start.fileIndex, null, start.transcodeVideo, {
+      ...start.options,
+      ...(stated ? { audioTrackIndex: stated.trackIndex, transcodeAudio: stated.transcode } : {}),
+      startPositionSeconds
+    });
   }
 
   /**
