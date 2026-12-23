@@ -34,7 +34,7 @@ test("the playlist wait shows each progress read through the shared handler for 
   });
 
 // The seek method cut out of the page over fakes, with the real SeekPosition. `reportNow` is the fake under test.
-function seekingPage(reportNow, calls, logged, session = { reportSeek: async () => { calls.push("reportSeek"); return {}; } }) {
+function seekingPage(reportNow, calls, logged, session = { reportSeek: async () => { calls.push("reportSeek"); return 0; } }) {
   const start = source.indexOf("  async #moveToPosition(");
   assert.ok(start >= 0, "#moveToPosition");
   const method = source.slice(start, source.indexOf("\n  }\n", start) + 4);
@@ -58,6 +58,10 @@ function seekingPage(reportNow, calls, logged, session = { reportSeek: async () 
     { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged, session))() };
 }
 
+// The announcement line in each of its wordings (torrent-tv/meta#247 item 10); its text is checked by
+// test/seek-log-lines.test.js over the production session.
+const ANNOUNCEMENT = /\/seek sent to|\/seek reached none of|no proxy session to tell/;
+
 /** Every line the page said about the seek, whichever way it writes it. */
 function saidLines(t, logged) {
   const lines = [];
@@ -79,7 +83,7 @@ test("a failing report with the seek and a failing report at its answer are each
     ]);
   });
 
-test("the page announces its demand with the seek, before the answer, and says which generation it stated",
+test("the page announces its demand with the seek, before the answer, once",
   { timeout: 10_000 }, async (t) => {
     const calls = [];
     const logged = [];
@@ -93,12 +97,10 @@ test("the page announces its demand with the seek, before the answer, and says w
     const moved = page.move(30.5);
 
     assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow"], "announced in the step that sends the /seek");
-    assert.deepEqual(said().filter(line => line.includes("seek announced")),
-      ["seek announced: net report sent with the /seek to 30.5s, generation 4"]);
-    answer({});
+    answer(1);
     await moved;
     assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "reportNow", "startLoad"]);
-    assert.equal(said().filter(line => line.includes("seek announced")).length, 1, "the report at the answer is not an announcement");
+    assert.equal(said().filter(line => ANNOUNCEMENT.test(line)).length, 1, "the report at the answer is not an announcement");
   });
 
 test("a failing report with the seek is logged once and the seek still restarts loading, with no announcement line",
@@ -114,6 +116,6 @@ test("a failing report with the seek is logged once and the seek still restarts 
     assert.deepEqual(calls, ["stopLoad", "reportSeek", "reportNow", "reportNow", "startLoad"]);
     assert.deepEqual(said().filter(line => line.includes("report with the seek failed")),
       ["[torrent-tv][seek] report with the seek failed: net reporter is down"]);
-    assert.equal(said().some(line => line.includes("seek announced")), false);
+    assert.equal(said().some(line => ANNOUNCEMENT.test(line)), false);
     assert.equal(said().some(line => line.includes("report at the seek answer failed")), false);
   });

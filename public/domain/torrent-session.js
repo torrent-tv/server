@@ -43,6 +43,20 @@ export class TorrentSession {
     return this.#viewGeneration;
   }
 
+  /**
+   * The last generation whose refusal by the proxy was logged: one line per
+   * generation, however often the progress poll is refused in it.
+   * @type {number | null}
+   */
+  #refusalLoggedFor = null;
+
+  /** @param {number} generation */
+  #noteGenerationRefused = generation => {
+    if (this.#refusalLoggedFor === generation) return;
+    this.#refusalLoggedFor = generation;
+    console.warn(`[progress] proxy refused generation ${generation} of the current viewing (409)`);
+  };
+
   constructor(onLog) {
     this.onLog = onLog;
     this.current = null;
@@ -171,7 +185,7 @@ export class TorrentSession {
       return transport.fetch(parsed.pathname + parsed.search, fetchOptions);
     };
     return fetchTranscodeProgress(this.#progressUrlForGeneration(poll.progressUrl), this.abortController.signal,
-      fetchVia, () => this.#viewGeneration);
+      fetchVia, () => this.#viewGeneration, this.#noteGenerationRefused);
   }
 
   clear(options = {}) {
@@ -213,7 +227,7 @@ export class TorrentSession {
       return null;
     }
     return fetchTranscodeProgress(this.#progressUrlForGeneration(poll.progressUrl), this.abortController.signal,
-      poll.fetchFn, () => this.#viewGeneration);
+      poll.fetchFn, () => this.#viewGeneration, this.#noteGenerationRefused);
   }
 
   #progressUrlForGeneration(url) {
@@ -322,11 +336,15 @@ export class TorrentSession {
    * encoder keeps producing where it already is.
    *
    * @param {number} positionSeconds - Absolute position on the source timeline.
-   * @returns {Promise<void>}
+   * @returns {Promise<{ told: number, addressed: number }>} `addressed`: the
+   *   sessions held when the seek was made, or one for a source playback.
+   *   `told`: those of them that answered with success; only they hold the
+   *   seek's generation. With none addressed, the proxy learns the generation
+   *   from the next session start.
    */
   async reportSeek(positionSeconds) {
     if (!Number.isFinite(positionSeconds) || positionSeconds < 0) {
-      return;
+      return { told: 0, addressed: 0 };
     }
     // A NEW VIEWING BEGINS HERE, before anything is sent, because every request
     // this page issues from now on belongs to it — including the ones that race
@@ -335,49 +353,75 @@ export class TorrentSession {
     this.#viewGeneration += 1;
     const generation = this.#viewGeneration;
     const sessions = Array.from(this.activeTranscodeSessions.entries());
+    let told = 0;
     if (sessions.length === 0 && this.#sourcePlayback) {
       const { transport, reportPath } = this.#sourcePlayback;
-      await transport.fetch(reportPath, {
+      const response = await transport.fetch(reportPath, {
         method: "POST", signal: this.abortController.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ consumerId: this.consumerId, positionSeconds, seek: true, generation,
           playing: pictureIsMoving(), waiting: viewerIsWaiting(), bufferedAheadSec: bufferedAheadSecondsForReporter() })
       });
+      // Counted only when taken: a refused report leaves the proxy on the old generation.
+      if (response.ok) {
+        told += 1;
+      } else {
+        console.warn(`[torrent-tv][seek] the proxy was not told about the seek to ${positionSeconds.toFixed(1)}s ` +
+          `(source playback): report refused (${response.status})`);
+      }
+      return { told, addressed: 1 };
     }
     for (const [sessionId, transport] of sessions) {
-      const path = `/api/transcode-sessions/${encodeURIComponent(sessionId)}/seek`;
-      const init = {
-        method: "POST",
-        signal: this.abortController.signal,
-        headers: { "Content-Type": "application/json" },
-        // Who moved. A session can serve several viewers, and the seeking
-        // viewer's own position has to move with them or the proxy judges
-        // their next request against where they were before the jump.
-        body: JSON.stringify({ positionSeconds, consumerId: this.consumerId, generation })
-      };
-      try {
-        const response = !transport.isHttp
-          ? await transport.fetch(path, init)
-          : await fetch(new URL(path.slice(1), ensureTrailingSlash(transport.baseUrl)), init);
-        if (!response.ok) throw new Error(`Seek request failed (${response.status}): ${await response.text()}`);
-      } catch (error) {
-        // Best-effort in the sense that nothing is retried — but not silent.
-        // This is the ONE message that repositions the encoder (every other
-        // request only fetches data), so a seek that never arrives leaves the
-        // viewer waiting on segments nobody is producing, and the proxy's log
-        // shows a perfectly healthy run at the old position. The two sides then
-        // disagree about where the viewer is, with nothing to say why.
-        // Which session, and whether it is the one on screen: the loop covers
-        // every session still held, and a previous episode's session can be
-        // among them until it is released.
-        const onScreen = this.currentTranscodeSession?.sessionId === sessionId;
-        console.warn(
-          `[torrent-tv][seek] the proxy was not told about the seek to ${positionSeconds.toFixed(1)}s ` +
-          `(session ${sessionId.slice(0, 8)}${onScreen ? ", on screen" : ", not on screen"}): ` +
-          `${error instanceof Error ? error.message : String(error)}`
-        );
-        if (onScreen) throw error;
-      }
+      if (await this.#sendSeek(sessionId, transport, positionSeconds, generation)) told += 1;
+    }
+    return { told, addressed: sessions.length };
+  }
+
+  /**
+   * Send one session the `/seek` of a viewing: its position and generation.
+   *
+   * @param {string} sessionId
+   * @param {import("./proxy-transport.js").ProxyTransport} transport
+   * @param {number} positionSeconds
+   * @param {number} generation
+   * @returns {Promise<boolean>} Whether the session answered with success.
+   * @throws When the session on screen was not told.
+   */
+  async #sendSeek(sessionId, transport, positionSeconds, generation) {
+    const path = `/api/transcode-sessions/${encodeURIComponent(sessionId)}/seek`;
+    const init = {
+      method: "POST",
+      signal: this.abortController.signal,
+      headers: { "Content-Type": "application/json" },
+      // Who moved. A session can serve several viewers, and the seeking
+      // viewer's own position has to move with them or the proxy judges
+      // their next request against where they were before the jump.
+      body: JSON.stringify({ positionSeconds, consumerId: this.consumerId, generation })
+    };
+    try {
+      const response = !transport.isHttp
+        ? await transport.fetch(path, init)
+        : await fetch(new URL(path.slice(1), ensureTrailingSlash(transport.baseUrl)), init);
+      if (!response.ok) throw new Error(`Seek request failed (${response.status}): ${await response.text()}`);
+      return true;
+    } catch (error) {
+      // Best-effort in the sense that nothing is retried — but not silent.
+      // This is the ONE message that repositions the encoder (every other
+      // request only fetches data), so a seek that never arrives leaves the
+      // viewer waiting on segments nobody is producing, and the proxy's log
+      // shows a perfectly healthy run at the old position. The two sides then
+      // disagree about where the viewer is, with nothing to say why.
+      // Which session, and whether it is the one on screen: the loop covers
+      // every session still held, and a previous episode's session can be
+      // among them until it is released.
+      const onScreen = this.currentTranscodeSession?.sessionId === sessionId;
+      console.warn(
+        `[torrent-tv][seek] the proxy was not told about the seek to ${positionSeconds.toFixed(1)}s ` +
+        `(session ${sessionId.slice(0, 8)}${onScreen ? ", on screen" : ", not on screen"}): ` +
+        `${error instanceof Error ? error.message : String(error)}`
+      );
+      if (onScreen) throw error;
+      return false;
     }
   }
 
@@ -632,7 +676,8 @@ export class TorrentSession {
         ? options.sourceKey
         : await this.registerSourceOnProxy(transport);
     const allocationPosition = options.getStartPositionSeconds?.() ?? options.startPositionSeconds ?? 0;
-    const { playlistUrl, variantHeight, offeredHeights, lookaheadSeconds, mediaPlaylistUrl } = await this.tryCreateTranscodeSession(
+    const { playlistUrl, variantHeight, offeredHeights, lookaheadSeconds, mediaPlaylistUrl, sessionId, statedGeneration } =
+      await this.tryCreateTranscodeSession(
       transport,
       sourceKey,
       fileIndex,
@@ -662,11 +707,22 @@ export class TorrentSession {
     }
 
     // A control can choose a new position while allocation is in flight.
-    // Reconcile that choice before any manifest or segment is loaded.
+    // Reconcile that choice before any manifest or segment is loaded. A seek
+    // made then raised the generation past the one the start stated, and no
+    // session existed yet to take its `/seek` (even one to the same position),
+    // so the new session is told the viewing it is now in. A new position
+    // without a new generation is a seek of its own.
     let startPosition = options.getStartPositionSeconds?.() ?? options.startPositionSeconds ?? 0;
     let acknowledgedPosition = allocationPosition;
-    while (startPosition !== acknowledgedPosition) {
-      await this.reportSeek(startPosition);
+    let acknowledgedGeneration = statedGeneration;
+    while (startPosition !== acknowledgedPosition || this.#viewGeneration !== acknowledgedGeneration) {
+      if (this.#viewGeneration !== acknowledgedGeneration && sessionId) {
+        acknowledgedGeneration = this.#viewGeneration;
+        await this.#sendSeek(sessionId, transport, startPosition, acknowledgedGeneration);
+      } else {
+        await this.reportSeek(startPosition);
+        acknowledgedGeneration = this.#viewGeneration;
+      }
       acknowledgedPosition = startPosition;
       startPosition = options.getStartPositionSeconds?.() ?? options.startPositionSeconds ?? 0;
     }
@@ -882,11 +938,12 @@ export class TorrentSession {
    * @param {((progress: object) => void | Promise<void>) | null} onTranscodeProgress
    * @param {boolean} transcodeVideo
    * @param {{ transcodeAudio?: boolean, visiblePicture?: { width: number, height: number } | null, startPositionSeconds?: number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: (now: number) => object | null }} options
-   * @returns {Promise<{ playlistUrl: string, variantHeight: number, offeredHeights: number[] | null, lookaheadSeconds: number, mediaPlaylistUrl: string }>}
+   * @returns {Promise<{ playlistUrl: string, variantHeight: number, offeredHeights: number[] | null, lookaheadSeconds: number, mediaPlaylistUrl: string, sessionId: string, statedGeneration: number }>}
    *   The manifest to load — a master playlist when the session offers quality
    *   variants, its media playlist otherwise — the height of the variant the
-   *   proxy is already encoding (0 when there are no variants), and the media
-   *   playlist on its own, for a player that adapts by itself.
+   *   proxy is already encoding (0 when there are no variants), the media
+   *   playlist on its own, for a player that adapts by itself, the session's
+   *   id, and the generation the start that was taken stated.
    */
   async tryCreateTranscodeSession(
     transport,
@@ -905,8 +962,10 @@ export class TorrentSession {
     const initialBufferLimit = Number(options.getBufferLimitSeconds?.());
     let attempt = 0;
     let response = null;
+    let statedGeneration = this.#viewGeneration;
     while (true) {
       this.abortController.signal.throwIfAborted();
+      statedGeneration = this.#viewGeneration;
       response = await transport.fetch("/api/transcode-sessions", {
         method: "POST",
         timeoutMs: 0,
@@ -931,6 +990,12 @@ export class TorrentSession {
           // them would get no sound at all.
           audioRenditions: true,
           consumerId: this.consumerId,
+          // The viewing this session starts in, read as the request is sent. A
+          // proxy raises its copy only on a `/seek`, so one that has not seen
+          // this viewer's seeks (the first session after them, a restarted
+          // proxy, another proxy of the pool) learns it here; without it every
+          // progress request of the viewing would be refused.
+          generation: statedGeneration,
           fileName: this.#getFileLogName(fileIndex),
           startPositionSeconds: startPositionSeconds > 0 ? startPositionSeconds : undefined,
           bufferedAheadSec: 0,
@@ -1159,7 +1224,11 @@ export class TorrentSession {
       offeredHeights,
       lookaheadSeconds,
       // The one-variant manifest, for a player that would adapt on its own.
-      mediaPlaylistUrl
+      mediaPlaylistUrl,
+      sessionId,
+      // The viewing the proxy holds for this viewer once the start is taken; a seek made
+      // while the start was out is newer and is still to be told.
+      statedGeneration
     };
   }
 
@@ -1387,8 +1456,11 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
  * @param {AbortSignal | null} signal
  * @param {(url: string, options?: object) => Promise<Response>} fetchFn
  * @param {(() => number) | null} [getGeneration]
+ * @param {((generation: number) => void) | null} [onGenerationRefused] - Told when
+ *   the proxy refuses the generation that is still the page's current one.
  */
-async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getGeneration = null) {
+async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getGeneration = null,
+  onGenerationRefused = null) {
   try {
     const generationParam = new URL(progressUrl, globalThis.location?.href ?? "http://localhost")
       .searchParams.get("generation");
@@ -1401,9 +1473,14 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
     if (response.status === 409) {
       // This proxy cannot take the wait the page is in: the same answer the
       // opening raises, so the page can move the viewer. Any other 409 means the
-      // seek replaced this request's generation.
+      // proxy holds another generation than this request's: dropped either way,
+      // and said when the request's is still the page's current one, because
+      // then no later request of this viewing is answered either.
       const body = await response.json().catch(() => null);
       if (body?.outcome === "no-capacity") throw new NoCapacityError(body);
+      if (hasStatedGeneration && typeof getGeneration === "function" && getGeneration() === statedGeneration) {
+        onGenerationRefused?.(statedGeneration);
+      }
       return null;
     }
     if (!response.ok) {

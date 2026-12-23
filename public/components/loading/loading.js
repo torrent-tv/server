@@ -636,12 +636,21 @@ export class Loading extends StateDerivedView {
 
   #onMediaSeekRequest = (event) => {
     const controller = document.getElementById("player__controller");
-    if (!event.composedPath().includes(controller) || !Number.isFinite(event.detail)) return;
+    const path = event.composedPath();
+    if (!path.includes(controller) || !Number.isFinite(event.detail)) return;
     this.#beginSeekWaitTrace(performance.now(), event.detail, "player-seek-request");
-    void this.#moveToPosition(event.detail);
+    // The control that asked: the first entry of the path is the element inside
+    // the controls' shadow tree, where `target` names only its host.
+    const origin = path[0] ?? event.target;
+    void this.#moveToPosition(event.detail, `player-seek-request ${origin?.localName ?? "unknown"}`);
   };
 
-  async #moveToPosition(position) {
+  /**
+   * @param {number} position
+   * @param {string} input - Which input made the seek, for the `seek intent` line:
+   *   `player-seek-request <element>` or `native-seeking-event`.
+   */
+  async #moveToPosition(position, input) {
     if (!Number.isFinite(position) || position < 0) return;
     const endSeekCommand = waitTrace.open("S1.seek-command", { process: "S1", targetSeconds: position });
     let outcome = "completed";
@@ -661,7 +670,7 @@ export class Loading extends StateDerivedView {
       { process: "S1.2", targetSeconds: position });
       waitTrace.run("S1.3.reset-wait-state", () => this.#waitingModel.reset(),
         { process: "S1.3", targetSeconds: position });
-      this.#logEvt(`seek intent → ${position.toFixed(1)}s`);
+      this.#logEvt(`seek intent → ${position.toFixed(1)}s (${input})`);
       const epoch = this.#playbackEpoch;
       // Held from the seek itself: the frame arriving must not start the picture
       // before the forecast for this position has been read.
@@ -671,6 +680,8 @@ export class Loading extends StateDerivedView {
       if (hold !== null) this.#playAwaitsForecast = null;
       try {
         let reportedAt = Number.POSITIVE_INFINITY;
+        // The generation the announcement stated; null when the report with it failed.
+        let announcedGeneration = null;
         await this.#seekPosition.move(position, {
           stopLoad: () => waitTrace.run("S1.5.stop-hls-loading", () => this.#hlsPlayer.stopLoad(),
             { process: "S1.5", targetSeconds: position }),
@@ -678,6 +689,16 @@ export class Loading extends StateDerivedView {
             const answer = await waitTrace.run("B4.position-restatement", () => this.#session.reportSeek(target),
               { process: "B4" });
             reportedAt = performance.now();
+            // Said at the answer: only then is it known how many proxies the `/seek` reached.
+            // Only a proxy that took the `/seek` holds the generation.
+            const { told = 0, addressed = 0 } = answer ?? {};
+            if (announcedGeneration !== null) {
+              this.#logEvt(told > 0
+                ? `/seek sent to ${told} proxy session(s), generation ${announcedGeneration}`
+                : addressed > 0
+                  ? `/seek reached none of ${addressed} proxy session(s); generation ${announcedGeneration} not yet held by the proxy`
+                  : `no proxy session to tell; generation ${announcedGeneration} is stated at the next session start`);
+            }
             return answer;
           },
           // In the step that sends the `/seek`, so the proxy reads the demand of the new
@@ -689,7 +710,7 @@ export class Loading extends StateDerivedView {
               console.warn(`[torrent-tv][seek] report with the seek failed: ${error instanceof Error ? error.message : String(error)}`);
               return;
             }
-            this.#logEvt(`seek announced: net report sent with the /seek to ${target.toFixed(1)}s, generation ${this.#session.viewGeneration}`);
+            announcedGeneration = this.#session.viewGeneration;
           },
           restated: () => {
             try {
@@ -1082,7 +1103,7 @@ export class Loading extends StateDerivedView {
       }
       // The control's explicit request already owns this position. Native
       // controls and media-session seeks still enter through this fallback.
-      void this.#moveToPosition(position);
+      void this.#moveToPosition(position, "native-seeking-event");
     }, SEEK_REPORT_DEBOUNCE_MS);
   }
 
