@@ -325,9 +325,32 @@ export class Loading extends StateDerivedView {
    * the Retry action. Captured BEFORE the error flow runs, because the error
    * screen's #stopPlayback() clears `session.current`.
    *
-   * @type {{ fileIndex: number, positionSeconds: number, sessionCurrent: object } | null}
+   * After a loss before a file was chosen, the connection-lost screen's Retry
+   * has no file to resume: `restartSource` is the source flow to run again.
+   *
+   * @type {{ fileIndex: number, positionSeconds: number, sessionCurrent: object } |
+   *   { restartSource: () => Promise<void> } | null}
    */
   #resumeState = null;
+  /**
+   * The flow that reads the torrent source of the current opening (a torrent
+   * file or a magnet link), with the arguments it started with. Run again when
+   * the connection is lost before a file was chosen.
+   *
+   * @type {(() => Promise<void>) | null}
+   */
+  #sourceFlow = null;
+  /** True while the source flow runs, from its start to its end. */
+  #sourceFlowRunning = false;
+  /**
+   * Count of restarts of the source flow in a row after a loss before a file
+   * was chosen. Owned by the source flow, never by the playback reconnect
+   * ladder (`#reconnectCycles`). Reset when the viewer starts a source or
+   * retries, and when the flow ends without error.
+   *
+   * @type {number}
+   */
+  #sourceFlowCycles = 0;
   /**
    * Descriptor of the last successfully connected proxy, so the auto-reconnect
    * flow can rebuild the SAME connection (same candidate policy → no permission
@@ -730,7 +753,8 @@ export class Loading extends StateDerivedView {
   /** @param {CustomEvent} event */
   #onProcessPlayback = (event) => {
     const payload = event instanceof CustomEvent ? event.detail : null;
-    this.#runPlaybackTask(() => this.#processPlayback(payload));
+    this.#sourceFlowCycles = 0;
+    this.#startSourceFlow(() => this.#processPlayback(payload));
   };
 
   /** @param {CustomEvent} event */
@@ -1820,8 +1844,47 @@ export class Loading extends StateDerivedView {
     const fileIndex = event instanceof CustomEvent ? (event.detail?.fileIndex ?? null) : null;
     const startedAt = event instanceof CustomEvent && Number.isFinite(event.detail?.startedAt)
       ? event.detail.startedAt : performance.now();
-    this.#runPlaybackTask(() => this.#processMagnetPlayback(magnetUri, currentTime, fileIndex, startedAt));
+    this.#sourceFlowCycles = 0;
+    this.#startSourceFlow(() => this.#processMagnetPlayback(magnetUri, currentTime, fileIndex, startedAt));
   };
+
+  /**
+   * Start the flow that reads a torrent source, and keep it so a loss before a
+   * file is chosen can run it again over a new connection.
+   *
+   * @param {() => Promise<void>} flow
+   * @returns {Promise<void>}
+   */
+  #startSourceFlow(flow) {
+    this.#sourceFlow = flow;
+    return this.#runPlaybackTask(() => this.#runSourceFlow(flow));
+  }
+
+  /**
+   * Run a source flow marked as running, so `#sourceFlowHasNoFile` can tell a
+   * loss in it from a loss in another flow.
+   *
+   * @param {() => Promise<void>} flow
+   * @returns {Promise<void>}
+   */
+  async #runSourceFlow(flow) {
+    this.#sourceFlowRunning = true;
+    try {
+      await flow();
+      this.#sourceFlowCycles = 0;
+    } finally {
+      this.#sourceFlowRunning = false;
+    }
+  }
+
+  /**
+   * A source flow is reading the torrent and has chosen no file yet.
+   *
+   * @returns {boolean}
+   */
+  #sourceFlowHasNoFile() {
+    return this.#sourceFlowRunning && this.#openingFileIndex === null;
+  }
 
   #runPlaybackTask(run, { preservePlayer = false, keepRefusedProxies = false } = {}) {
     const traceId = waitTrace.current?.wait;
@@ -4404,6 +4467,8 @@ export class Loading extends StateDerivedView {
     // Surface a mid-playback loss of this connection (auto-reconnect flow). A
     // close() by #stopPlayback never fires this.
     proxy.onConnectionLost = () => this.#onTransportLost(proxy);
+    // The control association alone ended while the media one is open.
+    proxy.onControlEnded = () => this.#onControlEnded(proxy);
     // A connection that stays open and stops delivering. Not a loss: a second
     // connection is raised beside it and adopted only once it has proved itself.
     proxy.onDeliveryStalled = () => this.#onDeliveryStalled(proxy);
@@ -5059,9 +5124,12 @@ export class Loading extends StateDerivedView {
    * replaces it (epoch bump, pending requests aborted). That cancelled the
    * opening flow that would finish the start, so the loop rebuilds playback of
    * the opening's file from its start position and never resumes the player
-   * from its buffer, even when the proxy still holds the session. A loading
-   * flow with no file chosen yet keeps its own failure path.
+   * from its buffer, even when the proxy still holds the session. A source flow
+   * with no file chosen yet has nothing to resume: its connection is closed and
+   * the flow runs again over a new one (`#restartSourceFlow`). Any other running
+   * flow, a playback reconnect, handles its own failure.
    *
+   * @param {import("../../domain/webrtc-proxy.js").WebRtcProxy | null} [lostProxy]
    * @returns {void}
    */
   #onTransportLost(lostProxy = this.#proxy) {
@@ -5079,6 +5147,9 @@ export class Loading extends StateDerivedView {
     // cold start) and the video element stands at 0, so neither says what to resume.
     const opening = this.#isProcessing && Boolean(current) && this.#openingFileIndex !== null;
     if (this.#isProcessing && !opening) {
+      if (this.#sourceFlowHasNoFile()) {
+        this.#restartSourceFlow();
+      }
       return;
     }
     if (!current || (!opening && this.#activeFileIndex < 0)) {
@@ -5120,6 +5191,54 @@ export class Loading extends StateDerivedView {
       try { await this.#autoReconnect(resume); }
       finally { this.#isProcessing = false; }
     }, { preservePlayer: true });
+  }
+
+  /**
+   * The control association of a connection ended while its media association
+   * is open. In a loading flow, an opening or a source flow with no file chosen,
+   * the plan or file list request that waited on it was rejected and cannot be
+   * replayed, so it is recovered as a loss. Otherwise playback goes on over the
+   * media association (the connection rebuilds the control one alone); a
+   * playback reconnect's own request fails with `CONTROL_ENDED` and that attempt
+   * with it.
+   *
+   * @param {import("../../domain/webrtc-proxy.js").WebRtcProxy} proxy
+   * @returns {void}
+   */
+  #onControlEnded(proxy) {
+    if (this.#proxy !== proxy) {
+      return;
+    }
+    const opening = this.#isProcessing && this.#openingFileIndex !== null && Boolean(this.#session.current);
+    if (this.#sourceFlowHasNoFile() || opening) {
+      this.#logEvt("control association ended during loading");
+      this.#onTransportLost(proxy);
+      return;
+    }
+    this.#logEvt("control association ended; playback goes on over the media association");
+  }
+
+  /**
+   * A connection was lost before the source flow chose a file: close it and run
+   * the flow again over a new one, at most {@link RECONNECT_MAX_CYCLES} times
+   * in a row. Past that the connection-lost screen comes up, and its Retry runs
+   * the flow again (`#onRetryPlayback`).
+   *
+   * @returns {void}
+   */
+  #restartSourceFlow() {
+    this.#abandonTransportAcquisition();
+    this.#proxy?.close();
+    this.#proxy = null;
+    this.#transport = null;
+    this.#sourceFlowCycles += 1;
+    if (this.#sourceFlowCycles > RECONNECT_MAX_CYCLES) {
+      this.#resumeState = { restartSource: this.#sourceFlow };
+      this.#dispatchConnectionLost();
+      return;
+    }
+    this.#logEvt(`transport lost before a file was chosen — reading the torrent again (cycle ${this.#sourceFlowCycles})`);
+    void this.#startSourceFlow(this.#sourceFlow);
   }
 
   /**
@@ -5562,6 +5681,11 @@ export class Loading extends StateDerivedView {
   #onRetryPlayback = () => {
     const resume = this.#resumeState;
     this.#resumeState = null;
+    this.#sourceFlowCycles = 0;
+    if (resume?.restartSource) {
+      void this.#startSourceFlow(resume.restartSource);
+      return;
+    }
     if (!resume || !resume.sessionCurrent) {
       return;
     }

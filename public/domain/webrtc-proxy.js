@@ -280,13 +280,28 @@ export class WebRtcProxy {
   #traceJoinEnd = null;
 
   /**
-   * Called once when an ESTABLISHED connection is lost (data channel closed
-   * or the peer connection failed) and the loss was not initiated by our own
-   * close(). Assign a handler to react to mid-playback proxy loss.
+   * Called once when an ESTABLISHED connection is lost, and the loss was not
+   * initiated by our own close(): its media association ended (channel closed,
+   * peer failed, delivery silence verdict) or its control association ended
+   * while the media association was closed. Not called for close(). Every
+   * channel and peer of the connection is closed when it runs. Assign a handler
+   * to react to mid-playback proxy loss.
    *
    * @type {(() => void) | null}
    */
   onConnectionLost = null;
+
+  /**
+   * Called once per control association that ended after it opened, on an
+   * established connection whose media association is open: the control
+   * association is rebuilt alone and the connection is kept. Not called for our
+   * own close() or after a loss. It runs before the requests that end rejects
+   * are handled; they reject with `code` `CONTROL_ENDED`. Its argument is the
+   * error of the end.
+   *
+   * @type {((error: Error) => void) | null}
+   */
+  onControlEnded = null;
 
   /**
    * Called once when this connection's next delivery is overdue while requests
@@ -335,19 +350,26 @@ export class WebRtcProxy {
    */
   onSessionGone = null;
 
-  /** Fire onConnectionLost once, only for losses of an established connection. */
-  #fireConnectionLost() {
+  /**
+   * Fire onConnectionLost once, only for losses of an established connection.
+   * The whole connection is closed first: after a reported loss no channel or
+   * peer of it is open.
+   *
+   * @param {string} reason - What ended, written to the log line.
+   */
+  #fireConnectionLost(reason) {
     if (!this.#connected || this.#closedByUser || this.#lostFired) {
       return;
     }
     this.#lostFired = true;
+    console.warn(`[dc] connection lost: ${reason}`);
     const error = new Error("Proxy connection lost.");
     error.code = "TRANSPORT_LOST";
     for (const entry of this.#pending.values()) {
       entry.reject(error);
     }
     this.#pending.clear();
-    this.#controlLink?.close();
+    this.#teardown();
     try {
       this.onConnectionLost?.();
     } catch (error) {
@@ -682,7 +704,7 @@ export class WebRtcProxy {
     });
 
     this.#channel.addEventListener("close", () => {
-      this.#fireConnectionLost();
+      this.#fireConnectionLost("media channel closed");
     });
 
     this.#pc.addEventListener("icecandidate", (event) => {
@@ -721,7 +743,7 @@ export class WebRtcProxy {
       }
       if (state === "failed") {
         settle(new Error("WebRTC connection failed."));
-        this.#fireConnectionLost();
+        this.#fireConnectionLost("media peer failed");
       }
     });
 
@@ -766,19 +788,33 @@ export class WebRtcProxy {
         this.#settleConnected(settle);
       },
       onClosed: (channel, error, opened) => {
-        this.#rejectChannel(channel, error);
         if (this.#controlChannel === channel) this.#controlChannel = null;
         this.#probeSeen.delete("proxy-control");
         this.#probeSeenAt.delete("proxy-control");
         this.#controlCounters = {};
         this.#controlTransportIn = null;
+        if (!opened || !this.#connected || this.#closedByUser || this.#lostFired) {
+          this.#rejectChannel(channel, error);
+          return;
+        }
+        if (!this.isOpen) {
+          this.#fireConnectionLost(`control association ended: ${error.message}`);
+          return;
+        }
+        console.warn(`[dc] control association ended: ${error.message}; rebuilding it beside the open media association`);
+        try {
+          this.onControlEnded?.(error);
+        } catch (handlerError) {
+          console.warn("[webrtc-proxy] onControlEnded handler failed:", handlerError);
+        }
+        const ended = new Error(error.message);
+        ended.code = "CONTROL_ENDED";
+        this.#rejectChannel(channel, ended);
         // Rebuild control independently. Requests already sent are rejected,
         // never replayed; a later request can retry connection establishment.
-        if (opened && !this.#closedByUser && !this.#lostFired && this.isOpen) {
-          void this.#controlLink.open().catch(err => {
-            if (!this.#closedByUser && !this.#lostFired) console.warn("[dc-control] reconnect failed:", err);
-          });
-        }
+        void this.#controlLink.open().catch(err => {
+          if (!this.#closedByUser && !this.#lostFired) console.warn("[dc-control] reconnect failed:", err);
+        });
       }
     });
     void this.#controlLink.open().then(() => this.#settleConnected(settle), error => settle(error));
@@ -934,7 +970,7 @@ export class WebRtcProxy {
     });
     if (verdict.state === "lost") {
       console.warn(`[dc-stall] ${verdict.reason}; declaring the connection lost at=${new Date().toISOString()}`);
-      this.#fireConnectionLost();
+      this.#fireConnectionLost(`media delivery lost: ${verdict.reason}`);
       return;
     }
     if (verdict.state === "stalled" && !this.#stalled) {
@@ -1861,15 +1897,24 @@ export class WebRtcProxy {
   close() {
     // Deliberate close — must not be reported as a lost connection.
     this.#closedByUser = true;
-    if (this.#deliveryCheck !== null) {
-      clearTimeout(this.#deliveryCheck);
-      this.#deliveryCheck = null;
-    }
     this.#connectSettler?.(new DOMException("Proxy connection was cancelled.", "AbortError"));
     for (const entry of this.#pending.values()) {
       entry.reject(new DOMException("Proxy connection closed.", "AbortError"));
     }
     this.#pending.clear();
+    this.#teardown();
+  }
+
+  /**
+   * Close every channel, peer and socket of this connection and stop what runs
+   * for it. The part of close() after it rejects the pending requests; a
+   * reported loss closes the connection the same way.
+   */
+  #teardown() {
+    if (this.#deliveryCheck !== null) {
+      clearTimeout(this.#deliveryCheck);
+      this.#deliveryCheck = null;
+    }
     this.#signalling?.close();
     this.#controlLink?.close();
     this.#controlChannel?.close();

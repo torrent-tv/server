@@ -140,14 +140,18 @@ test("control answers arrive while media is outstanding, using the same proxy an
 
 test("control loss rejects its requests, preserves media and reconnects without replaying actions", async t => {
   const { proxy, peers, sockets, media, control } = await connect(t);
-  const film = proxy.fetch("/stream");
+  const calls = [];
+  proxy.onControlEnded = error => calls.push(["control ended", error.message]);
+  proxy.onConnectionLost = () => calls.push(["lost"]);
+  const film = proxy.fetch("/stream").then(() => "answered", error => error);
   const seek = proxy.fetch("/api/viewers/viewer/seek", { method: "POST" });
-  const refused = assert.rejects(seek, /Control data channel closed/);
+  const refused = assert.rejects(seek, { code: "CONTROL_ENDED", message: /Control data channel closed/ });
   await flush();
   const oldId = sockets[1].sent.find(message => message.connectionId)?.connectionId;
   control.close();
   await refused;
   await flush();
+  assert.deepEqual(calls, [["control ended", "Control data channel closed."]]);
   assert.equal(peers[0].closed, 0);
   assert.equal(peers.length, 3);
   assert.equal(media.readyState, "open");
@@ -164,7 +168,7 @@ test("control loss rejects its requests, preserves media and reconnects without 
   replacement.answer(replacement.sent.at(-1).requestId);
   await next;
   media.answer(media.sent.find(message => message.type === "request").requestId);
-  await film;
+  assert.equal(await film, "answered");
 });
 
 test("large request bodies and their cancellation stay on the media association", async t => {
