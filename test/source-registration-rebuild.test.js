@@ -63,7 +63,9 @@ const HARNESS = `
       isActive: () => true,
       stopLoad() {}, startLoad() {}, resumeLoadAt() {}, clear() {}
     };
-    #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() {} };
+    // Whatever else the page asks of its subtitles after a reconnect is answered with nothing.
+    #subtitlePlayback = new Proxy({ startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() {} },
+      { get: (fake, name) => fake[name] ?? (async () => {}) });
     #logEvt() {}
     #abandonTransportAcquisition() {}
     #connectEarly() {}

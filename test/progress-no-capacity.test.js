@@ -319,16 +319,17 @@ async function rotateRead(error) {
       "#adoptProxy", "#subtitlePlayback", "#logEvt", "#isAbortError"],
     text: `#rotation = null; #cancelRequested = false; #lastProxyDescriptor = {}; #videoElement = null; #proxy = harness.from;
       #logEvt() {} #isAbortError() { return false; } #sleep() { return Promise.resolve(); }
-      #subtitlePlayback = { onTransportReconnected() {} };
+      // Whatever else the page asks of its subtitles or its session after the move is answered with nothing.
+      #subtitlePlayback = new Proxy({ onTransportReconnected() {} }, { get: (fake, name) => fake[name] ?? (async () => {}) });
       #adoptProxy(proxy) { harness.adopted = (harness.adopted ?? 0) + 1; harness.adoptedProxy = proxy; }
       #proxySelector = { reconnectTo: async () => {
         harness.attempts = (harness.attempts ?? 0) + 1;
         if (harness.attempts >= 3) this.#cancelRequested = true;
         return harness.trial;
       } };
-      #session = { consumerId: "viewer",
+      #session = new Proxy({ consumerId: "viewer",
         fetchActiveTranscodeProgressVia: async () => { throw harness.error; },
-        restateSoundtrack: async () => "recorded" };`,
+        restateSoundtrack: async () => "recorded" }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
     api: "rotate(from) { return this.#rotateTransport(from); }"
   }, scopeOf(Object.assign(harness, { trial, from })));
   await new Page().rotate(from);
@@ -363,15 +364,16 @@ async function rotateWithPush() {
       "#subtitlePlayback", "#logEvt", "#isAbortError"],
     text: `#rotation = null; #cancelRequested = false; #lastProxyDescriptor = {}; #videoElement = null; #proxy = harness.from;
       #logEvt() {} #isAbortError() { return false; } #sleep() { return Promise.resolve(); }
-      #subtitlePlayback = { onTransportReconnected() {} };
+      // Whatever else the page asks of its subtitles or its session after the move is answered with nothing.
+      #subtitlePlayback = new Proxy({ onTransportReconnected() {} }, { get: (fake, name) => fake[name] ?? (async () => {}) });
       #proxySelector = { reconnectTo: async () => harness.trial };
-      #session = { consumerId: "viewer",
+      #session = new Proxy({ consumerId: "viewer",
         fetchActiveTranscodeProgressVia: async () => {
           harness.trial.onViewingAdvice?.(harness.advice);
           harness.trial.onSessionGone?.(harness.gone);
           return {};
         },
-        restateSoundtrack: async () => "recorded" };`,
+        restateSoundtrack: async () => "recorded" }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
     api: "rotate(from) { return this.#rotateTransport(from); }"
   }, scopeOf(Object.assign(harness, { trial, from, advice: adviceMessage, gone: goneMessage })),
   { recorded: new Set(["#onViewingAdvice", "#onSessionGone", "#adoptProxy"]) });

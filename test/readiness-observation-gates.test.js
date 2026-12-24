@@ -652,8 +652,8 @@ for (const [name, selection] of [
 
 /**
  * The page with its own `SubtitlePlayback` over a film with two embedded tracks and a subtitle file beside it, open at 0.
- * `post(n)` is the n-th report of a choice sent to the proxy: the opening track's, then one for each choice made after it.
- * A report is sent once the one before it has been answered.
+ * `post(n)` is the n-th report of a choice sent to the proxy: the opening track's, then those of the choices made after it.
+ * A report is sent once the one before it has been answered, and not at all when another choice has replaced it by then.
  */
 async function pageWithSubtitles(t, { openingAnswered = true, ...options }) {
   const run = pageOn(t, options);
@@ -932,13 +932,11 @@ test("a seek whose viewer turns subtitles off and the track on again at once sta
 test("a seek held for a track turned off and on again asks when the report of the last choice settles", { timeout: BOUND },
   async t => {
     const { env, clock, post, held } = await offAndBack(t);
-    for (const replaced of [1, 2]) {
-      answer(post(replaced));
-      await settle();
-    }
+    answer(post(1));
     await clock.until(200);
-    assert.deepEqual(env.asks, [0], "the reports of the replaced choices end nothing");
-    answer(post(3), { status: 500 });
+    assert.deepEqual(env.asks, [0], "the report of the replaced choice ends nothing");
+    // Off was replaced before it was sent, so the next report is that of the last choice.
+    answer(post(2), { status: 500 });
     await clock.until(400);
 
     assert.deepEqual(env.asks, [0, 200]);

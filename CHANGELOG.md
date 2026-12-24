@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.32
+
+### Patch Changes
+
+- After a lost connection comes back, a jump to another place again waits for the subtitles you chose.
+
 ## 0.69.31
 
 ### Patch Changes

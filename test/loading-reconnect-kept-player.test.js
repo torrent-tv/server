@@ -97,7 +97,9 @@ const HARNESS = `
       },
       requestStreams: () => null
     };
-    #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() { env.subtitleReconnects += 1; } };
+    // Whatever else the page asks of its subtitles after a reconnect is answered with nothing.
+    #subtitlePlayback = new Proxy({ startSelection: () => ({ state: "none" }), clear() {},
+      onTransportReconnected() { env.subtitleReconnects += 1; } }, { get: (fake, name) => fake[name] ?? (async () => {}) });
     setStatus() {}
     #abandonTransportAcquisition() {}
     #connectEarly() {}

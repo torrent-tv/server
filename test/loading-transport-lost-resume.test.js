@@ -63,7 +63,9 @@ const HARNESS = `
       startLoad() { env.startLoads += 1; },
       resumeLoadAt() {}, clear() {}
     };
-    #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() {} };
+    // Whatever else the page asks of its subtitles or its session after a reconnect is answered with nothing.
+    #subtitlePlayback = new Proxy({ startSelection: () => ({ state: "none" }), clear() {}, onTransportReconnected() {} },
+      { get: (fake, name) => fake[name] ?? (async () => {}) });
     #logEvt(line) { env.logged.push(line); }
     #abandonTransportAcquisition() {}
     #connectEarly() {}
@@ -149,13 +151,13 @@ function page({ activeFileIndex = -1, videoSeconds = 0 } = {}) {
     reconnectedProxy: { name: "the same proxy, reconnected", close() {} },
     activeFileIndex,
     video: new HTMLVideoElement(videoSeconds),
-    session: {
+    session: new Proxy({
       current: FILES,
       abortController: new AbortController(),
       abortPendingRequests() {},
       fetchActiveTranscodeProgress: async () => NOT_READY,
       restateSoundtrack: async (positionSeconds) => { env.restated.push(positionSeconds); return "kept"; }
-    }
+    }, { get: (fake, name) => fake[name] ?? (async () => {}) })
   };
   // The clock is the test's: the wait's 250 ms gate is a timer the test fires.
   const setTimer = (resolve) => { env.timers.push(resolve); return env.timers.length; };

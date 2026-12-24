@@ -249,6 +249,14 @@ export class SubtitlePlayback {
    * @type {{ context: object, fileIndex: number, trackIndex: number | null, off: boolean, refused: boolean } | null}
    */
   #lastReport = null;
+  /**
+   * The last reconnect's restatement (`restateChoice`), null once another file
+   * is opened. `fileNamed` settles with the proxy's answer to the file, and
+   * rejects when it was not taken; null once it is answered.
+   *
+   * @type {{ fileNamed: Promise<void> | null } | null}
+   */
+  #restatement = null;
   #providers;
   #providerEntries = new Map();
   #providerStatuses = [];
@@ -308,6 +316,9 @@ export class SubtitlePlayback {
     // current file from `#subtitleContext` rather than from a closure.
     this.#subtitleEpoch += 1;
     this.#start = { state: "none" };
+    // The next file's choice does not wait for what was said of this one.
+    this.#restatement = null;
+    this.#subtitleSelectionPending = Promise.resolve();
     this.#menuEntries.clear();
     this.#lastChosenKey = null;
     this.#chosenHere = undefined;
@@ -421,7 +432,8 @@ export class SubtitlePlayback {
    * has changed since.
    *
    * A choice equal to the last one told is not sent again, unless the proxy
-   * refused it or the subtitle context is another one.
+   * refused it or the subtitle context is another one; after a reconnect
+   * `restateChoice` sends it again.
    *
    * A downloaded file is no subtitle of the torrent. It is told as `off`, so
    * that the proxy drops the embedded track chosen before it.
@@ -430,7 +442,6 @@ export class SubtitlePlayback {
    */
   #reportSubtitleSelection(entry) {
     const context = this.#subtitleContext;
-    const epoch = this.#subtitleEpoch;
     const trackIndex = entry?.planIndex ?? null;
     const fileIndex = entry?.fileIndex ?? context?.fileIndex;
     // Off, or a downloaded file: its entry has no track and the video's own file index.
@@ -438,16 +449,35 @@ export class SubtitlePlayback {
     const last = this.#lastReport;
     if (context && last?.context === context && !last.refused && last.fileIndex === fileIndex &&
         last.trackIndex === trackIndex && last.off === off) return;
+    void this.#sendSelection(context, { fileIndex, trackIndex, off });
+  }
+
+  /**
+   * Send one choice to the proxy, after the reports made before it and after
+   * the file named again by a reconnect, if that is still unanswered: the
+   * proxy refuses a choice of a viewer or for a file it does not know (409).
+   *
+   * @param {object | null} context - The subtitle context the choice belongs to.
+   * @param {{ fileIndex: number, trackIndex: number | null, off: boolean }} choice
+   * @returns {Promise<"recorded" | "refused" | "replaced" | "aborted">} What
+   *   became of it; `replaced` when another choice was made before its answer.
+   */
+  #sendSelection(context, { fileIndex, trackIndex, off }) {
+    const epoch = this.#subtitleEpoch;
     const start = trackIndex === null ? { state: "none" } : { state: "reporting", epoch, fileIndex, trackIndex };
     this.#start = start;
     if (!context) {
       this.#settleStart(start, false);
-      return;
+      return Promise.resolve("refused");
     }
     const report = { context, fileIndex, trackIndex, off, refused: false };
     this.#lastReport = report;
-    this.#subtitleSelectionPending = this.#subtitleSelectionPending.then(async () => {
-      if (epoch !== this.#subtitleEpoch || context !== this.#subtitleContext) return;
+    const fileNamed = this.#restatement?.fileNamed;
+    const sent = this.#subtitleSelectionPending.then(async () => {
+      if (fileNamed) await fileNamed;
+      // Only the current choice is told: one replaced while it waited would be
+      // recorded for as long as the next one takes.
+      if (epoch !== this.#subtitleEpoch || context !== this.#subtitleContext || report !== this.#lastReport) return "replaced";
       const response = await context.transport.fetch("/api/subtitles", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ consumerId: this.#getConsumerId(), sourceKey: context.sourceKey,
@@ -456,12 +486,59 @@ export class SubtitlePlayback {
       });
       if (response?.ok === false) throw new Error(`Subtitle selection was refused (${response.status}).`);
       if (epoch === this.#subtitleEpoch) this.#settleStart(start, true);
+      return report === this.#lastReport ? "recorded" : "replaced";
     }).catch(error => {
       report.refused = true;
       if (epoch === this.#subtitleEpoch) this.#settleStart(start, false);
-      if (!isAbortError(error)) console.warn("[torrent-tv][subtitles] selection report failed:", error);
+      if (isAbortError(error)) return "aborted";
+      console.warn("[torrent-tv][subtitles] selection report failed:", error);
+      return report === this.#lastReport ? "refused" : "replaced";
     });
+    this.#subtitleSelectionPending = sent;
     if (start.state === "none") this.#subtitleWaitMayEnd();
+    return sent;
+  }
+
+  /**
+   * Tell the proxy the choice last told in this file again, once it has
+   * answered the file the page named on a new connection.
+   *
+   * The proxy forgets a viewer's choice with the viewer's last connection, so
+   * the choice is sent although it equals the last one told, and that of an
+   * embedded track counts as unanswered from here on (torrent-tv/meta#261).
+   * Off, as which a downloaded file is told too, is sent as well: the page
+   * cannot tell what the proxy holds. On the move to a second connection the
+   * viewer was never forgotten, and an off lost with the first one would leave
+   * the embedded track chosen, for which later seeks wait.
+   *
+   * @param {Promise<"restated" | "refused">} fileStated - Rejects only with an abort.
+   * @returns {Promise<{ file: "restated" | "refused", choice: "recorded" | "refused" | "replaced" | "none" } | null>}
+   *   `none` when no choice was told in this file. Null when a statement was aborted, or another file or a further
+   *   reconnect took its place.
+   */
+  async restateChoice(fileStated) {
+    const fileNamed = fileStated.then(file => {
+      if (file !== "restated") throw new Error("The proxy did not take the file the choice is for.");
+    });
+    const restatement = { fileNamed };
+    this.#restatement = restatement;
+    // A choice made after the file is answered has nothing to wait for.
+    const answered = () => { restatement.fileNamed = null; };
+    fileNamed.then(answered, answered);
+    // What was sent over the connection before this one is not waited for.
+    this.#subtitleSelectionPending = Promise.resolve();
+
+    const context = this.#subtitleContext;
+    const last = this.#lastReport;
+    const sent = context && last?.context === context ? this.#sendSelection(context, last) : null;
+    try {
+      const file = await fileStated;
+      const choice = sent === null ? "none" : await sent;
+      return choice === "aborted" || this.#restatement !== restatement ? null : { file, choice };
+    } catch (error) {
+      if (isAbortError(error)) return null;
+      throw error;
+    }
   }
 
   /**
