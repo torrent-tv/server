@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.35
+
+### Patch Changes
+
+- Only the subtitles you chose are shown; other tracks no longer switch on by themselves.
+
 ## 0.69.34
 
 ### Patch Changes

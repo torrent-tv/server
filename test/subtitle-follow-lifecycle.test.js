@@ -343,6 +343,20 @@ for (const provider of ["opensubtitles", "jimaku"]) {
   });
 }
 
+test("after a file downloaded from a provider the next file opens with its default track, not with one of that language", async (t) => {
+  const choices = await openWithChoices(t, { fetch: offering("opensubtitles") });
+  await chooseDownloaded(choices, "opensubtitles");
+  const { video, playback } = choices;
+  playback.setPlan({ subtitleTracks: [
+    { index: 0, textBased: true, language: "eng" }, { index: 1, textBased: true, language: "ger", isDefault: true }
+  ] });
+  await playback.loadForVideo(1);
+  video.loadTracks();
+  await settle();
+
+  assert.deepEqual([...video.textTracks].map(track => track.mode), ["disabled", "showing"]);
+});
+
 test("a subtitle file beside the video is told as that file of the torrent", async (t) => {
   const { transport, playback, file } = await openWithChoices(t);
   playback.select(file);
@@ -582,12 +596,24 @@ for (const [name, choose, shown] of [
     await settle();
     assert.deepEqual(opened.modes(), ["showing", "disabled"], "the file opens with its default track");
     choose(opened);
-    // What the page put off until the browser's own selection of a track has run.
-    mock.timers.tick(0);
 
     assert.deepEqual(opened.modes(), shown);
   });
 }
+
+test("a track turned on in the browser's own controls right after both had loaded stays on, before its `change` and after", async (t) => {
+  const { video, modes } = await openUnloaded(t, choicesWith([]));
+  video.loadTracks();
+  await settle();
+  video.textTracks[0].mode = "disabled";
+  video.textTracks[1].mode = "showing";
+  mock.timers.tick(0);
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+  video.textTracks.fireChange();
+  mock.timers.tick(0);
+
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+});
 
 /** Gives the proxy's answer to every report of a choice; each is sent once the one before it has been answered. */
 async function answerReports(transport) {
@@ -751,21 +777,16 @@ const FIRST_TOLD = [{ fileIndex: 1, trackIndex: 0, off: false }];
 
 for (const chosen of [0, 1]) {
   for (const order of [[0, 1], [1, 0]]) {
-    for (const [moment, changedFirst] of [["before", true], ["after", false]]) {
-      test(`track ${chosen} of two alike chosen, the next file shows and tells the first only: loaded ${order.join(", ")}, ` +
-        `the change event ${moment} the mode is applied again`, async (t) => {
-        const { video, transport, modes, toldHere } = await openNextAlike(t, alike("eng"), `:embedded:${chosen}`);
-        const elements = [...video.elements];
-        for (const index of order) await load(elements[index]);
-        if (changedFirst) video.textTracks.fireChange();
-        mock.timers.tick(0);
-        if (!changedFirst) video.textTracks.fireChange();
-        await answerReports(transport);
+    test(`track ${chosen} of two alike chosen, the next file shows and tells the first only: loaded ${order.join(", ")}`, async (t) => {
+      const { video, transport, modes, toldHere } = await openNextAlike(t, alike("eng"), `:embedded:${chosen}`);
+      const elements = [...video.elements];
+      for (const index of order) await load(elements[index]);
+      video.textTracks.fireChange();
+      await answerReports(transport);
 
-        assert.deepEqual(modes(), ["showing", "disabled"]);
-        assert.deepEqual(toldHere(), FIRST_TOLD);
-      });
-    }
+      assert.deepEqual(modes(), ["showing", "disabled"]);
+      assert.deepEqual(toldHere(), FIRST_TOLD);
+    });
   }
 }
 

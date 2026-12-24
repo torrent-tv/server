@@ -27,8 +27,9 @@ Task: [meta#103](https://github.com/torrent-tv/meta/issues/103).
 5. `SubtitlePlayback` remains the only owner of track modes. The menu sorts
    embedded tracks, torrent sidecars and provider variants independently of
    arrival order. Discovery never changes the selected track. A pending download
-   leaves the current track showing; Off, another choice and a file switch defeat
-   its late result. Provider errors appear in the subtitle menu and never change
+   leaves the current track showing; Off or another choice, made in the menu or in
+   the browser's own controls, and a file switch defeat its late result. Provider
+   errors appear in the subtitle menu and never change
    video playback state. Failed discovery can be retried from the menu. Choices
    appear in one menu, grouped by full language variant and explicit team when
    available. A language, source or team level appears only when it separates

@@ -4674,7 +4674,7 @@ export class Loading extends StateDerivedView {
     proxy.onDeliveryStalled = () => this.#onDeliveryStalled(proxy);
     proxy.onDeliveryResumed = () => this.#onDeliveryResumed(proxy);
     // Subtitle cues, pushed as the proxy reads them off its own download —
-    // never polled for. See #onSubtitleCuesPush.
+    // never polled for. See `SubtitlePlayback.onCues`.
     proxy.onSubtitleCues = (event) => this.#subtitlePlayback.onCues(event);
     proxy.onChaptersChanged = (event) => this.#chapters.changed(event);
     // The proxy's state of a session, pushed when it changes, never polled for.

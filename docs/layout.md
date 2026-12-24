@@ -73,8 +73,12 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   is the track itself; its language and title only open the next file, with the
   first embedded track that has both, else the first such subtitle file that
   loads (`subtitleStartChoice`). It is the only
-  thing that changes a track's mode. Each menu row names its track by a key kept
-  for the life of the track (`domain/subtitle-menu.js`),
+  thing that changes a track's mode: Chrome, while a track is shown, turns on an
+  added track whose mode has never changed, so an embedded track and a subtitle
+  file go through `hidden` first, and a provider's track is added to the `video`
+  only when its text is loaded, a new one for each attempt to load it. Each menu
+  row names its track by a key kept for the life of the track, or of the
+  provider's offer (`domain/subtitle-menu.js`),
   never by its label: a label changes once the text has been read. The player
   draws the menu and reports the selected key; the subtitles key `c` is this
   page's, not media-chrome's (`hotkeys="noc"`). Provider subtitles:

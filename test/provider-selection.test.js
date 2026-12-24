@@ -3,7 +3,7 @@ import test from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
 
-test("announced provider tracks stay disabled, and a late download cannot undo Off or a file switch", async () => {
+test("an offer has no track in the video until its text is loaded, and a late download cannot undo Off or a file switch", async () => {
   const saved = Object.fromEntries(["document", "CustomEvent", "HTMLVideoElement", "fetch", "window"].map(key => [key, globalThis[key]]));
   class Tracks extends Array {
     events = new EventTarget();
@@ -51,7 +51,7 @@ test("announced provider tracks stay disabled, and a late download cannot undo O
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(downloads.length, 0);
     assert.equal(menu.length, 1, "a single provider option is selected from its language row");
-    assert.equal(video.textTracks[0].mode, "disabled");
+    assert.equal(video.textTracks.length, 0, "an offer that was not chosen has no track");
     const leaf = () => menu.find(item => item.kind === "radio");
     playback.select(leaf().key);
     const pendingKey = leaf().key;
@@ -61,14 +61,15 @@ test("announced provider tracks stay disabled, and a late download cannot undo O
     playback.select("");
     downloads[0](new Response("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"));
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(video.textTracks[0].mode, "disabled");
+    assert.equal(video.textTracks.length, 0, "Off during the download leaves the offer without a track");
     playback.select(leaf().key);
     downloads[1](new Response("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n"));
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(video.textTracks[0].mode, "showing");
     await playback.loadForVideo(1);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(video.textTracks[0].mode, "disabled", "the next search offers a fresh provider track");
+    assert.equal(video.textTracks.length, 0, "the track of the file left is gone");
+    assert.notEqual(leaf().key, pendingKey, "the next search offers a fresh offer");
     playback.select(leaf().key);
     const pendingResetDownload = downloads.at(-1);
     playback.reset();
