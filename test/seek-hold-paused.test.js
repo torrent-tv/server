@@ -6,10 +6,12 @@ import { acceptsPlaybackInput, acceptsPlaybackIntent, APP_EVENT, APP_STATE, APP_
 import * as intent from "../public/domain/playback-intent.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
+import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
 import { APP_EVENTS, signalApp } from "../public/shared/events.js";
 import { StateDerivedView } from "../public/shared/state-derived-view.js";
 import { viewerNotWaiting } from "./fixtures/forecast-stub.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // A seek while the viewer has paused (torrent-tv/meta#247, item 9). The proxy gives no forecast to a paused viewer, so a
 // seek hold that ends only on `ready: true` held the page in SWITCHING for ever. The page owns "a seek of a stopped
@@ -109,7 +111,7 @@ const PAGE_FIELDS = ["#playbackEpoch", "#playbackLive", "#holds", "#anotherProxy
   "#videoElement", "#activeFileIndex", "#lastDownloadStats", "#bufferingEpoch", "#bufferingPoll", "#bufferingPollTimer",
   "#bufferingShown", "#stallStartedAt", "#bufferingResumeAnchorByteStart", "#statsUnreadable", "#seekHoldLoops",
   "#waitProgressRead", "#waitingModel", "#transport", "#session", "#seekPosition", "#hlsPlayer", "#seekReportTimer",
-  "#seekIntentTraceEnd", "#isProcessing"];
+  "#seekIntentTraceEnd", "#isProcessing", "#subtitlePlayback"];
 const pageHolds = holdsField(loadingSource);
 const machineMethods = methodsOf(appSource, "torrent-tv.js", ["#onSignal", "#send"], new Set(["#logEvt"]));
 // The player's play request and how it applies a state to the element (`applyAppState`, `#applyMediaIntent`), with the
@@ -222,8 +224,8 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
   const machine = new Machine();
 
   const pageText = `${pageHolds}\n${pageMethods}\n${pageListeners}`;
-  const Page = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
-    "sourceFileIndexesForOperations", "pausedSeekDone", "viewerHasStopped", "PROXY_EVENTS", "APP_EVENT", "APP_EVENTS",
+  const Page = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "subtitleStartHold", "observeReadiness",
+    "nextSeekHoldAsk", "sourceFileIndexesForOperations", "pausedSeekDone", "viewerHasStopped", "PROXY_EVENTS", "APP_EVENT", "APP_EVENTS",
     "APP_STATE", "signalApp", "document", "CustomEvent", "waitTrace", "setTimeout", "clearTimeout", "performance",
     "reportNow", "readUrlState", "location", "PictureHolds", "env", `
     return class {
@@ -248,6 +250,7 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
       } };
       #hlsPlayer = { isActive: () => true, stopLoad() {}, seekTo() {} };
       #seekReportTimer = null; #seekIntentTraceEnd = null; #isProcessing = false;
+      #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
       ${undeclaredFields(pageText, [...PAGE_FIELDS, ...PAGE_FAKED])}
       #dispatchBuffering() {}
       #noteEffectiveQuality() {}
@@ -273,7 +276,8 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
         ${pageListeners}
       }
     };
-  `)(HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, sourceFileIndexesForOperations, intent.pausedSeekDone,
+  `)(HTMLVideoElement, () => 0, readinessVerdict, subtitleStartHold, observeReadiness, nextSeekHoldAsk,
+    sourceFileIndexesForOperations, intent.pausedSeekDone,
     intent.viewerHasStopped, { MEASURED: "measured" }, APP_EVENT, APP_EVENTS, APP_STATE, signalApp, document, CustomEvent,
     { enabled: false, event() {}, open() { return () => {}; }, finish() {}, run: (_name, action) => action() },
     // The clock is a fake that never moves on its own: a timer is recorded and never fires, so a wait that only a timer

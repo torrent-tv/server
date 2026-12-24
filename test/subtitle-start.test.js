@@ -69,5 +69,5 @@ test("a proxy that predates the term is named as such and does not hold the star
 });
 
 test("the overlay says what the start is waiting for", () => {
-  assert.match(formatWaitingText({ readinessReason: "subtitles-pending" }), /subtitles this film opens with/);
+  assert.match(formatWaitingText({ readinessReason: "subtitles-pending" }), /The selected subtitles are being read/);
 });

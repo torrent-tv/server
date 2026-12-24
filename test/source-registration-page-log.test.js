@@ -44,6 +44,11 @@ test("the page's session writes the source registration line to console.debug wi
   assert.match(lines[0], /^\[evt\] \d\d:\d\d:\d\d\.\d{3} source torrent:abc registered on connection s1$/);
 });
 
+test("the characters of a source key that are no control characters are written as they are", async () => {
+  const [line] = await registerOnPagesSession("caf\u00e9\u200d\u65e5");
+  assert.match(line, / source caf\u00e9\u200d\u65e5 registered on connection s1$/);
+});
+
 test("a source key with a line break and other control characters is written escaped on one line", async () => {
   const lines = await registerOnPagesSession("a\nb\u0001c\u007fd");
   assert.equal(lines.length, 1);

@@ -17,6 +17,16 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   element is a stall the viewer must be told about, or another track being
   refilled while the picture keeps running (changing a separately published
   audio track). Pure, tested, and the source of `FRAME_BLOCKED`.
+- `domain/readiness-observation.js` — works out when the start gate and a seek's
+  hold will see that playback is ready: the ready moment the proxy states, the
+  request in flight or the next ask, and the measured time of the last answer. It
+  also states what the frame of a native seek waits for. Pure, and it releases
+  nothing (`domain/readiness-gate.js` does). It gives both gates of
+  `components/loading/loading.js` the periods they ask by, and writes the log lines
+  `readiness observation <gate>` (the forecast, when its path or its missing fact
+  changes) and `readiness observed <gate>` (at the release, the forecast beside
+  the actual time). The same facts go to the wait trace as `C1.observation` and
+  `S2.observation`.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
   a private candidate is seen. It hands the proxy's pushed `viewing-advice` and
@@ -52,10 +62,15 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 
 - `components/loading/SubtitlePlayback.js` — subtitle track elements, sidecar
   loading, embedded cue delivery, reconnect subscription, the remembered
-  subtitle choice, the report of the track a file opens with (which the start
-  of playback waits for, `domain/subtitle-start.js`), and the single subtitle
-  menu. It is the only thing that changes a track's mode. Each menu row names
-  its track by a key kept for the life of the track (`domain/subtitle-menu.js`),
+  subtitle choice, the report of the current choice (while it is an embedded
+  track, the start of playback and a seek's hold wait for it,
+  `domain/subtitle-start.js`; it tells `loading.js` when the choice becomes off
+  or a file, which releases a ready answer that only the page refused, and when
+  the report of the current choice settles, after which a gate refused for
+  subtitles asks again), and the single subtitle menu. Within a file the choice
+  is the track itself; its language and title only open the next file. It is the only
+  thing that changes a track's mode. Each menu row names its track by a key kept
+  for the life of the track (`domain/subtitle-menu.js`),
   never by its label: a label changes once the text has been read. The player
   draws the menu and reports the selected key; the subtitles key `c` is this
   page's, not media-chrome's (`hotkeys="noc"`). Provider subtitles:

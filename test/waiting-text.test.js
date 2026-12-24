@@ -29,7 +29,7 @@ const REASONS_WITH_TEXT = [
   ["source-measurement-unavailable", "Source measurements are not available"],
   ["media-continuity-unavailable", "A gap in the required media timeline prevents playback"],
   ["service-not-advancing", "A required data service is not progressing"],
-  ["subtitles-pending", "The subtitles this film opens with are being read"]
+  ["subtitles-pending", "The selected subtitles are being read"]
 ];
 const REASONS_WITHOUT_TEXT = ["init-size-unavailable", "run-open-unavailable", "encoder-input-path-unknown",
   "forecast-running", "not-a-known-reason"];

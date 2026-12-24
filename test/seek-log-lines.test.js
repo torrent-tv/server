@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
+import { PictureHolds } from "../public/domain/picture-holds.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { seekFramePrerequisites } from "./fixtures/readiness-observation.js";
 
 // What the page's seek lines say (torrent-tv/meta#247, item 10). The announcement names how many proxy sessions the
 // `/seek` reached, or says that none was there and the generation goes with the next session start (AC-33). The
@@ -50,7 +52,7 @@ const MEMBERS = `
     #seekReportTimer = null; #seekIntentTraceEnd = null; #seekTraceWaitId = null; #pendingCurrentTime = null;
     #seekEventPosition = null; #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null;
     #activeFileIndex = -1;
-    #videoElement = env.video; #holds = { beginSeek: () => null, releaseSeek() {} };
+    #videoElement = env.video; #holds = new PictureHolds({ held() {}, released() {} });
     #waitingModel = { reset() {} };
     #hlsPlayer = { isActive: () => true, stopLoad() {}, seekTo() {}, wasOwnMove: () => null };
     #session = env.session;
@@ -71,13 +73,15 @@ for (const text of CUT) {
 const stubs = [...used].map(([name, kind]) => kind === "call" ? `${name}() {}` : `${name} = null;`);
 
 const Page = new Function("pausedSeekDone", "SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "window",
-  "clearTimeout", "document", "SEEK_REPORT_DEBOUNCE_MS", "env", `return class {
+  "clearTimeout", "document", "SEEK_REPORT_DEBOUNCE_MS",
+  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "performance", "env", `return class {
     ${MEMBERS}
     ${stubs.join("\n    ")}
     ${CUT.join("\n")}
     request(event) { return this.#onMediaSeekRequest(event); }
     move(position) { return this.#moveToPosition(position); }
     seeking(video) { this.#reportSeekIntent("seeking", video); }
+    hold() { this.#holds.beginSeek(); }
   }`);
 
 /** A clock the test advances: the page's debounce fires only when it says. */
@@ -86,6 +90,7 @@ function fakeClock() {
   let next = 1;
   const pending = new Map();
   return {
+    now: () => now,
     setTimeout: (callback, ms) => { const id = next++; pending.set(id, { at: now + ms, callback }); return id; },
     clearTimeout: id => { pending.delete(id); },
     advance(ms) {
@@ -130,12 +135,13 @@ function newPage(t, session) {
     t.mock.method(console, level, (...args) => { lines.push(args.map(String).join(" ")); });
   }
   const clock = fakeClock();
-  const env = { video: { currentTime: 0 }, session, logged: [], failures: [] };
+  const env = { video: { currentTime: 0 }, aheadSeconds: 0, session, logged: [], failures: [] };
   const waitTrace = { enabled: false, current: null, open: () => () => {}, run: (_name, action) => action(), finish() {},
     event() {}, begin() {}, attempt() {} };
   const page = new (Page(pausedSeekDone, SeekPosition, () => {}, waitTrace, () => ({}), { search: "" },
     { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout }, clock.clearTimeout,
-    { getElementById: id => (id === controller.id ? controller : null) }, SEEK_REPORT_DEBOUNCE_MS, env))();
+    { getElementById: id => (id === controller.id ? controller : null) }, SEEK_REPORT_DEBOUNCE_MS,
+    () => env.aheadSeconds, seekFramePrerequisites, PictureHolds, { now: clock.now }, env))();
   return { page, env, clock, said: () => [...env.logged, ...lines] };
 }
 
@@ -299,3 +305,83 @@ test("a request from outside the player's controller gives no seek intent line",
 
   assert.equal(intentLines(said).length, 0);
 });
+
+// --- what the frame of a native seek waits for (torrent-tv/meta#261) ----------------------------------------------
+
+const frameLines = said => said().filter(line => /\b(?:nothing|seek-report|seek-hold)\b/.test(line));
+
+test("a native seek to a buffered position says its frame waits for nothing, with the 300 ms left to the seek report",
+  { timeout: BOUND }, async t => {
+    const { page, env, said } = newPage(t, new TorrentSession(() => {}));
+    env.video.currentTime = 250;
+    env.aheadSeconds = 4;
+
+    page.seeking(env.video);
+
+    assert.equal(frameLines(said).length, 1);
+    assert.match(frameLines(said)[0], /waits for nothing: remaining 0ms, report in 300ms/);
+  });
+
+test("a native seek to a position that is not buffered says its frame waits for the seek report", { timeout: BOUND },
+  async t => {
+    const { page, env, said } = newPage(t, new TorrentSession(() => {}));
+    env.video.currentTime = 250;
+
+    page.seeking(env.video);
+
+    assert.equal(frameLines(said).length, 1);
+    assert.match(frameLines(said)[0], /\bseek-report\b/);
+  });
+
+test("a drag says what its frame waits for once, and again only when that changes", { timeout: BOUND },
+  async t => {
+    const { page, env, clock, said } = newPage(t, new TorrentSession(() => {}));
+    for (const [position, aheadSeconds] of [[250, 4], [251, 3], [252, 2], [300, 0], [301, 0]]) {
+      env.video.currentTime = position;
+      env.aheadSeconds = aheadSeconds;
+      page.seeking(env.video);
+      clock.advance(50);
+    }
+
+    assert.deepEqual(frameLines(said).map(line => /\b(nothing|seek-report)\b/.exec(line)[1]), ["nothing", "seek-report"]);
+  });
+
+test("a native seek while the picture is held says its frame waits for the hold, whose time the line does not know",
+  { timeout: BOUND }, async t => {
+    const { page, env, said } = newPage(t, new TorrentSession(() => {}));
+    page.hold();
+    env.video.currentTime = 250;
+    env.aheadSeconds = 4;
+    page.seeking(env.video);
+
+    assert.equal(frameLines(said).length, 1);
+    assert.match(frameLines(said)[0], /waits for seek-hold: remaining unknown/);
+  });
+
+test("a drag sends one seek, 300 ms after its last position", { timeout: BOUND }, async t => {
+  const { page, env, clock, said } = newPage(t, new TorrentSession(() => {}));
+  for (const position of [250, 251, 252]) {
+    env.video.currentTime = position;
+    page.seeking(env.video);
+    clock.advance(200);
+  }
+  assert.equal(intentLines(said).length, 0);
+  clock.advance(1000);
+  await settle();
+
+  assert.equal(intentLines(said).length, 1);
+});
+
+test("a seek from the player's control takes the place of a native seek that is still to be reported", { timeout: BOUND },
+  async t => {
+    const { page, env, clock, said } = newPage(t, new TorrentSession(() => {}));
+    env.video.currentTime = 250;
+    page.seeking(env.video);
+    clock.advance(100);
+    await page.move(42);
+    clock.advance(1000);
+    await settle();
+
+    assert.equal(intentLines(said).length, 1);
+    assert.match(intentLines(said)[0], /42/);
+  });

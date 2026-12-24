@@ -1,13 +1,15 @@
 /**
- * @file Which subtitle a file opens with, and whether the start of playback
- * still has to wait for it (torrent-tv/meta#8).
+ * @file Which subtitle a file opens with (torrent-tv/meta#8), and whether the
+ * start of playback or a seek still has to wait for the report of the current
+ * subtitle choice (torrent-tv/meta#261).
  *
  * The first half is the rule `SubtitlePlayback` has always applied, now in one
  * place so that the start wait asks the same question the track modes are set
  * by. The second half is the page's share of the wait: the proxy decides when
  * the chosen track has been read (`playbackReadiness.subtitles`); the page only
- * refuses to release the start on a forecast taken before its own choice
- * reached the proxy, since that forecast could not have weighed it.
+ * refuses to release the start or a seek on a forecast asked for before the
+ * proxy answered the report of an embedded track, since that forecast may not
+ * have weighed it.
  */
 
 import { containerDefaultSubtitleIndex } from "./subtitle-utils.js";
@@ -97,16 +99,17 @@ export function embeddedStartTrackIndex(file) {
 }
 
 /**
- * Whether a forecast the proxy calls ready may release the start, as far as
- * the subtitle the file opens with is concerned.
+ * Whether a forecast the proxy calls ready may release the start or a seek, as
+ * far as the current subtitle choice is concerned: the track the file opens
+ * with, then whatever the viewer chooses.
  *
  * @param {{ state: "none" | "reporting" | "reported" | "refused", reportedAt?: number }} start -
- *   Where the page's report of the start track stands.
+ *   Where the page's report of the current choice stands (`SubtitlePlayback.startSelection`).
  * @param {object} readiness - The proxy's `playbackReadiness`, already ready.
  * @param {number} readingRequestedAt - When the progress request that carried
  *   it was sent, on the same clock as `reportedAt`.
  * @returns {"subtitles-pending" | "proxy-unaware" | null} null releases the
- *   start; `proxy-unaware` releases it too, from a proxy that predates the term.
+ *   gate; `proxy-unaware` releases it too, from a proxy that predates the term.
  */
 export function subtitleStartHold(start, readiness, readingRequestedAt) {
   if (start?.state === "reporting") {

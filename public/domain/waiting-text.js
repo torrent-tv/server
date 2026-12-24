@@ -240,7 +240,7 @@ const REASON_TEXT = new Map([
   ["source-measurement-unavailable", "Source measurements are not available"],
   ["media-continuity-unavailable", "A gap in the required media timeline prevents playback"],
   ["service-not-advancing", "A required data service is not progressing"],
-  ["subtitles-pending", "The subtitles this film opens with are being read"]
+  ["subtitles-pending", "The selected subtitles are being read"]
 ]);
 
 /**

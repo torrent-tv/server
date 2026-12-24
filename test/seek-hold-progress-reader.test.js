@@ -4,7 +4,10 @@ import test from "node:test";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
+import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
+import { withPageMembers } from "./fixtures/page-source.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // While the picture is held after a seek, the seek hold loop (`#holdSeekUntilReady`) is the one reader of the
 // proxy's progress: the buffering poll (`#showBuffering`) reads nothing until the last loop has ended, the loop
@@ -125,14 +128,15 @@ function environment({ progress, statsMs = 0, activeFileIndex = PLAYING_FILE }) 
 
 function page(env) {
   const Page = new Function("pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
-    "sourceFileIndexesForOperations", "PROXY_EVENTS", "document", "CustomEvent", "waitTrace", "setTimeout", "performance",
-    "window", "env", `
+    "subtitleStartHold", "observeReadiness", "sourceFileIndexesForOperations", "PROXY_EVENTS", "document", "CustomEvent", "waitTrace", "setTimeout", "performance",
+    "window", "env", withPageMembers(source, `
     return class {
       #playbackEpoch = 0; #playAwaitsForecast = null; #holds = env.holds; #anotherProxyMayServe = true; #progressPollFailing = false;
       #videoElement = null; #activeFileIndex = env.activeFileIndex; #lastDownloadStats = env.initialStats;
       #bufferingEpoch = 0; #bufferingPoll = null; #bufferingPollTimer = null; #bufferingShown = false;
       #stallStartedAt = null; #bufferingResumeAnchorByteStart = null; #statsUnreadable = false;
       #seekHoldLoops = 0; #waitProgressRead = Promise.resolve();
+      #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
       #waitingModel = { update: () => { if (env.modelThrows) throw new Error("model failed"); return {}; } };
       #transport = { fetch: path => env.fetchStats(path) };
       #session = { fetchActiveTranscodeProgress: () => env.readProgress(), registerSourceOnProxy: async () => "torrent:abc" };
@@ -149,8 +153,8 @@ function page(env) {
       held() { return this.#lastDownloadStats; }
       newPlayback() { this.#playbackEpoch += 1; }
     };
-  `)(pausedSeekDone, HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, sourceFileIndexesForOperations,
-    { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
+  `))(pausedSeekDone, HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, subtitleStartHold, observeReadiness,
+    sourceFileIndexesForOperations, { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
     { event() {}, open() { return () => {}; }, run: (_name, action) => action() },
     (callback, ms) => { env.timeouts.push({ ms, fire: callback }); return 0; }, { now: () => env.clock.now },
     { setInterval: callback => { env.tick = callback; return 1; }, clearInterval() {} }, env);

@@ -7,6 +7,7 @@ import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // A rebuild on a new connection registers the source again (torrent-tv/meta#247, AC-9). The proxy keeps its registered
 // sources in process memory only: a restarted proxy, or another proxy of the pool, answers 404 "Source key was not
@@ -146,7 +147,7 @@ const CLASS = `return class {${HARNESS}
     ${[...cut.values()].join("\n")}
   }`;
 const create = new Function("env", "PlaybackTasks", "SeekPosition", "ProxyTransport", "HTMLVideoElement", "reportNow",
-  "bufferedAheadSeconds", "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS",
+  "bufferedAheadSeconds", "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS",
   "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", "LOADING_EVENTS",
   "RECONNECT_SAME_PROXY_ATTEMPTS", "RECONNECT_TOTAL_ATTEMPTS", "RECONNECT_CONNECT_TIMEOUT_MS", "RECONNECT_MAX_CYCLES",
   "RECONNECT_BACKOFF_MS", "console", CLASS);
@@ -212,7 +213,7 @@ function page(t) {
   env.acquire = () => { if (env.down) throw new Error("the proxy is not reachable"); return connect(); };
   const setTimer = (resolve) => { env.timers.push(resolve); return env.timers.length; };
   const Component = create(env, PlaybackTasks, SeekPosition, ProxyTransport, HTMLVideoElement, () => {}, () => 0, () => 0,
-    () => {}, subtitleStartHold, readinessVerdict, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
+    () => {}, subtitleStartHold, readinessVerdict, observeReadiness, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
     setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) }, { SHOW: "show" }, 2, 3, 10_000, 3, 1,

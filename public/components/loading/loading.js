@@ -56,6 +56,7 @@ import { WaitingModel } from "../../domain/waiting-model.js";
 import { bufferedAheadSeconds, bufferedEndSeconds } from "../../domain/buffer-metrics.js";
 import { PictureHolds, nextSeekHoldAsk } from "../../domain/picture-holds.js";
 import { readinessVerdict } from "../../domain/readiness-gate.js";
+import { observeReadiness, seekFramePrerequisites } from "../../domain/readiness-observation.js";
 import { startPageTimings, timed } from "../../domain/page-timings.js";
 import { requestSnapshotAgeRange } from "../../domain/progress-snapshot-age.js";
 import { mediaTrackLanguageInfo, trackLanguageTag, trackLanguageCode } from "../../domain/track-language.js";
@@ -498,7 +499,13 @@ export class Loading extends StateDerivedView {
    */
   #playbackLive = false;
 
-  /** Pending seek-intent report timer (see #reportSeekIntent). */
+  /**
+   * Pending seek-intent report (see #reportSeekIntent): its timer, and what the
+   * frame of that seek was last said to wait for (`seekFramePrerequisites`),
+   * so a drag says it once.
+   *
+   * @type {{ id: number, frameWaitsFor: string } | null}
+   */
   #seekReportTimer = null;
   /** Wait trace opened by the viewer's seek input and retained through its moving frame. */
   #seekTraceWaitId = null;
@@ -614,6 +621,15 @@ export class Loading extends StateDerivedView {
    */
   #waitProgressRead = Promise.resolve();
 
+  /**
+   * The seek gates' waits (`#untilMediaArrivesOr`), each to look again whether
+   * its wait for subtitles is over: called when `SubtitlePlayback` says that it
+   * may be (`subtitleWaitMayEnd`).
+   *
+   * @type {Set<() => void>}
+   */
+  #subtitleWaits = new Set();
+
   /** Same, for the metadata poll under the waiting interface. */
   #metadataPollFailing = false;
   /**
@@ -663,7 +679,7 @@ export class Loading extends StateDerivedView {
     let outcome = "completed";
     try {
       if (this.#seekReportTimer !== null) {
-        clearTimeout(this.#seekReportTimer);
+        clearTimeout(this.#seekReportTimer.id);
         this.#seekIntentTraceEnd?.({ outcome: "superseded", targetSeconds: position });
         this.#seekIntentTraceEnd = null;
       }
@@ -1095,11 +1111,19 @@ export class Loading extends StateDerivedView {
     }
     this.#beginSeekWaitTrace(performance.now(), videoElement.currentTime, "native-seeking-event");
     if (this.#seekReportTimer !== null) {
-      clearTimeout(this.#seekReportTimer);
+      clearTimeout(this.#seekReportTimer.id);
     } else if (waitTrace.enabled) {
       this.#seekIntentTraceEnd = waitTrace.open("S0.seek-debounce", { process: "S0" });
     }
-    this.#seekReportTimer = window.setTimeout(() => {
+    const now = performance.now();
+    const { waitsFor, remainingMs, reportRemainingMs } = seekFramePrerequisites({
+      targetHeld: bufferedAheadSeconds(videoElement) > 0, holdTaken: this.#holds.held,
+      reportDueAt: now + SEEK_REPORT_DEBOUNCE_MS, now });
+    if (waitsFor !== this.#seekReportTimer?.frameWaitsFor) {
+      this.#logEvt(`native seek frame waits for ${waitsFor}: remaining ${remainingMs === null ? "unknown" : `${Math.round(remainingMs)}ms`}` +
+        `${reportRemainingMs === null ? "" : `, report in ${Math.round(reportRemainingMs)}ms`}`);
+    }
+    const id = window.setTimeout(() => {
       this.#seekReportTimer = null;
       const position = videoElement.currentTime;
       this.#seekIntentTraceEnd?.({ outcome: Number.isFinite(position) ? "settled" : "invalid-position",
@@ -1112,6 +1136,7 @@ export class Loading extends StateDerivedView {
       // controls and media-session seeks still enter through this fallback.
       void this.#moveToPosition(position, "native-seeking-event");
     }, SEEK_REPORT_DEBOUNCE_MS);
+    this.#seekReportTimer = { id, frameWaitsFor: waitsFor };
   }
 
   /**
@@ -1518,6 +1543,14 @@ export class Loading extends StateDerivedView {
    * wait (`no-capacity`) moves the viewer to another one at this position
    * (`#moveToAnotherProxy`); with none to move to the hold asks again.
    *
+   * While the report of the viewer's current choice of an embedded subtitle is
+   * unanswered, and for an answer asked before it was answered, the hold goes
+   * on, as the start does (`subtitleStartHold`, torrent-tv/meta#261). A ready
+   * answer refused only for that releases the hold as soon as the viewer turns
+   * subtitles off or chooses a file. An answer refused for subtitles, by the
+   * page or by the proxy, is asked for again as soon as the report of the
+   * current choice has settled.
+   *
    * @param {number} seq - The seek, from `#holds.beginSeek()`.
    * @param {number} epoch - The playback this seek belongs to.
    * @param {number} reportedAt - When the proxy was told of the seek (`performance.now()`).
@@ -1525,27 +1558,47 @@ export class Loading extends StateDerivedView {
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt) {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
+    const observation = observeReadiness({ gate: "seek", log: line => this.#logEvt(line), trace: waitTrace });
+    // Said again after every step that changes when the next answer is read.
+    const forecastObservation = () => {
+      observation.subtitleReport(this.#subtitlePlayback.startSelection());
+      observation.forecast(performance.now());
+    };
     const frameShown = () => {
       const video = this.#videoElement;
       if (!current() || !pausedSeekDone(video)) return false;
       this.#logEvt(`seek hold released: viewer paused, frame shown at ${video.currentTime.toFixed(1)}s ` +
         `ahead=${bufferedAheadSeconds(video).toFixed(1)}s`);
       this.#playAwaitsForecast = epoch;
+      observation.ended("frame-shown");
       return true;
     };
     this.#anotherProxyMayServe = true;
     let loggedReason = "";
+    // A ready answer that only the page refused, to be judged again without an
+    // ask: the choice it was refused for is now off or a file.
+    let heldAnswer = null;
     this.#seekHoldLoops += 1;
     try {
+      forecastObservation();
       while (current()) {
         if (frameShown()) break;
         let progress = null;
         let requestedAt = -Infinity;
         let superseded = false;
         let unread = false;
+        const judgedAgain = heldAnswer;
+        heldAnswer = null;
+        if (!judgedAgain) {
+          observation.asking();
+          if (this.#waitProgressRead.ended === false) forecastObservation();
+        }
         try {
-          ({ progress, requestedAt, superseded } = await waitTrace.run("S2.1.read-proxy-readiness", () =>
-            this.#readProgressInTurn("seek hold", current), { process: "S2.1" }));
+          ({ progress, requestedAt, superseded } = judgedAgain ?? await waitTrace.run("S2.1.read-proxy-readiness", () =>
+            this.#readProgressInTurn("seek hold", current, sentAt => {
+              observation.sent(sentAt);
+              forecastObservation();
+            }), { process: "S2.1" }));
           if (superseded) break;
         } catch (error) {
           if (error?.name === "AbortError") break;
@@ -1554,6 +1607,7 @@ export class Loading extends StateDerivedView {
           if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe && current()) {
             const result = await this.#moveToAnotherProxy(error, { outsideTask: true });
             if (result === "moved") {
+              observation.ended("moved");
               void this.#rebuildAtPosition("proxy has no place for this video", { afterMove: true });
               break;
             }
@@ -1573,16 +1627,21 @@ export class Loading extends StateDerivedView {
         if (unread) {
           // A frame shown while the read was in flight ends the hold now.
           if (frameShown()) break;
+          observation.scheduled({ at: performance.now() + observation.askEveryMs, by: "read-retry" });
+          forecastObservation();
           await waitTrace.run("S2.6.wait-before-readiness-retry",
-            () => new Promise(resolve => setTimeout(resolve, 1500)), { process: "S2.6" });
+            () => new Promise(resolve => setTimeout(resolve, observation.askEveryMs)), { process: "S2.6" });
           continue;
         }
-        const answeredAt = performance.now();
+        const answeredAt = judgedAgain?.answeredAt ?? performance.now();
+        const answer = { progress, requestedAt, superseded, answeredAt };
         const readiness = progress?.playbackReadiness;
         const { verdict, reason } = waitTrace.run("S2.2.evaluate-readiness", () =>
-          readinessVerdict({ readiness, requestedAt, reportedAt }),
+          readinessVerdict({ readiness, requestedAt, reportedAt,
+            subtitleHold: subtitleStartHold(this.#subtitlePlayback.startSelection(), readiness, requestedAt) }),
         { process: "S2.2" });
         if (verdict === "stale") continue;
+        if (!judgedAgain) observation.answered({ at: answeredAt, progress, evaluatedAt: performance.now() });
         // A frame shown while the read was in flight ends the hold now, not
         // after the S2.6 wait; a forecast that releases or fails decides first.
         if (verdict === "wait" && frameShown()) break;
@@ -1600,8 +1659,15 @@ export class Loading extends StateDerivedView {
           if (!current()) break;
           if (stats) this.#lastDownloadStats = stats;
         }
+        // Held by the page's own wait for the subtitle choice, the proxy's `ready: true` is not what the viewer waits
+        // for: the overlay is given the wait, as the start gives it.
+        const heldByPage = readiness?.ready === true && reason === "subtitles-pending";
+        if (heldByPage) {
+          progress = { ...progress, playbackReadiness: { ...readiness, ready: false, delaySeconds: null, reason } };
+        }
+        const shownReadiness = progress?.playbackReadiness ?? null;
         waitTrace.run("S2.4.update-browser-readiness", () => this.#waitingModel.update({
-          playbackReadiness: readiness ?? null,
+          playbackReadiness: shownReadiness,
           bufferedAhead: ahead
         }), { process: "S2.4" });
         waitTrace.run("S2.5.publish-transcode-readings", () => this.#publishTranscodeMeasurements(progress),
@@ -1610,9 +1676,11 @@ export class Loading extends StateDerivedView {
           this.#playAwaitsForecast = null;
           this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
             `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
+          observation.released(performance.now());
           break;
         }
         if (verdict === "fail") {
+          observation.ended("error");
           this.#logEvt("seek hold: media continuity unavailable");
           this.#failWith(epoch, new Error("Prepared media contains a timestamp gap; playback cannot start."));
           break;
@@ -1620,48 +1688,84 @@ export class Loading extends StateDerivedView {
         if (reason !== loggedReason) {
           loggedReason = reason;
           this.#logEvt(`seek hold: waiting ahead=${ahead.toFixed(1)}s ` +
-            `delay=${Number.isFinite(readiness?.delaySeconds) ? `${readiness.delaySeconds.toFixed(2)}s` : "unknown"} reason=${reason}`);
+            `delay=${Number.isFinite(shownReadiness?.delaySeconds) ? `${shownReadiness.delaySeconds.toFixed(2)}s` : "unknown"} reason=${reason}`);
         }
         // Asked again when the forecast says it may be ready, or at the start's
         // own cadence for the same forecast (`#waitForPrebuffer`) — or at once
         // when the element says the position's media has arrived, which is what
         // the forecast was waiting for. Back to 30 s in r69 the media arrived at
         // 22.01 and the hold asked again only at 23.52 (torrent-tv/meta#178).
-        await waitTrace.run("S2.6.wait-for-media-or-readiness-poll",
-          () => this.#untilMediaArrivesOr(Math.max(0, nextSeekHoldAsk(readiness, 1500) - (performance.now() - answeredAt))),
-        { process: "S2.6" });
+        // Refused for subtitles, the wait also ends, or does not begin, when
+        // the page itself learns that it is over: the choice is now off or a
+        // file, which releases a ready answer that only the page refused, or
+        // the report of the current choice settled since this answer was asked
+        // for, so that the next one can differ.
+        const subtitleWaitEndedBy = () => {
+          const { state, settledAt } = this.#subtitlePlayback.startSelection();
+          if (heldByPage && state === "none") return "no-track-chosen";
+          return settledAt > requestedAt ? "subtitle-report-settled" : null;
+        };
+        const waitsForSubtitles = reason === "subtitles-pending";
+        let endedBy = waitsForSubtitles ? subtitleWaitEndedBy() : null;
+        if (endedBy === null) {
+          const askAfterMs = nextSeekHoldAsk(readiness, observation.askEveryMs);
+          const now = performance.now();
+          const waitMs = Math.max(0, askAfterMs - (now - answeredAt));
+          observation.scheduled({ at: now + waitMs, by: askAfterMs < observation.askEveryMs ? "stated-delay" : "cadence" });
+          forecastObservation();
+          endedBy = await waitTrace.run("S2.6.wait-for-media-or-readiness-poll",
+            () => this.#untilMediaArrivesOr(waitMs, waitsForSubtitles ? subtitleWaitEndedBy : null), { process: "S2.6" });
+        }
         if (frameShown()) break;
+        if (endedBy === "no-track-chosen") {
+          heldAnswer = answer;
+        } else if (endedBy !== "timer" && current()) {
+          observation.woken({ at: performance.now(), by: endedBy });
+          forecastObservation();
+        }
       }
       waitTrace.run("S2.7.release-seek-hold", () => this.#holds.releaseSeek(seq),
         { process: "S2.7", outcome: current() ? "released" : "cancelled" });
     } finally {
+      // Ends a run nothing above has ended: a later seek, another playback or an aborted read.
+      observation.ended("cancelled");
       this.#seekHoldLoops -= 1;
     }
   }
 
   /**
    * Resolve after `ms`, or as soon as the video element reports that media at
-   * its position has arrived (`seeked`, `canplay`), whichever comes first.
+   * its position has arrived (`seeked`, `canplay`) or that the wait for
+   * subtitles is over, whichever comes first.
    *
    * @param {number} ms
-   * @returns {Promise<void>}
+   * @param {(() => "no-track-chosen" | "subtitle-report-settled" | null) | null} subtitleWaitEndedBy - What
+   *   ended the wait for subtitles, null while it goes on; null itself when nothing waits for them.
+   * @returns {Promise<"media-arrived" | "no-track-chosen" | "subtitle-report-settled" | "timer">} What ended the wait.
    */
-  #untilMediaArrivesOr(ms) {
+  #untilMediaArrivesOr(ms, subtitleWaitEndedBy) {
     const video = this.#videoElement;
     return new Promise(resolve => {
-      const done = () => {
+      const end = (endedBy) => {
         clearTimeout(timer);
         if (video instanceof HTMLVideoElement) {
-          video.removeEventListener("seeked", done);
-          video.removeEventListener("canplay", done);
+          video.removeEventListener("seeked", arrived);
+          video.removeEventListener("canplay", arrived);
         }
-        resolve();
+        if (subtitleWaitEndedBy) this.#subtitleWaits.delete(lookAgain);
+        resolve(endedBy);
       };
-      const timer = setTimeout(done, ms);
+      const arrived = () => end("media-arrived");
+      const lookAgain = () => {
+        const endedBy = subtitleWaitEndedBy();
+        if (endedBy !== null) end(endedBy);
+      };
+      const timer = setTimeout(() => end("timer"), ms);
       if (video instanceof HTMLVideoElement) {
-        video.addEventListener("seeked", done);
-        video.addEventListener("canplay", done);
+        video.addEventListener("seeked", arrived);
+        video.addEventListener("canplay", arrived);
       }
+      if (subtitleWaitEndedBy) this.#subtitleWaits.add(lookAgain);
     });
   }
 
@@ -1714,10 +1818,12 @@ export class Loading extends StateDerivedView {
    *
    * @param {string} reader - Who asks, for the log.
    * @param {() => boolean} [stillWanted] - Asked at the turn.
+   * @param {(requestedAt: number) => void} [sent] - Told just before the
+   *   request is sent.
    * @returns {Promise<{ progress: object | null, requestedAt: number, superseded?: boolean }>}
    *   `requestedAt` is taken when the request is sent, after the turn.
    */
-  async #readProgressInTurn(reader, stillWanted = () => true) {
+  async #readProgressInTurn(reader, stillWanted = () => true, sent = () => {}) {
     const previous = this.#waitProgressRead;
     let ended;
     const askedAt = performance.now();
@@ -1739,6 +1845,7 @@ export class Loading extends StateDerivedView {
         console.debug(`[progress] ${reader} read got its turn after ${waitedMs} ms`);
       }
       const requestedAt = performance.now();
+      sent(requestedAt);
       return { progress: await this.#session.fetchActiveTranscodeProgress(), requestedAt };
     } finally {
       read.ended = true;
@@ -2180,8 +2287,7 @@ export class Loading extends StateDerivedView {
       throw new Error(Loading.MESSAGES.missingDomNodes);
     }
 
-    // The session's log lines carry values the proxy sent; control characters are escaped so one value stays one line.
-    this.#session = new TorrentSession((line) => this.#logEvt(line.replace(/\p{Cc}/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)));
+    this.#session = new TorrentSession((line) => this.#logEvt(line));
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
@@ -2192,7 +2298,8 @@ export class Loading extends StateDerivedView {
       registerSourceOnProxy: (transport) => this.#session.registerSourceOnProxy(transport),
       getAbortSignal: () => this.#session.abortController.signal,
       getConsumerId: () => this.#session.consumerId,
-      logEvent: (message) => this.#logEvt(message)
+      logEvent: (message) => this.#logEvt(message),
+      subtitleWaitMayEnd: () => { for (const look of [...this.#subtitleWaits]) look(); }
     });
     this.#proxySelector = new ProxySelector();
     this.#hlsPlayer = createHlsPlayer((message) => {
@@ -6232,21 +6339,34 @@ export class Loading extends StateDerivedView {
     // that forecast could have weighed the subtitle reported since.
     let cachedProgressRequestedAt = -Infinity;
     let saidProxyUnaware = false;
+    // Whether the last ask was answered and refused with `subtitles-pending`, by
+    // the page or by the proxy.
+    let subtitlesPending = false;
     let handed = handedOver;
     let endSubtitleHold = null;
     const finishSubtitleHold = (outcome) => {
       endSubtitleHold?.({ outcome });
       endSubtitleHold = null;
     };
+    const observation = observeReadiness({ gate: "start", log: line => this.#logEvt(line), trace: waitTrace });
+    const forecastObservation = () => {
+      observation.subtitleReport(this.#subtitlePlayback.startSelection());
+      observation.forecast(performance.now());
+    };
+    const endWait = (outcome) => {
+      finishSubtitleHold(outcome);
+      observation.ended(outcome);
+    };
+    forecastObservation();
     while (true) {
       try {
         this.#throwIfCancelled(epoch);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        endWait(error?.name === "AbortError" ? "cancelled" : "error");
         throw error;
       }
       if (videoElement.error) {
-        finishSubtitleHold("video-error");
+        endWait("video-error");
         return;
       }
       // Re-assert pause in case leftover play-intent resumed it.
@@ -6262,8 +6382,24 @@ export class Loading extends StateDerivedView {
       // what the page holds from its report, so the report goes first.
       const aheadNow = this.#lastBufferedAhead ?? bufferedAheadSeconds(videoElement);
       const grown = aheadAtFetch >= 0 && aheadNow > aheadAtFetch + 0.01;
-      if (now - lastProgressFetchAt >= 1500 || grown) {
+      const due = now - lastProgressFetchAt >= observation.askEveryMs;
+      const { state: choiceState, settledAt } = this.#subtitlePlayback.startSelection();
+      // The page alone refused a ready answer, and the choice is now off or a
+      // file: that answer releases below, and nothing is asked.
+      const answerReleases = subtitlesPending && cachedProgress.playbackReadiness.ready === true && choiceState === "none";
+      // Asked again as well once the report of the current choice has settled
+      // since an answer refused for subtitles was asked for.
+      const reportSettled = subtitlesPending && settledAt > cachedProgressRequestedAt;
+      // When the answer read in this pass was received, and what sets the next ask; null while the pass has read none.
+      let receivedAt = null;
+      let nextAskBy = null;
+      if (!answerReleases && (due || grown || reportSettled)) {
         if (grown) reportNow();
+        if (!due) {
+          observation.woken({ at: performance.now(), by: grown ? "buffer-grown" : "subtitle-report-settled" });
+          forecastObservation();
+        }
+        subtitlesPending = false;
         lastProgressFetchAt = now;
         aheadAtFetch = aheadNow;
         try {
@@ -6271,8 +6407,14 @@ export class Loading extends StateDerivedView {
           const taken = handed;
           handed = null;
           const requestedAt = taken?.requestedAt ?? performance.now();
+          observation.asking();
+          observation.sent(requestedAt);
+          forecastObservation();
+          nextAskBy = "read-retry";
           cachedProgress = await waitTrace.run("C1.1.read-proxy-readiness", () =>
             taken?.read ?? this.#session.fetchActiveTranscodeProgress(), { process: "C1.1" });
+          receivedAt = performance.now();
+          nextAskBy = "cadence";
           cachedProgressRequestedAt = requestedAt;
           // The supply row is read at the same cadence, from the same call
           // the buffering wait uses. Taken once while the file opened, it
@@ -6288,7 +6430,7 @@ export class Loading extends StateDerivedView {
         } catch (error) {
           // The proxy refuses the wait: the start moves the viewer (`#playVideoFile`).
           if (error?.outcome === "no-capacity" && this.#anotherProxyMayServe) {
-            finishSubtitleHold("error");
+            endWait("error");
             throw error;
           }
           // The estimate and the quality menu are built from these readings; a
@@ -6306,13 +6448,13 @@ export class Loading extends StateDerivedView {
       try {
         this.#throwIfCancelled(epoch);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        endWait(error?.name === "AbortError" ? "cancelled" : "error");
         throw error;
       }
       try {
         this.#assertTranscodeProgress(cachedProgress);
       } catch (error) {
-        finishSubtitleHold(error?.name === "AbortError" ? "cancelled" : "error");
+        endWait(error?.name === "AbortError" ? "cancelled" : "error");
         throw error;
       }
       // The published reading, not a fresh one of our own — see the listener.
@@ -6321,7 +6463,7 @@ export class Loading extends StateDerivedView {
         const proxyReadiness = cachedProgress?.playbackReadiness;
         const first = readinessVerdict({ readiness: proxyReadiness });
         if (first.verdict === "fail") {
-          finishSubtitleHold("error");
+          endWait("error");
           throw new Error("Prepared media contains a timestamp gap; playback cannot start.");
         }
         const startSubtitle = this.#subtitlePlayback.startSelection();
@@ -6343,11 +6485,16 @@ export class Loading extends StateDerivedView {
         } else if (!holdsForSubtitles && endSubtitleHold) {
           finishSubtitleHold("released");
         }
-        const readiness = holdsForSubtitles
+        // Only the page's own hold replaces the answer: a proxy that waits for the subtitle itself states its delay.
+        const readiness = holdsForSubtitles && proxyReadiness.ready === true
           ? { ...proxyReadiness, ready: false, delaySeconds: null, reason: "subtitles-pending" }
           : proxyReadiness;
         return { ahead, startSubtitle, subtitleHold, readiness, verdict };
       }, { process: "C1.2" });
+      if (receivedAt !== null) {
+        subtitlesPending = verdict.reason === "subtitles-pending";
+        observation.answered({ at: receivedAt, progress: cachedProgress, evaluatedAt: performance.now() });
+      }
       waitTrace.event("C1.gate", { ready: readiness?.ready, reason: readiness?.reason,
         subtitleHold, bufferedAhead: ahead });
       waitTrace.run("C1.3.update-browser-readiness", () => this.#waitingModel.update({
@@ -6363,6 +6510,7 @@ export class Loading extends StateDerivedView {
             `subtitles=${subtitles ? `${subtitles.fileIndex}:${subtitles.trackIndex ?? "file"}` : String(subtitles)} ` +
             `start=${startSubtitle.state}`
         );
+        observation.released(performance.now());
         this.#logColdStart();
         return;
       }
@@ -6413,8 +6561,16 @@ export class Loading extends StateDerivedView {
           bufferLimitSeconds: this.#browserBufferLimitSeconds
         }
       })), { process: "C1.5" });
+      if (nextAskBy !== null) {
+        const passEndsAt = performance.now();
+        const dueAt = passEndsAt + lastProgressFetchAt + observation.askEveryMs - Date.now();
+        observation.scheduled({ at: observation.nextCheckAt(passEndsAt, dueAt), by: nextAskBy });
+        forecastObservation();
+      } else if (observation.subtitleReport(startSubtitle)) {
+        observation.forecast(performance.now());
+      }
       await waitTrace.run("C1.6.wait-for-next-gate-check",
-        () => new Promise((resolve) => setTimeout(resolve, 250)), { process: "C1.6" });
+        () => new Promise((resolve) => setTimeout(resolve, observation.checkEveryMs)), { process: "C1.6" });
     }
   }
 
@@ -6451,11 +6607,15 @@ export class Loading extends StateDerivedView {
    * Emit a timestamped `[evt]` diagnostic line (UTC, same zone as the proxy
    * logger) for correlation. Temporary.
    *
+   * Lines carry values the proxy sent: control characters are escaped, so one
+   * message stays one line.
+   *
    * @param {string} message
    * @returns {void}
    */
   #logEvt(message) {
-    console.debug(`[evt] ${new Date().toISOString().slice(11, 23)} ${message}`);
+    const line = String(message).replace(/\p{Cc}/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    console.debug(`[evt] ${new Date().toISOString().slice(11, 23)} ${line}`);
   }
 
 
