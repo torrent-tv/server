@@ -15,8 +15,19 @@ function fileAtIndex(files, fileIndex) {
     : null;
 }
 
+/** @returns {string} What this browser calls itself; empty outside a browser. */
+function pageUserAgent() {
+  return typeof navigator === "object" && typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+}
+
 export class TorrentSession {
   #sourcePlayback = null;
+  /**
+   * Stops the last `restateFile`: another one, or a file being opened, names
+   * the viewer's file after it, and the proxy keeps the file named last.
+   * @type {AbortController | null}
+   */
+  #fileRestatement = null;
   /** @type {(() => void) | null} */
   #seekCleanup = null;
 
@@ -163,6 +174,64 @@ export class TorrentSession {
         `[torrent-tv] restating soundtrack ${stated.trackIndex} failed: ${error instanceof Error ? error.message : String(error)}`
       );
       return "failed";
+    }
+  }
+
+  /**
+   * Tell the proxy again which file this viewer watches and where they are,
+   * through the given connection, and say whether it took it.
+   *
+   * The proxy forgets a viewer when their last connection closes, and the
+   * playback plan is the only request by which it records a viewer's file; it
+   * refuses a subtitle choice for a file it does not hold as selected
+   * (torrent-tv/meta#261). The plan it answers is not used. Neither
+   * `wantsToPlay` nor `waitForReady` is sent: the first would mark a playing
+   * viewer as waiting, the second would hold the answer.
+   *
+   * @param {number} fileIndex
+   * @param {() => number} positionNow - Reads where the viewer is, in seconds.
+   *   Called once the source is registered: that is a request of its own on a
+   *   new connection, and a position read before it would undo on the proxy a
+   *   seek made meanwhile.
+   * @param {import("./proxy-transport.js").ProxyTransport} transport
+   * @returns {Promise<"restated" | "refused">} `refused` also when the request
+   *   failed. Rejects only with an abort.
+   */
+  async restateFile(fileIndex, positionNow, transport) {
+    this.#fileRestatement?.abort();
+    this.#fileRestatement = new AbortController();
+    // Taken before the registration, so that an abort during it also stops the statement.
+    const signal = AbortSignal.any([this.abortController.signal, this.#fileRestatement.signal]);
+    try {
+      const sourceKey = await this.registerSourceOnProxy(transport);
+      const positionSeconds = positionNow();
+      const response = await transport.fetch("/api/playback-plan", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        signal,
+        body: JSON.stringify({
+          sourceKey,
+          fileIndex,
+          userAgent: pageUserAgent(),
+          consumerId: this.consumerId,
+          positionSeconds: Number.isFinite(positionSeconds) && positionSeconds > 0 ? positionSeconds : 0
+        })
+      });
+      if (!response.ok) {
+        throw new Error(`the proxy answered ${response.status}`);
+      }
+      return "restated";
+    } catch (error) {
+      if (isAbortError(error)) {
+        throw error;
+      }
+      // The message may be the proxy's, untrusted: escaped for a log line.
+      console.debug(
+        `[torrent-tv] restating file ${fileIndex} failed: ${JSON.stringify(error instanceof Error ? error.message : String(error))}`
+      );
+      return "refused";
     }
   }
 
@@ -780,12 +849,9 @@ export class TorrentSession {
       throw new Error("No selected proxy client.");
     }
 
+    this.#fileRestatement?.abort();
     const sourceKey = await this.registerSourceOnProxy(transport);
     const directProxyUrl = this.buildDirectProxyUrl(transport, sourceKey, fileIndex);
-    const userAgent =
-      typeof navigator === "object" && typeof navigator.userAgent === "string"
-        ? navigator.userAgent
-        : "";
     const response = await transport.fetch("/api/playback-plan", {
       method: "POST",
       headers: {
@@ -795,7 +861,7 @@ export class TorrentSession {
       body: JSON.stringify({
         sourceKey,
         fileIndex,
-        userAgent,
+        userAgent: pageUserAgent(),
         consumerId: this.consumerId,
         positionSeconds: selection.positionSeconds ?? 0,
         wantsToPlay: selection.wantsToPlay !== false,

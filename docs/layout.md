@@ -67,7 +67,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   `domain/subtitle-start.js`; it tells `loading.js` when the choice becomes off
   or a file, which releases a ready answer that only the page refused, and when
   the report of the current choice settles, after which a gate refused for
-  subtitles asks again), and the single subtitle menu. Within a file the choice
+  subtitles asks again), the choice last told in the file, off included, told
+  again after a reconnect that keeps the player, once the proxy has answered the file (`TorrentSession.restateFile`),
+  and the single subtitle menu. Within a file the choice
   is the track itself; its language and title only open the next file. It is the only
   thing that changes a track's mode. Each menu row names its track by a key kept
   for the life of the track (`domain/subtitle-menu.js`),

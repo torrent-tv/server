@@ -5585,6 +5585,7 @@ export class Loading extends StateDerivedView {
             // The old channel took the subtitle subscription with it when it
             // closed, and nothing on this path would ever ask again.
             this.#subtitlePlayback.onTransportReconnected();
+            void this.#restateFileAndSubtitles(resume);
             console.debug("[torrent-tv] reconnect: seamless resume");
             this.#armStabilityTimer();
             return;
@@ -5796,6 +5797,7 @@ export class Loading extends StateDerivedView {
           trial = null;
           // The old connection took the subtitle subscription with it.
           this.#subtitlePlayback.onTransportReconnected();
+          void this.#restateFileAndSubtitles({ positionSeconds: position });
           this.#logEvt(
             `moved to a second connection ${Math.round(performance.now() - rotation.startedAt)}ms after delivery stopped ` +
               `(attempt ${attempt}, soundtrack ${sound})`
@@ -5883,6 +5885,25 @@ export class Loading extends StateDerivedView {
   }
 
   /**
+   * Name the viewer's file and position on the new connection, then the
+   * subtitle choice: the proxy forgets both with the viewer's last connection,
+   * and without the choice a later seek starts before the chosen subtitles are
+   * read (torrent-tv/meta#261). The reconnect does not wait for the answers and
+   * stands whatever they are; the line says what became of both.
+   *
+   * @param {{ positionSeconds: number }} resume - The position used when the element holds no media.
+   * @returns {Promise<void>}
+   */
+  async #restateFileAndSubtitles(resume) {
+    // A file being opened is named by its own playback plan; the one on screen
+    // until then must not be named after it.
+    if (this.#openingFileIndex !== null) return;
+    const file = this.#session.restateFile(this.#activeFileIndex, () => this.#livePlayhead(resume).seconds, this.#transport);
+    const outcome = await this.#subtitlePlayback.restateChoice(file);
+    if (outcome) this.#logEvt(`reconnect: file ${outcome.file}, subtitle choice ${outcome.choice}`);
+  }
+
+  /**
    * Start the session again under the player the reconnect kept, on a proxy
    * that no longer holds it (AC-36 run 1: an add-on restart; the player held
    * 89 s ahead, and the rebuild cleared it and waited 102 s). The proxy names
@@ -5940,6 +5961,7 @@ export class Loading extends StateDerivedView {
       this.#hlsPlayer.startLoad();
       // The old channel took the subtitle subscription with it.
       this.#subtitlePlayback.onTransportReconnected();
+      void this.#restateFileAndSubtitles(resume);
       this.#logEvt(
         `reconnect: session ${shown} recreated under the kept player from ${from.toFixed(1)}s, ` +
           `${bufferedAheadSeconds(video).toFixed(1)}s still buffered`

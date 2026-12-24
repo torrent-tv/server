@@ -442,6 +442,27 @@ for (const [name, key, line] of [
   });
 }
 
+for (const [last, keyOf, choice] of [
+  ["an embedded track", choices => choices.opening, { fileIndex: 0, trackIndex: 0, off: false }],
+  ["off", () => "", { fileIndex: 0, trackIndex: null, off: true }]
+]) {
+  test(`of two choices made while an earlier report is unanswered only the last, ${last}, is told`, async (t) => {
+    const choices = await openWithChoices(t);
+    const { transport, playback, post, embedded, file } = choices;
+    for (const key of [embedded, file, keyOf(choices)]) {
+      playback.select(key);
+      await settle();
+    }
+    assert.equal(transport.selections().length, 2, "the report of the first choice is unanswered");
+    answer(post(1));
+    await settle();
+    answer(post(2));
+    await settle();
+
+    assert.deepEqual(transport.selections().slice(1).map(told), [{ fileIndex: 0, trackIndex: 1, off: false }, choice]);
+  });
+}
+
 test("a choice made again after another one is told again", async (t) => {
   const { transport, playback, post, embedded, opening } = await openWithChoices(t);
   for (const [at, key] of [[1, embedded], [2, opening]]) {
@@ -490,6 +511,16 @@ async function openUnloaded(t, plan, files = []) {
 
 /** Two embedded tracks, none of them the container's default. */
 const NO_DEFAULT = { subtitleTracks: [{ index: 0, textBased: true, language: "eng" }, { index: 1, textBased: true, language: "ger" }] };
+
+test("the subtitles key pressed before any track has loaded turns on the one the file opens with", async (t) => {
+  const [first, second] = NO_DEFAULT.subtitleTracks;
+  const { video, playback, modes } = await openUnloaded(t, { subtitleTracks: [first, { ...second, isDefault: true }] });
+  playback.toggle();
+  video.loadTracks();
+  await settle();
+
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+});
 
 test("a track chosen before it has loaded is shown once it has, and its report is still awaited",
   async (t) => {
