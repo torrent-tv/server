@@ -62,6 +62,14 @@ const app = Fastify({
   bodyLimit: 10 * 1024 * 1024
 });
 const shutdownTimeoutMs = 10_000;
+/**
+ * The largest message a WebSocket of this server takes, in bytes; `ws` closes
+ * the socket of a larger one with 1009 before it is parsed. It is the largest
+ * message of the proxy's data channel (`MAX_DC_MESSAGE_BYTES`, proxy
+ * `services/transport/webrtc-manager.js`), so one bound holds for every text
+ * message of the product.
+ */
+const MAX_WEBSOCKET_MESSAGE_BYTES = 256 * 1024;
 const shutdownState = {
   isShuttingDown: false
 };
@@ -133,7 +141,19 @@ app.addHook("onClose", async () => {
   reachabilityProber.stop();
 });
 
-await app.register(fastifyWebsocket);
+await app.register(fastifyWebsocket, {
+  options: { maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES },
+  // The errors of every WebSocket route: one its handler throws and one `ws`
+  // raises for a frame it does not take. For the second `ws` has already begun
+  // to close with the code of the error; the plugin's own handler would end
+  // the connection at once, and the close frame could be lost with it.
+  errorHandler(error, socket, req) {
+    req.log.error(error);
+    if (socket.readyState < 2 /* CLOSING */) {
+      socket.terminate();
+    }
+  }
+});
 
 // An instance that does not serve answers 503, and nginx sends the request to
 // the other slot. Health and the handover itself are always answered; proxy

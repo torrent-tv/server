@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.36
+
+### Patch Changes
+
+- The server checks the messages that proxies and pages send before it uses them.
+
 ## 0.69.35
 
 ### Patch Changes

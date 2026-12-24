@@ -10,14 +10,64 @@
  * (`curl http://<proxy-ip>:<port>/healthz` from the server). A router can accept
  * a UPnP mapping that is still not reachable (CGNAT, double NAT), so the report
  * alone is not enough — the dial-back is the source of truth.
+ *
+ * Only a public address is connected to; any other one cannot be reached from
+ * the internet and is recorded as such (`openspec/specs/proxy-reachability`).
  */
 
+import { BlockList, isIPv4 } from "node:net";
 import { nowIso } from "../utils/time.js";
 
 /** How long to wait for the proxy's /healthz before declaring it unreachable. */
 const PROBE_TIMEOUT_MS = 5_000;
 /** Re-probe connected proxies on this interval (IP/lease can change silently). */
 const REPROBE_INTERVAL_MS = 5 * 60_000;
+
+/** The IPv6 addresses given out for the internet; no other one is public. */
+const GLOBAL_UNICAST = new BlockList();
+GLOBAL_UNICAST.addSubnet("2000::", 3, "ipv6");
+
+/** The IPv4 addresses, and those of `GLOBAL_UNICAST`, that are not public. */
+const NOT_PUBLIC = new BlockList();
+for (const [network, prefix] of [
+  ["0.0.0.0", 8], // unspecified and reserved
+  ["10.0.0.0", 8], // private
+  ["100.64.0.0", 10], // shared
+  ["127.0.0.0", 8], // loopback
+  ["169.254.0.0", 16], // link-local
+  ["172.16.0.0", 12], // private
+  ["192.0.0.0", 24], // reserved
+  ["192.0.2.0", 24], // documentation
+  ["192.168.0.0", 16], // private
+  ["198.18.0.0", 15], // reserved
+  ["198.51.100.0", 24], // documentation
+  ["203.0.113.0", 24], // documentation
+  ["224.0.0.0", 4], // multicast
+  ["240.0.0.0", 4] // reserved
+]) {
+  NOT_PUBLIC.addSubnet(network, prefix, "ipv4");
+}
+for (const [network, prefix] of [
+  ["2001::", 23], // reserved
+  ["2001:db8::", 32], // documentation
+  ["2002::", 16], // IPv4 in IPv6
+  ["3fff::", 20] // documentation
+]) {
+  NOT_PUBLIC.addSubnet(network, prefix, "ipv6");
+}
+
+/**
+ * Whether an address is one of the internet.
+ *
+ * @param {string} ip - An address `node:net` `isIP` accepts, without a zone.
+ * @returns {boolean}
+ */
+function isPublicAddress(ip) {
+  if (isIPv4(ip)) {
+    return !NOT_PUBLIC.check(ip, "ipv4");
+  }
+  return GLOBAL_UNICAST.check(ip, "ipv6") && !NOT_PUBLIC.check(ip, "ipv6");
+}
 
 /**
  * @typedef {Object} ProxyEndpoint
@@ -34,13 +84,10 @@ const REPROBE_INTERVAL_MS = 5 * 60_000;
  * @returns {string | null}
  */
 function buildProbeUrl(endpoint) {
-  if (!endpoint || typeof endpoint.externalPort !== "number") {
-    return null;
-  }
   if (!endpoint.externalIp) {
     return null;
   }
-  if (endpoint.protocol && endpoint.protocol.toUpperCase() === "UDP") {
+  if (endpoint.protocol === "UDP") {
     return null;
   }
   // IPv6 literals must be bracketed in a URL.
@@ -61,13 +108,20 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
   let reprobeTimer = null;
 
   /**
-   * Dial back to a proxy's reported endpoint and record the result.
+   * Dial back to a proxy's reported endpoint and record the result. An
+   * endpoint that is not a public address is recorded without a connection.
    *
    * @param {string} proxyId
    * @param {ProxyEndpoint} endpoint
    * @returns {Promise<void>}
    */
-  async function probe(proxyId, endpoint) {
+  async function check(proxyId, endpoint) {
+    if (endpoint.externalIp && !isPublicAddress(endpoint.externalIp)) {
+      clientsStore.setReachability(proxyId, { endpoint, reachable: false, lastProbedAt: nowIso() });
+      console.log(`[reachability] ${proxyId}: ${endpoint.externalIp} is not a public address; reachable=false`);
+      return;
+    }
+
     const url = buildProbeUrl(endpoint);
     if (!url) {
       // Endpoint cannot be probed over HTTP (no public IP yet, or UDP-only).
@@ -95,6 +149,23 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
     console.log(
       `[reachability] ${proxyId}: ${url} → ${reachable ? "reachable" : "unreachable"} (${ms}ms)`
     );
+  }
+
+  /**
+   * Check a proxy's endpoint. A check that fails is logged and never rejects:
+   * the checks of other proxies go on.
+   *
+   * @param {string} proxyId
+   * @param {ProxyEndpoint} endpoint
+   * @returns {Promise<void>}
+   */
+  async function probe(proxyId, endpoint) {
+    try {
+      await check(proxyId, endpoint);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.log(`[reachability] ${JSON.stringify(proxyId)}: check failed (${JSON.stringify(message)})`);
+    }
   }
 
   /**
