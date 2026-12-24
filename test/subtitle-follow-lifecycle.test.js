@@ -930,6 +930,93 @@ for (const [name, choose, embeddedMode, choice] of [
   });
 }
 
+test("the subtitles key turns the subtitle file the file opened with off and on again", async (t) => {
+  const opened = await openNextWithFiles(t);
+  await refuse(5)(opened);
+  await opened.answerFile(6);
+  await opened.answerFile(7);
+  mock.timers.tick(0);
+  opened.playback.toggle();
+  assert.deepEqual(opened.modes(), ["disabled", "disabled", "disabled", "disabled"]);
+  opened.playback.toggle();
+
+  assert.deepEqual(opened.modes(), ["disabled", "disabled", "showing", "disabled"]);
+});
+
+/** Two embedded tracks, the second the container's default. */
+const SECOND_DEFAULT = { subtitleTracks: NO_DEFAULT.subtitleTracks.map(track => ({ ...track, isDefault: track.index === 1 })) };
+
+test("the subtitles key turns the container's default, not the first in the menu, off and on again", async (t) => {
+  const { video, playback, modes } = await openUnloaded(t, SECOND_DEFAULT);
+  video.loadTracks();
+  await settle();
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+  playback.toggle();
+  assert.deepEqual(modes(), ["disabled", "disabled"]);
+  playback.toggle();
+
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+});
+
+test("the subtitles key pressed before the tracks of the next file have loaded turns on the one that file opens with", async (t) => {
+  const { video, playback, modes } = await openUnloaded(t, SECOND_DEFAULT);
+  video.loadTracks();
+  await settle();
+  void playback.loadForVideo(1);
+  await settle();
+  playback.toggle();
+  video.loadTracks();
+  await settle();
+
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+});
+
+test("the subtitles key turns on the first track of a file that opened with none", async (t) => {
+  const { video, playback, modes } = await openUnloaded(t, NO_DEFAULT);
+  video.loadTracks();
+  await settle();
+  assert.deepEqual(modes(), ["disabled", "disabled"]);
+  playback.toggle();
+
+  assert.deepEqual(modes(), ["showing", "disabled"]);
+});
+
+test("the subtitles key turns the last of two tracks chosen in the menu off and on again", async (t) => {
+  const { video, playback, modes, select } = await openUnloaded(t, NO_DEFAULT);
+  video.loadTracks();
+  await settle();
+  select(":embedded:0");
+  select(":embedded:1");
+  playback.toggle();
+  assert.deepEqual(modes(), ["disabled", "disabled"]);
+  playback.toggle();
+
+  assert.deepEqual(modes(), ["disabled", "showing"]);
+});
+
+for (const [when, loadedBefore] of [["after it has loaded", true], ["before it has loaded", false]]) {
+  test(`the subtitles key turns a track picked in the browser's own controls ${when} off and on again`, async (t) => {
+    const { video, playback, modes } = await openUnloaded(t, { subtitleTracks: ["eng", "ger", "fra"].map((language, index) =>
+      ({ index, textBased: true, language, isDefault: index === 1 })) });
+    const [first, opening, picked] = [...video.elements];
+    for (const element of [first, opening]) await load(element);
+    if (loadedBefore) await load(picked);
+    video.textTracks.fireChange();
+    opening.track.mode = "disabled";
+    picked.track.mode = "showing";
+    video.textTracks.fireChange();
+    if (!loadedBefore) await load(picked);
+    mock.timers.tick(0);
+    assert.deepEqual(modes(), ["disabled", "disabled", "showing"]);
+    playback.toggle();
+    video.textTracks.fireChange();
+    assert.deepEqual(modes(), ["disabled", "disabled", "disabled"]);
+    playback.toggle();
+
+    assert.deepEqual(modes(), ["disabled", "disabled", "showing"]);
+  });
+}
+
 test("the file opened after one whose first subtitle file was refused shows its own first", async (t) => {
   const opened = await openNextWithFiles(t);
   await refuse(5)(opened);

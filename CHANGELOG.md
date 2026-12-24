@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.34
+
+### Patch Changes
+
+- The subtitles key turns back on the track you were watching instead of the first one in the menu.
+
 ## 0.69.33
 
 ### Patch Changes
