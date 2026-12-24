@@ -35,10 +35,50 @@ test("the previous episode's choice outranks the container's default when this f
 
 test("a remembered subtitle FILE is not an embedded track to wait for", () => {
   const tracks = [track(0, { language: "eng", isDefault: true }), track(1)];
-  const sidecars = [{ naming: { code: "ru", releaser: "Team" } }];
+  const sidecars = [{ fileIndex: 5, naming: { code: "ru", releaser: "Team" } }];
   const remembered = { code: "ru", releaser: "team" };
-  assert.ok("identity" in subtitleStartChoice({ tracks, sidecars, remembered }));
+  assert.deepEqual(subtitleStartChoice({ tracks, sidecars, remembered }), { fileIndexes: [5] });
   assert.equal(embeddedStartTrackIndex({ tracks, sidecars, remembered }), null);
+});
+
+const ENGLISH = { code: "en", releaser: null };
+
+test("of several embedded tracks alike the file opens with the first, whichever the container marks", () => {
+  const tracks = [track(0, { language: "rus" }), track(1, { language: "eng" }), track(2, { language: "eng", isDefault: true })];
+  assert.deepEqual(subtitleStartChoice({ tracks, remembered: ENGLISH }), { planIndex: 1 });
+});
+
+test("a track of the remembered language with another title is no counterpart of the remembered choice", () => {
+  const tracks = [track(0, { language: "eng", title: "Commentary" }), track(1, { language: "eng", title: "Dialogue" })];
+  assert.deepEqual(subtitleStartChoice({ tracks, remembered: { code: "en", releaser: "dialogue" } }), { planIndex: 1 });
+});
+
+test("a track that is not offered is no counterpart of the remembered choice", () => {
+  const tracks = [track(0, { language: "eng", textBased: false }), track(1, { language: "eng", isEnabled: false }),
+    track(2, { language: "eng" }), track(3, { language: "eng" })];
+  assert.deepEqual(subtitleStartChoice({ tracks, remembered: ENGLISH }), { planIndex: 2 });
+});
+
+test("an embedded track comes before a subtitle file alike", () => {
+  const tracks = [track(0, { language: "rus" }), track(1, { language: "eng" })];
+  const sidecars = [{ fileIndex: 5, naming: { code: "en" } }];
+  assert.deepEqual(subtitleStartChoice({ tracks, sidecars, remembered: ENGLISH }), { planIndex: 1 });
+});
+
+test("every subtitle file alike is named, in the plan's order", () => {
+  const tracks = [track(0, { language: "rus", isDefault: true })];
+  const sidecars = [[7, "en"], [5, "ru"], [6, "en"]].map(([fileIndex, code]) => ({ fileIndex, naming: { code } }));
+  assert.deepEqual(subtitleStartChoice({ tracks, sidecars, remembered: ENGLISH }), { fileIndexes: [7, 6] });
+});
+
+test("a file whose subtitle files are not known opens with the container's default", () => {
+  const tracks = [track(0, { language: "ger" }), track(1, { language: "rus", isDefault: true })];
+  assert.deepEqual(subtitleStartChoice({ tracks, sidecars: null, remembered: ENGLISH }), { planIndex: 1 });
+});
+
+test("a subtitle file with no naming is passed over", () => {
+  const sidecars = [null, { fileIndex: 5 }, { fileIndex: 6, naming: { code: "en" } }];
+  assert.deepEqual(subtitleStartChoice({ sidecars, remembered: ENGLISH }), { fileIndexes: [6] });
 });
 
 test("a remembered choice with no counterpart here falls back to the container", () => {

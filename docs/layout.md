@@ -70,7 +70,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   subtitles asks again), the choice last told in the file, off included, told
   again after a reconnect that keeps the player, once the proxy has answered the file (`TorrentSession.restateFile`),
   and the single subtitle menu. Within a file the choice
-  is the track itself; its language and title only open the next file. It is the only
+  is the track itself; its language and title only open the next file, with the
+  first embedded track that has both, else the first such subtitle file that
+  loads (`subtitleStartChoice`). It is the only
   thing that changes a track's mode. Each menu row names its track by a key kept
   for the life of the track (`domain/subtitle-menu.js`),
   never by its label: a label changes once the text has been read. The player

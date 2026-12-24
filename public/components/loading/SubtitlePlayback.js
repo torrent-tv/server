@@ -4,7 +4,7 @@ import { providerSubtitleLabel } from "../../domain/provider-subtitles.js";
 import { subtitleMenuItems, subtitleToggleKey } from "../../domain/subtitle-menu.js";
 import { readCoverage, describeCoverage } from "../../domain/subtitle-coverage.js";
 import { buildSubtitleLabel } from "../../domain/subtitle-utils.js";
-import { trackIdentity, sameTrackIdentity } from "../../domain/track-memory.js";
+import { trackIdentity } from "../../domain/track-memory.js";
 import {
   embeddedStartTrackIndex,
   embeddedSubtitleIdentity,
@@ -401,7 +401,7 @@ export class SubtitlePlayback {
   toggle() {
     let preferredKey = null;
     for (const [key, entry] of this.#menuEntries) {
-      if (this.#subtitleShouldShow(entry.textTrack, entry.planIndex)) {
+      if (this.#subtitleShouldShow(entry.textTrack, entry)) {
         preferredKey = key;
         break;
       }
@@ -916,11 +916,11 @@ export class SubtitlePlayback {
           uploadDate: "",
           cueCount: parseVttCues(vtt).length
         });
-        // A subtitle FILE is never the container's choice, so `null` — and the
+        // A subtitle FILE has no index among the plan's tracks, so `null` — and the
         // mode reading is registered here too, because a video with only
         // external files never reaches the embedded loader at all.
         this.#watchSubtitleModes();
-        this.#applySubtitleMode(track.track, null, epoch);
+        this.#applySubtitleMode(track.track, { planIndex: null, fileIndex: sub.fileIndex }, epoch);
         added = true;
         console.debug(
           `[torrent-tv][subtitles] loaded "${label}" (${info.code}) from`,
@@ -1047,7 +1047,7 @@ export class SubtitlePlayback {
     this.#subtitleArmed.add(track.index);
     // Only now: `#applySubtitleMode` may put this track at `showing`, and until
     // the load has settled that is the very thing that empties it.
-    this.#applySubtitleMode(el.track, track.index, epoch);
+    this.#applySubtitleMode(el.track, { planIndex: track.index, fileIndex }, epoch);
     this.#flushPendingCues(track.index, el.track);
     await this.#seedEmbeddedTrack({ track, el, fileIndex, transport, sourceKey, epoch });
   }
@@ -1614,18 +1614,18 @@ export class SubtitlePlayback {
    * in Chromium — so the mode is no longer left to be inferred.
    *
    * @param {TextTrack} textTrack - The track that has just been appended.
-   * @param {number | null} planIndex - Its index among the plan's subtitle
-   *   tracks, or null for a subtitle FILE, which the container never chooses.
+   * @param {{ planIndex: number | null, fileIndex: number }} source - Where it
+   *   comes from; see `#subtitleShouldShow`.
    * @param {number} epoch - The set of tracks this one belongs to; a track from
    *   a previous file must not be given a mode in the current one.
    * @returns {void}
    */
-  #applySubtitleMode(textTrack, planIndex, epoch) {
-    if (this.#subtitleShouldShow(textTrack, planIndex)) {
+  #applySubtitleMode(textTrack, source, epoch) {
+    if (this.#subtitleShouldShow(textTrack, source)) {
       this.#subtitleShowingWeApplied = textTrack;
       // A choice made in this file was reported when it was made.
       if (this.#chosenHere === undefined) this.#reportSubtitleSelection(this.#menuEntryOf(textTrack));
-    } else if (this.#start.state === "reporting" && this.#start.epoch === epoch && planIndex === this.#start.trackIndex) {
+    } else if (this.#start.state === "reporting" && this.#start.epoch === epoch && source.planIndex === this.#start.trackIndex) {
       // The plan said the file opens with this track, and by now it is not the
       // one to show. Nothing will report it, so nothing may wait for it.
       this.#settleStart(this.#start, false);
@@ -1634,7 +1634,7 @@ export class SubtitlePlayback {
       if (epoch !== this.#subtitleEpoch) {
         return;
       }
-      const wanted = this.#subtitleShouldShow(textTrack, planIndex) ? "showing" : "disabled";
+      const wanted = this.#subtitleShouldShow(textTrack, source) ? "showing" : "disabled";
       if (textTrack.mode !== wanted) {
         textTrack.mode = wanted;
       }
@@ -1651,7 +1651,9 @@ export class SubtitlePlayback {
    * been here:
    *
    * 1. **What the viewer chose in the previous episode**, where this file
-   *    carries its exact counterpart — the same language from the same team.
+   *    carries its exact counterpart — the same language from the same team,
+   *    and one of them where several share both: the first embedded track, else
+   *    the first subtitle file that has loaded (`subtitleStartChoice`).
    *    Turning subtitles OFF is such a choice too, and outranks any default.
    * 2. **What the container says**, where the viewer has chosen nothing yet or
    *    where nothing in this file answers what they chose. That second case is
@@ -1660,11 +1662,12 @@ export class SubtitlePlayback {
    *    first episode is opened.
    *
    * @param {TextTrack} textTrack
-   * @param {number | null} planIndex - Its index among the plan's subtitle
-   *   tracks, or null for a subtitle FILE.
+   * @param {{ planIndex: number | null, fileIndex?: number }} source - Its index
+   *   among the plan's subtitle tracks, null for a subtitle FILE, and the file
+   *   that holds it: the subtitle file itself, or the video.
    * @returns {boolean}
    */
-  #subtitleShouldShow(textTrack, planIndex) {
+  #subtitleShouldShow(textTrack, { planIndex, fileIndex }) {
     if (this.#chosenHere !== undefined) {
       return textTrack === this.#chosenHere;
     }
@@ -1673,8 +1676,11 @@ export class SubtitlePlayback {
       sidecars: this.#planTracks?.sidecarSubtitles,
       remembered: this.#rememberedSubtitle
     });
-    if (choice && "identity" in choice) {
-      return sameTrackIdentity(this.#subtitleIdentities.get(textTrack) ?? null, choice.identity);
+    if (choice !== null && "fileIndexes" in choice) {
+      // The files are fetched one after another in this order, so the first one
+      // attached stays the first when a later one loads.
+      const attached = new Set([...this.#menuEntries.values()].map((entry) => entry.fileIndex));
+      return fileIndex === choice.fileIndexes.find((index) => attached.has(index));
     }
     return choice !== null && "planIndex" in choice && planIndex === choice.planIndex;
   }

@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
-import { announceFilm, answer, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
+import { announceFilm, answer, fail, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -709,3 +709,253 @@ for (const [name, choose, shown] of [
     assert.deepEqual(modes(), shown);
   });
 }
+
+// --- the next file holds several tracks of the remembered language and title (torrent-tv/meta#261) ---
+
+/** Lets a track element load, and the page act on it. */
+async function load(element) {
+  element.load();
+  await settle();
+}
+
+/**
+ * The next file with the same tracks, opened after the viewer chose `chosen` in the file before; none of its tracks has
+ * loaded. `answerFile` gives the proxy's answer for a subtitle file, by default the file itself, and `failFile` ends its
+ * request without one; `toldHere` is what the proxy was told of this file.
+ */
+async function openNextAlike(t, plan, chosen, files = []) {
+  const opened = await openUnloaded(t, plan, files);
+  const { video, transport, playback, select } = opened;
+  video.loadTracks();
+  await settle();
+  mock.timers.tick(0);
+  select(chosen);
+  video.textTracks.fireChange();
+  await answerReports(transport);
+  const toldBefore = transport.selections().length;
+  void playback.loadForVideo(1);
+  await settle();
+  const requestOf = file => transport.requests.findLast(request => request.url.endsWith(`&fileIndex=${file}`));
+  const answerFile = async (file, given) => {
+    answer(requestOf(file), { body: vtt("from a file"), ...given });
+    await settle();
+  };
+  const failFile = async (file) => {
+    fail(requestOf(file));
+    await settle();
+  };
+  return { ...opened, answerFile, failFile, toldHere: () => transport.selections().slice(toldBefore).map(told) };
+}
+
+const FIRST_TOLD = [{ fileIndex: 1, trackIndex: 0, off: false }];
+
+for (const chosen of [0, 1]) {
+  for (const order of [[0, 1], [1, 0]]) {
+    for (const [moment, changedFirst] of [["before", true], ["after", false]]) {
+      test(`track ${chosen} of two alike chosen, the next file shows and tells the first only: loaded ${order.join(", ")}, ` +
+        `the change event ${moment} the mode is applied again`, async (t) => {
+        const { video, transport, modes, toldHere } = await openNextAlike(t, alike("eng"), `:embedded:${chosen}`);
+        const elements = [...video.elements];
+        for (const index of order) await load(elements[index]);
+        if (changedFirst) video.textTracks.fireChange();
+        mock.timers.tick(0);
+        if (!changedFirst) video.textTracks.fireChange();
+        await answerReports(transport);
+
+        assert.deepEqual(modes(), ["showing", "disabled"]);
+        assert.deepEqual(toldHere(), FIRST_TOLD);
+      });
+    }
+  }
+}
+
+test("the start waits for the first of two tracks alike, and for no other once both have loaded", async (t) => {
+  const { video, transport, playback } = await openNextAlike(t, alike("eng"), ":embedded:1");
+  const awaited = () => {
+    const { state, trackIndex } = playback.startSelection();
+    return [state, trackIndex];
+  };
+  assert.deepEqual(awaited(), ["reporting", 0], "before any track has loaded");
+  video.loadTracks();
+  await settle();
+  assert.deepEqual(awaited(), ["reporting", 0]);
+  await answerReports(transport);
+
+  assert.deepEqual(awaited(), ["reported", 0]);
+});
+
+/** An embedded track, not the container's default, and the subtitle files beside the video. */
+const beside = (language, files, extra = {}) => ({
+  subtitleTracks: [{ index: 0, textBased: true, language, ...extra }],
+  sidecarSubtitles: files.map(([fileIndex, code]) => ({ fileIndex, naming: { code } }))
+});
+
+for (const [name, chosen, declared, headers] of [
+  ["after the choice of that track", ":embedded:0", "en", {}],
+  ["after the choice of that file", ":sidecar:5", "en", {}],
+  ["when the file's language is read from its text", ":embedded:0", undefined, { "x-subtitle-language": "en" }]
+]) {
+  for (const fileFirst of [true, false]) {
+    test(`of an embedded track and a subtitle file alike only the track is shown ${name}, the file loaded ${fileFirst ? "first" : "last"}`,
+      async (t) => {
+        const { video, transport, modes, answerFile, toldHere } =
+          await openNextAlike(t, beside("eng", [[5, declared]]), chosen, [5]);
+        const [embedded] = video.elements;
+        if (!fileFirst) await load(embedded);
+        await answerFile(5, { headers });
+        if (fileFirst) await load(embedded);
+        mock.timers.tick(0);
+        video.textTracks.fireChange();
+        await answerReports(transport);
+
+        assert.deepEqual(modes(), ["showing", "disabled"]);
+        assert.deepEqual(toldHere(), FIRST_TOLD);
+      });
+  }
+}
+
+for (const chosen of [5, 6]) {
+  test(`file ${chosen} of two subtitle files alike chosen, the next file shows and tells the first only`, async (t) => {
+    const { video, transport, playback, modes, answerFile, toldHere } =
+      await openNextAlike(t, beside("ger", [[5, "en"], [6, "en"]], { isDefault: true }), `:sidecar:${chosen}`, [5, 6]);
+    await load(video.elements[0]);
+    await answerFile(5);
+    await answerFile(6);
+    mock.timers.tick(0);
+    video.textTracks.fireChange();
+    await answerReports(transport);
+
+    assert.deepEqual(modes(), ["disabled", "showing", "disabled"]);
+    assert.deepEqual(toldHere(), [{ fileIndex: 5, trackIndex: null, off: false }]);
+    assert.equal(playback.startSelection().state, "none", "the start waits for no embedded track");
+  });
+}
+
+// --- a subtitle file of the remembered language and title that cannot be shown (torrent-tv/meta#261) ---
+
+const refuse = file => ({ answerFile }) => answerFile(file, { status: 422, body: "" });
+const FILE_6_TOLD = { fileIndex: 6, trackIndex: null, off: false };
+
+/**
+ * The next file with an embedded track of another language, the container's default, which has loaded, and four subtitle
+ * files: 4 of another language, loaded, then 5, 6 and 7 of the remembered one, not answered yet.
+ */
+async function openNextWithFiles(t) {
+  t.mock.method(console, "warn", () => {});
+  const plan = beside("ger", [[4, "fr"], [5, "en"], [6, "en"], [7, "en"]], { isDefault: true });
+  const opened = await openNextAlike(t, plan, ":sidecar:5", [4, 5, 6, 7]);
+  await load(opened.video.elements[0]);
+  await opened.answerFile(4);
+  return opened;
+}
+
+for (const [what, end] of [
+  ["the proxy refuses to convert", refuse(5)],
+  ["whose fetch fails", ({ failFile }) => failFile(5)],
+  ["that is no WebVTT", ({ answerFile }) => answerFile(5, { body: "<html></html>" })]
+]) {
+  test(`after a subtitle file ${what} the next one alike is shown and told, and none after it`, async (t) => {
+    const opened = await openNextWithFiles(t);
+    const { video, transport, modes, answerFile, toldHere } = opened;
+    await end(opened);
+    await answerFile(6);
+    video.textTracks.fireChange();
+    await answerFile(7);
+    // The embedded track, then the files 4, 6 and 7: the one that failed has no track.
+    const shown = ["disabled", "disabled", "showing", "disabled"];
+    assert.deepEqual(modes(), shown);
+    mock.timers.tick(0);
+    video.textTracks.fireChange();
+    await answerReports(transport);
+
+    assert.deepEqual(modes(), shown);
+    assert.deepEqual(toldHere(), [FILE_6_TOLD]);
+  });
+}
+
+test("the last subtitle file alike is shown when every one before it is refused", async (t) => {
+  const opened = await openNextWithFiles(t);
+  await refuse(5)(opened);
+  await refuse(6)(opened);
+  await opened.answerFile(7);
+  mock.timers.tick(0);
+
+  assert.deepEqual(opened.modes(), ["disabled", "disabled", "showing"]);
+  assert.deepEqual(opened.toldHere(), [{ fileIndex: 7, trackIndex: null, off: false }]);
+});
+
+test("nothing is shown, told or waited for when every subtitle file alike is refused", async (t) => {
+  const opened = await openNextWithFiles(t);
+  for (const file of [5, 6, 7]) await refuse(file)(opened);
+  mock.timers.tick(0);
+  opened.video.textTracks.fireChange();
+  await settle();
+
+  assert.deepEqual(opened.modes(), ["disabled", "disabled"]);
+  assert.deepEqual(opened.toldHere(), []);
+  assert.equal(opened.playback.startSelection().state, "none");
+});
+
+for (const [name, choose, embeddedMode, choice] of [
+  ["chose the embedded track", ({ select }) => select(":embedded:0"), "showing", { fileIndex: 1, trackIndex: 0, off: false }],
+  ["turned subtitles off", ({ playback }) => playback.select(""), "disabled", { fileIndex: 1, trackIndex: null, off: true }]
+]) {
+  test(`a viewer who ${name} before a subtitle file alike has loaded keeps that choice`, async (t) => {
+    const opened = await openNextWithFiles(t);
+    await refuse(5)(opened);
+    choose(opened);
+    opened.video.textTracks.fireChange();
+    await opened.answerFile(6);
+    await opened.answerFile(7);
+    mock.timers.tick(0);
+    await answerReports(opened.transport);
+
+    assert.deepEqual(opened.modes(), [embeddedMode, "disabled", "disabled", "disabled"]);
+    assert.deepEqual(opened.toldHere(), [choice]);
+  });
+
+  test(`a viewer who ${name} right after a subtitle file alike was shown keeps that choice`, async (t) => {
+    const opened = await openNextWithFiles(t);
+    await refuse(5)(opened);
+    await opened.answerFile(6);
+    assert.deepEqual(opened.modes(), ["disabled", "disabled", "showing"]);
+    choose(opened);
+    opened.video.textTracks.fireChange();
+    await opened.answerFile(7);
+    mock.timers.tick(0);
+    await answerReports(opened.transport);
+
+    assert.deepEqual(opened.modes(), [embeddedMode, "disabled", "disabled", "disabled"]);
+    assert.deepEqual(opened.toldHere(), [FILE_6_TOLD, choice]);
+  });
+}
+
+test("the file opened after one whose first subtitle file was refused shows its own first", async (t) => {
+  const opened = await openNextWithFiles(t);
+  await refuse(5)(opened);
+  await opened.answerFile(6);
+  await opened.answerFile(7);
+  void opened.playback.loadForVideo(0);
+  await settle();
+  for (const file of [4, 5, 6, 7]) await opened.answerFile(file);
+  mock.timers.tick(0);
+
+  // The embedded track has not loaded: it is hidden until then.
+  assert.deepEqual(opened.modes(), ["hidden", "disabled", "showing", "disabled", "disabled"]);
+});
+
+test("no subtitle file is shown beside an embedded track alike, whichever of the files load", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const opened = await openNextAlike(t, beside("eng", [[5, "en"], [6, "en"], [7, "en"]]), ":embedded:0", [5, 6, 7]);
+  const [embedded] = opened.video.elements;
+  await refuse(5)(opened);
+  await opened.answerFile(6);
+  await load(embedded);
+  await opened.answerFile(7);
+  mock.timers.tick(0);
+  opened.video.textTracks.fireChange();
+  await answerReports(opened.transport);
+
+  assert.deepEqual(opened.modes(), ["showing", "disabled", "disabled"]);
+  assert.deepEqual(opened.toldHere(), FIRST_TOLD);
+});

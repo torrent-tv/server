@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.33
+
+### Patch Changes
+
+- The next episode no longer shows two subtitle tracks over each other when both have the same language and name.
+
 ## 0.69.32
 
 ### Patch Changes
