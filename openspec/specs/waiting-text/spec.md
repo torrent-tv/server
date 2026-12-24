@@ -19,12 +19,17 @@ precedence. The overlay SHALL log, once per wait and reason, that a reason has n
 - **THEN** the last line of each text is "Playback readiness has not been confirmed"
 
 #### Scenario: Reasons that keep their text (AC-48)
-- **GIVEN** the 13 reasons that keep an entry (`forecast-not-received`, `incomplete-state`, `separate-audio-not-observed`,
+- **GIVEN** the 12 reasons that keep an entry (`forecast-not-received`, `incomplete-state`, `separate-audio-not-observed`,
   `timeline-unavailable`, `link-rate-unavailable`, `segment-size-unavailable`, `download-rate-unavailable`,
   `minimum-safe-delay`, `source-input-ranges-unavailable`, `source-measurement-unavailable`, `media-continuity-unavailable`,
-  `service-not-advancing`, `subtitles-pending`)
+  `service-not-advancing`)
 - **WHEN** each is given as `readinessReason`
 - **THEN** the last line of each text is the text it had before this change
+
+#### Scenario: The subtitle wait names the selected subtitles
+- **GIVEN** the reason `subtitles-pending`
+- **WHEN** it is given as `readinessReason`
+- **THEN** the last line is "The selected subtitles are being read"
 
 #### Scenario: The two reasons the proxy no longer sends (AC-48)
 - **GIVEN** `encode-rate-unavailable` and `download-schedule-unavailable`

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { createHlsPlayer } from "../public/domain/hls-player.js";
+import { PictureHolds } from "../public/domain/picture-holds.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
+import { seekFramePrerequisites } from "./fixtures/readiness-observation.js";
 
 // One click on the time bar sends one `/seek` (torrent-tv/meta#239, AC-52). The production `createHlsPlayer` runs over a
 // fake hls.js and a fake video element; the page's `#moveToPosition` and `#reportSeekIntent` are cut out of
@@ -261,11 +263,11 @@ assert.ok(debounce, "public/components/loading/loading.js has SEEK_REPORT_DEBOUN
 const SEEK_REPORT_DEBOUNCE_MS = Number(debounce[1]);
 
 const Page = new Function("pausedSeekDone", "SeekPosition", "waitTrace", "readUrlState", "location", "window", "clearTimeout", "SEEK_REPORT_DEBOUNCE_MS",
-  "env", `return class {
+  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "env", `return class {
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
     #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null; #activeFileIndex = -1;
-    #videoElement = env.video; #holds = { beginSeek: () => null, releaseSeek() {} };
+    #videoElement = env.video; #holds = new PictureHolds({ held() {}, released() {} });
     #waitingModel = { reset() {} };
     #hlsPlayer = env.player;
     #session = env.session;
@@ -314,7 +316,8 @@ async function pageOverPlayer(t, startAt) {
     reportSeek(target) { this.reportSeeks.push(target); return new Promise(resolve => { answers.push(resolve); }); }
   } };
   const page = new (Page(pausedSeekDone, SeekPosition, { enabled: false, open: () => () => {}, run: (_name, action) => action(), finish() {} },
-    () => ({}), { search: "" }, { setTimeout: clock.setTimeout }, clock.clearTimeout, SEEK_REPORT_DEBOUNCE_MS, env))();
+    () => ({}), { search: "" }, { setTimeout: clock.setTimeout }, clock.clearTimeout, SEEK_REPORT_DEBOUNCE_MS,
+    () => 0, seekFramePrerequisites, PictureHolds, env))();
   video.addEventListener("seeking", () => page.onSeeking(video));
   return { page, video, player, env, clock, answers, lines };
 }

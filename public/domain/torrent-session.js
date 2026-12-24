@@ -1536,6 +1536,20 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
       responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
       requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch });
     if (ageRange) payload.snapshotAgeRangeMs = ageRange;
+    // What `readiness-observation.js` needs of this request. The stated delay has an age of its own: it counts from
+    // `delayStatedAtProxyMs`, which is not the snapshot's mark.
+    payload.readinessTiming = {
+      requestedAtMs: requestStartedAt,
+      receivedAtMs: responseReceivedAt,
+      proxyMs: Number.isFinite(timing?.requestReceivedAtProxyMs) && Number.isFinite(timing?.responsePreparedAtProxyMs)
+        ? timing.responsePreparedAtProxyMs - timing.requestReceivedAtProxyMs
+        : null,
+      statedAgeRangeMs: progressSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
+        requestReceivedAtProxy: timing?.requestReceivedAtProxyMs,
+        snapshotAtProxy: timing?.delayStatedAtProxyMs,
+        responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
+        requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.clockEpoch })
+    };
     const captures = payload.playbackReadiness?.inputCaptures;
     if (captures) {
       const proxyAge = capture => capture?.validity === "valid" ? proxyInputAgeRange({

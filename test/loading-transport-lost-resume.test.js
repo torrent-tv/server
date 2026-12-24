@@ -5,6 +5,7 @@ import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // Which way the reconnect ladder resumes after a transport is lost while a file
 // opens (torrent-tv/meta#247, review of server#71). The proxy can still hold the
@@ -129,7 +130,7 @@ const CLASS = `return class {${HARNESS}
     ${[...cut.values()].join("\n")}
   }`;
 const create = new Function("env", "PlaybackTasks", "SeekPosition", "HTMLVideoElement", "reportNow", "bufferedAheadSeconds",
-  "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
+  "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
   "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", "LOADING_EVENTS", "RECONNECT_SAME_PROXY_ATTEMPTS",
   "RECONNECT_TOTAL_ATTEMPTS", "RECONNECT_CONNECT_TIMEOUT_MS", "RECONNECT_MAX_CYCLES", "console", CLASS);
 
@@ -159,7 +160,7 @@ function page({ activeFileIndex = -1, videoSeconds = 0 } = {}) {
   // The clock is the test's: the wait's 250 ms gate is a timer the test fires.
   const setTimer = (resolve) => { env.timers.push(resolve); return env.timers.length; };
   const Component = create(env, PlaybackTasks, SeekPosition, HTMLVideoElement, () => {}, () => 0, () => 0, () => {},
-    subtitleStartHold, readinessVerdict, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
+    subtitleStartHold, readinessVerdict, observeReadiness, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
     setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) }, { SHOW: "show" }, 2, 3, 10_000, 3,

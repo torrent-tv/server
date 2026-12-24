@@ -5,6 +5,7 @@ import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // The proxy connection dies while a file is opening (torrent-tv/meta#247, Home
 // Assistant 2026-12-22: the page waited more than 5 minutes after the proxy was
@@ -99,7 +100,7 @@ const CLASS = `return class {${HARNESS}
     ${[...cut.values()].join("\n")}
   }`;
 const create = new Function("env", "PlaybackTasks", "SeekPosition", "HTMLVideoElement", "reportNow", "bufferedAheadSeconds",
-  "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
+  "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
   "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", CLASS);
 
 const FILES = { files: [{ index: 1, isVideo: true }, { index: 2, isVideo: true }, { index: 3, isVideo: true }] };
@@ -119,7 +120,7 @@ function page({ activeFileIndex = -1, videoSeconds = 0 } = {}) {
   // The clock is the test's: the wait's 250 ms gate is a timer the test fires.
   const setTimer = (resolve) => { env.timers.push(resolve); return env.timers.length; };
   const Component = create(env, PlaybackTasks, SeekPosition, HTMLVideoElement, () => {}, () => 0, () => 0, () => {},
-    subtitleStartHold, readinessVerdict, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
+    subtitleStartHold, readinessVerdict, observeReadiness, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
     setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) });

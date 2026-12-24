@@ -7,6 +7,7 @@ import { TorrentSession } from "../public/domain/torrent-session.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // A proxy that cannot take a wait the page is in refuses it with `409` and
 // `outcome: "no-capacity"` on the progress request (torrent-tv/meta#539). The
@@ -128,7 +129,7 @@ function newHarness(extra = {}) {
 
 function scopeOf(harness) {
   return {
-    NoCapacityError, HTMLVideoElement, pausedSeekDone, FakeEvent, CustomEvent: FakeEvent, harness, nextSeekHoldAsk, subtitleStartHold, readinessVerdict,
+    NoCapacityError, HTMLVideoElement, pausedSeekDone, FakeEvent, CustomEvent: FakeEvent, harness, nextSeekHoldAsk, subtitleStartHold, readinessVerdict, observeReadiness,
     reportNow: () => {}, bufferedAheadSeconds: () => 0, bufferedEndSeconds: () => 0, pauseWithoutIntent: () => {},
     PROXY_EVENTS: { MEASURED: "measured" }, PREBUFFER_NUDGE_AFTER_MS: 60_000,
     RECONNECT_BACKOFF_MS: 0, RECONNECT_CONNECT_TIMEOUT_MS: 0, ProxyTransport: { fromWebRtc: proxy => ({ via: proxy }) },
@@ -224,9 +225,10 @@ async function seekHoldRead(error) {
   const harness = newHarness({ holds, seq, clock: 100, error });
   harness.returns["#moveToAnotherProxy"] = () => {};
   const Page = pageClass(["#holdSeekUntilReady", ...READ_IN_TURN], {
-    names: ["#session", "#holds", "#playbackEpoch", "#progressPollFailing", "#videoElement", "#waitingModel", "#untilMediaArrivesOr",
+    names: ["#session", "#holds", "#subtitlePlayback", "#playbackEpoch", "#progressPollFailing", "#videoElement", "#waitingModel", "#untilMediaArrivesOr",
       "#publishTranscodeMeasurements", "#logEvt", "#failWith", ...READ_IN_TURN_MEMBERS],
     text: `${READ_IN_TURN_FIELDS} #playbackEpoch = 0; #progressPollFailing = false; #videoElement = null; #holds = harness.holds;
+      #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
       #waitingModel = { update: () => ({}) };
       #session = { fetchActiveTranscodeProgress: async () => {
         harness.asks += 1;
@@ -414,7 +416,7 @@ function movingPage(entry, { reads, ask }) {
   });
   const Page = pageClass([...entry.names, ...READ_IN_TURN], {
     names: [...READ_IN_TURN_MEMBERS, "#session", "#proxy", "#playbackEpoch", "#bufferingEpoch", "#refusedProxiesForThisOpen", "#mediaInfoForOffer", "#isProcessing",
-      "#rebuildingSession", "#activeFileIndex", "#videoElement", "#pendingCurrentTime", "#anotherProxyMayServe", "#holds", "#progressPollFailing",
+      "#rebuildingSession", "#activeFileIndex", "#videoElement", "#pendingCurrentTime", "#anotherProxyMayServe", "#holds", "#subtitlePlayback", "#progressPollFailing",
       "#stallStartedAt", "#bufferingShown", "#bufferingResumeAnchorByteStart", "#bufferingPollTimer", "#lastDownloadStats", "#waitingModel",
       "#proxiesThatCanServe", "#restrictProxiesToPool", "#runPlaybackTask", "#switchToVideoFile", "#debug", "#logEvt", "#dispatchBuffering",
       "#fetchBufferingStats", "#noteEffectiveQuality", "#untilMediaArrivesOr", "#publishTranscodeMeasurements", "#failWith"],
@@ -422,6 +424,7 @@ function movingPage(entry, { reads, ask }) {
       #isProcessing = false; #rebuildingSession = false; #activeFileIndex = 0; #videoElement = null; #pendingCurrentTime = null;
       #anotherProxyMayServe = true; #holds = harness.holds; #progressPollFailing = false; #stallStartedAt = null; #bufferingShown = false;
       #bufferingResumeAnchorByteStart = null; #bufferingPollTimer = null; #lastDownloadStats = null;
+      #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
       #proxy = { proxyId: "proxy-a", close() {}, retire() {} };
       #waitingModel = { update: () => ({}) };
       #session = {

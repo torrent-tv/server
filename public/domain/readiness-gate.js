@@ -32,7 +32,7 @@ export function carriesForecast(readiness) {
  * 3. a forecast version other than 1 → `wait`;
  * 4. a timestamp gap in the prepared media → `fail`;
  * 5. not ready → `wait` with the proxy's reason;
- * 6. the start subtitle is still being read → `wait`;
+ * 6. the answer cannot have weighed the current subtitle choice (`subtitleHold`) → `wait`;
  * 7. otherwise `release` with the proxy's reason.
  *
  * @param {{ readiness?: object | null, requestedAt?: number, reportedAt?: number,

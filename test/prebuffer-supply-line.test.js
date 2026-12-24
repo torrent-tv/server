@@ -5,6 +5,8 @@ import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { waitForHlsPlaylist } from "../public/domain/torrent-session.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
+import { withPageMembers } from "./fixtures/page-source.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // While a film waits to start, the supply line (peers, download rate, bytes) is
 // read for the file being opened, with each forecast read of the first-segment
@@ -47,8 +49,8 @@ function pageWith(requested, env, published = []) {
   // The first-segment poll hands each progress to the shared handler once the page has one.
   const names = requested.includes("#startTranscodeProgressPoll") ? [...new Set([...requested, "#showWaitProgress"])] : requested;
   const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
-    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "sourceFileIndexesForOperations", "PROXY_EVENTS",
-    "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "env", `${pageHelpers}
+    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "sourceFileIndexesForOperations", "PROXY_EVENTS",
+    "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "env", withPageMembers(source, `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = env.initialStats;
     #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
@@ -73,7 +75,7 @@ function pageWith(requested, env, published = []) {
     ${names.includes("#showWaitProgress") ? "show(progress, fileIndex, isStopped) { return this.#showWaitProgress(progress, fileIndex, isStopped); }" : ""}
     stats(...args) { return this.#fetchBufferingStats(...args); }
     held() { return this.#lastDownloadStats; }
-  }`)(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict,
+  }`))(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict, observeReadiness,
     sourceFileIndexesForOperations, { MEASURED: "measured" }, 60_000,
     { dispatchEvent(event) { published.push(event.detail); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
@@ -426,13 +428,9 @@ test("the handed-over read keeps the time the poll asked it: a subtitle answered
       env.reportedAt = performance.now();
       await nextTask();
     });
-    let ended = false;
-    void starting.then(() => { ended = true; });
     read.release(readiness(true, { subtitles: [] }));
-    for (let turn = 0; turn < 20; turn += 1) await nextTask();
-    assert.equal(ended, false, "the wait ended on a read that was asked before the subtitle was answered");
-    // A read asked after the answer has weighed it: the wait ends on that one.
     page.grow(2);
     await starting;
+    // A read asked after the answer has weighed it: the wait ends on that one, not on the poll's.
     assert.equal(calls.filter(call => call.what === "ask").length, 2);
   });

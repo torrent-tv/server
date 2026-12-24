@@ -13,6 +13,7 @@ import {
   buildUrlSearch, decideHistoryWrite, isAdvanceToNext, playbackStateToRecord, positionToRecord, readUrlState,
   resumePositionFor
 } from "../public/domain/url-state.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // A reconnect that keeps the player (torrent-tv/meta#247, item 11, step 1). The add-on restart of AC-36 run 1: the
 // transport was lost at 9 s, the kept player played on from its buffer to 43 s while two attempts to reach the same
@@ -212,7 +213,7 @@ const CLASS = `return class {${HARNESS}
 function moduleScope(env) {
   return {
     env, PlaybackTasks, SeekPosition, ProxyTransport, HTMLVideoElement, bufferedAheadSeconds, bufferedEndSeconds,
-    subtitleStartHold, readinessVerdict, readUrlState, playbackStateToRecord, decideHistoryWrite, isAdvanceToNext,
+    subtitleStartHold, readinessVerdict, observeReadiness, readUrlState, playbackStateToRecord, decideHistoryWrite, isAdvanceToNext,
     buildUrlSearch, resumePositionFor, positionToRecord,
     reportNow: () => {},
     pauseWithoutIntent: () => {},

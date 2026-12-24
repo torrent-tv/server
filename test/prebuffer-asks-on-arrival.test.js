@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
+import { withPageMembers } from "./fixtures/page-source.js";
+import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // The start reads the forecast through the readiness gate (torrent-tv/meta#289).
 const gate = await import("../public/domain/readiness-gate.js").catch(error => ({ missing: error }));
@@ -32,7 +34,7 @@ test("the page asks again as soon as a piece has arrived, after reporting it", a
   requireGate();
   const calls = [];
   const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
-    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", `${pageHelpers}
+    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", withPageMembers(source, `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = null;
     #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
@@ -55,7 +57,7 @@ test("the page asks again as soon as a piece has arrived, after reporting it", a
     #assertTranscodeProgress() {}
     ${method("#waitForPrebuffer")}
     wait(video) { return this.#waitForPrebuffer(video); }
-  }`)(HTMLVideoElement, () => calls.push({ what: "report", at: Date.now() }), () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict,
+  }`))(HTMLVideoElement, () => calls.push({ what: "report", at: Date.now() }), () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict, observeReadiness,
     { MEASURED: "measured" }, 60_000, { dispatchEvent() {} }, class { constructor(type, init) { this.type = type; this.detail = init?.detail; } }, calls, { event() {}, run(_name, action) { return action(); } });
   const component = new Component();
   const startedAt = Date.now();
@@ -74,7 +76,7 @@ test("the supply row is read again with each answer the start waits on", async (
   const calls = [];
   const published = [];
   const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
-    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", `${pageHelpers}
+    "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "calls", "waitTrace", withPageMembers(source, `${pageHelpers}
     return class {
     #playbackEpoch = 0; #coldStart = null; #lastBufferedAhead = 0; #lastDownloadStats = { downloadSpeed: 1_700_000, resumeNeededBytes: 2, resumeDownloadedBytes: 0 };
     #browserBufferLimitSeconds = null; #progressPollFailing = false; #anotherProxyMayServe = true;
@@ -97,7 +99,7 @@ test("the supply row is read again with each answer the start waits on", async (
     #assertTranscodeProgress() {}
     ${method("#waitForPrebuffer")}
     wait(video) { return this.#waitForPrebuffer(video); }
-  }`)(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict,
+  }`))(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict, observeReadiness,
     { MEASURED: "measured" }, 60_000, { dispatchEvent(event) { published.push(event.detail); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } }, calls,
     { event() {}, run(_name, action) { return action(); } });
