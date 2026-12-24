@@ -17,7 +17,7 @@ export function subtitleMenuState(items) {
 
 /**
  * @typedef {object} SubtitleMenuEntry
- * @property {string} key - Stable for the life of the track.
+ * @property {string} key - Stable for the life of the track, or of the provider's offer.
  * @property {string} [language]
  * @property {string} [source]
  * @property {string} [team]

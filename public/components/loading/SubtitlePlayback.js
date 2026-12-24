@@ -64,8 +64,9 @@ export class SubtitlePlayback {
   #planTracks = { subtitles: [], sidecarSubtitles: [] };
   /**
    * Every track the subtitle menu offers, by the key its item carries — for
-   * the life of the track, whatever its label becomes. `planIndex` is its index
-   * among the plan's subtitle tracks, null for a subtitle FILE.
+   * the life of the track, whatever its label becomes. A provider's offer keeps
+   * its key while its track is replaced (`#loadProvider`). `planIndex` is the
+   * index among the plan's subtitle tracks, null for a subtitle FILE or an offer.
    *
    * @type {Map<string, { textTrack: TextTrack, planIndex: number | null }>}
    */
@@ -307,9 +308,6 @@ export class SubtitlePlayback {
   /** Remove active tracks and URLs while keeping the same source's preference. */
   clear() {
     this.#providers.clear();
-    this.#providerAbort?.abort();
-    this.#providerSelection++;
-    this.#providerLoadingKey = null;
     this.#providerEntries.clear();
     this.#providerStatuses = [];
     this.#subtitleCancellation.abort(new DOMException("Subtitle file changed.", "AbortError"));
@@ -322,7 +320,7 @@ export class SubtitlePlayback {
     // fetch still in flight belongs to the epoch being left behind: it checks
     // the epoch on its next step and leaves, touching none of the state the
     // next set of tracks is already using. A push arriving late for it is
-    // dropped the same way, by `#onSubtitleCuesPush`'s own fileIndex check.
+    // dropped the same way, by `onCues`'s own fileIndex check.
     //
     // The listener on the text tracks is deliberately NOT removed: it belongs
     // to the `<video>` element, which survives a file switch, and it reads the
@@ -336,6 +334,9 @@ export class SubtitlePlayback {
     this.#lastChosenKey = null;
     this.#openedWithKey = null;
     this.#chosenHere = undefined;
+    // Only now: a load ended while its track is the choice records off, and a
+    // file being left is no choice of the viewer.
+    this.#endProviderLoad();
     this.#cuesById.clear();
     this.#embeddedTextTracks.clear();
     this.#embeddedTrackElements.clear();
@@ -377,11 +378,10 @@ export class SubtitlePlayback {
   select(key) {
     if (typeof key === "string" && key.includes(":status:")) { this.#providers.retry(); return; }
     if (key !== "" && !this.#menuEntries.has(key)) return;
-    const selection = ++this.#providerSelection;
-    this.#providerAbort?.abort();
-    this.#providerLoadingKey = null;
     const provider = this.#providerEntries.get(key);
     if (provider && !provider.loaded) {
+      this.#endProviderLoad();
+      const selection = this.#providerSelection;
       const abort = new AbortController();
       this.#providerAbort = abort;
       this.#providerLoadingKey = key;
@@ -390,6 +390,7 @@ export class SubtitlePlayback {
     }
     const chosen = typeof key === "string" && this.#menuEntries.has(key) ? key : "";
     this.#recordChoice(chosen ? this.#menuEntries.get(chosen).textTrack : null);
+    this.#endProviderLoad();
     for (const [entryKey, entry] of this.#menuEntries) {
       const wanted = entryKey === chosen ? "showing" : "disabled";
       if (entry.textTrack.mode !== wanted) {
@@ -400,6 +401,19 @@ export class SubtitlePlayback {
     this.#reportSubtitleSelection(chosen ? this.#menuEntries.get(chosen) : null);
     this.#publishMenu();
     this.#reportSubtitleCoverage("menu choice");
+  }
+
+  /**
+   * End the load of an offer, if one is going on: its text is not shown when it
+   * arrives. A choice that replaces the offer is recorded first, else a track of
+   * the offer that is on is recorded as turned off (`#loadProvider`).
+   *
+   * @returns {void}
+   */
+  #endProviderLoad() {
+    this.#providerSelection += 1;
+    this.#providerLoadingKey = null;
+    this.#providerAbort?.abort();
   }
 
   /**
@@ -679,12 +693,12 @@ export class SubtitlePlayback {
     for (const item of items) {
       const key = `${epoch}:provider:${item.provider}:${item.id}`;
       if (this.#providerEntries.has(key)) continue;
-      const element = document.createElement("track");
-      element.kind = "subtitles";
-      element.label = providerSubtitleLabel(item);
-      element.srclang = item.language;
-      video.appendChild(element);
-      element.track.mode = "disabled";
+      const element = this.#createProviderTrack(item, providerSubtitleLabel(item));
+      // Not added to the `video` until its text is loaded (`#loadProvider`):
+      // while another track is shown, Chrome turns on an added track whose mode
+      // has never changed. An offer has no text to load, so its mode cannot go
+      // through `hidden` as the other tracks' do: the load would fail (measured
+      // 2026-12-24, torrent-tv/meta#261).
       this.#providerEntries.set(key, { key, item, element, loaded: false });
       // Not `#addMenuEntry`: that publishes the menu, and the player rebuilds
       // every item on each publication. One per offer made the work grow with
@@ -712,9 +726,6 @@ export class SubtitlePlayback {
           cueCount: null
         }
       });
-      // Provider variants without a confirmed translation identity must not
-      // impersonate an embedded track of the same language on the next episode.
-      this.#subtitleIdentities.set(element.track, null);
     }
     this.#providerStatuses = statuses.filter(p => ["unavailable", "partial", "ambiguous", "no-suitable"].includes(p.status)).map(p => ({
       key: `${epoch}:status:${p.provider}:${p.status}`, text: p.status === "no-suitable"
@@ -728,10 +739,61 @@ export class SubtitlePlayback {
     this.#publishMenu();
   }
 
+  /**
+   * @param {object} item - The provider's offer.
+   * @param {string} label
+   * @returns {HTMLTrackElement} A track for it, not in the `video`.
+   */
+  #createProviderTrack(item, label) {
+    const element = document.createElement("track");
+    element.kind = "subtitles";
+    element.label = label;
+    element.srclang = item.language;
+    // Provider variants without a confirmed translation identity must not
+    // impersonate an embedded track of the same language on the next episode.
+    this.#subtitleIdentities.set(element.track, null);
+    return element;
+  }
+
+  /**
+   * Download the text of an offer the viewer chose, load it into a track and
+   * choose that track. The track is in the `video` from the load of its text
+   * on, and is turned off and taken out again when that load fails or is
+   * cancelled.
+   *
+   * Each attempt has a track of its own, which takes the place of the last one
+   * in the offer's menu entry: a `<track>` whose load failed or was stopped, and
+   * which was then `disabled`, never loads again in Chrome and raises neither
+   * `load` nor `error` (measured 2026-12-24, torrent-tv/meta#261). A stopped
+   * attempt may end after the next one of the same offer began, so it changes
+   * only its own track.
+   *
+   * @param {string} key
+   * @param {{ item: object, element: HTMLTrackElement, loaded: boolean }} entry
+   * @param {number} selection - The choice this load belongs to.
+   * @param {AbortController} abort
+   * @returns {Promise<void>}
+   */
   async #loadProvider(key, entry, selection, abort) {
     const epoch = this.#subtitleEpoch;
     const label = providerSubtitleLabel(entry.item);
-    entry.element.label = `${label} (loading)`;
+    const element = this.#createProviderTrack(entry.item, `${label} (loading)`);
+    entry.element = element;
+    const menuEntry = this.#menuEntries.get(key);
+    menuEntry.textTrack = element.track;
+    const takeOut = () => {
+      // The viewer may have turned it on in the browser's own controls while its
+      // text was loading. Out of the `video` it would stay `showing`, and the
+      // menu would keep the offer checked.
+      element.track.mode = "disabled";
+      element.remove();
+      // Recorded here and not from the `change` this raises, which would be
+      // taken for a choice of the viewer and end the next load of the offer.
+      if (this.#chosenHere === element.track) {
+        this.#recordChoice(null);
+        this.#reportSubtitleSelection(null);
+      }
+    };
     this.#publishMenu();
     try {
       const vtt = await this.#providers.load(entry.item, abort.signal);
@@ -739,13 +801,17 @@ export class SubtitlePlayback {
       const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
       this.#subtitleBlobUrls.push(url);
       await new Promise((resolve, reject) => {
-        const element = entry.element;
         const finish = error => {
           clearTimeout(timer);
           element.removeEventListener("load", onLoad);
           element.removeEventListener("error", onError);
           abort.signal.removeEventListener("abort", onAbort);
-          error ? reject(error) : resolve();
+          if (error) {
+            takeOut();
+            reject(error);
+          } else {
+            resolve();
+          }
         };
         const onLoad = () => finish();
         const onError = () => finish(new Error("subtitle track could not load"));
@@ -755,19 +821,22 @@ export class SubtitlePlayback {
         element.addEventListener("error", onError, { once: true });
         abort.signal.addEventListener("abort", onAbort, { once: true });
         element.src = url;
+        this.#getVideoElement().appendChild(element);
         element.track.mode = "hidden";
       });
-      if (epoch !== this.#subtitleEpoch || selection !== this.#providerSelection || abort.signal.aborted || this.#providerEntries.get(key) !== entry) return;
+      if (epoch !== this.#subtitleEpoch || selection !== this.#providerSelection || abort.signal.aborted || this.#providerEntries.get(key) !== entry) {
+        takeOut();
+        return;
+      }
       entry.loaded = true;
-      const menuEntry = this.#menuEntries.get(key);
-      if (menuEntry?.menu) menuEntry.menu.cueCount = parseVttCues(vtt).length;
+      menuEntry.menu.cueCount = parseVttCues(vtt).length;
       this.#providerLoadingKey = null;
-      entry.element.label = label;
+      element.label = label;
       this.select(key);
     } catch (error) {
       if (epoch !== this.#subtitleEpoch) return;
-      if (this.#providerLoadingKey === key) this.#providerLoadingKey = null;
-      entry.element.label = abort.signal.aborted ? label : `${label} (unavailable)`;
+      // The key of a stopped attempt may by now be the next attempt's.
+      if (!abort.signal.aborted) this.#providerLoadingKey = null;
       if (!abort.signal.aborted) console.warn("[subtitles] selected provider file unavailable", error);
       this.#publishMenu();
     }
@@ -903,11 +972,13 @@ export class SubtitlePlayback {
         track.src = blobUrl;
         // No `default`. A subtitle FILE lying beside the video says nothing
         // about whether the viewer wants subtitles — only the container can say
-        // that, and it is read in `#applySubtitleModes`. This element does have
-        // a `src`, so unlike an embedded track the browser really would turn it
-        // on by itself, which is half of what put three languages on screen at
-        // once (field 2026-08-20).
+        // that, and it is read in `#subtitleShouldShow`.
         this.#getVideoElement().appendChild(track);
+        // While another track is shown, Chrome turns on an added track whose
+        // mode has never changed, and `disabled` on a new track changes nothing.
+        // `hidden` draws nothing and is a change, so the mode decided below
+        // stays (measured 2026-12-24, torrent-tv/meta#261).
+        track.track.mode = "hidden";
         // What this track IS, for carrying a choice of it to the next episode.
         this.#subtitleIdentities.set(track.track, trackIdentity({ code: info.code, releaser: info.group }));
         this.#addMenuEntry(`${epoch}:sidecar:${sub.fileIndex}`, track.track, null, sub.fileIndex, {
@@ -955,7 +1026,7 @@ export class SubtitlePlayback {
    * Cues come later and by three routes, all of them through `#deliverCues`
    * and none of them before the element has been ARMED (`#armThenFeed`, which
    * carries the reason): a one-off seed per track for whatever the proxy has
-   * already read; pushes as the proxy reads more (`#onSubtitleCuesPush`),
+   * already read; pushes as the proxy reads more (`onCues`),
    * never polled for; and a re-subscription after a reconnect, which asks only
    * for what this page missed.
    */
@@ -1167,7 +1238,7 @@ export class SubtitlePlayback {
 
   /**
    * Fetch whatever cues the proxy has already read for one track, once. Not
-   * followed up on: everything after this comes from `#onSubtitleCuesPush`.
+   * followed up on: everything after this comes from `onCues`.
    * Kept separate from `#loadEmbeddedSubtitles` so every track's element
    * exists before any of these resolve, in whatever order they do.
    *
@@ -1564,20 +1635,22 @@ export class SubtitlePlayback {
   /**
    * Watch what the viewer has turned on, and say so.
    *
-   * Two jobs, and they belong together because both are answers to the same
-   * unread quantity — the `mode` of each text track, which nothing on either
-   * side has ever recorded:
+   * Four jobs, and they belong together because all of them answer a change of
+   * the same quantity — the `mode` of each text track:
    *
    * 1. It prints every track's mode whenever any of them changes. Field
    *    2026-08-20: several languages were on screen at once while the captions
    *    menu said off, and neither log could say which tracks the browser
-   *    thought were showing. Our own code never assigns `mode`, a `<track>`
-   *    without a `src` stays `disabled` even when it carries `default`
-   *    (measured in Chromium), and media-chrome's automatic selection is off
-   *    here — so the cause is something none of the three, and it cannot be
-   *    named without this reading.
-   * 2. That is all it does now — cues arrive by push (`#onSubtitleCuesPush`)
-   *    regardless of `mode`, so there is nothing left to start or stop here.
+   *    thought were showing.
+   * 2. It publishes the menu, which checks the tracks that are showing.
+   * 3. It records and reports a choice the viewer made in the browser's own
+   *    controls, which ends the load of another offer
+   *    (`#rememberSubtitleChoice`).
+   * 4. It reads what the tracks showing can draw at this position
+   *    (`#reportSubtitleCoverage`).
+   *
+   * Cues arrive by push (`onCues`) regardless of `mode`, so none are started or
+   * stopped here.
    *
    * Registered ONCE for the life of the `<video>` element, not once per file:
    * the element survives an episode switch, and a listener per file would both
@@ -1608,26 +1681,26 @@ export class SubtitlePlayback {
    * again at 193 s, and again at 752 s. So each track's mode is decided when it
    * appears, and nothing here reads or writes any other track.
    *
-   * Decided twice for that one track — now and in a later task — because the
-   * browser's own automatic selection is a QUEUED task and may run after this
-   * one. The second time it is decided anew: the viewer may have chosen in
-   * between. After that this leaves the track alone.
+   * The track's mode must have changed before this is called. While a track is
+   * shown, Chrome turns on the first added track whose mode has never changed,
+   * in a task after the one that added it, and `disabled` on a new track changes
+   * nothing (measured 2026-12-24, torrent-tv/meta#261). Both callers put the
+   * track at `hidden` first.
    *
    * Why this is needed at all: with four tracks the field showed three of them
    * drawn at once over the picture while the menu said "off" (2026-08-20,
-   * screenshot). Reading the browser's rules did not explain it — a `<track>`
-   * without a `src` stays `disabled` even when it carries `default`, measured
-   * in Chromium — so the mode is no longer left to be inferred.
+   * screenshot).
    *
    * @param {TextTrack} textTrack - The track that has just been appended.
    * @param {{ planIndex: number | null, fileIndex: number }} source - Where it
    *   comes from; see `#subtitleShouldShow`.
-   * @param {number} epoch - The set of tracks this one belongs to; a track from
-   *   a previous file must not be given a mode in the current one.
+   * @param {number} epoch - The set of tracks this one belongs to, the current
+   *   one: the callers leave a track of a previous file alone.
    * @returns {void}
    */
   #applySubtitleMode(textTrack, source, epoch) {
-    if (this.#subtitleShouldShow(textTrack, source)) {
+    const shown = this.#subtitleShouldShow(textTrack, source);
+    if (shown) {
       this.#subtitleShowingWeApplied = textTrack;
       // A choice made in this file was reported when it was made.
       if (this.#chosenHere === undefined) {
@@ -1639,17 +1712,7 @@ export class SubtitlePlayback {
       // one to show. Nothing will report it, so nothing may wait for it.
       this.#settleStart(this.#start, false);
     }
-    const apply = () => {
-      if (epoch !== this.#subtitleEpoch) {
-        return;
-      }
-      const wanted = this.#subtitleShouldShow(textTrack, source) ? "showing" : "disabled";
-      if (textTrack.mode !== wanted) {
-        textTrack.mode = wanted;
-      }
-    };
-    apply();
-    window.setTimeout(apply, 0);
+    textTrack.mode = shown ? "showing" : "disabled";
   }
 
   /**
@@ -1771,6 +1834,9 @@ export class SubtitlePlayback {
    * every new file would immediately overwrite the very choice it is meant to
    * honour.
    *
+   * Such a choice ends the load of an offer, as one made in the menu does
+   * (`select`), unless it is the track of that offer.
+   *
    * @param {TextTrackList} tracks
    * @returns {void}
    */
@@ -1786,6 +1852,10 @@ export class SubtitlePlayback {
       return;
     }
     this.#recordChoice(showing);
+    const loading = this.#providerEntries.get(this.#providerLoadingKey);
+    if (loading && loading.element.track !== showing) {
+      this.#endProviderLoad();
+    }
     this.#reportSubtitleSelection(this.#menuEntryOf(showing));
   }
 

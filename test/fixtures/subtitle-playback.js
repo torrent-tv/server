@@ -19,8 +19,19 @@ class TrackList extends Array {
 }
 
 class FakeTextTrack {
-  mode = "disabled";
+  #mode = "disabled";
+  /** Whether the mode has changed since the track was added; setting the mode it already has changes nothing. */
+  modeChanged = false;
   cues = [];
+  get mode() { return this.#mode; }
+  set mode(mode) {
+    if (mode === this.#mode) return;
+    this.#mode = mode;
+    if (mode === "disabled") this.element.turnedOff();
+    if (!this.element.video) return;
+    this.modeChanged = true;
+    this.element.video.trackModeChanged();
+  }
   constructor(element) { this.element = element; }
   get label() { return this.element.label; }
   get language() { return this.element.srclang; }
@@ -31,7 +42,9 @@ class FakeTextTrack {
 /**
  * A `<track>` element. Its load is released by the check (`load()`), because
  * the moment between creating a track and its load settling is one of the
- * windows these checks are about.
+ * windows these checks are about. As in Chrome, one whose load failed or was
+ * stopped, and which was then `disabled`, never loads again and raises neither
+ * event (measured, torrent-tv/meta#261).
  */
 export class FakeTrackElement extends EventTarget {
   label = "";
@@ -39,30 +52,76 @@ export class FakeTrackElement extends EventTarget {
   kind = "";
   src = "";
   loaded = false;
+  video = null;
+  #loadEnded = false;
+  #neverLoads = false;
   track = new FakeTextTrack(this);
   load() {
-    if (this.loaded || !this.src) return;
+    if (this.loaded || this.#neverLoads || !this.src) return;
     this.loaded = true;
     this.dispatchEvent(new Event("load"));
   }
+  /** The load ends with an error. */
+  fail() {
+    if (this.loaded || this.#neverLoads || !this.src) return;
+    this.#loadEnded = true;
+    this.dispatchEvent(new Event("error"));
+  }
+  turnedOff() { if (this.#loadEnded) this.#neverLoads = true; }
   remove() {
+    if (!this.video) return;
+    if (this.src && !this.loaded) this.#loadEnded = true;
+    // Taken out, it counts as a track whose mode has never changed.
+    this.track.modeChanged = false;
     this.video.elements = this.video.elements.filter((element) => element !== this);
     const at = this.video.textTracks.indexOf(this.track);
     if (at >= 0) this.video.textTracks.splice(at, 1);
+    this.video = null;
   }
 }
 
+/**
+ * The `<video>`. With `ownTasks` it does by itself what Chrome does in tasks of its own: after a track was added, while
+ * another one is `showing`, it turns on the first track whose mode has not changed since it was added, a `hidden` one too
+ * (measured, torrent-tv/meta#261), and after a mode changed it raises `change`. Each task is a timer of the page's `window`, so a test that mocks the timers
+ * decides when it runs. An option, because `readiness-observation-gates` counts the timers left in the page's `window`.
+ */
 export class FakeVideo extends EventTarget {
   textTracks = new TrackList();
   elements = [];
   currentTime = 0;
+  #ownTasks;
+  #queued = new Set();
+  constructor({ ownTasks = false } = {}) {
+    super();
+    this.#ownTasks = ownTasks;
+  }
   appendChild(element) {
+    element.remove();
     element.video = this;
     this.elements.push(element);
     this.textTracks.push(element.track);
+    this.#queueTask(this.#turnOnOneTrack);
   }
+  trackModeChanged() { this.#queueTask(this.#raiseChange); }
+  /** One task however often it is asked for before it runs. */
+  #queueTask(task) {
+    if (!this.#ownTasks || this.#queued.has(task)) return;
+    this.#queued.add(task);
+    window.setTimeout(() => {
+      this.#queued.delete(task);
+      task();
+    }, 0);
+  }
+  #turnOnOneTrack = () => {
+    if (!this.textTracks.some((track) => track.mode === "showing")) return;
+    const untouched = this.textTracks.find((track) => !track.modeChanged);
+    if (untouched) untouched.mode = "showing";
+  };
+  #raiseChange = () => { this.textTracks.fireChange(); };
   querySelectorAll() { return [...this.elements]; }
   loadTracks() { for (const element of this.elements) element.load(); }
+  failTracks() { for (const element of this.elements) element.fail(); }
 }
 
 /**
@@ -139,8 +198,8 @@ export const offering = (provider) => async (path) => new Response(path.endsWith
     items: [{ provider, id: "1", language: "en", release: "Film", token: "fake" }] }] })
   : vtt("downloaded"));
 
-/** Announces the film, for which the page then searches the providers. */
-export function announceFilm() {
+/** Announces the film, for which the page then searches the providers; another `tmdbId` makes it search again. */
+export function announceFilm(tmdbId = 1) {
   document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
-    { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 1 } } } } }));
+    { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId } } } } }));
 }
