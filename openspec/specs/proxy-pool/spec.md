@@ -244,7 +244,7 @@ when its tunnel is open.
 ### Requirement: The server keeps no browser signal for a proxy without an open tunnel
 
 When a browser's `offer` names a proxy that has no open tunnel, the server SHALL keep no part of the offer and answer the
-browser `{ type: "proxy-offline", waiting }` with the offer's `connectionId` when it is a string. `waiting` SHALL be `true`
+browser `{ type: "proxy-offline", waiting }` with the offer's `connectionId` when it has one. `waiting` SHALL be `true`
 when the server has a record of that proxy leaving (an entry of `departures`) and `false` otherwise. The server SHALL keep a
 waiting record only for an id it has recorded as departed, one listener for each browser socket; a later offer on the socket
 SHALL replace the socket's listener, and the socket's close SHALL remove it. A `candidate` for such a proxy SHALL be dropped
@@ -276,7 +276,8 @@ had sent. A proxy not in `departures` SHALL get no waiting record, and its regis
 
 #### Scenario: The `connectionId` (AC-55)
 - **WHEN** an offer carries `connectionId: "control-1"`, and in a second case `connectionId: 7`
-- **THEN** `proxy-offline` and `proxy-connected` carry `control-1` in the first case and no `connectionId` in the second
+- **THEN** `proxy-offline` and `proxy-connected` carry `control-1` in the first case; the second offer is dropped with no reply
+  and no wait (`websocket-messages`)
 
 #### Scenario: A listener that throws (AC-55)
 - **GIVEN** two listeners of a departed proxy, the first throwing

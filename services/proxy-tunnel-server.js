@@ -1,4 +1,62 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
+import { isObject, isText, onCheckedMessage, optional, wrongField } from "./websocket-messages.js";
+
+const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
+
+/** The metrics of a `proxy-state` a proxy choice reads; no other is kept. */
+const KEPT_METRICS = ["cpuLoad", "memFree", "encodeSpeedX", "encodeOccupiedCostSec"];
+
+/**
+ * The messages a proxy sends, with the check of each field the server uses
+ * (`openspec/specs/websocket-messages`). The address in `proxy-endpoint` is
+ * checked by `ENDPOINT_CHECKS`: a refused one has its own log line.
+ *
+ * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
+ */
+const TUNNEL_MESSAGES = new Map([
+  ["ping", []],
+  ["rtt-echo", [["sentAt", ({ sentAt }) => Number.isFinite(sentAt)]]],
+  ["proxy-state", [
+    ["metrics", ({ metrics }) => isObject(metrics)],
+    ["metrics.cpuLoad", ({ metrics }) => optional(Number.isFinite)(metrics.cpuLoad)],
+    ["metrics.memFree", ({ metrics }) => optional(Number.isFinite)(metrics.memFree)],
+    ["metrics.encodeSpeedX", ({ metrics }) => metrics.encodeSpeedX === null || optional(Number.isFinite)(metrics.encodeSpeedX)],
+    ["metrics.encodeOccupiedCostSec", ({ metrics }) => optional(Number.isFinite)(metrics.encodeOccupiedCostSec)],
+    ["holds", ({ holds }) => Array.isArray(holds) && holds.every(isObject)],
+    ["holds.infoHash", ({ holds }) => holds.every(({ infoHash }) => isText(infoHash))]
+  ]],
+  ["can-serve-response", [
+    ["requestId", ({ requestId }) => isText(requestId)],
+    ["offer", ({ offer }) => offer === null || optional(isObject)(offer)],
+    ["offer.copy", ({ offer }) => !offer || isNumbers(offer.copy)],
+    ["offer.transcode", ({ offer }) => !offer || isNumbers(offer.transcode)]
+  ]],
+  ["signal", [
+    ["sessionId", ({ sessionId }) => isText(sessionId)],
+    ["signal", ({ signal }) => isObject(signal)],
+    ["signal.type", ({ signal }) => isText(signal.type)],
+    ["signal.sdp", ({ signal }) => (signal.type === "answer" ? isText : optional(isText))(signal.sdp)],
+    ["signal.candidate", ({ signal }) => (signal.type === "candidate" ? isText : optional(isText))(signal.candidate)],
+    ["signal.mid", ({ signal }) => optional(isText)(signal.mid)],
+    ["signal.connectionId", ({ signal }) => optional(isText)(signal.connectionId)]
+  ]],
+  ["proxy-endpoint", []]
+]);
+
+/**
+ * The form of the address a proxy reports (`openspec/specs/proxy-reachability`).
+ * `isIP` accepts an IPv6 zone (`%en0`), which names an interface of one machine
+ * and never an address of the internet.
+ *
+ * @type {import("./websocket-messages.js").FieldCheck[]}
+ */
+const ENDPOINT_CHECKS = [
+  ["endpoint", isObject],
+  ["externalIp", ({ externalIp }) => externalIp === null || (isText(externalIp) && !externalIp.includes("%") && isIP(externalIp) !== 0)],
+  ["externalPort", ({ externalPort }) => Number.isInteger(externalPort) && externalPort >= 1 && externalPort <= 65535],
+  ["protocol", ({ protocol }) => protocol === "TCP" || protocol === "UDP"]
+];
 
 /**
  * The two closes a proxy sends for its own stop, as `[code, reason]`: SIGINT
@@ -136,6 +194,8 @@ export function createProxyTunnelServer() {
   const followingMoves = new WeakSet();
   /** Sockets whose proxy proved its key (torrent-tv/meta#475). */
   const verifiedSockets = new WeakSet();
+  /** Sockets on which a refused address was logged. @type {WeakSet<import("ws").WebSocket>} */
+  const refusedEndpointLogged = new WeakSet();
 
   const connectedProxies = () => {
     const proxies = [];
@@ -193,28 +253,44 @@ export function createProxyTunnelServer() {
   let onEndpointFromProxy = null;
 
   /**
-   * Process a single WebSocket message received from a proxy.
+   * Take the address a proxy reports: only in the form of `ENDPOINT_CHECKS`,
+   * and of it only the three fields. The first one refused on a connection is
+   * logged.
+   *
+   * @param {unknown} endpoint
+   * @param {string} proxyId
+   * @param {import("ws").WebSocket} socket
+   * @returns {void}
+   */
+  function onEndpoint(endpoint, proxyId, socket) {
+    const refused = wrongField(ENDPOINT_CHECKS, endpoint);
+    if (refused === null) {
+      const { externalIp, externalPort, protocol } = endpoint;
+      onEndpointFromProxy?.(proxyId, { externalIp, externalPort, protocol });
+    } else if (!refusedEndpointLogged.has(socket)) {
+      refusedEndpointLogged.add(socket);
+      console.log(`[reachability] ${JSON.stringify(proxyId)}: endpoint refused (${refused})`);
+    }
+  }
+
+  /**
+   * Process a single message received from a proxy, already checked against
+   * `TUNNEL_MESSAGES`.
    * Routes the message to the correct pending request by requestId,
    * or forwards WebRTC signal / endpoint messages to their handlers.
    *
-   * @param {Buffer | string} rawData
+   * @param {any} message
    * @param {string} proxyId - The proxy that owns this tunnel connection.
+   * @param {import("ws").WebSocket} socket
    * @returns {void}
    */
-  function onMessage(rawData, proxyId, socket = null) {
-    let message;
-    try {
-      message = JSON.parse(rawData.toString());
-    } catch {
-      return;
-    }
-
+  function onMessage(message, proxyId, socket) {
     // Keepalive ping from the proxy, answered with a probe the proxy echoes at
     // once: the echo measures the tunnel round trip on this server's own clock,
     // with no timer of its own. A message and not a WebSocket ping frame: on
     // the field path (Cloudflare, nginx) a ping frame's pong never came back.
     if (message.type === "ping") {
-      if (socket && socket.readyState === 1 /* OPEN */) {
+      if (socket.readyState === 1 /* OPEN */) {
         socket.send(JSON.stringify({ type: "rtt-probe", sentAt: Date.now() }));
       }
       return;
@@ -222,8 +298,8 @@ export function createProxyTunnelServer() {
 
     // The proxy's echo of that probe.
     if (message.type === "rtt-echo") {
-      const sentAt = Number(message.sentAt);
-      if (Number.isFinite(sentAt) && sentAt <= Date.now() && connections.get(proxyId) === socket) {
+      const { sentAt } = message;
+      if (sentAt <= Date.now() && connections.get(proxyId) === socket) {
         roundTrips.set(proxyId, Date.now() - sentAt);
       }
       return;
@@ -231,9 +307,10 @@ export function createProxyTunnelServer() {
 
     // What the proxy says about itself, sent when it changes.
     if (message.type === "proxy-state") {
+      const kept = KEPT_METRICS.filter((name) => message.metrics[name] !== undefined);
       states.set(proxyId, {
-        metrics: message.metrics && typeof message.metrics === "object" ? message.metrics : {},
-        holds: Array.isArray(message.holds) ? message.holds : [],
+        metrics: Object.fromEntries(kept.map((name) => [name, message.metrics[name]])),
+        holds: message.holds,
         receivedAt: Date.now()
       });
       return;
@@ -241,9 +318,7 @@ export function createProxyTunnelServer() {
 
     // Endpoint report from proxy (UPnP-mapped external endpoint).
     if (message.type === "proxy-endpoint") {
-      if (message.endpoint && onEndpointFromProxy) {
-        onEndpointFromProxy(proxyId, message.endpoint);
-      }
+      onEndpoint(message.endpoint, proxyId, socket);
       return;
     }
 
@@ -253,16 +328,15 @@ export function createProxyTunnelServer() {
       const pending = pendingCanServeRequests.get(message.requestId);
       if (pending) {
         pendingCanServeRequests.delete(message.requestId);
-        pending.resolve({ offer: message.offer ?? null, rttMs: Date.now() - pending.sentAt });
+        const offer = message.offer ? { copy: message.offer.copy, transcode: message.offer.transcode } : null;
+        pending.resolve({ offer, rttMs: Date.now() - pending.sentAt });
       }
       return;
     }
 
     // WebRTC signalling: forward proxy → browser via signal hub.
     if (message.type === "signal") {
-      if (typeof message.sessionId === "string" && message.signal && onSignalFromProxy) {
-        onSignalFromProxy(message.sessionId, message.signal);
-      }
+      onSignalFromProxy?.(message.sessionId, message.signal);
     }
   }
 
@@ -297,7 +371,11 @@ export function createProxyTunnelServer() {
       if (followsMoves) {
         followingMoves.add(socket);
       }
-      socket.on("message", (data) => onMessage(data, proxyId, socket));
+      onCheckedMessage(socket, {
+        name: `[tunnel] ${JSON.stringify(proxyId)}`,
+        types: TUNNEL_MESSAGES,
+        handle: (message) => onMessage(message, proxyId, socket)
+      });
       socket.on("close", (code, reason) => {
         if (connections.get(proxyId) === socket) {
           connections.delete(proxyId);

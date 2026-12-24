@@ -7,6 +7,28 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isText, onCheckedMessage, optional } from "./websocket-messages.js";
+
+/** @type {import("./websocket-messages.js").FieldCheck} */
+const PROXY_ID = ["proxyId", ({ proxyId }) => isText(proxyId) && proxyId !== ""];
+/** @type {import("./websocket-messages.js").FieldCheck} */
+const CONNECTION_ID = ["connectionId", ({ connectionId }) => optional(isText)(connectionId)];
+
+/**
+ * The messages a page sends, with the check of each field
+ * (`openspec/specs/websocket-messages`).
+ *
+ * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
+ */
+const PAGE_MESSAGES = new Map([
+  ["offer", [PROXY_ID, ["sdp", ({ sdp }) => isText(sdp)], CONNECTION_ID]],
+  ["candidate", [
+    PROXY_ID,
+    ["candidate", ({ candidate }) => isText(candidate)],
+    ["mid", ({ mid }) => optional(isText)(mid)],
+    CONNECTION_ID
+  ]]
+]);
 
 /**
  * @typedef {Object} SignalHub
@@ -47,21 +69,11 @@ export function createSignalHub() {
       // Send the session ID to the browser immediately so it can include it in signals.
       socket.send(JSON.stringify({ type: "session", sessionId }));
 
-      socket.on("message", (rawData) => {
-        let message;
-        try {
-          message = JSON.parse(rawData.toString());
-        } catch {
-          return;
-        }
-        const proxyId = typeof message.proxyId === "string" ? message.proxyId : "";
-        if (!proxyId) {
-          return;
-        }
-        // Forward offer / candidate from browser to proxy.
-        if (message.type === "offer" || message.type === "candidate") {
-          onSignal(sessionId, proxyId, message);
-        }
+      // Forward offer / candidate from browser to proxy.
+      onCheckedMessage(socket, {
+        name: `[signal] session ${JSON.stringify(sessionId.slice(0, 8))}`,
+        types: PAGE_MESSAGES,
+        handle: (message) => onSignal(sessionId, message.proxyId, message)
       });
 
       socket.on("close", () => {

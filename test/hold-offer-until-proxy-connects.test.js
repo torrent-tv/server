@@ -306,14 +306,14 @@ test("proxy-offline and proxy-connected carry the connectionId of the offer when
     ]);
   });
 
-test("proxy-offline and proxy-connected carry no connectionId when the offer's is not a string",
-  BOUND, (t) => {
+test("an offer whose connectionId is not a string gets no reply and starts no wait",
+  { ...BOUND }, (t) => {
     const { openBrowser, departProxy, connectProxy } = world(t);
     departProxy("proxy-a");
     const browser = openBrowser();
     browser.says(offerOf({ connectionId: 7 }));
     connectProxy("proxy-a");
-    assert.deepEqual(toldTo(browser), [{ type: "proxy-offline", waiting: true }, { type: "proxy-connected" }]);
+    assert.deepEqual(toldTo(browser), []);
   });
 
 test("a candidate for a proxy that left gets no reply and starts no wait", BOUND, (t) => {

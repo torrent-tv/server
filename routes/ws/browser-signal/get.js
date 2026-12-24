@@ -2,8 +2,9 @@
  * WebSocket route handler for browser-side WebRTC signalling.
  *
  * The browser connects here to exchange SDP offers/answers and ICE
- * candidates with a proxy. The server acts as a pure relay — it never
- * inspects the WebRTC payloads, only routes them by sessionId.
+ * candidates with a proxy. The server acts as a pure relay — it checks the
+ * type of each field (`services/signal-hub.js`), never reads the WebRTC
+ * payloads, and routes them by sessionId.
  *
  * Flow:
  *   1. Browser connects → server sends { type: "session", sessionId }
@@ -17,7 +18,7 @@
  * before it connects) gets nothing, and the server keeps nothing the browser
  * sent (torrent-tv/meta#247 item 11 step 6):
  *   - An `offer` for it is answered { type: "proxy-offline", waiting }, with
- *     the offer's `connectionId` when it is a string. `waiting` is true when
+ *     the offer's `connectionId` when it has one. `waiting` is true when
  *     the server recorded that proxy leaving, and then the socket has one
  *     listener for the proxy's next registration; a later offer on the socket
  *     replaces it and the socket's close removes it.
@@ -38,15 +39,15 @@ export function handleWsBrowserSignal(socket, _req, { signalHub, tunnelServer })
   let stopWaiting = null;
   signalHub.registerBrowser(socket, (sessionId, proxyId, signal) => {
     if (tunnelServer.sendSignal(proxyId, sessionId, signal) || signal.type !== "offer") return;
-    const connectionId = typeof signal.connectionId === "string" ? { connectionId: signal.connectionId } : {};
+    const { connectionId } = signal;
     const offeredAt = Date.now();
     stopWaiting?.();
     stopWaiting = tunnelServer.whenConnected(proxyId, () => {
       stopWaiting = null;
-      signalHub.forwardToBrowser(sessionId, { type: "proxy-connected", ...connectionId });
+      signalHub.forwardToBrowser(sessionId, { type: "proxy-connected", connectionId });
       console.log(`[signal] session ${JSON.stringify(sessionId.slice(0, 8))} told proxy ${JSON.stringify(proxyId.slice(0, 8))} connected ${Date.now() - offeredAt} ms after its offer found no tunnel`);
     });
-    signalHub.forwardToBrowser(sessionId, { type: "proxy-offline", waiting: stopWaiting !== null, ...connectionId });
+    signalHub.forwardToBrowser(sessionId, { type: "proxy-offline", waiting: stopWaiting !== null, connectionId });
   });
   socket.on("close", () => {
     stopWaiting?.();
