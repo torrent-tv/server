@@ -76,7 +76,7 @@ export function fakeTransport({ honoursAbort = true } = {}) {
     requests,
     fetch(url, options = {}) {
       return new Promise((resolve, reject) => {
-        const request = { url, options, resolve, settled: false };
+        const request = { url, options, resolve, reject, settled: false };
         if (honoursAbort) {
           options.signal?.addEventListener("abort", () => {
             if (!request.settled) reject(options.signal.reason);
@@ -99,6 +99,12 @@ export function fakeTransport({ honoursAbort = true } = {}) {
 export function answer(request, { status = 200, body = "", headers = {} } = {}) {
   request.settled = true;
   request.resolve(new Response(status === 202 ? null : body, { status, headers }));
+}
+
+/** The request ends without an answer, as one does whose connection is lost. */
+export function fail(request) {
+  request.settled = true;
+  request.reject(new Error("Data channel request timed out."));
 }
 
 export function vtt(...lines) {

@@ -13,7 +13,7 @@
  */
 
 import { containerDefaultSubtitleIndex } from "./subtitle-utils.js";
-import { findTrackByIdentity, sameTrackIdentity, trackIdentity } from "./track-memory.js";
+import { sameTrackIdentity, trackIdentity } from "./track-memory.js";
 import { trackLanguageCode, trackLanguageTag } from "./track-language.js";
 
 /**
@@ -46,33 +46,39 @@ export function embeddedSubtitleIdentity(track) {
  * What the file opens with, in order:
  *
  * 1. the viewer's own choice in the previous episode, where this file carries
- *    its exact counterpart — turning subtitles off is such a choice too;
+ *    its exact counterpart — turning subtitles off is such a choice too. Several
+ *    tracks may share a language and a title; the first embedded one is taken,
+ *    or, without one, the first subtitle file that loads (torrent-tv/meta#261);
  * 2. the container's `FlagDefault`, where the viewer chose nothing or nothing
  *    here answers what they chose.
  *
  * @param {{ tracks?: object[], sidecars?: object[],
  *   remembered?: { code: string, releaser: string | null } | { off: true } | null }} file
- * @returns {{ off: true } | { identity: { code: string, releaser: string | null } } | { planIndex: number } | null}
- *   null when nothing is to be shown.
+ * @returns {{ off: true } | { planIndex: number } | { fileIndexes: number[] } | null}
+ *   `planIndex` names an embedded track. `fileIndexes` are the subtitle files
+ *   that answer the choice, in the plan's order, of which the first that loads
+ *   is shown: the proxy also lists formats it cannot convert, and a fetch can
+ *   fail. Null when nothing is to be shown.
  */
 export function subtitleStartChoice({ tracks = [], sidecars = [], remembered = null } = {}) {
   if (remembered?.off === true) {
     return { off: true };
   }
-  // Every track the file can offer, as one list: a remembered choice with no
-  // counterpart here falls back to the container's default, which no single
-  // track can tell. Built from what the file DECLARES, because the tracks are
-  // attached over time — a subtitle file costs a fetch.
+  // Searched in what the file DECLARES, because the tracks are attached over
+  // time — a subtitle file costs a fetch — and which is the first must not
+  // depend on which has loaded.
   if (remembered) {
-    const identities = [
-      ...offeredSubtitleTracks(tracks).map(embeddedSubtitleIdentity),
-      ...(Array.isArray(sidecars) ? sidecars : []).map((sub) => trackIdentity({
-        code: sub?.naming?.code ?? "und",
-        releaser: sub?.naming?.releaser ?? null
-      }))
-    ];
-    if (findTrackByIdentity(identities, remembered) >= 0) {
-      return { identity: remembered };
+    const embedded = offeredSubtitleTracks(tracks)
+      .find((track) => sameTrackIdentity(embeddedSubtitleIdentity(track), remembered));
+    if (embedded) {
+      return { planIndex: embedded.index };
+    }
+    const files = (Array.isArray(sidecars) ? sidecars : []).filter((sub) => sameTrackIdentity(trackIdentity({
+      code: sub?.naming?.code ?? "und",
+      releaser: sub?.naming?.releaser ?? null
+    }), remembered));
+    if (files.length > 0) {
+      return { fileIndexes: files.map((sub) => sub.fileIndex) };
     }
   }
   const planIndex = containerDefaultSubtitleIndex(tracks);
@@ -88,14 +94,10 @@ export function subtitleStartChoice({ tracks = [], sidecars = [], remembered = n
  */
 export function embeddedStartTrackIndex(file) {
   const choice = subtitleStartChoice(file);
-  const offered = offeredSubtitleTracks(file?.tracks);
-  if (choice && "planIndex" in choice) {
-    return offered.some((track) => track.index === choice.planIndex) ? choice.planIndex : null;
+  if (choice === null || !("planIndex" in choice)) {
+    return null;
   }
-  if (choice && "identity" in choice) {
-    return offered.find((track) => sameTrackIdentity(embeddedSubtitleIdentity(track), choice.identity))?.index ?? null;
-  }
-  return null;
+  return offeredSubtitleTracks(file?.tracks).some((track) => track.index === choice.planIndex) ? choice.planIndex : null;
 }
 
 /**
