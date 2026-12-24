@@ -70,8 +70,21 @@ export class SubtitlePlayback {
    * @type {Map<string, { textTrack: TextTrack, planIndex: number | null }>}
    */
   #menuEntries = new Map();
-  /** @type {string | null} The key the viewer chose last in this file. */
+  /**
+   * The key of the track the viewer chose last in this file, in the menu or in
+   * the browser's own controls. Turning subtitles off keeps it.
+   *
+   * @type {string | null}
+   */
   #lastChosenKey = null;
+  /**
+   * The key of the track this file opened with, null while none has been shown.
+   * Kept because the rule cannot name it again once the viewer has turned it
+   * off: off is then the choice the rule starts from.
+   *
+   * @type {string | null}
+   */
+  #openedWithKey = null;
   /**
    * What the viewer has chosen in THIS file: the track itself, null for off,
    * undefined while nothing has been chosen here. The language and title of
@@ -321,6 +334,7 @@ export class SubtitlePlayback {
     this.#subtitleSelectionPending = Promise.resolve();
     this.#menuEntries.clear();
     this.#lastChosenKey = null;
+    this.#openedWithKey = null;
     this.#chosenHere = undefined;
     this.#cuesById.clear();
     this.#embeddedTextTracks.clear();
@@ -375,9 +389,6 @@ export class SubtitlePlayback {
       return;
     }
     const chosen = typeof key === "string" && this.#menuEntries.has(key) ? key : "";
-    if (chosen) {
-      this.#lastChosenKey = chosen;
-    }
     this.#recordChoice(chosen ? this.#menuEntries.get(chosen).textTrack : null);
     for (const [entryKey, entry] of this.#menuEntries) {
       const wanted = entryKey === chosen ? "showing" : "disabled";
@@ -393,19 +404,14 @@ export class SubtitlePlayback {
 
   /**
    * The subtitles key: off if anything is showing, otherwise on — the track
-   * chosen last in this file, else the one this file would open with, else the
-   * first.
+   * chosen last in this file, else the one this file opened with or would open
+   * with, else the first.
    *
    * @returns {void}
    */
   toggle() {
-    let preferredKey = null;
-    for (const [key, entry] of this.#menuEntries) {
-      if (this.#subtitleShouldShow(entry.textTrack, entry)) {
-        preferredKey = key;
-        break;
-      }
-    }
+    const preferredKey = this.#openedWithKey ??
+      this.#menuKeyWhere((entry) => this.#subtitleShouldShow(entry.textTrack, entry));
     this.select(subtitleToggleKey({
       entries: this.#menuEntriesNow(),
       lastChosenKey: this.#lastChosenKey,
@@ -1624,7 +1630,10 @@ export class SubtitlePlayback {
     if (this.#subtitleShouldShow(textTrack, source)) {
       this.#subtitleShowingWeApplied = textTrack;
       // A choice made in this file was reported when it was made.
-      if (this.#chosenHere === undefined) this.#reportSubtitleSelection(this.#menuEntryOf(textTrack));
+      if (this.#chosenHere === undefined) {
+        this.#openedWithKey = this.#menuKeyWhere((entry) => entry.textTrack === textTrack);
+        this.#reportSubtitleSelection(this.#menuEntryOf(textTrack));
+      }
     } else if (this.#start.state === "reporting" && this.#start.epoch === epoch && source.planIndex === this.#start.trackIndex) {
       // The plan said the file opens with this track, and by now it is not the
       // one to show. Nothing will report it, so nothing may wait for it.
@@ -1721,14 +1730,26 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Record what the viewer has just chosen: the track itself for this file, and
-   * its language and title, or off, for the next episode to open with.
+   * @param {(entry: { textTrack: TextTrack, planIndex: number | null, fileIndex?: number }) => boolean} wanted
+   * @returns {string | null} The key of the first menu entry that is wanted.
+   */
+  #menuKeyWhere(wanted) {
+    return [...this.#menuEntries].find(([, entry]) => wanted(entry))?.[0] ?? null;
+  }
+
+  /**
+   * Record what the viewer has just chosen: the track itself for this file, its
+   * key for the subtitles key to turn it on again, and its language and title,
+   * or off, for the next episode to open with.
    *
    * @param {TextTrack | null} textTrack - null for off.
    * @returns {void}
    */
   #recordChoice(textTrack) {
     this.#chosenHere = textTrack;
+    if (textTrack !== null) {
+      this.#lastChosenKey = this.#menuKeyWhere((entry) => entry.textTrack === textTrack);
+    }
     // The `change` this choice raises is then not taken for another one.
     this.#subtitleShowingWeApplied = textTrack;
     this.#rememberedSubtitle = textTrack === null
