@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 
@@ -84,7 +85,7 @@ function fakeServer() {
 
 /** Serve one role's `/internal/hand-over` on a port of its own. */
 async function listenFor(role) {
-  const server = new WebSocketServer({ port: 0 });
+  const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await new Promise((resolve) => { server.on("listening", resolve); });
   server.on("connection", (socket) => role.acceptPeer(socket));
   return { url: `ws://127.0.0.1:${server.address().port}`, close: () => new Promise((resolve) => { for (const c of server.clients) c.terminate(); server.close(() => resolve()); }) };
@@ -124,6 +125,7 @@ test("a release hands over: proxies move first, pages never go unanswered", asyn
   // Sample, on every tick, whether some instance accepts pages.
   let gap = false;
   let sampling = true;
+  t.after(() => { sampling = false; });
   const sample = () => {
     if (!oldRole.acceptsPages() && !newRole.acceptsPages()) gap = true;
     if (sampling) setImmediate(sample);
@@ -226,4 +228,240 @@ test("an older instance starting beside a newer one stands by", async (t) => {
   await waitFor(() => previousRole.describe().state === InstanceState.STANDBY, "the older instance standing by");
   assert.equal(currentRole.describe().state, InstanceState.SERVING);
   assert.equal(previousRole.acceptsPages(), false);
+});
+
+// The messages of a handover (torrent-tv/meta#574, criterion 2.6; `server-handover`).
+
+const BOUND = { timeout: 5_000 };
+const SLOT_LENGTH = 64;
+
+/** A fake `ws` socket. `receive` gives it a text or a message; what the server throws is kept in `thrown`. */
+function fakeSocket() {
+  const socket = new EventEmitter();
+  Object.assign(socket, { readyState: 1, sent: [], closed: false, thrown: [] });
+  socket.send = (data) => { socket.sent.push(JSON.parse(data)); };
+  socket.close = () => {
+    socket.closed = true;
+    socket.readyState = 2;
+  };
+  socket.receive = (message) => {
+    try {
+      socket.emit("message", Buffer.from(typeof message === "string" ? message : JSON.stringify(message)));
+    } catch (error) {
+      socket.thrown.push(error.message);
+    }
+  };
+  return socket;
+}
+
+/** One turn of the event loop: every promise already resolved has run its callbacks. */
+const turn = () => new Promise((resolve) => { setImmediate(resolve); });
+
+const keepLines = (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (line) => { lines.push(line); });
+  return lines;
+};
+
+/** An instance that serves in slot b, holding the tunnels of `followers`, and its peer's connection. */
+async function servingInstance(t, followers = []) {
+  const lines = keepLines(t);
+  const server = fakeServer();
+  const role = createInstanceRole({
+    slot: "b", version: "0.40.0", peerUrl: null, tunnelServer: server.tunnelServer, signalHub: server.signalHub, connectDeadlineMs: 0
+  });
+  await role.start();
+  for (const id of followers) server.connect(id, true);
+  const connect = () => {
+    const socket = fakeSocket();
+    role.acceptPeer(socket);
+    return socket;
+  };
+  lines.length = 0;
+  return { role, lines, connect, state: () => role.describe().state };
+}
+
+/** An instance that starts in slot b, connected to its peer. */
+async function startingInstance(t) {
+  const lines = keepLines(t);
+  const server = fakeServer();
+  const socket = fakeSocket();
+  const role = createInstanceRole({
+    slot: "b", version: "0.40.0", peerUrl: "ws://peer", tunnelServer: server.tunnelServer, signalHub: server.signalHub,
+    connectDeadlineMs: 0, connectPeer: () => socket
+  });
+  await role.start();
+  socket.emit("open");
+  return { lines, socket, state: () => role.describe().state };
+}
+
+const STATE = { type: "state", state: "serving", slot: "a", version: "0.39.0" };
+const TAKE_OVER = { type: "take-over", slot: "a" };
+const dropped = (reason) => `[instance b] peer: message dropped (${reason})`;
+const drops = (lines) => lines.filter((line) => line.includes("dropped"));
+
+const WRONG_TEXTS = [null, true, 7, { toString: 1 }, ["a"]];
+const WRONG_STATES = [undefined, ...WRONG_TEXTS, "", "SERVING", "constructor"];
+
+/** Messages both instances drop, with the reason their line names. */
+const NO_MESSAGES = [
+  ["", "no type"], ["not json", "no type"], ["null", "no type"], ["7", "no type"], ["[]", "no type"], ["{}", "no type"],
+  ['{"type":7}', "no type"], ['{"type":{"toString":1}}', "no type"],
+  ['{"type":"unknown"}', '"unknown": unknown type'], ['{"type":"constructor"}', '"constructor": unknown type']
+];
+
+test("the instance asked drops a text that is no message of a handover, and hands over", { ...BOUND }, async (t) => {
+  for (const [text, reason] of NO_MESSAGES) {
+    const { lines, connect, state } = await servingInstance(t, ["proxy-1"]);
+    const peer = connect();
+    for (const message of [text, { type: "hello" }, text, TAKE_OVER, text, { type: "arrived", proxyId: "proxy-1" }]) peer.receive(message);
+    await turn();
+    assert.deepEqual({ thrown: peer.thrown, closed: peer.closed }, { thrown: [], closed: false }, text);
+    assert.deepEqual(peer.sent.map(({ type }) => type), ["state", "serve"], text);
+    peer.receive({ type: "serving" });
+    assert.equal(state(), InstanceState.DRAINING, text);
+    assert.deepEqual(drops(lines), [dropped(reason)]);
+  }
+});
+
+test("a take-over with a wrong slot has no effect, and the next one is taken", { ...BOUND }, async (t) => {
+  for (const slot of WRONG_TEXTS) {
+    const { lines, connect, state } = await servingInstance(t, ["proxy-1"]);
+    const peer = connect();
+    peer.receive({ type: "take-over", slot });
+    assert.equal(state(), InstanceState.SERVING, JSON.stringify(slot));
+    assert.deepEqual(lines, [dropped('"take-over": slot')]);
+    peer.receive(TAKE_OVER);
+    assert.equal(state(), InstanceState.HANDING_OVER);
+  }
+});
+
+test("a take-over without a slot is taken", { ...BOUND }, async (t) => {
+  const { lines, connect, state } = await servingInstance(t, ["proxy-1"]);
+  connect().receive({ type: "take-over" });
+  assert.equal(state(), InstanceState.HANDING_OVER);
+  assert.deepEqual(lines, ["[instance b] handing over to slot ?; asking 1 proxy(ies) to move"]);
+});
+
+test("an arrived with a wrong proxyId counts for no proxy, and the next one is taken", { ...BOUND }, async (t) => {
+  for (const proxyId of [undefined, ...WRONG_TEXTS]) {
+    // The proxy waited for has the id a conversion of the wrong value to a text would give.
+    const id = proxyId?.toString === 1 ? "proxy-1" : String(proxyId);
+    const { lines, connect } = await servingInstance(t, [id]);
+    const peer = connect();
+    peer.receive(TAKE_OVER);
+    peer.receive({ type: "arrived", proxyId });
+    await turn();
+    assert.deepEqual({ sent: peer.sent, thrown: peer.thrown }, { sent: [], thrown: [] }, JSON.stringify(proxyId));
+    assert.deepEqual(drops(lines), [dropped('"arrived": proxyId')]);
+    peer.receive({ type: "arrived", proxyId: id });
+    await turn();
+    assert.deepEqual(peer.sent, [{ type: "serve" }]);
+  }
+});
+
+test("the instance asked says serve only when every proxy it waits for has arrived", { ...BOUND }, async (t) => {
+  const { connect } = await servingInstance(t, ["proxy-1", "proxy-2"]);
+  const peer = connect();
+  for (const message of [TAKE_OVER, { type: "arrived", proxyId: "proxy-1" }]) peer.receive(message);
+  await turn();
+  assert.deepEqual(peer.sent, []);
+  peer.receive({ type: "arrived", proxyId: "proxy-2" });
+  await turn();
+  assert.deepEqual(peer.sent, [{ type: "serve" }]);
+});
+
+test("the first message dropped on each connection of the peer writes a line", { ...BOUND }, async (t) => {
+  const { lines, connect } = await servingInstance(t);
+  const first = connect();
+  first.receive({ type: "take-over", slot: 7 });
+  first.receive("{}");
+  connect().receive("{}");
+  assert.deepEqual(lines, [dropped('"take-over": slot'), dropped("no type")]);
+});
+
+test("the starting instance drops a text that is no message of a handover, and takes over", { ...BOUND }, async (t) => {
+  for (const [text, reason] of NO_MESSAGES) {
+    const { lines, socket, state } = await startingInstance(t);
+    for (const message of [text, STATE, text, { type: "serve" }]) socket.receive(message);
+    await turn();
+    assert.deepEqual(socket.thrown, [], text);
+    assert.deepEqual(socket.sent.map(({ type }) => type), ["hello", "take-over", "serving"], text);
+    assert.equal(state(), InstanceState.SERVING, text);
+    assert.deepEqual(drops(lines), [dropped(reason)]);
+  }
+});
+
+for (const [field, values] of [["state", WRONG_STATES], ["slot", [undefined, ...WRONG_TEXTS]], ["version", [undefined, ...WRONG_TEXTS]]]) {
+  test(`a state with a wrong ${field} decides nothing, and the next one is taken`, { ...BOUND }, async (t) => {
+    for (const value of values) {
+      const { lines, socket, state } = await startingInstance(t);
+      socket.receive({ ...STATE, [field]: value });
+      await turn();
+      const said = JSON.stringify(value);
+      assert.deepEqual({ state: state(), closed: socket.closed }, { state: InstanceState.STARTING, closed: false }, said);
+      assert.deepEqual(lines, [dropped(`"state": ${field}`)], said);
+      socket.receive(STATE);
+      assert.equal(state(), InstanceState.TAKING_OVER);
+    }
+  });
+}
+
+test("each state an instance can be in is taken from the peer", { ...BOUND }, async (t) => {
+  for (const peerState of Object.values(InstanceState)) {
+    const { lines, socket, state } = await startingInstance(t);
+    socket.receive({ ...STATE, state: peerState });
+    await turn();
+    assert.notEqual(state(), InstanceState.STARTING, peerState);
+    assert.deepEqual(drops(lines), []);
+  }
+});
+
+test("a refused with a wrong state does not end the handover, and the next one does", { ...BOUND }, async (t) => {
+  for (const value of WRONG_STATES) {
+    const { lines, socket, state } = await startingInstance(t);
+    socket.receive(STATE);
+    socket.receive({ type: "refused", state: value });
+    await turn();
+    assert.equal(state(), InstanceState.TAKING_OVER, JSON.stringify(value));
+    assert.deepEqual(drops(lines), [dropped('"refused": state')]);
+    socket.receive({ type: "refused", state: "standby" });
+    await turn();
+    assert.equal(state(), InstanceState.SERVING);
+  }
+});
+
+test("an instance whose peer goes away after a state that was dropped serves", { ...BOUND }, async (t) => {
+  const { socket, state } = await startingInstance(t);
+  socket.receive({ ...STATE, state: null });
+  socket.emit("close");
+  await turn();
+  assert.equal(state(), InstanceState.SERVING);
+});
+
+test("an instance whose peer goes away without having said its state serves", { ...BOUND }, async (t) => {
+  for (const message of [{ type: "serve" }, { type: "refused", state: "standby" }]) {
+    const { socket, state } = await startingInstance(t);
+    socket.receive(message);
+    await turn();
+    assert.equal(state(), InstanceState.STARTING);
+    socket.emit("close");
+    await turn();
+    assert.equal(state(), InstanceState.SERVING, message.type);
+  }
+});
+
+test("what the peer says of itself stands on one line, escaped and cut", { ...BOUND }, async (t) => {
+  const long = `a\n"b" ${"x".repeat(1_000)}`;
+  const written = JSON.stringify(long.slice(0, SLOT_LENGTH));
+  const starting = await startingInstance(t);
+  starting.socket.receive({ ...STATE, slot: long, version: long });
+  await turn();
+  const serving = await servingInstance(t, ["proxy-1"]);
+  serving.connect().receive({ type: "take-over", slot: long });
+  for (const [lines, count] of [[starting.lines, 2], [serving.lines, 1]]) {
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].split(written).length - 1, count, lines[0]);
+    assert.doesNotMatch(lines[0], /\n|x{65}/);
+  }
 });

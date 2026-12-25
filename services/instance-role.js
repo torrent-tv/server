@@ -29,6 +29,7 @@
  */
 
 import { WebSocket } from "ws";
+import { isText, onCheckedMessage, optional } from "./websocket-messages.js";
 
 export const InstanceState = Object.freeze({
   STARTING: "starting",
@@ -38,6 +39,42 @@ export const InstanceState = Object.freeze({
   HANDING_OVER: "handing-over",
   DRAINING: "draining"
 });
+
+/** How much of the peer's `slot` and `version` a log line holds (`server-handover`). */
+const LOGGED_PEER_TEXT_LENGTH = 64;
+
+/** @param {string} text - What the peer says of itself. */
+const quoted = (text) => JSON.stringify(text.slice(0, LOGGED_PEER_TEXT_LENGTH));
+
+const isState = (value) => Object.values(InstanceState).includes(value);
+
+/**
+ * The messages the instance asked takes from a starting one, with the check of
+ * each field it uses (`server-handover`).
+ *
+ * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
+ */
+const ASKED_MESSAGES = new Map([
+  ["hello", []],
+  ["take-over", [["slot", ({ slot }) => optional(isText)(slot)]]],
+  ["arrived", [["proxyId", ({ proxyId }) => isText(proxyId)]]],
+  ["serving", []]
+]);
+
+/**
+ * The messages a starting instance takes from the one it asked.
+ *
+ * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
+ */
+const STARTER_MESSAGES = new Map([
+  ["state", [
+    ["state", ({ state }) => isState(state)],
+    ["slot", ({ slot }) => isText(slot)],
+    ["version", ({ version }) => isText(version)]
+  ]],
+  ["serve", []],
+  ["refused", [["state", ({ state }) => isState(state)]]]
+]);
 
 /**
  * Compare two dotted version strings numerically.
@@ -155,6 +192,7 @@ export function createInstanceRole({
   let left = false;
 
   const say = (line) => log(`[instance ${slot}] ${line}`);
+  const peerName = `[instance ${slot}] peer`;
   const send = (socket, message) => {
     if (socket?.readyState === 1 /* OPEN */) {
       socket.send(JSON.stringify(message));
@@ -206,7 +244,7 @@ export function createInstanceRole({
   async function onStarterMessage(socket, message) {
     if (message.type === "state" && state === InstanceState.STARTING) {
       const decision = decideOnPeer({ version, slot }, message);
-      say(`the peer (slot ${message.slot}, v${message.version}) is ${message.state}: ${decision}`);
+      say(`the peer (slot ${quoted(message.slot)}, version ${quoted(message.version)}) is ${message.state}: ${decision}`);
       if (decision === "serve") {
         socket.close(1000, "done");
         await becomeServing(`the peer is ${message.state}`);
@@ -249,17 +287,15 @@ export function createInstanceRole({
       socket.on("open", () => {
         send(socket, { type: "hello", slot, version });
       });
-      socket.on("message", (data) => {
-        let message;
-        try {
-          message = JSON.parse(data.toString());
-        } catch {
-          return;
+      onCheckedMessage(socket, {
+        name: peerName,
+        types: STARTER_MESSAGES,
+        handle(message) {
+          if (message.type === "state") {
+            answered = true;
+          }
+          void onStarterMessage(socket, message);
         }
-        if (message.type === "state") {
-          answered = true;
-        }
-        void onStarterMessage(socket, message);
       });
       const ended = (reason) => {
         if (!answered) {
@@ -275,42 +311,40 @@ export function createInstanceRole({
     },
 
     acceptPeer(socket) {
-      socket.on("message", (data) => {
-        let message;
-        try {
-          message = JSON.parse(data.toString());
-        } catch {
-          return;
-        }
-        if (message.type === "hello") {
-          send(socket, { type: "state", state, slot, version });
-          return;
-        }
-        if (message.type === "take-over") {
-          if (state !== InstanceState.SERVING) {
-            send(socket, { type: "refused", state });
+      onCheckedMessage(socket, {
+        name: peerName,
+        types: ASKED_MESSAGES,
+        handle(message) {
+          if (message.type === "hello") {
+            send(socket, { type: "state", state, slot, version });
             return;
           }
-          state = InstanceState.HANDING_OVER;
-          handingOverTo = socket;
-          serveSent = false;
-          const followers = tunnelServer.connectedProxies().filter((proxy) => proxy.followsMoves);
-          waitingFor = new Set(followers.map((proxy) => proxy.proxyId));
-          say(`handing over to slot ${message.slot ?? "?"}; asking ${followers.length} proxy(ies) to move`);
-          for (const { proxyId } of followers) {
-            tunnelServer.askToMove(proxyId);
+          if (message.type === "take-over") {
+            if (state !== InstanceState.SERVING) {
+              send(socket, { type: "refused", state });
+              return;
+            }
+            state = InstanceState.HANDING_OVER;
+            handingOverTo = socket;
+            serveSent = false;
+            const followers = tunnelServer.connectedProxies().filter((proxy) => proxy.followsMoves);
+            waitingFor = new Set(followers.map((proxy) => proxy.proxyId));
+            say(`handing over to slot ${message.slot === undefined ? "?" : quoted(message.slot)}; asking ${followers.length} proxy(ies) to move`);
+            for (const { proxyId } of followers) {
+              tunnelServer.askToMove(proxyId);
+            }
+            void checkHandedOver();
+            return;
           }
-          void checkHandedOver();
-          return;
-        }
-        if (message.type === "arrived" && socket === handingOverTo && waitingFor) {
-          waitingFor.delete(String(message.proxyId));
-          void checkHandedOver();
-          return;
-        }
-        if (message.type === "serving" && socket === handingOverTo && state === InstanceState.HANDING_OVER) {
-          handingOverTo = null;
-          startDraining();
+          if (message.type === "arrived" && socket === handingOverTo && waitingFor) {
+            waitingFor.delete(message.proxyId);
+            void checkHandedOver();
+            return;
+          }
+          if (message.type === "serving" && socket === handingOverTo && state === InstanceState.HANDING_OVER) {
+            handingOverTo = null;
+            startDraining();
+          }
         }
       });
       socket.on("close", () => {
