@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import * as pictureHolds from "../public/domain/picture-holds.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
@@ -62,10 +63,11 @@ function assertDecidedByGate(consulted, where) {
  * time it is asked; after the third question the playback is cancelled, which
  * is how a wait that never releases ends here.
  */
+const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
 async function startOn(readiness) {
   const consulted = consultedGate();
   const harness = { clock: 10_000, asks: 0, published: [], modelUpdates: [], subtitleHoldEnds: 0 };
-  const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
+  const Component = new Function(...Object.keys(frameScope), "HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
     "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
     "document", "CustomEvent", "waitTrace", "setTimeout", "Date", "performance", "harness", withPageMembers(source, `${pageHelpers}
     return class {
@@ -87,7 +89,7 @@ async function startOn(readiness) {
     #assertTranscodeProgress() {}
     ${startMethod}
     wait(video) { return this.#waitForPrebuffer(video); }
-  }`))(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, consulted.readinessVerdict, observeReadiness,
+  }`))(...Object.values(frameScope), HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, consulted.readinessVerdict, observeReadiness,
     { MEASURED: "measured" }, 60_000, { dispatchEvent: event => harness.published.push(event.detail) }, FakeEvent,
     waitTrace,
     (callback, ms) => { harness.clock += ms; queueMicrotask(callback); return 0; },
@@ -115,7 +117,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
   const holds = new PictureHolds({ held: () => signals.push("held"), released: () => signals.push("released") });
   const seq = holds.beginSeek();
   const harness = { clock: firstRequestAt, asks: [], waits: [], failures: [], modelUpdates: [], published: [], holds, seq };
-  const Component = new Function("pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "seekHoldAnswer",
+  const Component = new Function(...Object.keys(frameScope), "pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "seekHoldAnswer",
     "nextSeekHoldAsk", "subtitleStartHold", "observeReadiness", "waitTrace", "setTimeout", "performance", "harness", withPageMembers(source, `
     return class {
     #playbackEpoch = 0; #playAwaitsForecast = null; #progressPollFailing = false; #anotherProxyMayServe = true; #videoElement = null;
@@ -142,7 +144,7 @@ async function seekOn(answers, { firstRequestAt = 100, reportedAt = 100 } = {}) 
     ${readInTurnMethod}
     ${seekMethod}
     hold(seq, reportedAt) { return this.#holdSeekUntilReady(seq, 0, reportedAt); }
-  }`))(pausedSeekDone, HTMLVideoElement, () => 0, consulted.readinessVerdict, pictureHolds.seekHoldAnswer, nextSeekHoldAsk,
+  }`))(...Object.values(frameScope), pausedSeekDone, HTMLVideoElement, () => 0, consulted.readinessVerdict, pictureHolds.seekHoldAnswer, nextSeekHoldAsk,
     subtitleStartHold, observeReadiness, waitTrace,
     (callback) => { queueMicrotask(callback); return 0; }, { now: () => harness.clock }, harness);
   harness.answers = answers;

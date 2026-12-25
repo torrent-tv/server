@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { createHlsPlayer } from "../public/domain/hls-player.js";
+import { coversFrame, sameFrameScope } from "../public/domain/first-advancing-frame.js";
 import { PictureHolds } from "../public/domain/picture-holds.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
@@ -263,17 +264,26 @@ assert.ok(debounce, "public/components/loading/loading.js has SEEK_REPORT_DEBOUN
 const SEEK_REPORT_DEBOUNCE_MS = Number(debounce[1]);
 
 const Page = new Function("pausedSeekDone", "SeekPosition", "waitTrace", "readUrlState", "location", "window", "clearTimeout", "SEEK_REPORT_DEBOUNCE_MS",
-  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "env", `return class {
+  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "env", "coversFrame", "sameFrameScope", `return class {
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
     #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null; #activeFileIndex = -1;
     #videoElement = env.video; #holds = new PictureHolds({ held() {}, released() {} });
     #waitingModel = { reset() {} };
+    #frameAction = null; #frameObserver = null; #frameGate = null; #frameReportDueAt = null; #frameComplete = false;
+    #frameReportState = "not-scheduled"; #frameReportRequired = false; #frameReportSubmission = null; #frameAudioSwitchPending = false; #frameAttemptSuspended = false;
+    #audioInventoryKnown = true; #audioInventoryPending = false; #audioRequired = false; #audioTracks = [];
     #hlsPlayer = env.player;
     #session = env.session;
     #writeHistory() {}
     #holdSeekUntilReady() {}
     #beginSeekWaitTrace() {}
+    // This fixture isolates reporting and HLS restart, not a frame-action subscription.
+    #refreshFrameEndpoint() {}
+    ${cut("  #frameRanges(")}
+    ${cut("  #frameAudioRequirement(")}
+    ${cut("  #beginFrameReport(")}
+    ${cut("  #settleFrameReport(")}
     #logEvt(line) { env.logged.push(line); }
     #failWith(_epoch, error) { env.failures.push(error.message); }
     #armRetryableStall() {}
@@ -317,7 +327,7 @@ async function pageOverPlayer(t, startAt) {
   } };
   const page = new (Page(pausedSeekDone, SeekPosition, { enabled: false, open: () => () => {}, run: (_name, action) => action(), finish() {} },
     () => ({}), { search: "" }, { setTimeout: clock.setTimeout }, clock.clearTimeout, SEEK_REPORT_DEBOUNCE_MS,
-    () => 0, seekFramePrerequisites, PictureHolds, env))();
+    () => 0, seekFramePrerequisites, PictureHolds, env, coversFrame, sameFrameScope))();
   video.addEventListener("seeking", () => page.onSeeking(video));
   return { page, video, player, env, clock, answers, lines };
 }

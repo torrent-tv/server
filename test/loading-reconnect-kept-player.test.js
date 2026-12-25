@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { bufferedAheadSeconds, bufferedEndSeconds } from "../public/domain/buffer-metrics.js";
 import { stopNetReporter } from "../public/domain/net-report.js";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -215,6 +216,7 @@ const CLASS = `return class {${HARNESS}
 function moduleScope(env) {
   return {
     env, PlaybackTasks, SeekPosition, ProxyTransport, HTMLVideoElement, bufferedAheadSeconds, bufferedEndSeconds,
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame,
     subtitleStartHold, readinessVerdict, observeReadiness, readUrlState, playbackStateToRecord, decideHistoryWrite, isAdvanceToNext,
     buildUrlSearch, resumePositionFor, positionToRecord,
     reportNow: () => {},

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -101,7 +102,7 @@ const CLASS = `return class {${HARNESS}
   }`;
 const create = new Function("env", "PlaybackTasks", "SeekPosition", "HTMLVideoElement", "reportNow", "bufferedAheadSeconds",
   "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
-  "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", CLASS);
+  "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", "sameFrameScope", "forecastFirstAdvancingFrame", "observeFirstAdvancingFrame", "coversFrame", CLASS);
 
 const FILES = { files: [{ index: 1, isVideo: true }, { index: 2, isVideo: true }, { index: 3, isVideo: true }] };
 const NOT_READY = { playbackReadiness: { version: 1, ready: false, reason: "forecast-missing", delaySeconds: null } };
@@ -123,7 +124,8 @@ function page({ activeFileIndex = -1, videoSeconds = 0 } = {}) {
     subtitleStartHold, readinessVerdict, observeReadiness, { MEASURED: "measured" }, 60_000, { dispatchEvent() {} },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
-    setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) });
+    setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) },
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame);
   const component = new Component();
   return {
     env, component,

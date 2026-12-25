@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.41
+
+### Patch Changes
+
+- Measure the first moving frame with its required audio, rather than a paused or video-only picture, and distinguish playback readiness from the remaining browser work and autoplay permission.
+
 ## 0.69.40
 
 ### Patch Changes

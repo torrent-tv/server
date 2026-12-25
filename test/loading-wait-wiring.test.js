@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope } from "../public/domain/first-advancing-frame.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 
@@ -38,12 +39,20 @@ function seekingPage(reportNow, calls, logged, session = { reportSeek: async () 
   const start = source.indexOf("  async #moveToPosition(");
   assert.ok(start >= 0, "#moveToPosition");
   const method = source.slice(start, source.indexOf("\n  }\n", start) + 4);
-  const Component = new Function("pausedSeekDone", "SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", "session", `return class {
+  const frameMethods = ["#beginFrameReport", "#settleFrameReport"].map(name => {
+    const at = source.indexOf(`  ${name}(`);
+    return source.slice(at, source.indexOf("\n  }\n", at) + 4);
+  }).join("\n");
+  const Component = new Function("pausedSeekDone", "SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "calls", "logged", "session", "sameFrameScope", `return class {
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
     #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null; #activeFileIndex = -1;
     #videoElement = {}; #holds = { beginSeek: () => null, releaseSeek() {} };
     #waitingModel = { reset() {} };
+    #frameAction = null; #frameComplete = false; #frameAttemptSuspended = false; #frameReportState = "not-scheduled";
+    #frameReportRequired = false; #frameReportDueAt = null; #frameReportSubmission = null; #frameGate = null;
+    #refreshFrameEndpoint() {}
+    ${frameMethods}
     #hlsPlayer = { isActive: () => false, stopLoad: () => calls.push("stopLoad"), seekTo: () => calls.push("startLoad") };
     #session = session;
     #writeHistory() {}
@@ -55,7 +64,7 @@ function seekingPage(reportNow, calls, logged, session = { reportSeek: async () 
     move(position) { return this.#moveToPosition(position); }
   }`);
   return { page: new (Component(pausedSeekDone, SeekPosition, reportNow,
-    { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged, session))() };
+    { open: () => () => {}, run: (_name, action) => action(), finish() {} }, () => ({}), { search: "" }, calls, logged, session, sameFrameScope))() };
 }
 
 // The announcement line in each of its wordings (torrent-tv/meta#247 item 10); its text is checked by

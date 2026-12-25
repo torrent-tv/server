@@ -1926,6 +1926,17 @@ export function createHlsPlayer(onLog) {
             );
           });
 
+          // A requested rendition is not yet the audio held by the SourceBuffer.
+          // The audio stream controller signals SWITCHED after buffering its new track.
+          if (HlsClass.Events.AUDIO_TRACK_SWITCHING && HlsClass.Events.AUDIO_TRACK_SWITCHED) {
+            instance.on(HlsClass.Events.AUDIO_TRACK_SWITCHING, () => {
+              if (hlsInstance === instance) options.onAudioSwitching?.();
+            });
+            instance.on(HlsClass.Events.AUDIO_TRACK_SWITCHED, (_event, data) => {
+              if (hlsInstance === instance && data?.id === instance.audioTrack) options.onAudioSwitched?.(data.id);
+            });
+          }
+
           // The switch has actually happened — the menu says what is playing,
           // not what was asked for. The two differ for as long as the segment
           // the new variant is being produced takes.

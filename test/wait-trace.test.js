@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { WaitTrace, waitTrace, observeHlsWait, observeVideoWait } from "../public/domain/wait-trace.js";
+import { WaitTrace, waitTrace, observeHlsWait } from "../public/domain/wait-trace.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
 
 test("a proxy retry retains the action origin and identifies each attempt", async () => {
@@ -298,79 +298,6 @@ test("disabled observation returns the original promise without extra settlement
   assert.equal(trace.run("work", () => promise), promise);
 });
 
-test("a frame without audio does not end observation; both advancing frames must have audio", () => {
-  const saved = { ...waitTrace };
-  const events = [];
-  let now = 0;
-  let callback;
-  let audioBuffered = false;
-  Object.assign(waitTrace, { enabled: true, now: () => now, id: () => "action", emit: event => events.push(event) });
-  const video = Object.assign(new EventTarget(), { paused: false, currentTime: 0, readyState: 4,
-    webkitAudioDecodedByteCount: 100, requestVideoFrameCallback: fn => { callback = fn; return 1; }, cancelVideoFrameCallback() {} });
-  try {
-    waitTrace.begin("file");
-    waitTrace.attempt(0, 0, true);
-    observeVideoWait(video, () => ({ audioRequired: true, audioBuffered }));
-    video.dispatchEvent(new Event("playing"));
-    const frame = () => { now += 40; callback(now, { mediaTime: now / 1000, presentedFrames: now / 40 }); };
-    frame();
-    frame();
-    assert.ok(waitTrace.current);
-    audioBuffered = true;
-    frame();
-    assert.ok(waitTrace.current);
-    frame();
-    assert.equal(waitTrace.current, null);
-    assert.equal(events.at(-1).firstAdvancingFrameAt, 120);
-    assert.equal(events.at(-1).firstAdvancingFrameElapsedMs, 120);
-    assert.equal(events.at(-1).confirmedAt, 160);
-  } finally { Object.assign(waitTrace, saved); }
-});
-
-test("seek presentation starts at seeking and ignores a frame callback timestamp from before the seek", () => {
-  const saved = { ...waitTrace };
-  const events = [];
-  let now = 100;
-  let callback;
-  const video = Object.assign(new EventTarget(), { paused: true, currentTime: 24, readyState: 4,
-    webkitAudioDecodedByteCount: 100, requestVideoFrameCallback: fn => { callback = fn; return 1; }, cancelVideoFrameCallback() {} });
-  Object.assign(waitTrace, { enabled: true, now: () => now, id: () => "seek-action", emit: event => events.push(event),
-    current: null, sequence: 0 });
-  try {
-    video.addEventListener("seeking", () => {
-      waitTrace.begin("seek", 100);
-      waitTrace.attempt(0, 100, true);
-    });
-    observeVideoWait(video, () => ({ audioRequired: true, audioBuffered: true }));
-
-    video.dispatchEvent(new Event("seeking"));
-    const presentationBegins = events.filter(event => event.name === "C6.presentation" && event.phase === "begin");
-    assert.equal(presentationBegins.length, 1);
-    assert.equal(presentationBegins[0].at, 100);
-
-    now = 105;
-    callback(95, { mediaTime: 23.958, presentedFrames: 1 });
-    assert.equal(events.some(event => event.event === "first-frame"), false);
-
-    now = 110;
-    callback(110, { mediaTime: 24, presentedFrames: 2 });
-    assert.equal(events.some(event => event.name === "C6.presentation" && event.phase === "end"), false);
-
-    now = 120;
-    video.paused = false;
-    video.dispatchEvent(new Event("playing"));
-    assert.equal(events.filter(event => event.name === "C6.presentation" && event.phase === "begin").length, 1);
-    now = 130;
-    callback(130, { mediaTime: 24.042, presentedFrames: 3 });
-
-    const presentationEnd = events.find(event => event.name === "C6.presentation" && event.phase === "end");
-    assert.equal(presentationEnd.duration, 30);
-    assert.equal(presentationEnd.endedAt, 130);
-    const framePresentationEnd = events.find(event => event.name === "C6.frame-presentation-tail" && event.phase === "end");
-    assert.equal(framePresentationEnd.duration, 10);
-    assert.equal(framePresentationEnd.endedAt, 130);
-    assert.equal(events.at(-1).firstAdvancingFrameAt, 130);
-    assert.equal(events.at(-1).firstAdvancingFrameElapsedMs, 30);
-    assert.ok(events.every(event => !Number.isFinite(event.duration) || event.duration >= 0));
-  } finally { Object.assign(waitTrace, saved); }
-});
+// Video presentation is no longer an independent trace-only detector.
+// Its canonical frame and trace agreement are exercised through the real
+// player and loading owners in first-advancing-frame-page.test.js.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -152,7 +153,7 @@ const create = new Function("env", "PlaybackTasks", "SeekPosition", "ProxyTransp
   "bufferedAheadSeconds", "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS",
   "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", "LOADING_EVENTS",
   "RECONNECT_SAME_PROXY_ATTEMPTS", "RECONNECT_TOTAL_ATTEMPTS", "RECONNECT_CONNECT_TIMEOUT_MS", "RECONNECT_MAX_CYCLES",
-  "RECONNECT_BACKOFF_MS", "console", CLASS);
+  "RECONNECT_BACKOFF_MS", "console", "sameFrameScope", "forecastFirstAdvancingFrame", "observeFirstAdvancingFrame", "coversFrame", CLASS);
 
 const SOURCE_KEY = "torrent:abc";
 const TORRENT = { type: "torrent", sourceType: "magnet", sourceValue: "magnet:?xt=urn:btih:abc",
@@ -219,7 +220,7 @@ function page(t) {
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
     setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) }, { SHOW: "show" }, 2, 3, 10_000, 3, 1,
-    { debug() {}, warn() {}, error() {} });
+    { debug() {}, warn() {}, error() {} }, sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame);
   const component = new Component();
   const first = env.reachable;
   component.connectTo(connect());

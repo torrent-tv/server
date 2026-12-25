@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { PictureHolds } from "../public/domain/picture-holds.js";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { waitForHlsPlaylist } from "../public/domain/torrent-session.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
 import { withPageMembers } from "./fixtures/page-source.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
+
+const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
 
 // While a film waits to start, the supply line (peers, download rate, bytes) is
 // read for the file being opened, with each forecast read of the first-segment
@@ -48,7 +52,7 @@ const suppliedBy = answer => ({ numPeers: answer.numPeers, downloadSpeed: answer
 function pageWith(requested, env, published = []) {
   // The first-segment poll hands each progress to the shared handler once the page has one.
   const names = requested.includes("#startTranscodeProgressPoll") ? [...new Set([...requested, "#showWaitProgress"])] : requested;
-  const Component = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
+  const Component = new Function(...Object.keys(frameScope), "HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
     "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "sourceFileIndexesForOperations", "PROXY_EVENTS",
     "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "env", withPageMembers(source, `${pageHelpers}
     return class {
@@ -75,7 +79,7 @@ function pageWith(requested, env, published = []) {
     ${names.includes("#showWaitProgress") ? "show(progress, fileIndex, isStopped) { return this.#showWaitProgress(progress, fileIndex, isStopped); }" : ""}
     stats(...args) { return this.#fetchBufferingStats(...args); }
     held() { return this.#lastDownloadStats; }
-  }`))(HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict, observeReadiness,
+  }`))(...Object.values(frameScope), HTMLVideoElement, () => {}, () => 0, () => 0, () => {}, subtitleStartHold, readinessVerdict, observeReadiness,
     sourceFileIndexesForOperations, { MEASURED: "measured" }, 60_000,
     { dispatchEvent(event) { published.push(event.detail); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },

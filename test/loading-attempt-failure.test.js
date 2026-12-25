@@ -21,6 +21,9 @@ function loading(events, logged = []) {
     #playbackEpoch = 0;
     #playbackTasks = new PlaybackTasks();
     #cancelRequested = false;
+    #frameAction = null; #frameObserver = null; #frameComplete = false; #frameAttemptSuspended = false;
+    #frameAudioSwitchPending = false; #audioInventoryKnown = false; #audioInventoryPending = false;
+    #frameReportRequired = false; #frameReportState = "not-scheduled"; #seekPosition;
     #openingFileIndex; #browserBufferLimitSeconds; #hasPlayedOnce;
     #qualityPreparation; #audioPreparation;
     #audioMetadataRefreshSeq = 0;
@@ -40,7 +43,8 @@ function loading(events, logged = []) {
     async #fetchBufferingStats() { return null; }
     #lastDownloadStats = null;
     ${["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
-      "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress"].map(method).join("\n")}
+      "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
+      "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint"].map(method).join("\n")}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }
     waitForFailedOutput() { return this.start(async () => {
       const controller = new AbortController();

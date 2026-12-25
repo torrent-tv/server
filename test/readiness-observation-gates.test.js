@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -8,6 +9,8 @@ import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { withPageMembers } from "./fixtures/page-source.js";
 import { observationLine, observedLine, observeReadiness, progressAnswer } from "./fixtures/readiness-observation.js";
+
+const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
 import { announceFilm, answer, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
 // What the start gate (`#waitForPrebuffer`) and the seek gate (`#holdSeekUntilReady`) tell the readiness observation, seen
@@ -122,7 +125,7 @@ function pageOn(t, { script, statsMs = 40 }) {
     constructor() { super(PageDate.now()); }
     static now() { return 1_000_000 + clock.now; }
   }
-  const Page = new Function("HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
+  const Page = new Function(...Object.keys(frameScope), "HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
     "pauseWithoutIntent", "pausedSeekDone", "subtitleStartHold", "readinessVerdict", "nextSeekHoldAsk", "observeReadiness",
     "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "clearTimeout",
     "Date", "performance", "SubtitlePlayback", "env", withPageMembers(source, `return class {
@@ -155,7 +158,7 @@ function pageOn(t, { script, statsMs = 40 }) {
     ${BUILD_SUBTITLES}
         return this.#subtitlePlayback;
       }
-    };`))(HTMLVideoElement, () => {}, () => env.ahead, () => env.ahead, () => {}, () => env.frameShown, subtitleStartHold,
+    };`))(...Object.values(frameScope), HTMLVideoElement, () => {}, () => env.ahead, () => env.ahead, () => {}, () => env.frameShown, subtitleStartHold,
     readinessVerdict, nextSeekHoldAsk, observeReadiness, { MEASURED: "measured" }, 60_000,
     { dispatchEvent(event) { env.published.push(event.detail); } }, FakeEvent,
     { event: (name, fields) => { env.traced.push({ name, fields }); }, open: name => fields => { env.traced.push({ name, fields }); },
