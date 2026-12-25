@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.37
+
+### Patch Changes
+
+- The server decides by the matched route whether it takes a request, and checks the messages of a handover between its two instances.
+
 ## 0.69.36
 
 ### Patch Changes

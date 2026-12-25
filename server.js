@@ -158,16 +158,19 @@ await app.register(fastifyWebsocket, {
 // An instance that does not serve answers 503, and nginx sends the request to
 // the other slot. Health and the handover itself are always answered; proxy
 // tunnels are accepted by the instance taking over before it serves pages.
+// The route the router matched decides, never the text of the request target:
+// one route can be written in several ways (`server-handover`). A path no route
+// has leaves it undefined and is treated as a page.
 app.addHook("onRequest", (req, reply, done) => {
-  const path = req.url.split("?", 1)[0];
-  if (path === "/health" || path === "/healthz") {
+  const route = req.routeOptions.url;
+  if (route === "/health" || route === "/healthz") {
     done();
     return;
   }
   // The handover is for the peer slot alone, which connects directly. nginx
   // marks everything it forwards with the client's address, and an instance
   // without a peer expects no handover at all.
-  if (path.startsWith("/internal/")) {
+  if (route === "/internal/hand-over") {
     if (process.env.SERVER_PEER && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"]) {
       done();
       return;
@@ -175,7 +178,7 @@ app.addHook("onRequest", (req, reply, done) => {
     reply.code(404).send({ error: "Not found." });
     return;
   }
-  const accepted = path === "/ws/proxy-tunnel" ? role.acceptsTunnels() : role.acceptsPages();
+  const accepted = route === "/ws/proxy-tunnel" ? role.acceptsTunnels() : role.acceptsPages();
   if (accepted) {
     done();
     return;
