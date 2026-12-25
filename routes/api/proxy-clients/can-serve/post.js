@@ -57,8 +57,8 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
           rttMs
         };
       } catch {
-        // A proxy that did not answer in time is not a proxy to send a viewer
-        // to. Reported rather than dropped, so the browser can say how many
+        // A proxy that did not answer in time, or before its connection closed,
+        // is not a proxy to send a viewer to. Reported rather than dropped, so the browser can say how many
         // were asked.
         return { id: client.id, canServe: false, offer: null, rttMs: null };
       }

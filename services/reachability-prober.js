@@ -110,15 +110,25 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
   /**
    * Dial back to a proxy's reported endpoint and record the result. An
    * endpoint that is not a public address is recorded without a connection.
+   * The result is recorded only while the connection the check was started for
+   * and the endpoint are the proxy's current ones (`proxy-reachability`).
    *
    * @param {string} proxyId
    * @param {ProxyEndpoint} endpoint
    * @returns {Promise<void>}
    */
   async function check(proxyId, endpoint) {
+    const isCurrent = tunnelServer.endpointWatch(proxyId, endpoint);
+    const record = (reachable, result) => {
+      const current = isCurrent();
+      if (current) {
+        clientsStore.setReachability(proxyId, { endpoint, reachable, lastProbedAt: nowIso() });
+      }
+      console.log(`[reachability] ${proxyId}: ${result}${current ? "" : "; not stored, the connection or the address is no longer current"}`);
+    };
+
     if (endpoint.externalIp && !isPublicAddress(endpoint.externalIp)) {
-      clientsStore.setReachability(proxyId, { endpoint, reachable: false, lastProbedAt: nowIso() });
-      console.log(`[reachability] ${proxyId}: ${endpoint.externalIp} is not a public address; reachable=false`);
+      record(false, `${endpoint.externalIp} is not a public address; reachable=false`);
       return;
     }
 
@@ -126,8 +136,7 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
     if (!url) {
       // Endpoint cannot be probed over HTTP (no public IP yet, or UDP-only).
       // Record the endpoint but leave reachability unknown.
-      clientsStore.setReachability(proxyId, { endpoint, reachable: null, lastProbedAt: nowIso() });
-      console.log(`[reachability] ${proxyId}: endpoint not HTTP-probeable (${JSON.stringify(endpoint)}); reachable=unknown`);
+      record(null, `endpoint not HTTP-probeable (${JSON.stringify(endpoint)}); reachable=unknown`);
       return;
     }
 
@@ -144,11 +153,8 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
       clearTimeout(timer);
     }
 
-    clientsStore.setReachability(proxyId, { endpoint, reachable, lastProbedAt: nowIso() });
     const ms = Date.now() - startedAt;
-    console.log(
-      `[reachability] ${proxyId}: ${url} → ${reachable ? "reachable" : "unreachable"} (${ms}ms)`
-    );
+    record(reachable, `${url} → ${reachable ? "reachable" : "unreachable"} (${ms}ms)`);
   }
 
   /**
