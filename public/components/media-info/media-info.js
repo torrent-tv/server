@@ -10,8 +10,8 @@ import {
   isSelfTitledPlaceholder,
   pictureIdentification,
   releaseIdentification,
-  seasonFiles,
-  seasonOf,
+  seasonFilesBySeason,
+  seasonResolver,
   seasonsAgree,
   shapeOf
 } from "../../domain/media-info.js";
@@ -351,7 +351,7 @@ export class MediaInfoController {
     this.#hashIdentityAccepted = true;
     this.#work = answer.work;
     this.#publish();
-    for (const index of this.#itemsByIndex.keys()) this.#askSeasonOf(index);
+    this.#askSeasonsOf(this.#itemsByIndex.keys());
   }
 
   /**
@@ -389,9 +389,8 @@ export class MediaInfoController {
   /** @param {Event} event */
   #onWantFiles = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
-    for (const fileIndex of Array.isArray(detail?.fileIndexes) ? detail.fileIndexes : []) {
-      this.#want(Number(fileIndex));
-    }
+    const fileIndexes = Array.isArray(detail?.fileIndexes) ? detail.fileIndexes : [];
+    this.#want(fileIndexes.map(Number));
   };
 
   /** @param {Event} event */
@@ -405,7 +404,7 @@ export class MediaInfoController {
       void this.#identifyPicture(this.#selection, fileIndex);
       return;
     }
-    this.#want(fileIndex);
+    this.#want([fileIndex]);
   };
 
   #onReset = () => {
@@ -504,14 +503,13 @@ export class MediaInfoController {
       for (const [key, episode] of Object.entries(this.#episodes)) {
         if (episode?.source === "tmdb") delete this.#episodes[key];
       }
+      const seasonBefore = seasonResolver(before?.normalized ?? before);
       for (const [fileIndex, item] of this.#itemsByIndex) {
-        if (asked.has(seasonOf(item.episode, before?.normalized ?? before))) this.#wanted.add(fileIndex);
+        if (asked.has(seasonBefore(item.episode))) this.#wanted.add(fileIndex);
       }
     }
     this.#publish();
-    for (const fileIndex of this.#wanted) {
-      this.#askSeasonOf(fileIndex);
-    }
+    this.#askSeasonsOf(this.#wanted);
   }
 
   /**
@@ -557,41 +555,42 @@ export class MediaInfoController {
   }
 
   /**
-   * @param {number} fileIndex
+   * @param {number[]} fileIndexes - Anything but an integer is passed over.
    */
-  #want(fileIndex) {
-    if (!Number.isInteger(fileIndex)) {
-      return;
-    }
+  #want(fileIndexes) {
+    const wanted = fileIndexes.filter((fileIndex) => Number.isInteger(fileIndex));
     if (!this.#work) {
-      this.#wanted.add(fileIndex);
+      for (const fileIndex of wanted) this.#wanted.add(fileIndex);
       return;
     }
-    this.#askSeasonOf(fileIndex);
+    this.#askSeasonsOf(wanted);
   }
 
   /**
-   * Ask for the season a file is in — once per season, with every file of it.
+   * Ask for the season each file is in — once per season, with every file of it.
    *
-   * @param {number} fileIndex
+   * @param {Iterable<number>} fileIndexes
    */
-  #askSeasonOf(fileIndex) {
+  #askSeasonsOf(fileIndexes) {
     const work = this.#work?.normalized ?? this.#work;
     const tmdbId = this.#work?.sources?.tmdb?.tmdbId ?? work?.tmdbId;
     if (!["series", "tv"].includes(work?.kind) || !Number.isInteger(tmdbId)) {
       return;
     }
-    const season = seasonOf(this.#itemsByIndex.get(fileIndex)?.episode, work);
-    if (season === null || this.#askedSeasons.has(season)) {
-      return;
+    const seasonFor = seasonResolver(work);
+    let bySeason = null;
+    for (const fileIndex of fileIndexes) {
+      const season = seasonFor(this.#itemsByIndex.get(fileIndex)?.episode);
+      if (season === null || this.#askedSeasons.has(season)) {
+        continue;
+      }
+      this.#askedSeasons.add(season);
+      bySeason ??= seasonFilesBySeason([...this.#itemsByIndex.values()], work);
+      const files = bySeason.get(season);
+      if (files) {
+        void this.#matchSeason(this.#selection, { ...work, tmdbId }, season, files);
+      }
     }
-    this.#askedSeasons.add(season);
-    const items = [...this.#itemsByIndex.values()];
-    const files = seasonFiles(items, work, season);
-    if (files.length === 0) {
-      return;
-    }
-    void this.#matchSeason(this.#selection, { ...work, tmdbId }, season, files);
   }
 
   /**

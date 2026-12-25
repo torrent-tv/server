@@ -38,15 +38,23 @@ export function demandPathOf(path) {
 }
 
 export class RequestDemand {
-  #records = [];
-  #attempts = new Map();
+  // The records by handle, in opening order.
+  #records = new Map();
+  // The closed ones, in closing order, from `#oldest` on. A list and not a Set: a Set read from its start passes the
+  // places of its deleted entries again on every read.
+  #closed = [];
+  #oldest = 0;
+  // Per key: the last attempt, the requests open and the latest close.
+  #keys = new Map();
   // The cut said last, so a log line is written on the edge and not per report.
   #said = { open: false, closed: false };
 
   /** Start a new reporter epoch: nothing of the earlier one is reported. */
   reset() {
-    this.#records = [];
-    this.#attempts = new Map();
+    this.#records = new Map();
+    this.#closed = [];
+    this.#oldest = 0;
+    this.#keys = new Map();
     this.#said = { open: false, closed: false };
   }
 
@@ -61,11 +69,14 @@ export class RequestDemand {
     this.#forget(now);
     const demandPath = demandPathOf(path);
     const key = `${method} ${demandPath}`;
-    const attempt = (this.#attempts.get(key) ?? 0) + 1;
-    this.#attempts.set(key, attempt);
+    const held = this.#keys.get(key);
+    const counted = held && this.#lives(held, now) ? held : { attempt: 0, open: 0, closedAt: -Infinity };
+    const attempt = ++counted.attempt;
+    counted.open += 1;
+    this.#keys.set(key, counted);
     const handle = { id: `${key} #${attempt}`, demand: { bytes: 0, link: null } };
-    this.#records.push({ handle, key, method, path: demandPath, attempt, openedAt: now, closedAt: null, outcome: null,
-      bytes: 0, link: null });
+    this.#records.set(handle, { handle, key, method, path: demandPath, attempt, openedAt: now, closedAt: null,
+      outcome: null, bytes: 0, link: null });
     return handle;
   }
 
@@ -79,12 +90,16 @@ export class RequestDemand {
    */
   close(handle, outcome, now) {
     if (!OUTCOMES.has(outcome)) return;
-    const record = this.#records.find(item => item.handle === handle);
+    const record = this.#records.get(handle);
     if (!record || record.closedAt !== null) return;
     record.closedAt = now;
     record.outcome = outcome;
     record.bytes = handle.demand.bytes;
     record.link = handle.demand.link;
+    this.#closed.push(record);
+    const counted = this.#keys.get(record.key);
+    counted.open -= 1;
+    counted.closedAt = Math.max(counted.closedAt, now);
     this.#forget(now);
   }
 
@@ -98,10 +113,11 @@ export class RequestDemand {
    * @returns {{ open: object[], closed: object[], cut: { open: number, closed: number } }}
    */
   snapshot(now) {
-    this.#forget(now);
+    this.#closed = this.#closed.slice(this.#oldest).filter(record => !this.#leave(record, now));
+    this.#oldest = 0;
     const open = [];
     const closed = [];
-    for (const record of this.#records) {
+    for (const record of this.#records.values()) {
       const base = { id: record.handle.id, path: record.path, method: record.method, attempt: record.attempt,
         releasedAgeMs: now - record.openedAt };
       if (record.closedAt === null) {
@@ -134,13 +150,30 @@ export class RequestDemand {
     said.open = cut.open > 0;
   }
 
+  #lives(counted, now) {
+    return counted.open > 0 || now - counted.closedAt <= SAMPLE_WINDOW_MS;
+  }
+
   // Closed records leave when they are older than the window; a key lives as long as a record of it does, so
-  // `#attempts` is bounded by the records and no number is chosen for it.
+  // `#keys` is bounded by the records and no number is chosen for it.
+  #leave(record, now) {
+    if (now - record.closedAt <= SAMPLE_WINDOW_MS) return false;
+    this.#records.delete(record.handle);
+    const counted = this.#keys.get(record.key);
+    if (counted && !this.#lives(counted, now)) this.#keys.delete(record.key);
+    return true;
+  }
+
+  // The oldest closed first, up to the first that stays; `snapshot` reads them all.
   #forget(now) {
-    this.#records = this.#records.filter(record => record.closedAt === null || now - record.closedAt <= SAMPLE_WINDOW_MS);
-    const live = new Set(this.#records.map(record => record.key));
-    for (const key of this.#attempts.keys()) {
-      if (!live.has(key)) this.#attempts.delete(key);
+    while (this.#oldest < this.#closed.length && this.#leave(this.#closed[this.#oldest], now)) {
+      this.#closed[this.#oldest] = undefined;
+      this.#oldest += 1;
+    }
+    // Cut off once it is more than half, so that each record is moved a constant number of times on average.
+    if (this.#oldest > this.#closed.length / 2) {
+      this.#closed.splice(0, this.#oldest);
+      this.#oldest = 0;
     }
   }
 }

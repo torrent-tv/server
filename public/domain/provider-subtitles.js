@@ -61,7 +61,8 @@ export function filterSubtitleOffers(items) {
   for (const [language, group] of languages) {
     const suitable = group.filter(item => item.eligibility === "suitable");
     const unknown = group.filter(item => item.eligibility !== "suitable" && item.eligibility !== "incompatible");
-    visible.push(...suitable, ...unknown);
+    for (const item of suitable) visible.push(item);
+    for (const item of unknown) visible.push(item);
     if (!suitable.length && !unknown.length) excludedLanguages.push(language);
   }
   return { items: visible, excludedLanguages };

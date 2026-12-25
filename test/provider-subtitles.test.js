@@ -12,6 +12,8 @@ import { assertLinearTime, seededRandom } from "./fixtures/linear-time.js";
 import { filterSubtitleOffers, providerSubtitleLabel, providerSubtitleQuery } from "../public/domain/provider-subtitles.js";
 import { ProviderSubtitles } from "../public/components/loading/ProviderSubtitles.js";
 import { RequestGate } from "../services/metadata/RequestGate.js";
+import * as before from "./fixtures/page-before-linear.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 const query = { kind: "movie", tmdbId: 4935, anilistId: null };
 const item = { provider: "fake", id: "1", language: "en", filename: "film.srt" };
@@ -523,4 +525,23 @@ test("converting a file of empty override blocks takes memory near that of plain
 // the split adds 52 and the code 8.
 test("converting a file of closing braces takes memory near that of plain text", () => {
   assertPeakNearPlainText("}", 32);
+});
+
+test("200,000 offers of one language are filtered without throwing (torrent-tv/meta#584)", () => {
+  for (const eligibility of ["suitable", "unknown"]) {
+    const offers = Array.from({ length: 200_000 }, (_value, id) => ({ id, language: "en", eligibility }));
+    assert.equal(filterSubtitleOffers(offers).items.length, 200_000, eligibility);
+  }
+});
+
+test("generated offers are filtered as before", () => {
+  const random = seeded(584_017);
+  for (let round = 0; round < 5_000; round += 1) {
+    const offers = random.list(8, (id) => ({
+      id,
+      language: random.pick(["en", "ru", "de", undefined, 3]),
+      eligibility: random.pick(["suitable", "incompatible", "unknown", undefined])
+    }));
+    assert.deepEqual(filterSubtitleOffers(offers), before.filterSubtitleOffers(offers), JSON.stringify(offers));
+  }
 });

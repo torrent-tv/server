@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import test from "node:test";
+import * as before from "./fixtures/page-before-linear.js";
+import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 const load = () => import("../public/domain/request-demand.js");
 const ledger = async () => new (await load()).RequestDemand();
@@ -421,4 +426,205 @@ test("demandPathOf and the id stay within the wire's 200 and 240 characters", as
   assert.ok(demandPathOf(long).startsWith("/transcode/aaaa"));
   const { id } = new RequestDemand().open({ method: "DELETE", path: long, now: 0 });
   assert.ok(id.length <= 240);
+});
+
+// The ledger's work stays in proportion to the requests it records (torrent-tv/meta#584).
+
+test("many requests opened and then closed are recorded in time proportional to them", async () => {
+  const { RequestDemand } = await load();
+  await assertTimeInProportion({
+    n: 250,
+    prepare: (n) => {
+      const demand = new RequestDemand();
+      const paths = Array.from({ length: n }, (_value, index) => `/api/stats?fileIndex=${index}`);
+      return () => {
+        const handles = paths.map((path) => demand.open({ method: "GET", path, now: 1 }));
+        for (const handle of handles) demand.close(handle, "completed", 2);
+      };
+    }
+  });
+});
+
+test("generated requests are recorded and reported as before", async (t) => {
+  const { RequestDemand } = await load();
+  // Both ledgers say when a list is cut; the lines are not what is compared.
+  t.mock.method(console, "debug", () => {});
+  t.mock.method(console, "warn", () => {});
+  const random = seeded(584_014);
+  const cuts = { open: 0, closed: 0 };
+  for (let round = 0; round < 1_500; round += 1) {
+    const now = new RequestDemand();
+    const then = new before.RequestDemand();
+    const handles = [];
+    // Some sessions hold more requests than a report lists, over few keys or many.
+    const long = random.chance(0.03);
+    const paths = long ? 400 : 1 + random.int(5);
+    let clock = 0;
+    for (let step = long ? 500 : random.int(40); step > 0; step -= 1) {
+      // The page's clock does not go back.
+      clock += random.pick(long ? [0, 1, 100] : [0, 1, 100, 1_000, 15_000, WINDOW_MS, WINDOW_MS + 1]);
+      const action = random.pick(["open", "open", "open", "close", "close", "snapshot", "bytes", "reset"]);
+      if (action === "open") {
+        const request = { method: random.pick(["GET", "POST"]), now: clock,
+          path: `/api/p${random.int(paths)}${random.pick(["", "?consumer=a", "?generation=1&consumer=b"])}` };
+        const pair = [now.open(request), then.open(request)];
+        assert.equal(pair[0].id, pair[1].id);
+        handles.push(pair);
+      } else if (action === "close" && handles.length > 0) {
+        const [left, right] = random.pick(handles);
+        const outcome = random.pick(["completed", "cancelled", "failed", "replaced", "unheard-of"]);
+        now.close(left, outcome, clock);
+        then.close(right, outcome, clock);
+      } else if (action === "bytes" && handles.length > 0) {
+        const [left, right] = random.pick(handles);
+        const bytes = random.int(1_000);
+        const link = random.pick([null, "media", "control"]);
+        Object.assign(left.demand, { bytes, link });
+        Object.assign(right.demand, { bytes, link });
+      } else if (action === "snapshot") {
+        assert.deepEqual(now.snapshot(clock), then.snapshot(clock), `round ${round}`);
+      } else if (action === "reset" && !long && random.chance(0.2)) {
+        now.reset();
+        then.reset();
+      }
+    }
+    const last = now.snapshot(clock);
+    assert.deepEqual(last, then.snapshot(clock), `round ${round}`);
+    cuts.open += last.cut.open > 0 ? 1 : 0;
+    cuts.closed += last.cut.closed > 0 ? 1 : 0;
+  }
+  assert.ok(cuts.open > 0 && cuts.closed > 0, `the generated sessions cut both lists: ${JSON.stringify(cuts)}`);
+});
+
+test("a close that is told an earlier time does not shorten how long its key counts", async () => {
+  const demand = await ledger();
+  const request = { method: "GET", path: "/api/stats", now: 0 };
+  const first = demand.open(request);
+  const second = demand.open(request);
+  demand.close(first, "completed", 100);
+  demand.close(second, "completed", 50);
+  // The first is still within the window of its close, so its attempt number is not given again.
+  assert.match(demand.open({ ...request, now: WINDOW_MS + 80 }).id, /#3$/);
+});
+
+test("a report leaves out an expired record that was closed after a younger one", async () => {
+  const demand = await ledger();
+  const late = demand.open({ method: "GET", path: "/api/late", now: 0 });
+  const early = demand.open({ method: "GET", path: "/api/early", now: 0 });
+  demand.close(late, "completed", WINDOW_MS);
+  demand.close(early, "completed", 10);
+  assert.deepEqual(demand.snapshot(WINDOW_MS + 20).closed.map(({ path }) => path), ["/api/late"]);
+});
+
+test("requests that leave the window are forgotten in time proportional to them", async () => {
+  const { RequestDemand } = await load();
+  await assertTimeInProportion({
+    n: 250,
+    prepare: (n) => {
+      const demand = new RequestDemand();
+      return () => {
+        for (let index = 0; index < n; index += 1) {
+          const now = index * (WINDOW_MS + 1);
+          demand.close(demand.open({ method: "GET", path: `/api/stats?fileIndex=${index}`, now }), "completed", now);
+        }
+      };
+    }
+  });
+});
+
+test("requests opened after most of a long closed list left are recorded in time proportional to them",
+  async () => {
+    const { RequestDemand } = await load();
+    await assertTimeInProportion({
+      n: 4_000,
+      prepare: (n) => {
+        const demand = new RequestDemand();
+        const handles = Array.from({ length: n }, (_value, index) =>
+          demand.open({ method: "GET", path: `/api/stats?fileIndex=${index}`, now: 0 }));
+        // Seven in ten are closed at once and the rest a second later, so that only the first leave.
+        handles.forEach((handle, index) => {
+          if (index < n * 0.7) demand.close(handle, "completed", 0);
+        });
+        handles.forEach((handle, index) => {
+          if (index >= n * 0.7) demand.close(handle, "completed", 1_000);
+        });
+        const paths = Array.from({ length: n }, (_value, index) => `/api/plan?fileIndex=${index}`);
+        return () => {
+          for (const path of paths) demand.open({ method: "GET", path, now: WINDOW_MS + 500 });
+        };
+      }
+    });
+  });
+
+test("requests that leave a long closed list one at a time are forgotten in time proportional to them", async () => {
+  const { RequestDemand } = await load();
+  await assertTimeInProportion({
+    n: 4_000,
+    prepare: (n) => {
+      const demand = new RequestDemand();
+      const handles = Array.from({ length: n }, (_value, index) =>
+        demand.open({ method: "GET", path: `/api/stats?fileIndex=${index}`, now: 0 }));
+      // Closed a millisecond apart, so that each later open finds one more of them past the window.
+      handles.forEach((handle, index) => demand.close(handle, "completed", index));
+      const paths = Array.from({ length: n }, (_value, index) => `/api/plan?fileIndex=${index}`);
+      return () => {
+        paths.forEach((path, index) => demand.open({ method: "GET", path, now: WINDOW_MS + 1 + index }));
+      };
+    }
+  });
+});
+
+/** Collects what nothing holds any more. */
+function collectGarbage() {
+  setFlagsFromString("--expose-gc");
+  runInNewContext("gc")();
+}
+
+/** Which of the records of `handles` nothing holds any more: a record holds its handle. */
+async function released(handles) {
+  // A target of a `WeakRef` is held until the job that made or read it ends.
+  await new Promise((resolve) => setImmediate(resolve));
+  collectGarbage();
+  return handles.map((handle) => handle.deref() === undefined);
+}
+
+test("a record that left the window is let go without a report being made", async () => {
+  const demand = await ledger();
+  // Three records closed at once, and one of four closed earlier than the others.
+  const gone = (closedAt) => {
+    const handles = closedAt.map((_at, index) => demand.open({ method: "GET", path: `/api/p${index}`, now: 0 }));
+    handles.forEach((handle, index) => demand.close(handle, "completed", closedAt[index]));
+    return handles.map((handle) => new WeakRef(handle));
+  };
+  const together = gone([0, 0, 0]);
+  demand.open({ method: "GET", path: "/api/after", now: 40_000 });
+  assert.deepEqual(await released(together), [true, true, true]);
+  demand.reset();
+  const apart = gone([0, 1_000, 1_000, 1_000]);
+  demand.open({ method: "GET", path: "/api/after", now: WINDOW_MS + 500 });
+  assert.deepEqual(await released(apart), [true, false, false, false]);
+});
+
+test("a ledger whose reports are never made does not grow with the requests that passed", async () => {
+  const demand = await ledger();
+  let passed = 0;
+  // Each request is made after the one before it has left the window.
+  const pass = (count) => {
+    for (let left = count; left > 0; left -= 1, passed += 1) {
+      const now = passed * (WINDOW_MS + 1);
+      demand.close(demand.open({ method: "GET", path: "/api/stats", now }), "completed", now);
+    }
+  };
+  const heapMib = () => {
+    collectGarbage();
+    collectGarbage();
+    return process.memoryUsage().heapUsed / 1024 / 1024;
+  };
+  pass(1_000);
+  const before = heapMib();
+  pass(1_000_000);
+  const grown = heapMib() - before;
+  // Measured 2026-12-25 on an Apple M5 Pro, on macOS with Node 24.23.0 and in Linux with Node 24.22.3: -0.9 MiB, and
+  // 9.7 to 9.9 MiB for a list whose left places are never cut off. The bound is half of the least of those.
+  assert.ok(grown < 4.8, `the heap grew by ${grown.toFixed(1)} MiB`);
 });

@@ -57,7 +57,9 @@ export function playlistRows(files, naming = {}) {
   for (const file of list) {
     const folder = naming.groupKey?.(file) ?? folderOf(file);
     if (folder.length > 0) {
-      byFolder.set(folder, [...(byFolder.get(folder) ?? []), file]);
+      const members = byFolder.get(folder) ?? [];
+      members.push(file);
+      byFolder.set(folder, members);
     }
   }
   const isGroup = (folder) => {

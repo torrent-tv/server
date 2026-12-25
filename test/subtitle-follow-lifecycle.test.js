@@ -17,6 +17,9 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
+import { embeddedSubtitleIdentity, subtitleStartChoice } from "../public/domain/subtitle-start.js";
+import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 import { announceFilm, answer, fail, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -1066,4 +1069,157 @@ test("no subtitle file is shown beside an embedded track alike, whichever of the
 
   assert.deepEqual(opened.modes(), ["showing", "disabled", "disabled"]);
   assert.deepEqual(opened.toldHere(), FIRST_TOLD);
+});
+
+// --- the work on many embedded tracks stays in proportion to their number (torrent-tv/meta#584) ---
+
+const manyTracks = (count) => Array.from({ length: count }, (_value, index) =>
+  ({ index, textBased: true, language: "eng", title: `Track ${index}` }));
+
+/** Collects the rows of each subtitle menu the page publishes from here on. */
+function publishedMenus() {
+  const menus = [];
+  document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, (event) => menus.push(event.detail.items));
+  return menus;
+}
+
+const trackRows = (menu) => menu.filter((item) => item.kind === "radio");
+
+test("the embedded tracks of a plan are published to the menu once, however many they are", async (t) => {
+  const { playback } = setUp(t);
+  const menus = publishedMenus();
+  playback.setPlan({ subtitleTracks: manyTracks(50) });
+  await playback.loadForVideo(0);
+  assert.equal(menus.filter((menu) => menu.length > 0).length, 1);
+  assert.equal(trackRows(menus.at(-1)).length, 50);
+});
+
+test("the menu published for the embedded tracks holds every one, in the plan's order", async (t) => {
+  const { playback } = setUp(t);
+  const menus = publishedMenus();
+  playback.setPlan({ subtitleTracks: manyTracks(5) });
+  await playback.loadForVideo(0);
+  assert.deepEqual(trackRows(menus.at(-1)).map((item) => item.key.split(":").slice(1).join(":")),
+    ["embedded:0", "embedded:1", "embedded:2", "embedded:3", "embedded:4"]);
+});
+
+test("after a reconnect each embedded track is asked again, and each answer lands in its own track", async (t) => {
+  const { video, transport, playback, open } = setUp(t);
+  playback.setPlan({ subtitleTracks: manyTracks(3) });
+  await open(0);
+  for (const request of transport.seeds(0)) answer(request, { body: vtt("first") });
+  await settle();
+  playback.onTransportReconnected();
+  await settle();
+  const again = transport.seeds(0).slice(3);
+  assert.deepEqual(again.map((request) => Number(/&trackIndex=(\d+)/.exec(request.url)[1])), [0, 1, 2]);
+  again.forEach((request, index) => answer(request, { body: vtt("first", `of track ${index}`) }));
+  await settle();
+  assert.deepEqual([...video.textTracks].map((track) => track.cues.map((cue) => cue.text)),
+    [0, 1, 2].map((index) => ["first", `of track ${index}`]));
+});
+
+/** A page for more than one `SubtitlePlayback`, each with its own `<video>`, on a plan of its own. */
+function manyPages(t) {
+  const restore = installSubtitlePage({
+    window: { setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {} },
+    fetch: () => assert.fail("provider discovery must not run in this check")
+  });
+  t.after(restore);
+  // Only the last menu is kept: one that lists every track is published for each track added.
+  let menu = [];
+  document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, (event) => { menu = event.detail.items; });
+  return async (subtitleTracks) => {
+    const video = new FakeVideo();
+    const transport = fakeTransport();
+    const playback = new SubtitlePlayback({
+      getVideoElement: () => video,
+      getTransport: () => transport,
+      getFiles: () => [{ name: "e1.mkv" }, { name: "e2.mkv" }],
+      registerSourceOnProxy: async () => "source-key",
+      getAbortSignal: () => new AbortController().signal,
+      getConsumerId: () => "viewer-1",
+      logEvent: () => {}
+    });
+    let fileIndex = 0;
+    /** Opens the next file on the same page. */
+    const openWith = async (tracks, sidecarSubtitles) => {
+      playback.setPlan({ subtitleTracks: tracks, sidecarSubtitles });
+      await playback.loadForVideo(fileIndex++);
+    };
+    await openWith(subtitleTracks);
+    return { video, playback, menu: () => menu, openWith };
+  };
+}
+
+/**
+ * Tracks of as many languages, so that today's publication for each added track is linear in the tracks before it: with
+ * one language for all, today's menu of 500 of them takes minutes to build.
+ */
+const tracksOfManyLanguages = (count) => Array.from({ length: count }, (_value, index) => ({
+  index,
+  textBased: true,
+  language: [676, 26, 1].map((place) => String.fromCharCode(97 + (Math.floor(index / place) % 26))).join("")
+}));
+
+test("turning subtitles on among many tracks, none of which the file opens with, takes time proportional to them",
+  async (t) => {
+    const openPage = manyPages(t);
+    await assertTimeInProportion({
+      n: 32,
+      // Fewer runs than elsewhere: today each larger one opens its files for seconds.
+      runs: 3,
+      prepare: async (n) => {
+        // The viewer chose a track of the file before, so that every file that follows is searched for its counterpart.
+        const { playback, menu, openWith } = await openPage([{ index: 0, textBased: true, language: "jpn", title: "Signs" }]);
+        playback.select(trackRows(menu())[0].key);
+        // Neither the tracks nor the many subtitle files the plan declares beside them answer that choice.
+        const sidecarSubtitles = Array.from({ length: n * 128 },
+          (_value, index) => ({ fileIndex: index + 1, naming: { code: "fra" } }));
+        await openWith(tracksOfManyLanguages(n), sidecarSubtitles);
+        return () => playback.toggle();
+      }
+    });
+  });
+
+test("for generated plans the toggle turns on the track it turned on before", async (t) => {
+  const openPage = manyPages(t);
+  const random = seeded(584_013);
+  const track = (index) => ({
+    index,
+    textBased: random.chance(0.85),
+    isEnabled: random.pick([undefined, true, true, false]),
+    language: random.pick(["eng", "rus", "und"]),
+    title: random.pick([undefined, "Signs"]),
+    ...(random.chance(0.3) ? { declaresDefault: true } : {}),
+    isDefault: random.chance(0.3)
+  });
+  for (let round = 0; round < 500; round += 1) {
+    const tracks = random.list(6, track);
+    // Half the time the viewer chose a track of the file before, which this file may or may not answer.
+    const chosenBefore = random.chance(0.5)
+      ? { index: 0, textBased: true, language: random.pick(["eng", "rus"]), title: random.pick([undefined, "Signs"]) }
+      : null;
+    const offered = tracks.filter((one) => one.textBased && one.isEnabled !== false);
+    // What the toggle asked of every track before: the one the file opens with, else the first of the menu.
+    const choice = subtitleStartChoice({
+      tracks,
+      sidecars: undefined,
+      remembered: chosenBefore && embeddedSubtitleIdentity(chosenBefore)
+    });
+    const opensWith = offered.findIndex((one) => one.index === choice?.planIndex);
+    const expected = offered.length === 0 ? [] : [Math.max(0, opensWith)];
+
+    const { video, playback, menu, openWith } = await openPage(chosenBefore ? [chosenBefore] : tracks);
+    if (chosenBefore) {
+      playback.select(trackRows(menu())[0].key);
+      await openWith(tracks);
+    }
+    playback.toggle();
+    assert.deepEqual(
+      [...video.textTracks].flatMap((one, index) => one.mode === "showing" ? [index] : []),
+      expected,
+      JSON.stringify({ tracks, chosenBefore })
+    );
+  }
 });

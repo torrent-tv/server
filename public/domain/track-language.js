@@ -103,12 +103,19 @@ function languageTokenInTitle(title) {
   return { code, token: match[1] };
 }
 
+/** Removes from both ends every character the class matches, each one UTF-16 unit. */
+function trimCharacters(text, character) {
+  let start = 0;
+  let end = text.length;
+  while (start < end && character.test(text[start])) start += 1;
+  while (end > start && character.test(text[end - 1])) end -= 1;
+  return text.slice(start, end);
+}
+
 function removeLanguageToken(title, token) {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  return title
-    .replace(new RegExp(`(^|[\\s([|·—_-])${escaped}(?=$|[\\s)\\]|·—_-])`, "iu"), " ")
-    .replace(/^[\s()[\]]+|[\s()[\]]+$/gu, "")
-    .replace(/^[\s|·—_-]+|[\s|·—_-]+$/gu, "")
+  const without = title.replace(new RegExp(`(^|[\\s([|·—_-])${escaped}(?=$|[\\s)\\]|·—_-])`, "iu"), " ");
+  return trimCharacters(trimCharacters(without, /[\s()[\]]/u), /[\s|·—_-]/u)
     .replace(/\(\s*\)|\[\s*\]/gu, "")
     .trim();
 }

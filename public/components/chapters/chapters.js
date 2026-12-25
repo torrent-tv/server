@@ -16,6 +16,8 @@ export class Chapters {
   #currentTime = 0;
   #duration = NaN;
   #activeSectionId = null;
+  // The nested lists are numbered in the order one `#render` builds them.
+  #childListCount = 0;
 
   constructor() {
     this.#root = document.querySelector(Chapters.SELECTOR.root);
@@ -91,7 +93,8 @@ export class Chapters {
   #render() {
     this.#root.replaceChildren();
     if (this.#sections.length > 0) {
-      chapterTree(this.#sections).forEach((node, index) => this.#root.append(this.#sectionItem(node, String(index))));
+      this.#childListCount = 0;
+      for (const node of chapterTree(this.#sections)) this.#root.append(this.#sectionItem(node));
       this.#updateCurrent();
       return;
     }
@@ -113,7 +116,7 @@ export class Chapters {
     return "";
   }
 
-  #sectionItem(node, path) {
+  #sectionItem(node) {
     const { section, children } = node;
     const item = document.createElement("li");
     const button = document.createElement("button");
@@ -135,6 +138,7 @@ export class Chapters {
     if (children.length > 0) {
       const expand = document.createElement("button");
       const childList = document.createElement("ul");
+      const childListId = `chapters-children-${this.#childListCount++}`;
       const expanded = this.#expandedSectionIds.has(section.id);
       const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       const pathElement = document.createElementNS("http://www.w3.org/2000/svg", "path");
@@ -143,7 +147,7 @@ export class Chapters {
       expand.dataset.chapterExpand = "";
       expand.setAttribute("aria-label", `Toggle subchapters for ${sectionTitle(section)}`);
       expand.setAttribute("aria-expanded", String(expanded));
-      expand.setAttribute("aria-controls", `chapters-children-${path}`);
+      expand.setAttribute("aria-controls", childListId);
       icon.setAttribute("class", "chapters__disclosure-icon");
       icon.setAttribute("viewBox", "0 0 24 24");
       icon.setAttribute("aria-hidden", "true");
@@ -152,9 +156,9 @@ export class Chapters {
       expand.append(icon);
 
       childList.className = "chapters__children";
-      childList.id = `chapters-children-${path}`;
+      childList.id = childListId;
       childList.hidden = !expanded;
-      children.forEach((child, index) => childList.append(this.#sectionItem(child, `${path}-${index}`)));
+      for (const child of children) childList.append(this.#sectionItem(child));
       item.append(expand, childList);
     }
 
