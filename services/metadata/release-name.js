@@ -305,6 +305,24 @@ export function parenthesizedTitles(text, primaryTitles) {
   return found;
 }
 
+let anitomyErrorLogged = false;
+
+/**
+ * What `anitomy` states about a name. It throws on some names (0.0.35, `&a`);
+ * such a name is read as one it finds nothing in.
+ */
+function readAnime(name) {
+  try {
+    return parseAnime(name);
+  } catch (error) {
+    if (!anitomyErrorLogged) {
+      anitomyErrorLogged = true;
+      console.warn(`[metadata] anitomy could not read a release name: ${error.message}`);
+    }
+    return parseAnime("");
+  }
+}
+
 /**
  * Read one release name.
  *
@@ -313,7 +331,7 @@ export function parenthesizedTitles(text, primaryTitles) {
  */
 export function parseReleaseName(raw) {
   const release = guessit(String(raw ?? ""), { name_only: true });
-  const anime = parseAnime(String(raw ?? ""));
+  const anime = readAnime(String(raw ?? ""));
   const text = String(raw ?? "")
     .replace(/\.torrent$/i, "")
     .replace(/\.(?:mkv|mp4|avi|m4v|mov|wmv|ts|m2ts|vob|webm)$/i, "");

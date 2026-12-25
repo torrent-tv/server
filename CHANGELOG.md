@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.43
+
+### Patch Changes
+
+- A file or title with an unusual name no longer stops the film details from being found.
+
 ## 0.69.42
 
 ### Patch Changes
