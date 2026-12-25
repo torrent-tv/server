@@ -1,3 +1,4 @@
+import { loggedProxyId } from "../../../utils/proxy-id.js";
 import { isTokenValid } from "../../../utils/token.js";
 import { isKeyId, makeNonce, proofFailure } from "../../../services/proxy-identity-proof.js";
 
@@ -81,10 +82,10 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
 
   const register = (verified) => {
     clientsStore.upsertClient({ id: trimmedProxyId, baseUrl: headerOf(req, "x-proxy-base-url") });
-    console.log(`[tunnel] Proxy connected: ${JSON.stringify(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
+    console.log(`[tunnel] Proxy connected: ${loggedProxyId(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
     tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified });
     socket.on("close", (code, reason) => {
-      console.log(`[tunnel] Proxy disconnected: ${JSON.stringify(trimmedProxyId)} (code ${code}, ${JSON.stringify(reason.toString())})`);
+      console.log(`[tunnel] Proxy disconnected: ${loggedProxyId(trimmedProxyId)} (code ${code}, ${JSON.stringify(reason.toString())})`);
     });
   };
 
@@ -123,7 +124,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
       host
     });
     if (failure !== null) {
-      console.warn(`[tunnel] Identity proof failed for ${JSON.stringify(trimmedProxyId)}: ${failure}, ${expected}`);
+      console.warn(`[tunnel] Identity proof failed for ${loggedProxyId(trimmedProxyId)}: ${failure}, ${expected}`);
       socket.close(1008, "identity proof failed");
       return;
     }
@@ -133,7 +134,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   socket.on("close", stop);
   timer = setTimeout(() => {
     timer = null;
-    console.warn(`[tunnel] No identity proof from ${JSON.stringify(trimmedProxyId)} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, ${expected}`);
+    console.warn(`[tunnel] No identity proof from ${loggedProxyId(trimmedProxyId)} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, ${expected}`);
     socket.off("message", onProofMessage);
     if (socket.readyState < 2 /* CLOSING */) socket.close(1008, "identity proof required");
   }, IDENTITY_PROOF_TIMEOUT_MS);

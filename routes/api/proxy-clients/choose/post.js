@@ -19,11 +19,16 @@
 
 import { chooseProxy, scoreProxy } from "../../../../services/proxy-choice.js";
 import { proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
+import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
 
 const INFO_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
 
 /** Most proxies a page may name as tried or allowed in one request. */
 const MAX_IDS = 64;
+
+/** How much of a tried proxy's id and error a log line holds (`log-lines`). */
+const LOGGED_ID_LENGTH = 8;
+const LOGGED_ERROR_LENGTH = 300;
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -40,15 +45,15 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
   const tried = Array.isArray(body.tried) ? body.tried : [];
   const onlyIds = Array.isArray(body.onlyIds) ? body.onlyIds : null;
   if (tried.length > MAX_IDS || (onlyIds?.length ?? 0) > MAX_IDS ||
-      !tried.every((one) => typeof one?.id === "string" && one.id.length <= 200 && typeof (one.error ?? "") === "string") ||
-      !(onlyIds ?? []).every((id) => typeof id === "string" && id.length <= 200) ||
+      !tried.every((one) => typeof one?.id === "string" && one.id.length <= MAX_PROXY_ID_LENGTH && typeof (one.error ?? "") === "string") ||
+      !(onlyIds ?? []).every((id) => typeof id === "string" && id.length <= MAX_PROXY_ID_LENGTH) ||
       (body.current != null && typeof body.current !== "string")) {
     return reply.code(400).send({ error: `tried must be { id, error } and onlyIds ids, at most ${MAX_IDS} each.` });
   }
   for (const { id, error } of tried) {
     // Which proxy a viewer could not reach, and why: the only record of a
     // proxy that is connected to this server and unusable from outside.
-    console.log(`[proxy-choice] a viewer could not connect to proxy ${id.slice(0, 8)}: ${String(error ?? "").slice(0, 300)}`);
+    console.log(`[proxy-choice] a viewer could not connect to proxy ${JSON.stringify(id.slice(0, LOGGED_ID_LENGTH))}: ${JSON.stringify((error ?? "").slice(0, LOGGED_ERROR_LENGTH))}`);
   }
   const select = () => {
     const candidates = proxyCandidates({ clientsStore, tunnelServer, requesterIp: requesterPublicIp(req), infoHash });
