@@ -8,7 +8,7 @@
  */
 
 import { CATEGORY, EVIDENCE, MetadataProvider, STAGE } from "./MetadataProvider.js";
-import { parseReleaseName } from "./release-name.js";
+import { readReleaseName, readReleaseNames } from "./read-release-name.js";
 import { normalizeTitle } from "./title.js";
 import { RequestGate, MetadataUnavailableError } from "./RequestGate.js";
 import { MetadataCache } from "./MetadataCache.js";
@@ -36,6 +36,19 @@ const UNRESOLVED = ["not-found", "undetermined", "unavailable"];
 
 export function hasAnimeHints(names) {
   return names.some(name => /(?:\banime\b|аниме|\bOVA\b|\bONA\b|\[(?:HorribleSubs|SubsPlease|Erai-raws|Judas|ASW)\])/iu.test(name));
+}
+
+/**
+ * Whether one of `names` is `title`: all are compared whole first, then each is
+ * read as a release name until one matches.
+ */
+async function statesTitle(names, title) {
+  const wanted = normalizeTitle(title);
+  if (names.some(name => normalizeTitle(name) === wanted)) return true;
+  for (const name of names) {
+    if ((await readReleaseName(name)).titles.some(alias => normalizeTitle(alias) === wanted)) return true;
+  }
+  return false;
 }
 
 /**
@@ -80,7 +93,7 @@ export class AniListProvider extends MetadataProvider {
     const answer = prior;
     const hinted = hasAnimeHints(request.names);
     if (!hinted && !UNRESOLVED.includes(answer.status) && !answer.work?.anime) return answer;
-    const readings = request.names.map(parseReleaseName);
+    const readings = await readReleaseNames(request.names);
     const years = [...new Set(readings.map(r => r.years?.from).filter(Number.isInteger))];
     if (answer.work?.year && !years.length) years.push(answer.work.year);
     const titles = [...new Set(readings.flatMap(r => r.titles))];
@@ -88,38 +101,40 @@ export class AniListProvider extends MetadataProvider {
     const queries = [...new Set(titles.filter(Boolean))].slice(0, 4);
     const matches = new Map();
     let incomplete = [...new Set(titles.filter(Boolean))].length > 4;
-    let searches = [];
+    const searches = [];
     const withSearches = value => ({ ...value, searches: [...(value.searches ?? []), ...searches] });
+    let results;
     try {
-      searches = await Promise.all(queries.map(async title => {
-        const result = await this.#search(title);
-        incomplete ||= result.incomplete;
-        for (const media of result.media) {
-          const names = [...Object.values(media.title ?? {}), ...(media.synonyms ?? [])].filter(Boolean);
-          const exact = names.some(name => normalizeTitle(name) === normalizeTitle(title) ||
-            parseReleaseName(name).titles.some(alias => normalizeTitle(alias) === normalizeTitle(title)));
-          const kind = media.format === "MOVIE" ? "movie" : "tv";
-          if (exact && Number.isInteger(media.id) && media.format &&
-            (!request.kindHint || request.kindHint === kind) && (!answer.work?.kind || answer.work.kind === kind)) matches.set(media.id, media);
-        }
-        return {
-          provider: "anilist",
-          query: title,
-          status: result.incomplete ? "capped" : "complete",
-          totalResults: result.media.length,
-          results: result.media.map(media => ({
-            id: media.id,
-            title: media.title,
-            synonyms: media.synonyms ?? [],
-            format: media.format,
-            episodes: media.episodes ?? null,
-            year: media.startDate?.year ?? null
-          }))
-        };
-      }));
+      results = await Promise.all(queries.map(title => this.#search(title)));
     } catch (error) {
       if (error instanceof MetadataUnavailableError) { providerFailure("anilist", "identify", error); return answer; }
       throw error;
+    }
+    // One result after another: the names are read in the queue of all requests.
+    for (const [index, result] of results.entries()) {
+      const title = queries[index];
+      incomplete ||= result.incomplete;
+      for (const media of result.media) {
+        const names = [...Object.values(media.title ?? {}), ...(media.synonyms ?? [])].filter(Boolean);
+        const exact = await statesTitle(names, title);
+        const kind = media.format === "MOVIE" ? "movie" : "tv";
+        if (exact && Number.isInteger(media.id) && media.format &&
+          (!request.kindHint || request.kindHint === kind) && (!answer.work?.kind || answer.work.kind === kind)) matches.set(media.id, media);
+      }
+      searches.push({
+        provider: "anilist",
+        query: title,
+        status: result.incomplete ? "capped" : "complete",
+        totalResults: result.media.length,
+        results: result.media.map(media => ({
+          id: media.id,
+          title: media.title,
+          synonyms: media.synonyms ?? [],
+          format: media.format,
+          episodes: media.episodes ?? null,
+          year: media.startDate?.year ?? null
+        }))
+      });
     }
     const found = preferYearMatches([...matches.values()].map(media => ({ media, year: media.startDate?.year })), years).map(({ media }) => media);
     if (answer.status === "identified") {

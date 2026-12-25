@@ -9,6 +9,12 @@
  * stranger's film is shown.
  */
 
+/**
+ * Longest name, in characters: what an identify request may send, and the most
+ * that is read as a release name.
+ */
+export const MAX_NAME_LENGTH = 300;
+
 /** Apostrophes and their look-alikes, removed rather than turned into a space. */
 const APOSTROPHES = /['’‘`´ʼ]/g;
 
@@ -19,11 +25,15 @@ const APOSTROPHES = /['’‘`´ʼ]/g;
  * this also turns Cyrillic `й` into `и`, which is harmless because both sides
  * pass through the same function.
  *
+ * Marks are removed before the decomposition too: it puts a run of combining
+ * marks in order, in time that grows with the square of the run.
+ *
  * @param {unknown} text
  * @returns {string}
  */
 export function normalizeTitle(text) {
   return String(text ?? "")
+    .replace(/\p{M}+/gu, "")
     .normalize("NFKD")
     .replace(/\p{M}+/gu, "")
     .toLowerCase()

@@ -24,6 +24,7 @@
 
 import { EVIDENCE, MetadataProvider, STAGE } from "./MetadataProvider.js";
 import { parseReleaseName } from "./release-name.js";
+import { readReleaseName } from "./read-release-name.js";
 import { normalizeTitle } from "./title.js";
 
 /** Longest title taken from a container, in characters. A stated limit. */
@@ -59,6 +60,12 @@ const MAX_OTHER_TITLES = 4;
 const textOf = (value, limit = MAX_TEXT) => (typeof value === "string" && value.trim().length > 0 ? value.trim().slice(0, limit) : undefined);
 const integer = (value, min, max) => (Number.isInteger(value) && value >= min && value <= max ? value : undefined);
 
+/** Whether the reading of `title` as a release name left the whole of it. */
+function isLeftWhole(title, reading) {
+  const whole = normalizeTitle(title);
+  return reading.titles.some((candidate) => normalizeTitle(candidate) === whole);
+}
+
 /**
  * Whether a title is a title and not a release name: reading it as a release
  * name leaves the whole of it.
@@ -67,9 +74,7 @@ const integer = (value, min, max) => (Number.isInteger(value) && value >= min &&
  * @returns {boolean}
  */
 export function isPlainTitle(title) {
-  if (!title) return false;
-  const whole = normalizeTitle(title);
-  return parseReleaseName(title).titles.some((candidate) => normalizeTitle(candidate) === whole);
+  return Boolean(title) && isLeftWhole(title, parseReleaseName(title));
 }
 
 /**
@@ -116,6 +121,9 @@ export function readContainerFacts(raw) {
   };
 }
 
+/** The titles of a record that may name the work, in the order they are tried. */
+const statedTitles = (record) => [record.title, record.seriesTitle, ...(record.otherTitles ?? [])];
+
 /** Whether the facts say the file is an episode of a series. */
 const isEpisode = (facts) => {
   const selfTitledPlaceholder = !(facts.season > 0) && !(facts.episode > 0) && facts.episodeTitle &&
@@ -148,13 +156,25 @@ export class ContainerMetadata extends MetadataProvider {
     return readContainerFacts(request.container);
   }
 
-  fields(record) {
-    const title = [record.title, record.seriesTitle, ...(record.otherTitles ?? [])].find(isPlainTitle);
+  fields(record, isTitle = isPlainTitle) {
+    const title = statedTitles(record).find(isTitle);
     return {
       kind: isEpisode(record) ? "series" : undefined,
       title,
       year: record.year ?? (!isEpisode(record) ? record.itemYear : undefined),
       overview: record.description
     };
+  }
+
+  /** `fields`, with the titles read one per turn until one is stated whole. */
+  async fieldsInTurns(record) {
+    let plain;
+    for (const title of statedTitles(record)) {
+      if (title && isLeftWhole(title, await readReleaseName(title))) {
+        plain = title;
+        break;
+      }
+    }
+    return this.fields(record, (title) => title === plain);
   }
 }

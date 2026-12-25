@@ -27,16 +27,14 @@
  */
 
 import { LANGUAGE, signalOfRequest } from "../request-signal.js";
-import { parseReleaseName } from "../../../../services/metadata/release-name.js";
+import { readReleaseNames } from "../../../../services/metadata/read-release-name.js";
+import { MAX_NAME_LENGTH } from "../../../../services/metadata/title.js";
 import { fileOf } from "../../../../services/metadata/ContainerRecords.js";
 import { readContainerFacts } from "../../../../services/metadata/ContainerMetadata.js";
 import { withProviderContext, providerOutcome } from "../../../../services/metadata/provider-diagnostics.js";
 
 /** Most names one request may carry. */
 const MAX_NAMES = 24;
-
-/** Longest name, in characters. */
-const MAX_NAME_LENGTH = 300;
 
 /** Most episode titles sent as evidence. */
 const MAX_EVIDENCE_TITLES = 50;
@@ -76,9 +74,9 @@ function recordIds(record) {
 }
 
 /** Reject an exact-hash catalogue link when it conflicts with a stated year or measured runtime. */
-function conflictsWithHashIdentity(answer, names, durationSeconds) {
+async function conflictsWithHashIdentity(answer, names, durationSeconds) {
   const work = answer.work?.sources?.tmdb ?? answer.work?.normalized ?? answer.work;
-  const statedYears = names.map(name => parseReleaseName(name).years?.from).filter(Number.isInteger);
+  const statedYears = (await readReleaseNames(names)).map(reading => reading.years?.from).filter(Number.isInteger);
   if (Number.isInteger(work?.year) && statedYears.length > 0 &&
       Math.min(...statedYears.map(year => Math.abs(year - work.year))) > 1) return true;
   const runtime = work?.runtimeSeconds;
@@ -205,7 +203,7 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
     language: body.language,
     signal: signalOfRequest(reply)
   }));
-  if (body.hashIdentity === true && answer.status === "identified" && conflictsWithHashIdentity(answer, names, durationSeconds)) {
+  if (body.hashIdentity === true && answer.status === "identified" && await conflictsWithHashIdentity(answer, names, durationSeconds)) {
     answer = { status: "not-found" };
   }
   // Counts and the outcome only: the names themselves are not logged.
@@ -216,5 +214,5 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   // What the file states goes back as checked, whatever the answer: the page
   // fills its own empty fields from it, and a kept record reaches a page whose
   // proxy has not read the file yet.
-  return reply.send({ ...answer, releaseEvidence: names.map(name => parseReleaseName(name)), container: readContainerFacts(container) });
+  return reply.send({ ...answer, releaseEvidence: await readReleaseNames(names), container: readContainerFacts(container) });
 }

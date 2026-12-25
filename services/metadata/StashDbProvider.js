@@ -80,7 +80,7 @@ export class StashDbProvider extends MetadataProvider {
         if (!words) continue;
         const data = await this.#query(BY_TERM, { t: words });
         for (const scene of data?.searchScene ?? []) {
-          if (scene?.id && matchesAdultNameEvidence({ ...request, names: [name] }, scene)) found.set(scene.id, scene);
+          if (scene?.id && await matchesAdultNameEvidence({ ...request, names: [name] }, scene)) found.set(scene.id, scene);
         }
       }
       if (found.size === 1) return this.#identified([...found.values()][0]);

@@ -142,7 +142,7 @@ export class MetadataRegistry {
     // data, returned so the choice can be read back (and measured).
     return {
       status: "identified",
-      work: this.#merge(records ?? {}, evidenced),
+      work: await this.#merge(records ?? {}, evidenced),
       ...(answer.ranked ? { ranked: answer.ranked } : {}),
       ...(answer.searches ? { searches: answer.searches } : {}),
       diagnostics
@@ -275,7 +275,7 @@ export class MetadataRegistry {
   }
 
   /** The records of the answer, and those the other sources add, as one work. */
-  #merge(records, request) {
+  async #merge(records, request) {
     const all = { ...records };
     for (const provider of this.#providers) {
       if (!provider.accepts(request)) continue;
@@ -285,7 +285,7 @@ export class MetadataRegistry {
     const entries = [];
     for (const [source, record] of Object.entries(all)) {
       const provider = this.#providers.find((candidate) => candidate.name === source);
-      if (provider) entries.push({ source, record, fields: provider.fields(record) });
+      if (provider) entries.push({ source, record, fields: await provider.fieldsInTurns(record) });
     }
     return mergeRecords(entries);
   }

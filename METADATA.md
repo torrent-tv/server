@@ -106,6 +106,23 @@ The registry never asks a source about evidence it does not take.
    the names did not establish the work; a title, an episode title or a picture
    already shown is never replaced, and a contradiction is logged.
 
+## Reading release names
+
+`parseReleaseName` (`services/metadata/release-name.js`) is synchronous, and its
+time grows faster than the length of a name. While answering a request the server
+therefore reads names through `readReleaseName`
+(`services/metadata/read-release-name.js`):
+
+1. One name is read per turn of the event loop, over all requests, so other work
+   runs between any two names: the request's names and episode titles, the titles
+   a container states and the names in a provider's results.
+2. A name longer than 300 characters, the limit of a name in a request
+   (`MAX_NAME_LENGTH`, `title.js`), is read as an empty one. An AniList name of
+   any length is still compared whole with the title searched for.
+3. A read longer than every one before it since the start is logged with its time
+   and the length of the name, never the name:
+   `[metadata] release name read in <ms> ms (<length> characters), the longest since start`.
+
 ## Provider selection
 
 1. Always query AniList when a release name has an anime hint, including anime,
@@ -155,6 +172,6 @@ answers; they require the updated server before being available in production.
 
 ## Russian transliteration fallback
 
-Only after ordinary TMDB and AniList identification returns `not-found`, search at most three distinct Latin title words (five or more letters), using the existing cache and provider gate. Require exactly one stated year and a matching kind. Check at most five candidates against complete Russian catalog titles using bounded transliteration variants. Capped searches, unavailable checks, and multiple identities cannot select a work. This is not fuzzy title matching.
+Only after ordinary TMDB and AniList identification returns `not-found`, search at most three distinct Latin title words (five or more letters), using the existing cache and provider gate. Require exactly one stated year and a matching kind. Check at most five candidates against complete Russian catalog titles using bounded transliteration variants. Capped searches, unavailable checks, and multiple identities cannot select a work. This is not fuzzy title matching. A catalogue title longer than 300 characters is not matched by its transliteration.
 
 `subtitleEvidence?: { titles: string[], years: number[] }` accepts at most four bounded titles and years. Evidence comes from explicit ASS/SSA header fields preserved by the proxy in `NOTE TORRENT-TV-METADATA`. Already-loaded sidecars may trigger one retry after `not-found`; generic `Title` is usable only for a film. Dialogue, subtitle language, and author/update dates do not identify a work. No extra subtitle download is requested. Missing header metadata adds no evidence.

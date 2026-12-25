@@ -64,27 +64,79 @@ const YEAR_SPAN = /^((?:19|20)\d{2})[-–]((?:19|20)\d{2})$/;
  *   or episode marker, a span of years, or a bracket stating TV.
  */
 
+/** The closing bracket of each opening one. */
+const CLOSERS = { "(": ")", "[": "]", "{": "}" };
+
 /**
  * Take bracketed and parenthesised groups out of a name, keeping what they say
  * about years and about being TV.
  *
- * Innermost groups go first, so `[RUS(ext), JAP+Sub]` is removed whole.
+ * Groups go in passes. A pass takes, from the left, each group that holds no
+ * bracket of its own kind, with whatever other brackets it holds, so
+ * `[RUS(ext), JAP+Sub]` is removed whole. The characters, and the brackets of
+ * each kind, are lists linked by index, so a pass costs only what it takes out
+ * and the time does not grow with the depth of nesting.
  *
  * @param {string} text
  * @returns {{ rest: string, groups: string[] }}
  */
-function removeGroups(text) {
-  const groups = [];
-  let rest = text;
-  let previous = "";
-  while (rest !== previous) {
-    previous = rest;
-    rest = rest.replace(/\(([^()]*)\)|\[([^[\]]*)\]|\{([^{}]*)\}/g, (_, round, square, curly) => {
-      groups.push(round ?? square ?? curly ?? "");
-      return " ";
-    });
+export function removeGroups(text) {
+  const characters = text.split("");
+  const next = characters.map((_, at) => at + 1);
+  const before = characters.map(() => -1);
+  const after = characters.map(() => -1);
+  const last = {};
+  for (const [at, character] of characters.entries()) {
+    const kind = CLOSERS[character] ?? (")]}".includes(character) ? character : null);
+    if (!kind) continue;
+    before[at] = last[kind] ?? -1;
+    if (before[at] >= 0) after[before[at]] = at;
+    last[kind] = at;
   }
+  const opensGroup = (at) => after[at] >= 0 && characters[after[at]] === CLOSERS[characters[at]];
+
+  let pass = [...characters.keys()].filter(opensGroup);
+  let following = [];
+  // Taking a bracket out of its list can make the one before it open a group.
+  const unlink = (at) => {
+    const [left, right] = [before[at], after[at]];
+    before[at] = -1;
+    after[at] = -1;
+    if (right >= 0) before[right] = left;
+    if (left >= 0) {
+      after[left] = right;
+      if (opensGroup(left)) following.push(left);
+    }
+  };
+
+  const groups = [];
+  while (pass.length > 0) {
+    let end = -1;
+    for (const open of pass.sort((a, b) => a - b)) {
+      if (open < end || !opensGroup(open)) continue;
+      end = after[open];
+      unlink(open);
+      let content = "";
+      for (let at = next[open]; at !== end; at = next[at]) {
+        content += characters[at];
+        unlink(at);
+      }
+      unlink(end);
+      groups.push(content);
+      characters[open] = " ";
+      next[open] = next[end];
+    }
+    pass = following;
+    following = [];
+  }
+  let rest = "";
+  for (let at = 0; at < characters.length; at = next[at]) rest += characters[at];
   return { rest, groups };
+}
+
+/** Whether a group states a count of episodes, `12 из 12`. */
+export function statesEpisodeCount(text) {
+  return /\d\s*из\s*\d/u.test(text);
 }
 
 /**
@@ -98,7 +150,7 @@ function readGroups(groups) {
   let tv = false;
   for (const group of groups) {
     const text = group.trim();
-    if (/^(?:tv|тв)(?:[-\s]?\d+)?$/iu.test(text) || /\d+\s*из\s*\d+/u.test(text)) {
+    if (/^(?:tv|тв)(?:[-\s]?\d+)?$/iu.test(text) || statesEpisodeCount(text)) {
       tv = true;
     }
     if (years) {
@@ -180,17 +232,77 @@ function splitByScript(words) {
   return runs;
 }
 
+// Where one of these expressions takes a run off an end, it looks behind the
+// run's first character: a run that does not reach the end is then tried once,
+// not from each of its places.
+
+/** A word without the punctuation at its ends. */
+export function trimWord(word) {
+  return word.replace(/^[-–—,:;]+|(?<![-–—,:;])[-–—,:;]+$/g, "");
+}
+
+/** A title without the punctuation and spaces at its end. */
+export function trimTitleEnd(title) {
+  return title.replace(/(?<![\s\-–—,:;])[\s\-–—,:;]+$/g, "");
+}
+
+/** A run of one script without the punctuation and spaces at its ends. */
+export function trimRun(run) {
+  return run.replace(/^[\s\-–—,:;]+|(?<![\s\-–—,:;])[\s\-–—,:;]+$/g, "");
+}
+
+/** A title without a year, or a span of years, after it. */
+export function withoutYearSuffix(value) {
+  return value.replace(/(?<!\s)\s+(?:19|20)\d{2}(?:[-–](?:19|20)\d{2})?$/u, "");
+}
+
+/** Whether a name is that of a disc's file, which holds no title. */
+export function isDiscName(name) {
+  return /^(?:VIDEO[_ .-]?TS|VTS[_ .-]?(?:\d+[_ .-]\d+|\d{2,})|STREAM|0{4,})(?:\.(?:vob|ts|mkv|avi|mp4))?$/iu.test(name);
+}
+
+function wordsOf(text) {
+  return text.match(/[\p{L}][\p{L}'’ʼ-]*/gu) ?? [];
+}
+
+/** The scripts the words of these titles are written in. */
+function scriptsOf(titles) {
+  return new Set(titles.flatMap(title => wordsOf(title).map(scriptOf)));
+}
+
 /** A parenthesized title in another script is a search spelling, not a cast credit. */
-function parenthesizedTitle(group, primary) {
+function parenthesizedTitle(group, primaryScripts) {
   const text = String(group ?? "").trim();
-  const words = text.match(/[\p{L}][\p{L}'’ʼ-]*/gu) ?? [];
+  const words = wordsOf(text);
   if (words.length < 1 || /\d/u.test(text) || /[/|]/u.test(text)) return null;
   const scripts = new Set(words.map(scriptOf).filter(script => script !== "neutral" && script !== "other"));
   if (scripts.size !== 1) return null;
-  const primaryScripts = new Set((Array.isArray(primary) ? primary : [primary]).flatMap(title =>
-    (String(title ?? "").match(/[\p{L}][\p{L}'’ʼ-]*/gu) ?? []).map(scriptOf)));
   if ([...scripts].some(script => primaryScripts.has(script))) return null;
   return text;
+}
+
+/**
+ * The titles a name states in parentheses, in name order.
+ *
+ * Parenthesized original-language spellings are common in tracker names. Keep
+ * only a single-script, multiword group that differs from the main title's
+ * script; cast and director credits often mix both scripts or repeat the
+ * release's script and are not title evidence.
+ *
+ * @param {string} text
+ * @param {string[]} primaryTitles
+ * @returns {string[]}
+ */
+export function parenthesizedTitles(text, primaryTitles) {
+  const primaryScripts = scriptsOf(primaryTitles);
+  const found = [];
+  for (const match of text.matchAll(/\(([^()]*)\)/g)) {
+    const group = match[1];
+    if (wordsOf(group).length === 1 && match.index > 0 && !/[\s._-]$/u.test(text.slice(0, match.index))) continue;
+    const candidate = parenthesizedTitle(group, primaryScripts);
+    if (candidate) found.push(candidate);
+  }
+  return found;
 }
 
 /**
@@ -223,7 +335,7 @@ export function parseReleaseName(raw) {
   const words = spaced.split(" ").filter((word) => word.length > 0);
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index];
-    const bare = word.replace(/^[-–—,:;]+|[-–—,:;]+$/g, "");
+    const bare = trimWord(word);
     const lower = bare.toLowerCase();
     const span = YEAR_SPAN.exec(bare);
     if (span) {
@@ -247,13 +359,13 @@ export function parseReleaseName(raw) {
     titleWords.push(word);
   }
 
-  const joined = titleWords.join(" ").replace(/[\s\-–—,:;]+$/g, "");
+  const joined = trimTitleEnd(titleWords.join(" "));
   const titles = [];
   const seen = new Set();
   const primaryTitles = [];
   for (const piece of joined.split(/\s*[/|]\s*/)) {
     for (const run of splitByScript(piece.split(" ").filter((word) => word.length > 0))) {
-      const cleaned = run.replace(/^[\s\-–—,:;]+|[\s\-–—,:;]+$/g, "");
+      const cleaned = trimRun(run);
       const key = normalizeTitle(cleaned);
       const numericDescriptor = /^\d+$/u.test(key) && (!YEAR.test(key) || years?.from === Number(key));
       if (key.length < 2 || numericDescriptor || seen.has(key)) {
@@ -265,16 +377,9 @@ export function parseReleaseName(raw) {
     }
   }
 
-  // Parenthesized original-language spellings are common in tracker names.
-  // Keep only a single-script, multiword group that differs from the main
-  // title's script; cast and director credits often mix both scripts or repeat
-  // the release's script and are not title evidence.
-  for (const match of text.matchAll(/\(([^()]*)\)/g)) {
-    const group = match[1];
-    if ((group.match(/[\p{L}][\p{L}'’ʼ-]*/gu) ?? []).length === 1 && match.index > 0 &&
-        !/[\s._-]$/u.test(text.slice(0, match.index))) continue;
-    const candidate = parenthesizedTitle(group, primaryTitles);
-    const key = candidate ? normalizeTitle(candidate) : "";
+  const primaryScripts = scriptsOf(primaryTitles);
+  for (const candidate of parenthesizedTitles(text, primaryTitles)) {
+    const key = normalizeTitle(candidate);
     if (key.length >= 2 && !seen.has(key)) {
       seen.add(key);
       titles.push(candidate);
@@ -299,8 +404,8 @@ export function parseReleaseName(raw) {
   const parserTitles = [release.title, ...(Array.isArray(release.alternative_title) ? release.alternative_title : [release.alternative_title])];
   for (const [index, value] of parserTitles.entries()) {
     const parserValue = typeof value === "string" ? value.trim() : "";
-    const parsedTitle = index > 0 ? parenthesizedTitle(parserValue, primaryTitles) : parserValue
-      ? value.trim().replace(/\s+(?:19|20)\d{2}(?:[-–](?:19|20)\d{2})?$/u, "")
+    const parsedTitle = index > 0 ? parenthesizedTitle(parserValue, primaryScripts) : parserValue
+      ? withoutYearSuffix(value.trim())
       : "";
     const key = normalizeTitle(parsedTitle);
     const parsedWords = key.split(" ").filter(Boolean);
@@ -318,7 +423,7 @@ export function parseReleaseName(raw) {
       !seen.has(normalized.title)) {
     titles.push(evidence.candidates.title.find(candidate => candidate.value === normalized.title).rawValue);
   }
-  if (/^(?:VIDEO[_ .-]?TS|VTS[_ .-]?\d+[_ .-]?\d+|STREAM|0{4,})(?:\.(?:vob|ts|mkv|avi|mp4))?$/iu.test(String(raw ?? "").trim())) {
+  if (isDiscName(String(raw ?? "").trim())) {
     titles.length = 0;
   }
   return { titles, years, seriesEvidence, release: evidence };

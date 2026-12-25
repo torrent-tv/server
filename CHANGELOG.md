@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.42
+
+### Patch Changes
+
+- The server stays responsive to everyone while it reads subtitle files and film names.
+
 ## 0.69.41
 
 ### Patch Changes

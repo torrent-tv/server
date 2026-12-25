@@ -6,6 +6,7 @@ import { MetadataCache } from "../services/metadata/MetadataCache.js";
 import { SharedFetches } from "../services/metadata/SharedFetches.js";
 import { subtitleEvidenceOf } from "../public/domain/subtitle-evidence.js";
 import { MetadataUnavailableError } from "../services/metadata/RequestGate.js";
+import { assertLinearTime } from "./fixtures/linear-time.js";
 
 const RU = "\u041f\u0440\u0438\u043d\u0446\u0435\u0441\u0441\u0430 \u041c\u043e\u043d\u043e\u043d\u043e\u043a\u044d";
 test("Russian transliteration requires the complete title", () => {
@@ -125,4 +126,16 @@ test("the wrapper expands unresolved answers but retains actual ambiguity and co
     { fetch: async () => Response.json({ data: { Page: { pageInfo: { hasNextPage: false }, media: [] } } }), gate: { run: callback => callback() } });
   await wrapper.identify(request);
   assert.equal(expanded, true);
+});
+
+test("a catalogue title with a long run of combining marks is compared in time in proportion to it", () => {
+  assertLinearTime((russian) => matchesRussianTransliteration("a", russian), (n) => `а${"\u0301\u0316".repeat(n / 2)}`, 4_000);
+});
+
+test("a catalogue title of 300 characters is still matched by its spelling", () => {
+  assert.equal(matchesRussianTransliteration("a".repeat(300), "а".repeat(300)), true);
+});
+
+test("a catalogue title of 301 characters is not matched by its spelling", () => {
+  assert.equal(matchesRussianTransliteration("a".repeat(301), "а".repeat(301)), false);
 });
