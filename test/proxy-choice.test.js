@@ -5,14 +5,13 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { once } from "node:events";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket } from "ws";
 import { chooseProxy } from "../services/proxy-choice.js";
+import { eventFrom, isEvent, proxySource } from "./fixtures/contract-events.js";
+import { startServerProcess } from "./fixtures/server-process.js";
 
-const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 const FILM = "84acab5f03b1477337d989d05578c84519585af7";
 
 const proxy = (id, extra = {}) => ({ id, baseUrl: "", metrics: { cpuLoad: 0.2, memFree: 0.5 }, rttMs: 10, reachable: true, sameNetwork: false, holdsThisFilm: false, ...extra });
@@ -48,19 +47,11 @@ async function waitFor(until, what, limit = 120_000) {
 
 test("what a proxy says over its tunnel decides the choice, and what it holds stays on the server", async (t) => {
   // The proxy sends no `x-proxy-name`; it is stored, listed and chosen all the same.
-  const port = await getPort();
-  const child = spawn(process.execPath, [serverEntry], {
-    env: { ...process.env, PORT: String(port), SERVER_SLOT: "a", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" },
-    stdio: ["ignore", "pipe", "pipe"]
-  });
-  const output = [];
-  child.stdout.on("data", (data) => output.push(String(data)));
-  child.stderr.on("data", (data) => output.push(String(data)));
   let socket = null;
-  t.after(() => { socket?.terminate(); child.kill(); });
-  await waitFor(async () => {
-    try { return (await fetch(`http://127.0.0.1:${port}/healthz`)).ok; } catch { return false; }
-  }, `the server listening\n${output.join("")}`);
+  t.after(() => { socket?.terminate(); });
+  const { port } = await startServerProcess(t, {
+    env: { ...process.env, SERVER_SLOT: "a", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" }
+  });
 
   const choose = async (body, options = {}) => (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/choose`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), ...options
@@ -102,11 +93,19 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
   assert.equal((await choose({ infoHash: FILM, tried: [{ id: "proxy-1", error: "ICE failed" }] })).chosen, null);
 
   // The proxy's keepalive is answered with a probe; the proxy's echo is the round trip.
+  let probes = 0;
   socket.on("message", (data) => {
     const message = JSON.parse(String(data));
-    if (message.type === "rtt-probe") socket.send(JSON.stringify({ type: "rtt-echo", sentAt: message.sentAt }));
+    if (isEvent(message, "link.probe")) {
+      probes += 1;
+      socket.send(JSON.stringify(eventFrom(proxySource("proxy-1"), "link.echo", { sentAt: message.data.sentAt }, { causationid: message.id })));
+    }
   });
-  socket.send(JSON.stringify({ type: "ping" }));
+  socket.send(JSON.stringify(eventFrom(proxySource("proxy-1"), "link.ping", {})));
+  // The answer to a WebSocket ping comes after the answer to the message before it.
+  socket.ping();
+  await once(socket, "pong");
+  assert.equal(probes, 1, "the keepalive is answered with a link.probe");
   await waitFor(async () => typeof (await choose({})).chosen?.rttMs === "number", "the tunnel round trip measured");
 
   const health = await (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/health`)).text();

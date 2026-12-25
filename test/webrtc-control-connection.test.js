@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
+import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+
+const PROXY = proxySource("fake-proxy");
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+// The same promise, whose rejection a failed assertion before its await does not leave unhandled.
+const held = promise => { promise.catch(() => {}); return promise; };
 
 function setup(t) {
   const debugLines = [];
@@ -25,9 +30,18 @@ function setup(t) {
       this.readyState = "closed";
       this.dispatchEvent(new Event("close"));
     }
+    receiveFrame(flags, requestId, payload) {
+      this.dispatchEvent(new MessageEvent("message", { data: bodyFrame(flags, requestId, payload) }));
+    }
     answer(requestId) {
-      this.receive({ type: "response-start", requestId, status: 200 });
-      this.receive({ type: "response-chunk", requestId, data: btoa("ok"), done: true });
+      this.receive(eventFrom(PROXY, "http.response", { status: 200, headers: {} }, { causationid: requestId }));
+      this.receiveFrame(1, requestId, "ok");
+    }
+    get requests() { return eventsOf(this.sent, "http.request"); }
+    get lastRequest() {
+      const request = this.requests.at(-1);
+      assert.ok(request, `no http.request was sent on ${this.label}`);
+      return request;
     }
   }
   class Peer extends EventTarget {
@@ -117,24 +131,24 @@ test("control answers arrive while media is outstanding, using the same proxy an
   proxy.identifyViewer("viewer");
   assert.ok(media.sent.some(message => message.type === "viewer" && message.consumerId === "viewer"));
   assert.ok(control.sent.some(message => message.type === "viewer" && message.consumerId === "viewer"));
-  const film = proxy.fetch("/transcode/output/seg0.m4s");
-  const forecast = proxy.fetch("/api/viewers/viewer/forecast");
+  const film = held(proxy.fetch("/transcode/output/seg0.m4s"));
+  const forecast = held(proxy.fetch("/api/viewers/viewer/forecast"));
   await flush();
-  assert.equal(media.sent.at(-1).path, "/transcode/output/seg0.m4s");
-  assert.equal(control.sent.at(-1).path, "/api/viewers/viewer/forecast");
-  control.answer(control.sent.at(-1).requestId);
+  assert.equal(media.lastRequest.data.path, "/transcode/output/seg0.m4s");
+  assert.equal(control.lastRequest.data.path, "/api/viewers/viewer/forecast");
+  control.answer(control.lastRequest.id);
   assert.equal(await (await forecast).text(), "ok");
-  media.answer(media.sent.at(-1).requestId);
+  media.answer(media.lastRequest.id);
   assert.equal(await (await film).text(), "ok");
-  assert.ok(debugLines.some(line => line.includes(`[dc-load] /transcode/output/seg0.m4s requestId=${media.sent.at(-1).requestId}`)));
-  const progress = proxy.fetch("/api/transcode-sessions/session-1/progress");
+  assert.ok(debugLines.some(line => line.includes(`[dc-load] /transcode/output/seg0.m4s requestId=${media.lastRequest.id}`)));
+  const progress = held(proxy.fetch("/api/transcode-sessions/session-1/progress"));
   await flush();
-  const progressRequest = [...media.sent, ...control.sent].find(message =>
-    message.type === "request" && message.path === "/api/transcode-sessions/session-1/progress");
+  const progressRequest = [...media.requests, ...control.requests].find(request =>
+    request.data.path === "/api/transcode-sessions/session-1/progress");
   assert.ok(progressRequest);
-  (media.sent.includes(progressRequest) ? media : control).answer(progressRequest.requestId);
+  (media.sent.includes(progressRequest) ? media : control).answer(progressRequest.id);
   assert.equal(await (await progress).text(), "ok");
-  assert.ok(debugLines.some(line => line.includes(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progressRequest.requestId}`)),
+  assert.ok(debugLines.some(line => line.includes(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progressRequest.id}`)),
     debugLines.join("\n"));
 });
 
@@ -162,12 +176,12 @@ test("control loss rejects its requests, preserves media and reconnects without 
   assert.deepEqual(peers[2].candidates, []);
   replacement.open();
   await flush();
-  assert.equal(replacement.sent.some(message => message.type === "request"), false);
-  const next = proxy.fetch("/healthz");
+  assert.deepEqual(replacement.requests, []);
+  const next = held(proxy.fetch("/healthz"));
   await flush();
-  replacement.answer(replacement.sent.at(-1).requestId);
+  replacement.answer(replacement.lastRequest.id);
   await next;
-  media.answer(media.sent.find(message => message.type === "request").requestId);
+  media.answer(media.lastRequest.id);
   assert.equal(await film, "answered");
 });
 
@@ -177,29 +191,28 @@ test("large request bodies and their cancellation stay on the media association"
   const request = proxy.fetch("/api/sources", { method: "POST", body: "x".repeat(140_000), signal: abort.signal });
   const refused = assert.rejects(request, { name: "AbortError" });
   await flush();
-  const start = media.sent.find(message => message.type === "request-start");
+  const start = media.requests[0];
   assert.ok(start);
-  assert.equal(control.sent.some(message => message.type === "request-start"), false);
+  assert.deepEqual(control.requests, []);
   abort.abort();
   await refused;
-  assert.ok(media.sent.some(message => message.type === "request-cancel" && message.requestId === start.requestId));
+  assert.deepEqual(eventsOf(media.sent, "http.cancel").map(cancel => cancel.causationid), [start.id]);
 });
 
 test("speed samples, subtitle files and covers use media while subtitle selection uses control", async t => {
   const { proxy, media, control } = await connect(t);
   for (const path of ["/api/link-probe?bytes=2097152", "/api/delivery-sink?bytes=8388608",
     "/api/subtitles?sourceKey=file&fileIndex=0", "/api/sources/file/files/0/cover", "/media?fileIndex=0"]) {
-    const response = proxy.fetch(path);
-    const request = media.sent.at(-1);
-    assert.equal(request.type, "request");
-    assert.equal(request.path, new URL(path, "http://test").pathname);
-    media.answer(request.requestId);
+    const response = held(proxy.fetch(path));
+    const request = media.lastRequest;
+    assert.equal(request.data.path, new URL(path, "http://test").pathname);
+    media.answer(request.id);
     await response;
   }
-  const selected = proxy.fetch("/api/subtitles", { method: "POST", body: "{}" });
+  const selected = held(proxy.fetch("/api/subtitles", { method: "POST", body: "{}" }));
   await flush();
-  assert.equal(control.sent.at(-1).path, "/api/subtitles");
-  control.answer(control.sent.at(-1).requestId);
+  assert.equal(control.lastRequest.data.path, "/api/subtitles");
+  control.answer(control.lastRequest.id);
   await selected;
 });
 
@@ -229,7 +242,7 @@ test("cancelling control preparation sends no request and does not interrupt med
   abort.abort();
   await assert.rejects(request, { name: "AbortError" });
   peers[2].channels[0].open();
-  assert.equal(peers[2].channels[0].sent.some(message => message.type === "request"), false);
+  assert.deepEqual(peers[2].channels[0].requests, []);
   assert.equal(peers[0].closed, 0);
 });
 
@@ -246,9 +259,9 @@ test("lost signalling does not stop playback and control recovery gets a fresh s
   await flush();
   assert.equal(sockets[2].sent.find(message => message.type === "offer").proxyId, "fake-proxy");
   peers[2].channels[0].open();
-  const response = proxy.fetch("/healthz");
+  const response = held(proxy.fetch("/healthz"));
   await flush();
-  peers[2].channels[0].answer(peers[2].channels[0].sent.at(-1).requestId);
+  peers[2].channels[0].answer(peers[2].channels[0].lastRequest.id);
   await response;
   assert.equal(peers[0].closed, 0);
 });
@@ -260,16 +273,16 @@ test("control probes cannot conceal stopped media delivery", async t => {
   const { proxy, media, control } = await connect(t);
   let stalled = 0;
   proxy.onDeliveryStalled = () => { stalled++; };
-  media.receive({ type: "probe", seq: 1 });
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
   now = 500;
   t.mock.timers.tick(500);
-  media.receive({ type: "probe", seq: 2 });
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
   const request = proxy.fetch("/stream");
   const refused = assert.rejects(request, { name: "AbortError" });
   for (let seq = 1; seq <= 8; seq++) {
     now += 500;
     t.mock.timers.tick(500);
-    control.receive({ type: "probe", seq });
+    control.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq }));
     await flush();
   }
   assert.equal(stalled, 1);
@@ -282,24 +295,24 @@ test("silent control is replaced without losing a media connection that still de
   t.mock.method(performance, "now", () => now);
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const { proxy, peers, media, control } = await connect(t);
-  control.receive({ type: "probe", seq: 1 });
+  control.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
   now = 500;
   t.mock.timers.tick(500);
-  control.receive({ type: "probe", seq: 2 });
+  control.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
   const request = proxy.fetch("/healthz");
-  const refused = assert.rejects(request, /Control delivery lost/);
+  const refused = held(assert.rejects(request, /Control delivery lost/));
   await flush();
   now = 2500;
-  media.receive({ type: "probe", seq: 1 });
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
   t.mock.timers.tick(2000);
   await flush();
   now = 61_000;
-  media.receive({ type: "probe", seq: 2 });
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
   t.mock.timers.tick(58_500);
   await flush();
-  await refused;
+  assert.equal(peers.length, 3, "the silent control connection is built again");
   assert.equal(peers[0].closed, 0);
-  assert.equal(peers.length, 3);
+  await refused;
 });
 
 test("probe reports contain only the counters and probes of their own association", async t => {
@@ -311,12 +324,16 @@ test("probe reports contain only the counters and probes of their own associatio
       ["channel", { type: "data-channel", label, messagesReceived: 2, bytesReceived: bytes }]
     ]));
   }
-  media.receive({ type: "probe", seq: 11 });
-  control.receive({ type: "probe", seq: 22 });
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 11 }));
+  control.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 22 }));
   t.mock.timers.tick(5000);
   await flush();
   t.mock.timers.tick(500);
-  const report = channel => channel.sent.filter(message => message.type === "probe-echo").at(-1);
+  const report = channel => {
+    const sent = eventsOf(channel.sent, "link.report").at(-1);
+    assert.ok(sent, `no link.report was sent on ${channel.label}`);
+    return sent.data;
+  };
   assert.deepEqual(report(media).seen, { proxy: 11 });
   assert.deepEqual(report(control).seen, { "proxy-control": 22 });
   assert.deepEqual(Object.keys(report(media).report.channels), ["proxy"]);
@@ -339,13 +356,13 @@ test("a subtitle push reaches the page with the cues it takes back and the detec
 });
 
 async function answerRequest(proxy, media, control, path) {
-  const pending = proxy.fetch(path);
+  const pending = held(proxy.fetch(path));
   await flush();
   const { pathname, search } = new URL(path, "http://proxy");
-  const request = [...media.sent, ...control.sent].find(message =>
-    message.type === "request" && message.path === pathname && (message.query ?? "") === search.slice(1));
+  const request = [...media.requests, ...control.requests].find(({ data }) =>
+    data.path === pathname && data.query === search.slice(1));
   assert.ok(request, `no request was sent for ${path}`);
-  (media.sent.includes(request) ? media : control).answer(request.requestId);
+  (media.sent.includes(request) ? media : control).answer(request.id);
   assert.equal(await (await pending).text(), "ok");
   return request;
 }
@@ -358,7 +375,7 @@ test("a source stats request writes a data channel load line with its path and r
   const request = await answerRequest(proxy, media, control, path);
   const lines = loadLines(debugLines).filter(line => line.includes("/stats"));
   assert.equal(lines.length, 1, debugLines.join("\n"));
-  assert.ok(lines[0].startsWith(`[dc-load] ${path} requestId=${request.requestId}`), lines[0]);
+  assert.ok(lines[0].startsWith(`[dc-load] ${path} requestId=${request.id}`), lines[0]);
 });
 
 test("a source stats request with the metadata-wait query writes a line with the full path", async t => {
@@ -393,6 +410,6 @@ test("progress and media requests still write their data channel load lines", as
   const progress = await answerRequest(proxy, media, control, "/api/transcode-sessions/session-1/progress");
   const segment = await answerRequest(proxy, media, control, "/transcode/output/seg0.m4s");
   const lines = loadLines(debugLines);
-  assert.ok(lines.some(line => line.startsWith(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progress.requestId}`)), lines.join("\n"));
-  assert.ok(lines.some(line => line.startsWith(`[dc-load] /transcode/output/seg0.m4s requestId=${segment.requestId}`)), lines.join("\n"));
+  assert.ok(lines.some(line => line.startsWith(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progress.id}`)), lines.join("\n"));
+  assert.ok(lines.some(line => line.startsWith(`[dc-load] /transcode/output/seg0.m4s requestId=${segment.id}`)), lines.join("\n"));
 });

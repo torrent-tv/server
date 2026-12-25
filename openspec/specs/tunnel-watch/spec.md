@@ -21,7 +21,7 @@ server; it SHALL NOT go through the proxy transport, the request ledger or the w
 
 #### Scenario: The server does not see the proxy
 - **WHEN** the answer is `{ seen: false }` for the proxy still in hand
-- **THEN** the page sends that proxy one `{ type: "tunnel-unseen" }` on its control channel and waits for no answer
+- **THEN** the page sends that proxy one `link.tunnel-unseen` on its control channel and waits for no answer
 
 #### Scenario: The question fails
 - **WHEN** the request fails or answers anything but a boolean `seen`
@@ -60,7 +60,7 @@ the viewer or stop playback. The hint is one message on a channel already open; 
 pending request and no connection.
 
 #### Scenario: The hint is sent while the film plays
-- **WHEN** the page sends `tunnel-unseen`
+- **WHEN** the page sends `link.tunnel-unseen`
 - **THEN** no request of the playback session is created, cancelled or delayed, and the
   connection's pending requests are unchanged
 

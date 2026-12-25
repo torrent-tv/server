@@ -187,7 +187,9 @@ jobs:
           set -euo pipefail
           . "$RUNNER_TEMP/lib.sh"
           # ncu keeps the exact form of a pinned version; --target minor stops before a major.
-          npx --no-install ncu --upgrade --target minor --dep prod,dev,optional
+          # Held back: a new contract is taken by the task that changes it, together with the
+          # proxy that speaks it.
+          npx --no-install ncu --upgrade --target minor --dep prod,dev,optional --reject @torrent-tv/contract
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           npm update --package-lock-only --ignore-scripts --no-audit --no-fund
           if git diff --quiet -- package.json package-lock.json; then

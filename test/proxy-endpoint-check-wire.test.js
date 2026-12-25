@@ -7,15 +7,13 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket } from "ws";
+import { eventFrom, proxySource } from "./fixtures/contract-events.js";
+import { startServerProcess } from "./fixtures/server-process.js";
 
-const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 const storeUrl = new URL("../store/proxy-clients-store.js", import.meta.url).href;
 const WIRE_BOUND = { timeout: 60_000 };
 const FAILING_ID = "proxy-not-stored";
@@ -51,28 +49,16 @@ const preload = asUrl(`
 
 /** Start `server.js` and wait until it serves. */
 async function startServer(t) {
-  const port = await getPort();
-  const env = { ...process.env, PORT: String(port) };
+  const env = { ...process.env };
   for (const name of OUTSIDE) delete env[name];
-  const child = spawn(process.execPath, ["--import", preload, serverEntry], { env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  const exited = once(child, "exit");
-  t.after(async () => {
-    child.kill("SIGKILL");
-    await exited;
-  });
+  const { port, child, exited, output } = await startServerProcess(t, { env, preload: [preload] });
   /** Resolves when the output holds the text, or when the server has ended. */
   const printed = (text) => new Promise((resolve) => {
-    const look = () => { if (output.includes(text)) resolve(); };
+    const look = () => { if (output().includes(text)) resolve(); };
     child.stdout.on("data", look);
     exited.then(resolve);
     look();
   });
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.setEncoding("utf8");
-    stream.prependListener("data", (chunk) => { output += chunk; });
-  }
-  await printed("[server] Token validation");
   const healthz = async () => {
     try {
       return (await fetch(`http://127.0.0.1:${port}/healthz`)).status;
@@ -80,9 +66,9 @@ async function startServer(t) {
       return "no answer";
     }
   };
-  assert.equal(await healthz(), 200, output);
+  assert.equal(await healthz(), 200, output());
   return {
-    output: () => output,
+    output,
     printed,
     healthz,
     async connect(id) {
@@ -91,15 +77,15 @@ async function startServer(t) {
       socket.on("error", () => {});
       await once(socket, "open");
       await printed(`[tunnel] Proxy connected: ${JSON.stringify(id)}`);
-      return socket;
+      return Object.assign(socket, { proxyId: id });
     },
-    /** Send an address, then a ping: its reply says the server has read both. */
+    /** Send an address, then a link.ping: its reply says the server has read both. */
     async report(socket, endpoint) {
       if (socket.readyState !== WebSocket.OPEN) return;
       const replied = new Promise((resolve) => { socket.once("message", resolve); });
       const closed = new Promise((resolve) => { socket.once("close", resolve); });
       socket.send(JSON.stringify({ type: "proxy-endpoint", endpoint }));
-      socket.send(JSON.stringify({ type: "ping" }));
+      socket.send(JSON.stringify(eventFrom(proxySource(socket.proxyId), "link.ping", {})));
       await Promise.race([replied, closed]);
     }
   };
@@ -135,7 +121,8 @@ for (const [name, change] of [
     await server.report(socket, { externalIp: null, externalPort: 9090, protocol: "TCP" });
     await server.printed("stored proxy-1 null");
     assert.equal(socket.readyState, WebSocket.OPEN, server.output());
-    assert.ok(server.output().includes("stored proxy-1 null"), server.output());
+    assert.ok(server.output().includes(`[reachability] "proxy-1": endpoint refused (${Object.keys(change)[0]})`), server.output());
+    assert.deepEqual(server.output().match(/^stored .*$/gm), ["stored proxy-1 null"], "only the valid address has a result");
     assert.equal(listener.connections(), 0);
   });
 }

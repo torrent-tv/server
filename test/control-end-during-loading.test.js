@@ -7,6 +7,7 @@ import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { describeFailure } from "../public/domain/viewer-failure.js";
 import { lastProxyRefusal } from "../public/domain/proxy-refusal.js";
 import { LOADING_EVENTS } from "../public/shared/events.js";
+import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 
 // The end of either association of a proxy connection during loading reaches its recovery, and a reported loss closes the
 // whole connection (torrent-tv/meta#247, AC-16). Home Assistant, 2026-12-23: the control association of a connection died
@@ -15,6 +16,7 @@ import { LOADING_EVENTS } from "../public/shared/events.js";
 // test/webrtc-control-connection.test.js does. Part (c) wires that proxy's callbacks to the production page methods, cut out
 // of loading.js as test/loading-transport-lost.test.js does, with the reconnect ladder and the source flow faked.
 // No browser, network or torrent is involved: every peer, channel and socket is a fake.
+const PROXY = proxySource("fake-proxy");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function deferred() {
@@ -48,9 +50,18 @@ function installFakes(t) {
       this.dispatchEvent(new Event("close"));
     }
     receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
+    receiveFrame(flags, requestId, payload) {
+      this.dispatchEvent(new MessageEvent("message", { data: bodyFrame(flags, requestId, payload) }));
+    }
     answer(requestId) {
-      this.receive({ type: "response-start", requestId, status: 200 });
-      this.receive({ type: "response-chunk", requestId, data: btoa("ok"), done: true });
+      this.receive(eventFrom(PROXY, "http.response", { status: 200, headers: {} }, { causationid: requestId }));
+      this.receiveFrame(1, requestId, "ok");
+    }
+    get requests() { return eventsOf(this.sent, "http.request"); }
+    get lastRequest() {
+      const request = this.requests.at(-1);
+      assert.ok(request, `no http.request was sent on ${this.label}`);
+      return request;
     }
   }
   class Peer extends EventTarget {
@@ -160,8 +171,8 @@ async function openingScene(t, options) {
   const stream = scene.proxy.fetch("/stream");
   const streamOutcome = stream.then(() => "answered", error => { events.push("stream rejected"); return error; });
   await flush();
-  assert.equal(scene.control.sent.at(-1).path, "/api/playback-plan", "the plan request waits on the control channel");
-  assert.equal(scene.media.sent.at(-1).path, "/stream", "the film request waits on the media channel");
+  assert.equal(scene.control.lastRequest.data.path, "/api/playback-plan", "the plan request waits on the control channel");
+  assert.equal(scene.media.lastRequest.data.path, "/stream", "the film request waits on the media channel");
   return { ...scene, world, events, ended, planOutcome, streamOutcome, lines: world.lines };
 }
 
@@ -219,10 +230,10 @@ for (const [name, end, message] of CONTROL_ENDS) {
     const replacement = scene.peers[2].channels[0];
     replacement.open();
     await flush();
-    assert.equal(replacement.sent.some(request => request.path === "/api/playback-plan"), false, "the plan request was sent again");
+    assert.equal(replacement.requests.some(request => request.data.path === "/api/playback-plan"), false, "the plan request was sent again");
     const next = scene.proxy.fetch("/healthz");
     await flush();
-    replacement.answer(replacement.sent.at(-1).requestId);
+    replacement.answer(replacement.lastRequest.id);
     assert.equal(await (await next).text(), "ok");
   });
 
@@ -234,7 +245,7 @@ for (const [name, end, message] of CONTROL_ENDS) {
     assert.equal(scene.events.includes("stream rejected"), false);
     assert.equal(scene.media.readyState, "open");
     assert.equal(scene.peers[0].closed, 0);
-    scene.media.answer(scene.media.sent.at(-1).requestId);
+    scene.media.answer(scene.media.lastRequest.id);
     assert.equal(await scene.streamOutcome, "answered");
   });
 }
@@ -426,19 +437,20 @@ test("stopped media delivery is logged as the end of the media association, with
   const world = installFakes(t);
   const scene = await connect(world);
   scene.proxy.onConnectionLost = () => {};
-  scene.media.receive({ type: "probe", seq: 1 });
+  scene.media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
   now = 500;
   t.mock.timers.tick(500);
-  scene.media.receive({ type: "probe", seq: 2 });
+  scene.media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
   const refused = assert.rejects(scene.proxy.fetch("/stream"), { code: "TRANSPORT_LOST" });
+  refused.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   for (let step = 0; step < 130; step++) {
     now += 500;
     t.mock.timers.tick(500);
     await flush();
   }
-  await refused;
   assert.equal(world.lines.filter(line => line.startsWith("[dc] connection lost: media delivery lost: ")).length, 1,
     world.lines.join("\n"));
+  await refused;
 });
 
 test("a reported loss stops the delivery check the connection armed", async t => {
@@ -450,10 +462,10 @@ test("a reported loss stops the delivery check the connection armed", async t =>
   const world = installFakes(t);
   const scene = await connect(world);
   scene.proxy.onConnectionLost = () => {};
-  scene.media.receive({ type: "probe", seq: 1 });
+  scene.media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
   now = 500;
   t.mock.timers.tick(500);
-  scene.media.receive({ type: "probe", seq: 2 });
+  scene.media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
   const refused = assert.rejects(scene.proxy.fetch("/stream"), { code: "TRANSPORT_LOST" });
   await flush();
   assert.ok(armed.mock.callCount() > 0, "the delivery check was armed");
@@ -662,7 +674,7 @@ async function openingOfFile3(t, options) {
   scene.component.adopt(connection.proxy);
   const opening = scene.component.openFile(3, 754, () => connection.proxy.fetch("/api/playback-plan", { method: "POST", body: "{}" }));
   await flush();
-  assert.equal(connection.control.sent.at(-1).path, "/api/playback-plan", "the opening waits for its plan request");
+  assert.equal(connection.control.lastRequest.data.path, "/api/playback-plan", "the opening waits for its plan request");
   return { ...scene, connection, opening };
 }
 

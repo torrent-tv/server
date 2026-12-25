@@ -131,7 +131,7 @@ line.
 The server SHALL store a record of a proxy that connects to the tunnel, whether
 or not the connection carries `x-proxy-name`. A proxy with a legacy id SHALL be
 stored when it connects; a proxy with a `k1-` id SHALL be stored only after a
-valid `identity-proof`. A stored proxy that has an open tunnel SHALL be listed
+valid `identity.proof`. A stored proxy that has an open tunnel SHALL be listed
 by `GET /api/proxy-clients` and SHALL be a candidate of
 `POST /api/proxy-clients/choose`.
 
@@ -142,7 +142,7 @@ by `GET /api/proxy-clients` and SHALL be a candidate of
 
 #### Scenario: A `k1-` proxy that sends no name
 - **WHEN** a proxy with a `k1-` id connects without `x-proxy-name` and then sends
-  a valid `identity-proof`
+  a valid `identity.proof`
 - **THEN** `GET /api/proxy-clients` lists it and `POST /api/proxy-clients/choose`
   can choose it
 
@@ -336,15 +336,15 @@ ends `sent again (no report before that it had no tunnel)` in place of the milli
 From a connection the server replaced with a newer one of the same proxy id, the server SHALL take a `signal` and a
 `can-serve-response` until that connection has closed, as from the current one: a proxy answers on the connection a request came
 in on, and learns that it was replaced only from the close. Every other message of it SHALL change nothing, neither the proxy's
-state or round trip nor its address, and SHALL be dropped without a line; only one that `websocket-messages` drops for its form has the
-line stated there. An address in a `proxy-endpoint` of a replaced connection is dropped unread, whatever its form. All this SHALL
+state or round trip nor its address, and SHALL be dropped without a line; only one that `message-contract` or `websocket-messages` drops for its form has
+the line stated there. An address in a `proxy-endpoint` of a replaced connection is dropped unread, whatever its form. All this SHALL
 hold also after the newer connection has closed.
 
 What the server knew of the proxy before the replacement SHALL stay until the newer connection sends its own: a proxy sends its
 state on every connection (`resend()`, proxy `services/transport/proxy-state.js`).
 
 #### Scenario: State (AC-2.6)
-- **WHEN** a `proxy-state` or an `rtt-echo` arrives on the earlier connection after the newer one registered
+- **WHEN** a `proxy-state` or a `link.echo` arrives on the earlier connection after the newer one registered
 - **THEN** the state and the round trip stay what the newer connection said, or, when it has said nothing yet, what the server
   knew before the replacement, and no line is written
 

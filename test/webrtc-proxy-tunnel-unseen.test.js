@@ -9,8 +9,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
+import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 
 const BOUND = { timeout: 5_000 };
+const PROXY = proxySource("fake-proxy");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A `WebRtcProxy` over a fake peer, fake signalling sockets and fake channels. */
@@ -35,10 +37,14 @@ function setup(t) {
       this.readyState = "closed";
       this.dispatchEvent(new Event("close"));
     }
-    answer(requestId) {
-      this.receive({ type: "response-start", requestId, status: 200 });
-      this.receive({ type: "response-chunk", requestId, data: btoa("ok"), done: true });
+    receiveFrame(flags, requestId, payload) {
+      this.dispatchEvent(new MessageEvent("message", { data: bodyFrame(flags, requestId, payload) }));
     }
+    answer(requestId) {
+      this.receive(eventFrom(PROXY, "http.response", { status: 200, headers: {} }, { causationid: requestId }));
+      this.receiveFrame(1, requestId, "ok");
+    }
+    get requests() { return eventsOf(this.sent, "http.request"); }
   }
   class Peer extends EventTarget {
     channels = [];
@@ -112,13 +118,16 @@ async function connect(t) {
   return { ...state, media, control };
 }
 
-test("the hint is exactly one tunnel-unseen message on the open control channel, and nothing is awaited", BOUND, async (t) => {
+test("the hint is exactly one link.tunnel-unseen event on the open control channel, and nothing is awaited", BOUND, async (t) => {
   const { proxy, media, control } = await connect(t);
   const mediaBefore = media.sent.length;
   const controlBefore = control.sent.length;
   const result = proxy.reportTunnelUnseen();
   assert.equal(result, undefined);
-  assert.deepEqual(control.sent.slice(controlBefore), [{ type: "tunnel-unseen" }]);
+  const [hint, ...more] = control.sent.slice(controlBefore);
+  assert.equal(hint?.type, "courses.webauth.link.tunnel-unseen");
+  assert.deepEqual(hint.data, {});
+  assert.deepEqual(more, []);
   assert.equal(media.sent.length, mediaBefore);
 });
 
@@ -138,11 +147,11 @@ test("a request in flight on the control channel still completes after the hint"
   const forecast = proxy.fetch("/api/viewers/viewer/forecast");
   forecast.catch(() => {});
   await flush();
-  const request = control.sent.find((message) => message.type === "request");
+  const [request] = control.requests;
   assert.ok(request);
   proxy.reportTunnelUnseen();
-  assert.deepEqual(control.sent.filter((message) => message.type === "request"), [request], "the hint is not a request");
-  control.answer(request.requestId);
+  assert.deepEqual(control.requests, [request], "the hint is not a request");
+  control.answer(request.id);
   assert.equal(await (await forecast).text(), "ok");
 });
 

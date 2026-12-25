@@ -10,16 +10,19 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import test, { mock } from "node:test";
+import Fastify from "fastify";
+import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsGet } from "../routes/api/proxy-clients/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 
 const HOST = "webauth.courses";
 const PROOF_TIMEOUT_MS = 10_000;
 const BOUND = { timeout: 5_000 };
 
-/** A new Ed25519 identity: its id, its raw public key and a signer. */
+/** A new Ed25519 identity: its id, its raw public key and a signer of the proof's data. */
 function makeIdentity() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
@@ -30,7 +33,6 @@ function makeIdentity() {
     proof(nonce, host = HOST) {
       const text = `torrent-tv proxy tunnel v1\n${nonce}\n${host}`;
       return {
-        type: "identity-proof",
         publicKey: raw.toString("base64url"),
         signature: sign(null, Buffer.from(text), privateKey).toString("base64url")
       };
@@ -70,6 +72,7 @@ function setup(t, options = {}) {
   // An older proxy sends `x-proxy-name`; `name: null` is a proxy that sends none.
   const connect = ({ id, host = HOST, name = "Living room" }) => {
     const socket = fakeSocket();
+    socket.proxyId = id;
     const headers = { ...(host === null ? {} : { host }), "x-proxy-id": id, ...(name === null ? {} : { "x-proxy-name": name }), "x-proxy-base-url": "http://192.168.1.5:3000" };
     handleWsProxyTunnel(socket, { headers }, { tunnelServer, clientsStore, serverToken: "", publicHost });
     return socket;
@@ -82,14 +85,25 @@ function setup(t, options = {}) {
   return { tunnelServer, clientsStore, signals, connect, listed, logs };
 }
 
+/** The challenge the server sent. */
+function challengeOf(socket) {
+  const [challenge] = eventsOf(socket.sent, "identity.challenge");
+  assert.ok(challenge, "the server sent no identity.challenge");
+  return challenge;
+}
+
 /** The nonce the server sent as its challenge. */
 function nonceOf(socket) {
-  const challenge = socket.sent.find((message) => message.type === "identity-challenge");
-  assert.ok(challenge, "the server sent no identity-challenge");
-  assert.equal(typeof challenge.nonce, "string");
-  assert.equal(Buffer.from(challenge.nonce, "base64url").length, 32);
-  assert.match(challenge.nonce, /^[A-Za-z0-9_-]+$/);
-  return challenge.nonce;
+  const { nonce } = challengeOf(socket).data;
+  assert.equal(typeof nonce, "string");
+  assert.equal(Buffer.from(nonce, "base64url").length, 32);
+  assert.match(nonce, /^[A-Za-z0-9_-]+$/);
+  return nonce;
+}
+
+/** Answer the challenge of this connection, as the proxy it is of, with the data of a proof. */
+function prove(socket, data) {
+  socket.receive(eventFrom(proxySource(socket.proxyId), "identity.proof", data, { causationid: challengeOf(socket).id }));
 }
 
 const proofSignal = { sessionId: "s1", signal: { type: "answer", sdp: "v=0" } };
@@ -111,7 +125,7 @@ test("a k1 proxy that sent a valid proof is listed and signals flow both ways", 
   const { tunnelServer, signals, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   assert.deepEqual(await listed(), [identity.id]);
   assert.equal(tunnelServer.isConnected(identity.id), true);
   assert.deepEqual(socket.closes, []);
@@ -121,27 +135,40 @@ test("a k1 proxy that sent a valid proof is listed and signals flow both ways", 
   assert.deepEqual(signals, [proofSignal]);
 });
 
-test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", { ...BOUND }, (t) => {
+test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", BOUND, (t) => {
   const { clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: "Living room" });
   assert.deepEqual(clientsStore.listClients(), []);
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   const [record] = clientsStore.listClients();
   assert.equal(record.id, identity.id);
   assert.equal("name" in record, false);
   assert.equal(record.baseUrl, "http://192.168.1.5:3000");
 });
 
-test("a k1 proxy that sends no name is stored only after its proof, then listed", { ...BOUND }, async (t) => {
+test("a k1 proxy that sends no name is stored only after its proof, then listed", BOUND, async (t) => {
   const { clientsStore, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, name: null });
   assert.deepEqual(clientsStore.listClients(), []);
   assert.deepEqual(await listed(), []);
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   assert.deepEqual(clientsStore.listClients().map(({ id, baseUrl }) => ({ id, baseUrl })), [{ id: identity.id, baseUrl: "http://192.168.1.5:3000" }]);
   assert.deepEqual(await listed(), [identity.id]);
+});
+
+test("a k1 proxy that sends no name can be chosen after its proof and not before", BOUND, async (t) => {
+  const { clientsStore, tunnelServer, connect } = setup(t);
+  const app = Fastify();
+  t.after(() => app.close());
+  app.post("/choose", async (req, reply) => handleApiProxyClientsChoosePost(req, reply, { clientsStore, tunnelServer }));
+  const chosen = async () => (await app.inject({ method: "POST", url: "/choose", payload: {} })).json().chosen;
+  const identity = makeIdentity();
+  const socket = connect({ id: identity.id, name: null });
+  assert.equal(await chosen(), null);
+  prove(socket, identity.proof(nonceOf(socket)));
+  assert.equal((await chosen())?.id, identity.id);
 });
 
 test("a k1 proxy that sends no name and a wrong proof is not stored", BOUND, async (t) => {
@@ -149,7 +176,7 @@ test("a k1 proxy that sends no name and a wrong proof is not stored", BOUND, asy
   const identity = makeIdentity();
   const other = makeIdentity();
   const socket = connect({ id: identity.id, name: null });
-  socket.receive(other.proof(nonceOf(socket)));
+  prove(socket, other.proof(nonceOf(socket)));
   assert.deepEqual(clientsStore.listClients(), []);
   assert.deepEqual(await listed(), []);
 });
@@ -159,9 +186,9 @@ test("a proof made with another key for the id of a verified proxy closes the ne
   const real = makeIdentity();
   const attacker = makeIdentity();
   const first = connect({ id: real.id });
-  first.receive(real.proof(nonceOf(first)));
+  prove(first, real.proof(nonceOf(first)));
   const second = connect({ id: real.id });
-  second.receive(attacker.proof(nonceOf(second)));
+  prove(second, attacker.proof(nonceOf(second)));
   assert.deepEqual(second.closes, [{ code: 1008, reason: "identity proof failed" }]);
   assert.deepEqual(first.closes, []);
   assert.equal(first.readyState, 1);
@@ -180,7 +207,7 @@ test("a proof made by the key of the id for the id of another proxy is refused",
   const attacker = makeIdentity();
   const socket = connect({ id: real.id });
   // A valid signature by its own key, over the right nonce and host, but the key is not the one of the id.
-  socket.receive({ ...attacker.proof(nonceOf(socket)), publicKey: attacker.publicKey });
+  prove(socket, { ...attacker.proof(nonceOf(socket)), publicKey: attacker.publicKey });
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
   assert.deepEqual(await listed(), []);
 });
@@ -189,7 +216,7 @@ test("a connection verified through the route cannot be replaced by an unverifie
   const { tunnelServer, connect } = setup(t);
   const identity = makeIdentity();
   const verified = connect({ id: identity.id });
-  verified.receive(identity.proof(nonceOf(verified)));
+  prove(verified, identity.proof(nonceOf(verified)));
   const intruder = fakeSocket();
   tunnelServer.registerConnection(identity.id, intruder);
   assert.deepEqual(intruder.closes, [{ code: 1008, reason: "identity proof failed" }]);
@@ -201,9 +228,9 @@ test("a valid proof of the same key replaces the earlier connection of that prox
   const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const first = connect({ id: identity.id });
-  first.receive(identity.proof(nonceOf(first)));
+  prove(first, identity.proof(nonceOf(first)));
   const second = connect({ id: identity.id });
-  second.receive(identity.proof(nonceOf(second)));
+  prove(second, identity.proof(nonceOf(second)));
   assert.deepEqual(first.closes, [{ code: 1000, reason: "replaced" }]);
   assert.deepEqual(second.closes, []);
   assert.equal(tunnelServer.isConnected(identity.id), true);
@@ -214,7 +241,7 @@ test("a signature over another host is refused with 1008 and nothing is register
   const { tunnelServer, clientsStore, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: HOST });
-  socket.receive(identity.proof(nonceOf(socket), "evil.example"));
+  prove(socket, identity.proof(nonceOf(socket), "evil.example"));
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
   assert.equal(tunnelServer.isConnected(identity.id), false);
   assert.deepEqual(clientsStore.listClients(), []);
@@ -226,30 +253,31 @@ test("a signature over another nonce is refused with 1008 and nothing is registe
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
   nonceOf(socket);
-  socket.receive(identity.proof(Buffer.alloc(32, 7).toString("base64url")));
+  prove(socket, identity.proof(Buffer.alloc(32, 7).toString("base64url")));
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
   assert.equal(tunnelServer.isConnected(identity.id), false);
   assert.deepEqual(clientsStore.listClients(), []);
 });
 
 test("a proof made for the nonce of another connection is refused", BOUND, (t) => {
-  const { connect } = setup(t);
+  const { clientsStore, connect } = setup(t);
   const identity = makeIdentity();
   const other = connect({ id: identity.id });
   const socket = connect({ id: identity.id });
   assert.notEqual(nonceOf(other), nonceOf(socket));
-  socket.receive(identity.proof(nonceOf(other)));
+  prove(socket, identity.proof(nonceOf(other)));
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+  assert.deepEqual(clientsStore.listClients(), []);
 });
 
 test("a proof signed over the request's own Host is refused when it is not the configured host, and the verified connection stays", BOUND, async (t) => {
   const { tunnelServer, clientsStore, connect, listed } = setup(t, { publicHost: "webauth.courses" });
   const victim = makeIdentity();
   const verified = connect({ id: victim.id, host: "webauth.courses" });
-  verified.receive(victim.proof(nonceOf(verified), "webauth.courses"));
+  prove(verified, victim.proof(nonceOf(verified), "webauth.courses"));
   // The attacker reaches the server as evil.example, relays the challenge to the victim, who signs over the host it connected to.
   const attack = connect({ id: victim.id, host: "evil.example" });
-  attack.receive(victim.proof(nonceOf(attack), "evil.example"));
+  prove(attack, victim.proof(nonceOf(attack), "evil.example"));
   assert.deepEqual(attack.closes, [{ code: 1008, reason: "identity proof failed" }]);
   assert.deepEqual(verified.closes, []);
   assert.equal(tunnelServer.isConnected(victim.id), true);
@@ -261,7 +289,7 @@ test("the configured host is compared in lower case: a proof over the lower-case
   const { connect, listed } = setup(t, { publicHost: "WebAuth.Courses:8443" });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "other.example" });
-  socket.receive(identity.proof(nonceOf(socket), "webauth.courses:8443"));
+  prove(socket, identity.proof(nonceOf(socket), "webauth.courses:8443"));
   assert.deepEqual(socket.closes, []);
   assert.deepEqual(await listed(), [identity.id]);
 });
@@ -270,7 +298,7 @@ test("a proof over the host without its port is refused when the configured host
   const { connect } = setup(t, { publicHost: "webauth.courses:8443" });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: "webauth.courses" });
-  socket.receive(identity.proof(nonceOf(socket), "webauth.courses"));
+  prove(socket, identity.proof(nonceOf(socket), "webauth.courses"));
   assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
 });
 
@@ -278,7 +306,7 @@ test("a request with no Host header passes a proof signed over the configured ho
   const { connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id, host: null });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   assert.deepEqual(socket.closes, []);
   assert.deepEqual(await listed(), [identity.id]);
 });
@@ -288,7 +316,7 @@ for (const publicHost of ["", undefined]) {
     const { tunnelServer, clientsStore, connect, listed, logs } = setup(t, { publicHost });
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
-    socket.receive(identity.proof(nonceOf(socket)));
+    prove(socket, identity.proof(nonceOf(socket)));
     assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
     assert.equal(tunnelServer.isConnected(identity.id), false);
     assert.deepEqual(clientsStore.listClients(), []);
@@ -318,7 +346,7 @@ test("a refused proof logs no connected and no disconnected line for its id", BO
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket), "evil.example"));
+  prove(socket, identity.proof(nonceOf(socket), "evil.example"));
   assert.deepEqual(logs.filter((entry) => /Proxy (dis)?connected/.test(entry.line)), []);
 });
 
@@ -326,7 +354,7 @@ test("a verified connection logs connected after its proof and disconnected when
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   socket.close(1001, "going away");
   const lines = logs.map((entry) => entry.line).filter((line) => /Proxy (dis)?connected/.test(line));
   assert.equal(lines.length, 2);
@@ -348,17 +376,33 @@ test("a value from the request is written to the log line with JSON.stringify", 
 });
 
 for (const [label, mutate] of [
-  ["a proof with no signature", (proof) => ({ type: proof.type, publicKey: proof.publicKey })],
   ["a proof with a public key that is not 32 bytes", (proof) => ({ ...proof, publicKey: Buffer.alloc(31, 1).toString("base64url") })],
-  ["a proof with a signature that is not a string", (proof) => ({ ...proof, signature: 5 })],
   ["a proof with a signature of another length", (proof) => ({ ...proof, signature: Buffer.alloc(10, 1).toString("base64url") })]
 ]) {
   test(`${label} is refused with 1008`, BOUND, (t) => {
     const { connect } = setup(t);
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
-    socket.receive(mutate(identity.proof(nonceOf(socket))));
+    prove(socket, mutate(identity.proof(nonceOf(socket))));
     assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+  });
+}
+
+for (const [label, mutate] of [
+  ["no signature", ({ publicKey }) => ({ publicKey })],
+  ["a signature that is not a string", (proof) => ({ ...proof, signature: 5 })]
+]) {
+  test(`a proof with ${label} is no proof: it is dropped, and the connection ends at 10 seconds`, BOUND, (t) => {
+    const { clientsStore, connect } = setup(t);
+    const identity = makeIdentity();
+    const socket = connect({ id: identity.id });
+    mock.timers.tick(PROOF_TIMEOUT_MS / 2);
+    prove(socket, mutate(identity.proof(nonceOf(socket))));
+    mock.timers.tick(PROOF_TIMEOUT_MS / 2 - 1);
+    assert.deepEqual(socket.closes, []);
+    mock.timers.tick(1);
+    assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof required" }]);
+    assert.deepEqual(clientsStore.listClients(), []);
   });
 }
 
@@ -372,7 +416,7 @@ test("a proxy-state sent before the proof is neither stored nor relayed and the 
   assert.equal(socket.readyState, 1);
   assert.equal(tunnelServer.stateOf(identity.id), null);
   assert.deepEqual(await listed(), []);
-  socket.receive(identity.proof(nonce));
+  prove(socket, identity.proof(nonce));
   assert.deepEqual(socket.closes, []);
   assert.deepEqual(await listed(), [identity.id]);
   assert.equal(tunnelServer.stateOf(identity.id), null);
@@ -396,7 +440,7 @@ test("a valid proof stops the 10 second timer", BOUND, (t) => {
   const { connect } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   mock.timers.tick(PROOF_TIMEOUT_MS * 3);
   assert.deepEqual(socket.closes, []);
   assert.equal(socket.readyState, 1);
@@ -428,7 +472,7 @@ test("a k1 id with no proof never replaces a verified connection", BOUND, (t) =>
   const { tunnelServer, connect } = setup(t);
   const identity = makeIdentity();
   const verified = connect({ id: identity.id });
-  verified.receive(identity.proof(nonceOf(verified)));
+  prove(verified, identity.proof(nonceOf(verified)));
   const silent = connect({ id: identity.id });
   mock.timers.tick(PROOF_TIMEOUT_MS);
   assert.deepEqual(silent.closes, [{ code: 1008, reason: "identity proof required" }]);
@@ -554,9 +598,9 @@ test("a valid proof of the same key logs the replaced line once through the rout
   const { connect, logs } = setup(t);
   const identity = makeIdentity();
   const first = connect({ id: identity.id });
-  first.receive(identity.proof(nonceOf(first)));
+  prove(first, identity.proof(nonceOf(first)));
   const second = connect({ id: identity.id });
-  second.receive(identity.proof(nonceOf(second)));
+  prove(second, identity.proof(nonceOf(second)));
   assert.deepEqual(logs.map((entry) => entry.line).filter((line) => line.includes("replaced its connection")), [REPLACED(identity.id, "key proved", "key proved")]);
 });
 
@@ -565,9 +609,9 @@ test("a proof from an unverified newcomer against a verified connection logs no 
   const real = makeIdentity();
   const attacker = makeIdentity();
   const first = connect({ id: real.id });
-  first.receive(real.proof(nonceOf(first)));
+  prove(first, real.proof(nonceOf(first)));
   const second = connect({ id: real.id });
-  second.receive(attacker.proof(nonceOf(second)));
+  prove(second, attacker.proof(nonceOf(second)));
   assert.deepEqual(logs.filter((entry) => entry.line.includes("replaced")), []);
 });
 
@@ -589,7 +633,7 @@ for (const value of [
     const identity = makeIdentity();
     const socket = connect({ id: identity.id });
     // Signed over the host part, so only the value's validity can refuse it.
-    socket.receive(identity.proof(nonceOf(socket), HOST));
+    prove(socket, identity.proof(nonceOf(socket), HOST));
     assert.deepEqual(socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
     assert.equal(tunnelServer.isConnected(identity.id), false);
     assert.deepEqual(clientsStore.listClients(), []);
@@ -615,7 +659,7 @@ test("an unset SERVER_PUBLIC_HOST is still reported as not set, not as invalid",
   const { connect, logs } = setup(t, { publicHost: "   " });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   const warnings = logs.filter((entry) => entry.level === "warn" && entry.line.includes("SERVER_PUBLIC_HOST"));
   assert.equal(warnings.length, 1);
   assert.ok(warnings[0].line.includes("SERVER_PUBLIC_HOST is not set"), warnings[0].line);
@@ -626,7 +670,7 @@ test("a SERVER_PUBLIC_HOST with surrounding whitespace is a valid host", BOUND, 
   const { connect, listed } = setup(t, { publicHost: "  webauth.courses \n" });
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
-  socket.receive(identity.proof(nonceOf(socket)));
+  prove(socket, identity.proof(nonceOf(socket)));
   assert.deepEqual(socket.closes, []);
   assert.deepEqual(await listed(), [identity.id]);
 });

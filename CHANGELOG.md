@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.0
+
+### Minor Changes
+
+- The page no longer uses a malformed answer of a proxy.
+
 ## 0.69.44
 
 ### Patch Changes

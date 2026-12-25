@@ -55,12 +55,15 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   `session-gone` messages to `components/loading/loading.js`
   (`onViewingAdvice`, `onSessionGone`); wire format in the proxy's
   [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md).
-  Signalling is
+  Every message goes through `read` of `@torrent-tv/contract` before use
+  (README, "Data Channel Wire Protocol"). Signalling is
   `domain/transport/signalling-session.js`; the permission request is
   `domain/local-network-permission.js`.
+- `domain/viewer-id.js` — the viewer's id, one for each page load: the
+  session's `consumerId` and the `source` of every event the page sends.
 - `domain/tunnel-watch.js` — on `visibilitychange` to visible and `online` (no timer)
   asks `POST /api/proxy-clients/seen` about the proxy in hand and, when the server
-  does not see it, sends it `tunnel-unseen` (`WebRtcProxy.reportTunnelUnseen`).
+  does not see it, sends it `link.tunnel-unseen` (`WebRtcProxy.reportTunnelUnseen`).
 - `domain/request-demand.js` — the page's request ledger: `ProxyTransport.fetch`
   opens and closes each request (id, attempt, link, bytes, outcome), and
   `inFlightStreamsOf` reads the hls.js stream states, the audio stream's waits

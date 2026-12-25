@@ -111,7 +111,7 @@ code exists.
 ### 4. Rules and exit
 
 1. Before the code exists the new tests fail for these reasons: the route
-   sends no `identity-challenge` (AC-2 to AC-5 route cases); `registerConnection`
+   sends no `identity.challenge` (AC-2 to AC-5 route cases); `registerConnection`
    ignores `verified` and replaces (AC-5 service cases); the register route
    stores a record and answers the full summary (AC-7). Command:
    `node --test test/proxy-tunnel-identity.test.js test/proxy-clients-register.test.js`.

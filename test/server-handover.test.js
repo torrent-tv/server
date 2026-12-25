@@ -10,13 +10,10 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket } from "ws";
+import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
 
-const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 
 // The limit only turns a hang into a failure: two server processes started on a
 // cold machine have taken over 20 s to listen, so it is far above that.
@@ -35,22 +32,11 @@ async function waitFor(until, what, limit = 120_000) {
  * is not possible without copying the server, so the "new version" is the
  * same version in the other slot, which takes over by the same rule.
  */
-function startSlot({ port, slot, peerPort }) {
-  const child = spawn(process.execPath, [serverEntry], {
-    env: {
-      ...process.env,
-      PORT: String(port),
-      SERVER_SLOT: slot,
-      ...(peerPort ? { SERVER_PEER: `127.0.0.1:${peerPort}` } : {}),
-      SERVER_CACHE_DIR: "",
-      TMDB_READ_TOKEN_FILE: ""
-    },
-    stdio: ["ignore", "pipe", "pipe"]
+function startSlot(t, { slot, peer, ready }) {
+  return startServerProcess(t, {
+    env: { ...process.env, SERVER_SLOT: slot, SERVER_PEER: peer, SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" },
+    ready
   });
-  const output = [];
-  child.stdout.on("data", (data) => output.push(String(data)));
-  child.stderr.on("data", (data) => output.push(String(data)));
-  return { child, output };
 }
 
 async function instanceOf(port) {
@@ -62,7 +48,7 @@ async function instanceOf(port) {
   }
 }
 
-/** A proxy that follows moves, answering health on the connection asked. */
+/** A proxy that follows moves, answering health on the connection asked. `moveToPort` is a promise: the new slot has no port before it starts. */
 function fakeProxy(firstPort, moveToPort) {
   const sockets = [];
   const open = (port) => {
@@ -74,13 +60,13 @@ function fakeProxy(firstPort, moveToPort) {
         "x-proxy-follows-moves": "1"
       }
     });
-    socket.on("message", (data) => {
+    socket.on("message", async (data) => {
       const message = JSON.parse(String(data));
       if (message.type === "health-request") {
         socket.send(JSON.stringify({ type: "health-response", requestId: message.requestId, metrics: {}, holds: [] }));
       }
       if (message.type === "server-moving") {
-        open(moveToPort);
+        open(await moveToPort);
       }
     });
     sockets.push(socket);
@@ -100,26 +86,27 @@ function tunnelUpgradeStatus(port) {
 }
 
 test("a new slot takes the proxy over and the old one refuses what it no longer serves", async (t) => {
-  const portA = await getPort();
-  const portB = await getPort({ exclude: [portA] });
-  const a = startSlot({ port: portA, slot: "a", peerPort: portB });
-  let b = null;
-  let proxy = null;
-  t.after(() => {
-    proxy?.close();
-    a.child.kill();
-    b?.child.kill();
-  });
+  // An instance asks its peer once, when it starts, and the new slot has not started yet: slot a needs no port of slot b.
+  const a = await startSlot(t, { slot: "a", peer: await silentPeer(t) });
+  const portA = a.port;
+  const newSlot = Promise.withResolvers();
 
   await waitFor(async () => (await instanceOf(portA))?.state === "serving", "slot a serving");
-  proxy = fakeProxy(portA, portB);
+  const proxy = fakeProxy(portA, newSlot.promise);
+  t.after(() => { proxy.close(); });
   await waitFor(async () => {
     const response = await fetch(`http://127.0.0.1:${portA}/api/proxy-clients/health`);
     return response.ok && JSON.stringify(await response.json()).includes("proxy-1");
   }, "the proxy listed on slot a");
 
-  b = startSlot({ port: portB, slot: "b", peerPort: portA });
-  await waitFor(async () => (await instanceOf(portB))?.state === "serving", `slot b serving\n${b.output.join("")}\n${a.output.join("")}`);
+  // Ready once it listens: it serves only after the proxy has moved to its port.
+  const b = await startSlot(t, { slot: "b", peer: `127.0.0.1:${portA}`, ready: /^\[server\] Token validation/m });
+  const portB = b.port;
+  newSlot.resolve(portB);
+  await waitFor(async () => {
+    if ((b.child.exitCode ?? b.child.signalCode) !== null) throw new Error(`slot b ended before it served\n${b.output()}`);
+    return (await instanceOf(portB))?.state === "serving";
+  }, `slot b serving\n${b.output()}\n${a.output()}`);
 
   const listed = await (await fetch(`http://127.0.0.1:${portB}/api/proxy-clients/health`)).json();
   const text = JSON.stringify(listed);

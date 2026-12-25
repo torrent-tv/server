@@ -10,18 +10,15 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import test, { mock } from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket } from "ws";
 import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { startServerProcess } from "./fixtures/server-process.js";
 
-const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 const BOUND = { timeout: 5_000 };
 const WIRE_BOUND = { timeout: 60_000 };
 /** The two closes a proxy sends for its own stop: on SIGINT and SIGTERM, and when its torrent worker ends. */
@@ -313,28 +310,15 @@ async function waitFor(until, what, limit = 30_000) {
   }
 }
 
-/** `server.js` on a free loopback port, a way to open tunnels as a proxy and to read its answer and output. */
+/** `server.js`, a way to open tunnels as a proxy and to read its answer and output. */
 async function startServer(t) {
-  const port = await getPort();
-  const child = spawn(process.execPath, [serverEntry], {
-    env: { ...process.env, PORT: String(port), SERVER_SLOT: "a", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" },
-    stdio: ["ignore", "pipe", "pipe"]
-  });
-  const output = [];
-  child.stdout.on("data", (data) => output.push(String(data)));
-  child.stderr.on("data", (data) => output.push(String(data)));
   const sockets = [];
-  t.after(async () => {
-    for (const socket of sockets) socket.terminate();
-    const exited = once(child, "exit");
-    child.kill("SIGKILL");
-    await exited;
+  t.after(() => { for (const socket of sockets) socket.terminate(); });
+  const { port, output } = await startServerProcess(t, {
+    env: { ...process.env, SERVER_SLOT: "a", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN_FILE: "" }
   });
-  await waitFor(async () => {
-    try { return (await fetch(`http://127.0.0.1:${port}/healthz`)).ok; } catch { return false; }
-  }, `the server listening\n${output.join("")}`);
   return {
-    log: () => output.join(""),
+    log: output,
     async health() {
       const text = await (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/health`)).text();
       return { text, body: JSON.parse(text) };
@@ -346,13 +330,13 @@ async function startServer(t) {
       });
       sockets.push(socket);
       await once(socket, "open");
-      await waitFor(() => output.join("").includes(`[tunnel] Proxy connected: ${JSON.stringify(id)}`), `${id} connected\n${output.join("")}`);
+      await waitFor(() => output().includes(`[tunnel] Proxy connected: ${JSON.stringify(id)}`), `${id} connected\n${output()}`);
       return socket;
     },
     /** Wait until the server has logged the close of that proxy's tunnel. */
     async closeLogged(id) {
       const line = new RegExp(`\\[tunnel\\] Proxy disconnected: ${JSON.stringify(id)}.*\\n`);
-      await waitFor(() => line.test(output.join("")), `the close of ${id} logged\n${output.join("")}`);
+      await waitFor(() => line.test(output()), `the close of ${id} logged\n${output()}`);
     },
     /** Close as the proxy does, with a close frame, and wait until the server has logged it. */
     async close(socket, id, code, reason) {

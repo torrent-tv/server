@@ -12,7 +12,7 @@ from the field check (`logs/meta-259-field-20261219T130022Z-visible/`).
    (`webrtc-proxy.js` L1184). `fetch` strips `waitProcess` before the real
    fetch (L141); a promise from `WebRtcProxy.fetch` settles when the response
    body is complete (`entry.resolve(buildResponse(…chunks…))`, L1071, L1122), on
-   rejection (L1081, L1364), on abort (`onAbort`, L1244: `request-cancel` is sent,
+   rejection (L1081, L1364), on abort (`onAbort`, L1244: `http.cancel` is sent,
    the promise rejects `AbortError`) and when the connection is retired
    (`retire()`, L951: `TransportReplacedError`). The loader retries a replaced
    request by calling `load()` again (`webrtc-hls-loader.js`, "asked again on
@@ -20,7 +20,7 @@ from the field check (`logs/meta-259-field-20261219T130022Z-visible/`).
 2. `WebRtcProxy` holds the open set in `#pending` (L259, L1226) with
    `startedAt`, `path`, `channel` and `chunks` (the body so far; summed at
    L1066). Media goes on `#channel`, other requests on the control channel
-   (`isBulkPath` L114, `isMedia` L1196); `ping:*` entries (L1446) are not
+   (`isBulkPath` L114, `isMedia` L1196); entries of pings (`isPing`) are not
    requests of the page and are not reported.
 3. `ProxyTransport` outlives a connection (comment at `identifyViewer`); a
    ledger inside `WebRtcProxy` would restart `attempt` on a reconnect and repeat
@@ -166,7 +166,7 @@ npm run lint && node --test test/request-demand.test.js test/proxy-transport-req
 |---|---|---|---|
 | S-AC-1 | `request-demand.test.js` | `id` and `attempt` (a repeat is attempt 2 with the earlier one closed), per method and path, outcomes, idempotent close, unknown id, `closed` window by an injected clock (29.999 s kept, 30.001 s dropped), order of opening, `reset`, `MAX_ENTRIES` = 64 exactly whole, one more open request counted in `cut.open` with no entry invented or reordered, `demandPathOf` drops `consumer` and keeps `generation`, 200 and 240 character caps | local + CI |
 | S-AC-1 | `proxy-transport-request-demand.test.js` | a fake `fetchFn`: open on call with `demand` handle, caller's options unchanged, `completed` on resolve (also with an HTTP error status), `cancelled` on `AbortError`, `replaced` on `TransportReplacedError`, `failed` otherwise, the error reaches the caller unchanged, closed before a repeat opens as attempt 2, `isHttp` snapshot is `available:false` | local + CI |
-| S-AC-1 | `webrtc-proxy-request-demand.test.js` | the fake channel: `demand.bytes` follows JSON and binary chunks, `link` is `media` for a segment path and a large body and `control` for `/api/…/progress`, abort sends `request-cancel` and the entry closes `cancelled` once with the bytes so far | local + CI |
+| S-AC-1 | `webrtc-proxy-request-demand.test.js` | the fake channel: `demand.bytes` follows the body frames, `link` is `media` for a segment path and a large body and `control` for `/api/…/progress`, abort sends `http.cancel` and the entry closes `cancelled` once with the bytes so far | local + CI |
 | S-AC-2 | `hls-request-streams.test.js` | `inFlightStreamsOf` with a fake `hls`: each wire state by name, `OTHER` for `KEY_LOADING`/`FRAG_LOADING_WAITING_RETRY` and an unknown name (`WAITING_TRACK` and `WAITING_INIT_PTS` are wire names since `audio-waits-reported`), `sn` (0 valid; fraction, string, NaN, beyond safe integer, missing are null), age (null when 0, negative, missing or not a number), `forwardLimitSeconds` (null for 0, negative, infinite, NaN, missing), absent audio, missing `inFlightFragments`; a throw in the read (the `inFlightFragments` getter or a stream's `frag`) gives no streams and logs `hls.js streams could not be read` once per outage: two failed reads warn once for each throw site, failed / completed / failed reads warn twice, a completed read warns nothing | local + CI |
 | S-AC-2 | `net-report-request-demand.test.js` | body has `requestDemand` with `epoch` = `appendEpoch` and `snapshotAt` = `appendSnapshotAt`, the transport snapshot taken at that moment and again on each report, `available:false` without `getRequestStreams` or with a null result, the `http-transport` reason passed on, a new reporter has a new epoch and clears the ledger | local + CI |
 | S-AC-4 | `request-demand.test.js` | `cut` per list: 64 closed whole (`cut.closed` 0); 65 and 90 (the field count) closed in the window give `cut.closed` 1 and 26 and `cut.open` 0; the kept 64 are the ones closed most recently, listed in opening order, none invented or reordered (a long request opened first and closed last is kept); 65 open give `cut.open` 1; more than `MAX_ENTRIES` live keys are numbered apart and give no `cut.identity`; a session with many dead keys gives all zero; the snapshot has no `truncated` member | local + CI |

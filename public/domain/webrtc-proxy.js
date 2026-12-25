@@ -20,7 +20,9 @@
  * 8. `fetch()` routes media and control separately; `ping()` uses control.
  */
 
+import { createDropLog, logText, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { CONNECT_TIMEOUT_MS } from "./connect-deadline.js";
+import { VIEWER_ID } from "./viewer-id.js";
 import { waitTrace } from "./wait-trace.js";
 import { ControlConnection } from "./transport/control-connection.js";
 import { SignallingSession } from "./transport/signalling-session.js";
@@ -51,11 +53,18 @@ import {
  * @property {(result: any) => void}   resolve
  * @property {(error: Error) => void}  reject
  * @property {Uint8Array[]}  chunks  - Accumulated response body byte chunks.
- * @property {number}    status  - HTTP status received in `response-start`.
- * @property {object}    headers - Headers received in `response-start`.
+ * @property {number}    status  - HTTP status received in `http.response`.
+ * @property {object}    headers - Headers received in `http.response`.
+ * @property {boolean}  [isPing] - Waits for a `link.echo` and for nothing of a request.
  */
 
-/** Reused decoder for ASCII requestIds in binary response frames. */
+/** The page's own `source`, the same on every connection to every proxy. */
+const SOURCE = sourceOf("viewers", VIEWER_ID);
+/** The events a proxy sends to the page. */
+const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel"];
+/** The kinds a proxy still sends in the form without `specversion`. */
+const LEGACY_KINDS = ["viewing-advice", "session-gone", "subtitle-cues", "chapters-changed"];
+
 // How often the browser writes its transport counters to the log. The proxy
 // samples its own on the same cadence, so the two lines can be subtracted.
 const TRANSPORT_SAMPLE_MS = 5_000;
@@ -73,34 +82,22 @@ const PROBE_ECHO_MS = 500;
 /** How often the event loop is asked how late it is running. */
 const LOOP_LAG_PROBE_MS = 200;
 
+/** Reused decoder for ASCII requestIds in binary response frames. */
 const ASCII_DECODER = new TextDecoder();
-
-/**
- * Decode a base64 string to bytes (legacy JSON body path only).
- *
- * @param {string} b64
- * @returns {Uint8Array}
- */
-function base64ToBytes(b64) {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
 
 /** @type {Array<{ urls: string }>} */
 const ICE_SERVERS = [{ urls: "stun:stun.l.google.com:19302" }];
 const TRANSPORT_SILENCE_WINDOW_MS = 60_000;
 const PING_TIMEOUT_MS = 5_000;
 
-// Chunked request bodies. A request whose body exceeds the threshold is sent
-// as a `request-start` announcement + binary body frames (the response-frame
-// layout), so a large body (e.g. a multi-season .torrent source registration)
-// is never one oversized data-channel message. Small/bodyless requests keep
-// the single-message form. The proxy reassembles the frames (see the proxy's
-// data-channel-handler); bodies are measured in UTF-8 bytes, not string length.
+// Request bodies. A request is one `http.request` event and, when it has a
+// body, binary body frames behind it (the response-frame layout), so a large
+// body (e.g. a multi-season .torrent source registration) is never one
+// oversized data-channel message. The proxy reassembles the frames (see the
+// proxy's data-channel-handler); bodies are measured in UTF-8 bytes, not
+// string length.
 const REQUEST_CHUNK_BYTES = 64 * 1024;
-const REQUEST_CHUNK_THRESHOLD_BYTES = 128 * 1024;
+const REQUEST_CHUNK_THRESHOLD_BYTES = 128 * 1024; // a longer body goes on the media channel
 const REQUEST_BUFFERED_HIGH_BYTES = 1 * 1024 * 1024; // pause sending above this
 
 // The answers a held picture waits for: a seek's acknowledgement and the
@@ -124,6 +121,10 @@ function isBulkPath(path, method) {
 export class WebRtcProxy {
   /** @type {string} */
   #proxyId;
+  /** The lines about dropped messages of the media peer, `null` without one. */
+  #drops = null;
+  /** The same of the control peer, which is replaced on its own. */
+  #controlDrops = null;
   /** @type {number | null} HTTP port of the proxy's LAN server (for #lanProbeUrl). */
   #proxyLocalPort;
   /** @type {boolean} Whether the proxy's LOCAL-address candidates are used (see constructor). */
@@ -256,7 +257,7 @@ export class WebRtcProxy {
   /** How many refusals are written before only the count is kept. */
   static #MAX_CANDIDATE_REFUSAL_LINES = 3;
   /**
-   * Pending fetch and ping entries keyed by requestId (or `ping:{id}`).
+   * Pending fetch and ping entries keyed by the id of the event that was sent.
    * @type {Map<string, PendingEntry>}
    */
   #pending = new Map();
@@ -674,6 +675,7 @@ export class WebRtcProxy {
       process: "A2.2.5", connection: this.#signalSessionId
     }, this.#traceContext);
     this.#pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    this.#drops = this.#createDropLog();
     this.#channel = this.#pc.createDataChannel("proxy", { ordered: true });
 
     // The unordered, non-retransmitting channel. It carries probes only, so a
@@ -702,7 +704,7 @@ export class WebRtcProxy {
     // Response bodies arrive as binary frames; receive them as ArrayBuffer
     // rather than Blob so they can be parsed synchronously.
     this.#channel.binaryType = "arraybuffer";
-    // Low-water mark for the chunked-request backpressure loop (see fetch()).
+    // Low-water mark for the backpressure of request bodies (see fetch()).
     this.#channel.bufferedAmountLowThreshold = REQUEST_BUFFERED_LOW_BYTES;
 
     this.#channel.addEventListener("open", () => {
@@ -804,11 +806,16 @@ export class WebRtcProxy {
         this.#traceControlEnd?.({ outcome: "open" });
         this.#traceControlEnd = null;
         this.#controlChannel = channel;
+        this.#controlDrops = this.#createDropLog();
+        // A body of up to REQUEST_CHUNK_THRESHOLD_BYTES waits for this channel's buffer.
+        channel.bufferedAmountLowThreshold = REQUEST_BUFFERED_LOW_BYTES;
         this.#announceViewer();
         this.#settleConnected(settle);
       },
       onClosed: (channel, error, opened) => {
         if (this.#controlChannel === channel) this.#controlChannel = null;
+        this.#controlDrops?.close();
+        this.#controlDrops = null;
         this.#probeSeen.delete("proxy-control");
         this.#probeSeenAt.delete("proxy-control");
         this.#controlCounters = {};
@@ -859,10 +866,17 @@ export class WebRtcProxy {
     }
   }
 
+  /** One log of dropped messages, for one peer connection. */
+  #createDropLog() {
+    return createDropLog({ from: logText(this.#proxyId.slice(0, 8)), warn: line => console.warn(line) });
+  }
+
   /**
    * Handle an incoming data channel message.
    *
-   * @param {string} raw
+   * @param {string | ArrayBuffer} raw
+   * @param {string} label - The channel it arrived on.
+   * @returns {object | null} The accepted event, if it is one.
    */
   #onChannelMessage(raw, label = "proxy") {
     // How long this side spends handling one message. A page that has stopped
@@ -870,8 +884,7 @@ export class WebRtcProxy {
     // freeze, and the proxy cannot see it at all; this is the reading that can.
     const handlerStartedAt = performance.now();
     if (this.#controlLink && label === "proxy-control") {
-      this.#dispatchChannelMessage(raw, label);
-      return;
+      return this.#dispatchChannelMessage(raw, label);
     }
     // A delivery, whatever it carries: it ends any silence.
     this.#messagesHandled += 1;
@@ -886,7 +899,7 @@ export class WebRtcProxy {
       }
     }
     try {
-      this.#dispatchChannelMessage(raw, label);
+      return this.#dispatchChannelMessage(raw, label);
     } finally {
       const elapsed = performance.now() - handlerStartedAt;
       if (elapsed > this.#handlerMaxMs) {
@@ -1033,36 +1046,80 @@ export class WebRtcProxy {
   }
 
   /**
-   * Handle an incoming data channel message.
+   * Check an incoming data channel message and act on it: the one reader of
+   * every channel. A message that is not of the contract is dropped with a line
+   * and changes nothing.
    *
    * @param {string | ArrayBuffer} raw
    * @param {string} label - The channel it arrived on.
+   * @returns {object | null} The accepted event; `null` for a frame, a kind in
+   *   its form without `specversion`, and a dropped message.
    */
   #dispatchChannelMessage(raw, label) {
-    // Binary messages carry response body frames (see wire protocol). Control
-    // messages (response-start/-error, pong) arrive as JSON strings.
+    const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
+    // Binary messages carry response body frames (see wire protocol).
     if (raw instanceof ArrayBuffer) {
-      this.#onResponseBinaryChunk(new Uint8Array(raw));
-      return;
+      this.#onResponseBinaryChunk(new Uint8Array(raw), drops);
+      return null;
     }
 
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch (error) {
-      // Same rule as the signalling channel above: a frame dropped here is a
-      // response nobody will ever match to its request, and the request then
-      // waits out its whole timeout with no explanation.
-      console.warn(
-        `[torrent-tv][dc] a data-channel message could not be parsed (${error instanceof Error ? error.message : String(error)}): ` +
-        `${String(raw).slice(0, 200)}`
-      );
-      return;
+    const result = read(raw, { source: sourceOf("proxies", this.#proxyId), types: PROXY_EVENTS, legacy: LEGACY_KINDS });
+    if (result.reason) {
+      drops?.dropped(result);
+      return null;
+    }
+    if (result.legacy) {
+      this.#dispatchLegacyMessage(result.legacy);
+      return null;
     }
 
-    // Unsolicited — not a reply to any request this side made, so it is
-    // dispatched before the requestId lookup below (which would find nothing
-    // and drop it).
+    const { event } = result;
+    if (event.type === "link.probe") {
+      // A numbered probe from the proxy. Recorded per channel; the echo timer
+      // reports the highest number seen on each, and the gap between what the
+      // proxy sent and what arrived here is what names the fault.
+      const { seq } = event.data;
+      if (seq !== undefined) {
+        if (!this.#controlLink || label !== "proxy-control") this.#countProbe(seq);
+        const previous = this.#probeSeen.get(label);
+        if (previous === undefined || seq > previous) {
+          this.#probeSeen.set(label, seq);
+          // WHEN it arrived, on this machine's clock. With the time the proxy
+          // stamped into the probe, this is the second of the four timestamps
+          // that separate the two directions: without it the proxy can only
+          // measure how old the newest probe it has HEARD ABOUT is, which
+          // includes this page's own reporting cadence and the way back.
+          this.#probeSeenAt.set(label, Date.now());
+        }
+      }
+      return event;
+    }
+
+    // The others answer a message of the page. One that names nothing waiting,
+    // or a ping where a request is meant or the reverse, is ignored.
+    const id = event.causationid;
+    const entry = this.#pending.get(id);
+    if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo")) return event;
+    if (event.type === "link.echo") {
+      this.#pending.delete(id);
+      entry.resolve(null);
+    } else if (event.type === "http.response") {
+      entry.status = event.data.status;
+      entry.headers = event.data.headers;
+    } else {
+      this.#pending.delete(id);
+      entry.reject(new Error(event.data.reason ?? "Proxy cancelled the response."));
+    }
+    return event;
+  }
+
+  /**
+   * Hand a message the proxy pushes, not a reply to any request this side made,
+   * to its handler.
+   *
+   * @param {{ type: string }} msg - One of `LEGACY_KINDS`; its fields are not checked by the contract.
+   */
+  #dispatchLegacyMessage(msg) {
     if (msg.type === "chapters-changed") {
       try { this.onChaptersChanged?.(msg); } catch (error) { console.warn("[webrtc-proxy] chapter notification failed:", error); }
       return;
@@ -1089,102 +1146,28 @@ export class WebRtcProxy {
       } catch (error) {
         console.warn("[webrtc-proxy] onSubtitleCues handler failed:", error);
       }
-      return;
-    }
-
-    // A numbered probe from the proxy. Recorded per channel; the echo timer
-    // reports the highest number seen on each, and the gap between what the
-    // proxy sent and what arrived here is what names the fault.
-    if (msg.type === "probe") {
-      if (Number.isInteger(msg.seq)) {
-        if (!this.#controlLink || label !== "proxy-control") this.#countProbe(msg.seq);
-        const previous = this.#probeSeen.get(label);
-        if (previous === undefined || msg.seq > previous) {
-          this.#probeSeen.set(label, msg.seq);
-          // WHEN it arrived, on this machine's clock. With the time the proxy
-          // stamped into the probe, this is the second of the four timestamps
-          // that separate the two directions: without it the proxy can only
-          // measure how old the newest probe it has HEARD ABOUT is, which
-          // includes this page's own reporting cadence and the way back.
-          this.#probeSeenAt.set(label, Date.now());
-        }
-      }
-      return;
-    }
-
-    // Ping/pong RTT measurement.
-    if (msg.type === "pong") {
-      const entry = this.#pending.get(`ping:${msg.id}`);
-      if (entry) {
-        this.#pending.delete(`ping:${msg.id}`);
-        entry.resolve(null);
-      }
-      return;
-    }
-
-    const entry = this.#pending.get(msg.requestId);
-    if (!entry) return;
-
-    if (msg.type === "response-start") {
-      entry.status = msg.status ?? 200;
-      entry.headers = msg.headers ?? {};
-      return;
-    }
-
-    if (msg.type === "response-chunk") {
-      // Legacy base64+JSON body path. Kept for backward compatibility with an
-      // older proxy that has not yet switched to binary frames. Decode to bytes
-      // immediately so chunks are uniformly Uint8Array regardless of transport.
-      if (msg.data) {
-        entry.firstByteAt ??= performance.now();
-        const bytes = base64ToBytes(msg.data);
-        entry.chunks.push(bytes);
-        if (entry.demand) entry.demand.bytes += bytes.length;
-      }
-      if (msg.done) {
-        this.#pending.delete(msg.requestId);
-        const finishedAt = performance.now();
-        const waitMs = typeof entry.startedAt === "number"
-          ? (entry.firstByteAt ?? finishedAt) - entry.startedAt
-          : null;
-        const transferMs = typeof entry.startedAt === "number"
-          ? finishedAt - (entry.firstByteAt ?? finishedAt)
-          : null;
-        const totalBytes = entry.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-        this.#logDataChannelLoad(entry, msg.requestId, totalBytes, waitMs, transferMs);
-        // Split the same way as the binary path. Without it this path answered
-        // "no timing", and the loader's fallback is the whole round trip — the
-        // figure that counts an encoder's wait as the viewer's link speed.
-        entry.resolve(this.#buildResponse(entry.status, entry.headers, entry.chunks, {
-          waitMs,
-          transferMs
-        }));
-      }
-      return;
-    }
-
-    if (msg.type === "response-error") {
-      this.#pending.delete(msg.requestId);
-      entry.reject(new Error(msg.error ?? "Proxy data channel error."));
     }
   }
 
   /**
    * Handle a binary response body frame.
-   * Layout: [flags(1)][idLen(1)][requestId(ASCII)][payload].
+   * Layout: [flags(1)][idLen(1)][requestId(ASCII)][payload]; flags bit 0 =
+   * last frame, the only bit there is.
    *
    * @param {Uint8Array} bytes
+   * @param {ReturnType<typeof createDropLog> | null} drops
    */
-  #onResponseBinaryChunk(bytes) {
-    if (bytes.length < 2) return;
-    const flags = bytes[0];
-    const idLen = bytes[1];
-    if (bytes.length < 2 + idLen) return;
+  #onResponseBinaryChunk(bytes, drops) {
+    const [flags, idLen] = bytes;
+    if (bytes.length < 2 || flags > 1 || bytes.length < 2 + idLen) {
+      drops?.dropped({ reason: "frame", type: "", path: "" });
+      return;
+    }
     const requestId = ASCII_DECODER.decode(bytes.subarray(2, 2 + idLen));
     const payload = bytes.subarray(2 + idLen);
 
     const entry = this.#pending.get(requestId);
-    if (!entry) return;
+    if (!entry || entry.isPing) return;
 
     if (payload.length > 0) {
       // First body byte: everything before it is the proxy producing/reading
@@ -1196,7 +1179,7 @@ export class WebRtcProxy {
       entry.chunks.push(payload);
       if (entry.demand) entry.demand.bytes += payload.length;
     }
-    if ((flags & 1) === 1) {
+    if (flags === 1) {
       this.#pending.delete(requestId);
       const finishedAt = performance.now();
       const totalBytes = entry.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
@@ -1271,13 +1254,12 @@ export class WebRtcProxy {
    * @returns {Promise<DataChannelResponse>}
    */
   async fetch(path, options = {}) {
-    const requestId = crypto.randomUUID();
     const url = new URL(path, "http://proxy");
     const signal = options.signal instanceof AbortSignal ? options.signal : null;
     const method = (options.method ?? "GET").toUpperCase();
     // Route large request bodies by their encoded size, not character count.
-    const payload = options.body != null ? new TextEncoder().encode(options.body) : null;
-    const largeBody = payload && payload.length > REQUEST_CHUNK_THRESHOLD_BYTES;
+    const payload = new TextEncoder().encode(options.body ?? "");
+    const largeBody = payload.length > REQUEST_CHUNK_THRESHOLD_BYTES;
     const isMedia = isBulkPath(url.pathname, method) || largeBody;
     // The page's request ledger (`request-demand.js`) reads these two facts.
     const demand = options.demand ?? null;
@@ -1314,6 +1296,13 @@ export class WebRtcProxy {
       return responsePromise;
     }
 
+    const { id: requestId, text: request } = write("http.request", SOURCE, {
+      method,
+      path: url.pathname,
+      query: url.search.slice(1),
+      headers: { ...(options.headers ?? {}) },
+      bodyBytes: payload.length
+    });
     this.#pending.set(requestId, {
       resolve: (result) => { cleanup(); pendingResolve(result); },
       reject: (err) => { cleanup(); pendingReject(err); },
@@ -1336,7 +1325,7 @@ export class WebRtcProxy {
         this.#pending.delete(requestId);
         cleanup();
         try {
-          channel.send(JSON.stringify({ type: "request-cancel", requestId }));
+          channel.send(write("http.cancel", SOURCE, {}, { causationid: requestId }).text);
         } catch {
           // silent-ok: a closed connection already ends its outstanding proxy requests.
         }
@@ -1347,40 +1336,29 @@ export class WebRtcProxy {
       signal.addEventListener("abort", onAbort);
     }
 
-    const reqPath = url.pathname;
-    const query = url.search.slice(1);
-    const headers = { ...(options.headers ?? {}) };
-
-    if (!payload || payload.length <= REQUEST_CHUNK_THRESHOLD_BYTES) {
-      // Legacy single message: small or bodyless requests, one send.
-      try {
-        channel.send(JSON.stringify({
-          type: "request",
-          requestId,
-          method,
-          path: reqPath,
-          query,
-          headers,
-          body: options.body ?? null
-        }));
-        if (channel === this.#controlChannel) this.#controlLink?.noteRequest();
-      } catch (err) {
-        // channel.send() can throw if the channel transitions to closing/closed
-        // between the isOpen check and the send.  Remove the pending entry, cancel
-        // its listener, and convert to a rejected promise so callers always receive a
-        // Promise, never a synchronous exception.
-        this.#pending.delete(requestId);
-        cleanup();
-        return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    try {
+      channel.send(request);
+      if (payload.length > 0 && payload.length <= REQUEST_CHUNK_BYTES) {
+        channel.send(WebRtcProxy.#buildBodyFrame(true, requestId, payload));
       }
-      return responsePromise;
+      if (channel === this.#controlChannel) this.#controlLink?.noteRequest();
+    } catch (err) {
+      // channel.send() can throw if the channel transitions to closing/closed
+      // between the isOpen check and the send.  Remove the pending entry, cancel
+      // its listener, and convert to a rejected promise so callers always receive a
+      // Promise, never a synchronous exception.
+      this.#pending.delete(requestId);
+      cleanup();
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
 
-    // Large body: announce it, then stream binary frames with backpressure.
-    // Errors reject through the pending entry (the response arrives normally).
-    const frames = Math.ceil(payload.length / REQUEST_CHUNK_BYTES);
-    console.debug(`[dc] request chunked ${method} ${reqPath} body=${payload.length}B frames=${frames}`);
-    void this.#sendChunkedRequest({ requestId, method, path: reqPath, query, headers, payload, signal });
+    // A longer body: stream its frames with backpressure. Errors reject through
+    // the pending entry (the response arrives normally).
+    if (payload.length > REQUEST_CHUNK_BYTES) {
+      const frames = Math.ceil(payload.length / REQUEST_CHUNK_BYTES);
+      console.debug(`[dc] request chunked ${method} ${url.pathname} body=${payload.length}B frames=${frames}`);
+      void this.#sendBody(channel, requestId, payload);
+    }
 
     return responsePromise;
   }
@@ -1403,49 +1381,24 @@ export class WebRtcProxy {
   }
 
   /**
-   * Stream a large request body to the proxy as binary frames after a
-   * `request-start` announcement (see fetch()). Applies backpressure via the
-   * channel's buffered amount. On an aborted signal, sends one abort frame so
-   * the proxy drops its partial state immediately (the signal listener in
-   * fetch() rejects the promise). Send failures reject through the pending
+   * Stream a request body of more than one frame to the proxy behind its
+   * `http.request` (see fetch()). Applies backpressure via the channel's
+   * buffered amount. Stops as soon as the request has ended: by an abort, by
+   * the proxy or with the connection. Send failures reject through the pending
    * entry.
    *
-   * @param {{ requestId: string, method: string, path: string, query: string, headers: object, payload: Uint8Array, signal: AbortSignal | null }} params
+   * @param {RTCDataChannel} channel - The one the request was sent on.
+   * @param {string} requestId
+   * @param {Uint8Array} payload
    * @returns {Promise<void>}
    */
-  async #sendChunkedRequest({ requestId, method, path, query, headers, payload, signal }) {
-    const sendAbort = () => {
-      try {
-        this.#channel?.send(WebRtcProxy.#buildBodyFrame(2, requestId, null));
-      } catch {
-        // silent-ok: the abort frame tells the proxy to stop work we no longer
-        // want, and a channel that has gone has stopped it anyway. Nothing is
-        // left to say and nothing left to do.
-      }
-    };
+  async #sendBody(channel, requestId, payload) {
     try {
-      this.#channel.send(JSON.stringify({
-        type: "request-start",
-        requestId,
-        method,
-        path,
-        query,
-        headers,
-        bodyBytes: payload.length
-      }));
       for (let offset = 0; offset < payload.length; offset += REQUEST_CHUNK_BYTES) {
-        if (signal?.aborted) {
-          sendAbort();
-          return;
-        }
-        await this.#waitForRequestBufferDrain();
-        if (signal?.aborted) {
-          sendAbort();
-          return;
-        }
-        const end = Math.min(offset + REQUEST_CHUNK_BYTES, payload.length);
-        const done = end >= payload.length;
-        this.#channel.send(WebRtcProxy.#buildBodyFrame(done ? 1 : 0, requestId, payload.subarray(offset, end)));
+        await this.#waitForRequestBufferDrain(channel);
+        if (!this.#pending.has(requestId)) return;
+        const end = offset + REQUEST_CHUNK_BYTES;
+        channel.send(WebRtcProxy.#buildBodyFrame(end >= payload.length, requestId, payload.subarray(offset, end)));
       }
     } catch (err) {
       // Send failed mid-body (channel closing, etc.). Reject the pending entry
@@ -1460,16 +1413,16 @@ export class WebRtcProxy {
 
   /**
    * Resolve once the channel's outgoing buffer drains below the low-water
-   * mark, so the chunked-body loop does not balloon the SCTP send buffer.
+   * mark, so the body loop does not balloon the SCTP send buffer.
    * Resolves immediately when already below the high-water mark; a timeout
    * fallback guards against a missed `bufferedamountlow` event.
    *
+   * @param {RTCDataChannel} channel
    * @returns {Promise<void>}
    */
-  #waitForRequestBufferDrain() {
-    const channel = this.#channel;
+  #waitForRequestBufferDrain(channel) {
     return new Promise((resolve) => {
-      if (!channel || channel.bufferedAmount <= REQUEST_BUFFERED_HIGH_BYTES) {
+      if (channel.bufferedAmount <= REQUEST_BUFFERED_HIGH_BYTES) {
         resolve();
         return;
       }
@@ -1487,25 +1440,21 @@ export class WebRtcProxy {
   }
 
   /**
-   * Build a request-body frame: `[flags(1)][idLen(1)][requestId(ASCII)][payload]`.
-   * Mirrors the response-frame layout the proxy already uses; flags bit 0 =
-   * done (last frame), bit 1 = aborted.
+   * Build a request-body frame: `[flags(1)][idLen(1)][requestId(ASCII)][payload]`,
+   * the layout of the response frames; flags bit 0 = last frame.
    *
-   * @param {number} flags
+   * @param {boolean} last
    * @param {string} requestId
-   * @param {Uint8Array | null} chunk
+   * @param {Uint8Array} chunk
    * @returns {ArrayBuffer}
    */
-  static #buildBodyFrame(flags, requestId, chunk) {
+  static #buildBodyFrame(last, requestId, chunk) {
     const idBytes = new TextEncoder().encode(requestId);
-    const payloadLen = chunk ? chunk.length : 0;
-    const frame = new Uint8Array(2 + idBytes.length + payloadLen);
-    frame[0] = flags;
+    const frame = new Uint8Array(2 + idBytes.length + chunk.length);
+    frame[0] = last ? 1 : 0;
     frame[1] = idBytes.length;
     frame.set(idBytes, 2);
-    if (payloadLen > 0) {
-      frame.set(chunk, 2 + idBytes.length);
-    }
+    frame.set(chunk, 2 + idBytes.length);
     return frame.buffer;
   }
 
@@ -1526,16 +1475,17 @@ export class WebRtcProxy {
       if (!this.isOpen) throw new Error("Data channel is not open.");
       const channel = this.#controlChannelFor();
 
-    const id = crypto.randomUUID();
+    const { id, text } = write("link.ping", SOURCE, {});
     const sentAt = performance.now();
 
     const rttPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.#pending.delete(`ping:${id}`);
+        this.#pending.delete(id);
         reject(new Error("Ping timed out."));
       }, PING_TIMEOUT_MS);
 
-      this.#pending.set(`ping:${id}`, {
+      this.#pending.set(id, {
+        isPing: true,
         resolve: () => {
           clearTimeout(timer);
           const roundTripMs = Math.round(performance.now() - sentAt);
@@ -1551,15 +1501,15 @@ export class WebRtcProxy {
     });
 
       try {
-        channel.send(JSON.stringify({ type: "ping", id }));
+        channel.send(text);
         if (channel === this.#controlChannel) this.#controlLink?.noteRequest();
       } catch (error) {
-        const entry = this.#pending.get(`ping:${id}`);
-        this.#pending.delete(`ping:${id}`);
+        const entry = this.#pending.get(id);
+        this.#pending.delete(id);
         entry?.reject(error);
       }
       const rtt = await rttPromise;
-      endTrace({ outcome: "pong", rttMs: rtt });
+      endTrace({ outcome: "echo", rttMs: rtt });
       return rtt;
     } catch (error) {
       endTrace({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
@@ -1592,9 +1542,9 @@ export class WebRtcProxy {
   /**
    * Tell the proxy that the server does not list it (torrent-tv/meta#541).
    *
-   * One message on the control channel if it is open, nothing awaited: the proxy
-   * verifies by itself, and one that does not know the message ignores it. It
-   * makes no pending request and arms no timer.
+   * One `link.tunnel-unseen` on the control channel if it is open, nothing
+   * awaited: the proxy verifies by itself. It makes no pending request and arms
+   * no timer.
    *
    * @returns {void}
    */
@@ -1602,7 +1552,7 @@ export class WebRtcProxy {
     const channel = this.#controlChannelFor();
     if (channel?.readyState !== "open") return;
     try {
-      channel.send(JSON.stringify({ type: "tunnel-unseen" }));
+      channel.send(write("link.tunnel-unseen", SOURCE, {}).text);
     } catch (error) {
       console.debug(`[dc] could not tell the proxy it is unseen: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1760,7 +1710,7 @@ export class WebRtcProxy {
         const channels = {};
         stats.forEach(report => {
           if (report.type === "transport") transport = report;
-          if (report.type === "data-channel") channels[report.label ?? "?"] = {
+          if (report.type === "data-channel" && report.label) channels[report.label] = {
             messages: report.messagesReceived ?? null, bytes: report.bytesReceived ?? null
           };
         });
@@ -1784,8 +1734,9 @@ export class WebRtcProxy {
           } else if (report.type === "data-channel") {
             // Every channel, not just the media one. Two of the three are
             // ordered and one is not, and the whole point of the comparison is
-            // lost if only one is counted.
-            channels[report.label ?? "?"] = {
+            // lost if only one is counted. One the browser does not name is left
+            // out: `link.report` has no place for it.
+            if (report.label) channels[report.label] = {
               messages: report.messagesReceived ?? null,
               bytes: report.bytesReceived ?? null
             };
@@ -1866,8 +1817,7 @@ export class WebRtcProxy {
         const belongs = ([label]) => !this.#controlLink || (label === "proxy-control") === control;
         try {
           channel.send(
-            JSON.stringify({
-              type: "probe-echo",
+            write("link.report", SOURCE, {
               seen: Object.fromEntries([...this.#probeSeen].filter(belongs)),
               // Both timestamps use this machine's clock; the proxy estimates
               // the offset rather than assuming the clocks agree.
@@ -1881,7 +1831,7 @@ export class WebRtcProxy {
                 channels: control ? this.#controlCounters : this.#lastChannelCounters,
                 pending: this.#controlLink ? this.#pendingOn(channel) : this.#pending.size
               }
-            })
+            }).text
           );
         } catch {
           // silent-ok: a closed channel stops reporting; the proxy observes that silence.
@@ -1947,5 +1897,7 @@ export class WebRtcProxy {
     this.#signalling = null;
     this.#channel = null;
     this.#pc = null;
+    this.#drops?.close();
+    this.#drops = null;
   }
 }

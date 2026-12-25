@@ -7,13 +7,13 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket } from "ws";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
+import { eventFrom, proxySource } from "./fixtures/contract-events.js";
+import { startServerProcess } from "./fixtures/server-process.js";
 
 const BOUND = { timeout: 5_000 };
 const WIRE_BOUND = { timeout: 60_000 };
@@ -24,6 +24,8 @@ const stateWith = (cpuLoad, infoHash = "a".repeat(40)) => ({
   metrics: { cpuLoad, memFree: 0.5 },
   holds: [{ infoHash, progress: 1, bytes: 1 }]
 });
+const PROXY = proxySource("proxy-1");
+const echo = (sentAt) => eventFrom(PROXY, "link.echo", { sentAt }, { causationid: randomUUID() });
 const ENDPOINT = { externalIp: "8.8.8.8", externalPort: 9090, protocol: "TCP" };
 const SIGNAL = { type: "signal", sessionId: "session-1", signal: { type: "answer", sdp: "v=0" } };
 
@@ -43,7 +45,7 @@ function fakeSocket() {
 
 function setup(t) {
   const lines = [];
-  t.mock.method(console, "log", (line) => { lines.push(line); });
+  for (const level of ["log", "warn"]) t.mock.method(console, level, (line) => { lines.push(line); });
   // The time of a question never runs out here.
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(Date, "now", () => NOW);
@@ -86,23 +88,23 @@ test("what a proxy said before it connected again stays until the newer connecti
   const { tunnelServer, connect } = setup(t);
   const first = connect();
   first.receive(stateWith(0.1));
-  first.receive({ type: "rtt-echo", sentAt: NOW - 40 });
+  first.receive(echo(NOW - 40));
   const second = connect();
   first.end();
   const known = tunnelServer.stateOf("proxy-1");
   assert.deepEqual([known?.metrics.cpuLoad, known?.rttMs], [0.1, 40]);
   second.receive(stateWith(0.2));
-  second.receive({ type: "rtt-echo", sentAt: NOW - 50 });
+  second.receive(echo(NOW - 50));
   const said = tunnelServer.stateOf("proxy-1");
   assert.deepEqual([said.metrics.cpuLoad, said.rttMs], [0.2, 50]);
 });
 
-test("an rtt-echo on a replaced connection leaves the round trip of the newer one", { ...BOUND }, (t) => {
+test("a link.echo on a replaced connection leaves the round trip of the newer one", { ...BOUND }, (t) => {
   const { tunnelServer, connect } = setup(t);
   const [first, second] = [connect(), connect()];
   second.receive(stateWith(0.2));
-  second.receive({ type: "rtt-echo", sentAt: NOW - 40 });
-  first.receive({ type: "rtt-echo", sentAt: NOW - 900 });
+  second.receive(echo(NOW - 40));
+  first.receive(echo(NOW - 900));
   assert.equal(tunnelServer.stateOf("proxy-1").rttMs, 40);
 });
 
@@ -204,7 +206,7 @@ test("a message dropped on a replaced connection writes no line", { ...BOUND }, 
   connect();
   lines.length = 0;
   for (const message of [
-    stateWith(0.1), { type: "rtt-echo", sentAt: NOW - 40 },
+    stateWith(0.1), echo(NOW - 40),
     { type: "proxy-endpoint", endpoint: ENDPOINT }, { type: "proxy-endpoint", endpoint: 7 }
   ]) first.receive(message);
   assert.deepEqual(lines, []);
@@ -212,32 +214,19 @@ test("a message dropped on a replaced connection writes no line", { ...BOUND }, 
 
 /** Start `server.js`; the proxy `proxy-1` can then connect to it. */
 async function startServer(t) {
-  const port = await getPort();
-  const env = { ...process.env, PORT: String(port), SERVER_CACHE_DIR: "", TMDB_READ_TOKEN: "" };
+  const env = { ...process.env, SERVER_CACHE_DIR: "", TMDB_READ_TOKEN: "" };
   delete env.SERVER_PEER;
-  const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], { env, stdio: ["ignore", "pipe", "inherit"] });
-  const exited = once(child, "exit");
-  t.after(async () => {
-    child.kill("SIGKILL");
-    await exited;
-  });
-  await new Promise((resolve) => {
-    let output = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
-      output += chunk;
-      if (/\] serving v/.test(output)) resolve();
-    });
-  });
+  const { port } = await startServerProcess(t, { env });
   const open = async (path, headers = {}) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers });
     t.after(() => socket.terminate());
     await once(socket, "open");
     return socket;
   };
-  /** The server has read everything the socket sent: its ping is answered. */
+  /** The server has read everything the proxy sent: its link.ping is answered. */
   const settled = async (socket) => {
     const answered = once(socket, "message");
-    socket.send(JSON.stringify({ type: "ping" }));
+    socket.send(JSON.stringify(eventFrom(PROXY, "link.ping", {})));
     await answered;
   };
   const post = async (path, body) => {

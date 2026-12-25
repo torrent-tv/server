@@ -10,7 +10,9 @@ TBD - created by archiving change proxy-endpoint-check. Update Purpose after arc
 
 Whatever message a WebSocket of the server receives (the proxy tunnel and the page's signalling socket), the server SHALL go
 on serving every other connection, and no message SHALL act on another connection's state by a wrong type. A text that is no
-JSON object with a text `type` SHALL be dropped. Each field a handler uses SHALL be checked for its type before its use; a message with a wrong one SHALL be dropped whole. If a
+JSON object with a text `type` SHALL be dropped. On the tunnel `message-contract` states how a text is read, how an event (`link.*`,
+`identity.*`) is checked, and the lines about a text that is unreadable, of an unknown type or an event that is not accepted; what
+follows about lines holds there only for the kinds without `specversion`. Each field a handler uses SHALL be checked for its type before its use; a message with a wrong one SHALL be dropped whole. If a
 handler fails for any other reason, the failure SHALL be logged and the message dropped. The first dropped message of a
 connection SHALL write one line, with the id through `JSON.stringify`, the type cut to 64 characters, and without the received
 values; later ones SHALL write nothing. The connection SHALL stay open.
@@ -20,8 +22,8 @@ is accepted absent but not null, unless null is named:
 
 | socket | type | field | accepted |
 |---|---|---|---|
-| tunnel | `ping` | none | |
-| tunnel | `rtt-echo` | `sentAt` | number; one in the future is ignored without a line |
+| tunnel | `link.ping` | none | `message-contract`, with its own lines and their own count |
+| tunnel | `link.echo` | `sentAt` | number, or absent, by `message-contract`, with its own lines and their own count; one in the future or absent is ignored without a line |
 | tunnel | `proxy-state` | `metrics` | object |
 | tunnel | `proxy-state` | `metrics.cpuLoad`, `metrics.memFree`, `metrics.encodeOccupiedCostSec` | number, or absent |
 | tunnel | `proxy-state` | `metrics.encodeSpeedX` | number, null, or absent |
@@ -48,11 +50,12 @@ and `transcode`, so that nothing else a proxy sends is in an answer to a page.
 
 The line is `[tunnel] <proxy id>: message dropped (<reason>)` or `[signal] session <id8>: message dropped (<reason>)`, `<id8>`
 the first 8 characters of the session id. `<reason>` is `no type`, `<type>: unknown type` or `<type>: <field>`, `<type>`
-through `JSON.stringify` and `<field>` as the table names it. A failure of a handler writes
+through `JSON.stringify` and `<field>` as the table names it; on the tunnel only the last of the three occurs. A failure of a handler writes
 `<the same beginning>: message failed (<type>: <error message>)`, the error message through `JSON.stringify` too, once for each
 connection and counted apart from the dropped messages.
 
-Before a proxy with a `k1-` id has proved its key, everything but its proof is discarded without a line.
+Before a proxy with a `k1-` id has proved its key, its messages of the kinds without `specversion` SHALL be discarded unchecked and
+without a line; every other text but its proof is dropped as `message-contract` states.
 
 #### Scenario: A text that is no JSON object with a text type (AC-2.5)
 - **WHEN** a proxy or a page sends `null`, a number, an array, an object without a `type` or with one that is no text, or a text
@@ -78,8 +81,10 @@ Before a proxy with a `k1-` id has proved its key, everything but its proof is d
 - **THEN** the message is dropped and the line holds at most 64 characters of the type, escaped
 
 #### Scenario: Several dropped on one connection (AC-2.5)
-- **WHEN** several messages of one connection are dropped, a valid one between them
-- **THEN** only the first writes a line, and the first one of another connection writes its own
+- **WHEN** several messages of a page, or several of a proxy in the kinds without `specversion`, are dropped on one connection, a valid
+  one between them
+- **THEN** only the first writes a line, and the first one of another connection writes its own; the `[contract]` lines of a tunnel are
+  counted apart
 
 #### Scenario: A handler that fails (AC-2.5)
 - **GIVEN** a handler that throws for a valid message

@@ -16,17 +16,17 @@ symmetric. The proxy side (frame assembly, limits) is the proxy repo's
 ## What Changes
 
 - **Chunk writer in `WebRtcProxy.fetch()`.** When the UTF-8 byte length of
-  the body exceeds a threshold (128 KB), the browser sends
-  `{type:"request-start", …, bodyBytes}` followed by binary frames in the
-  response-frame layout (bit 0 = done, bit 1 = aborted), 64 KB each, with
-  backpressure via `bufferedAmount`/`onbufferedamountlow`. Small bodies
-  and bodyless requests keep the single-message form (fewer messages on
-  the common path).
+  the body exceeds one frame (64 KB), the browser sends an `http.request`
+  with `bodyBytes` followed by binary frames in the
+  response-frame layout (bit 0 = done), 64 KB each, with
+  backpressure via `bufferedAmount`/`onbufferedamountlow`. A smaller body is
+  one frame sent right behind its `http.request`; a request without a body is
+  the event alone.
 - **No capability negotiation** — POC: single-proxy pool released in
   lockstep (proxy first, then server); the browser assumes the proxy
   understands frames.
 - **Abort propagation**: an AbortSignal firing mid-body-send stops the
-  writer and sends one abort frame so the proxy drops its partial state
+  writer and sends one `http.cancel` so the proxy drops its partial state
   immediately instead of waiting out its TTL.
 
 ## Capabilities
