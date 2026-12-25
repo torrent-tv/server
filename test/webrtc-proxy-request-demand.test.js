@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
+import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+
+const PROXY = proxySource("fake-proxy");
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -27,18 +30,21 @@ function setup(t) {
       this.readyState = "closed";
       this.dispatchEvent(new Event("close"));
     }
-    receiveBinary(flags, requestId, payload) {
-      const id = new TextEncoder().encode(requestId);
-      const frame = new Uint8Array(2 + id.length + payload.length);
-      frame[0] = flags;
-      frame[1] = id.length;
-      frame.set(id, 2);
-      frame.set(payload, 2 + id.length);
-      this.dispatchEvent(new MessageEvent("message", { data: frame.buffer }));
+    receiveFrame(flags, requestId, payload) {
+      this.dispatchEvent(new MessageEvent("message", { data: bodyFrame(flags, requestId, payload) }));
+    }
+    respond(requestId) {
+      this.receive(eventFrom(PROXY, "http.response", { status: 200, headers: {} }, { causationid: requestId }));
     }
     answer(requestId) {
-      this.receive({ type: "response-start", requestId, status: 200 });
-      this.receive({ type: "response-chunk", requestId, data: btoa("ok"), done: true });
+      this.respond(requestId);
+      this.receiveFrame(1, requestId, "ok");
+    }
+    get requests() { return eventsOf(this.sent, "http.request"); }
+    get lastRequest() {
+      const request = this.requests.at(-1);
+      assert.ok(request, `no http.request was sent on ${this.label}`);
+      return request;
     }
   }
   class Peer extends EventTarget {
@@ -121,33 +127,18 @@ async function connect(t) {
 
 const newDemand = () => ({ bytes: 0, link: null });
 
-test("a media request's demand handle follows the bytes of each delivered JSON chunk", async t => {
-  const { proxy, media } = await connect(t);
-  const demand = newDemand();
-  const request = proxy.fetch("/transcode/rd-json/seg0.m4s", { demand });
-  request.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
-  await flush();
-  const { requestId } = media.sent.at(-1);
-  assert.equal(demand.bytes, 0);
-  media.receive({ type: "response-start", requestId, status: 200 });
-  media.receive({ type: "response-chunk", requestId, data: btoa("abcd") });
-  assert.equal(demand.bytes, 4);
-  media.receive({ type: "response-chunk", requestId, data: btoa("ef"), done: true });
-  assert.equal(demand.bytes, 6);
-  await request;
-});
-
 test("a media request's demand handle follows the bytes of each delivered binary frame", async t => {
   const { proxy, media } = await connect(t);
   const demand = newDemand();
   const request = proxy.fetch("/transcode/rd-binary/seg1.m4s", { demand });
   request.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   await flush();
-  const { requestId } = media.sent.at(-1);
-  media.receive({ type: "response-start", requestId, status: 200 });
-  media.receiveBinary(0, requestId, new Uint8Array(1_000));
+  const requestId = media.lastRequest.id;
+  assert.equal(demand.bytes, 0);
+  media.respond(requestId);
+  media.receiveFrame(0, requestId, new Uint8Array(1_000));
   assert.equal(demand.bytes, 1_000);
-  media.receiveBinary(1, requestId, new Uint8Array(24));
+  media.receiveFrame(1, requestId, new Uint8Array(24));
   assert.equal(demand.bytes, 1_024);
   await request;
 });
@@ -159,7 +150,7 @@ test("a segment request is on the media link", async t => {
   request.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   await flush();
   assert.equal(demand.link, "media");
-  media.answer(media.sent.at(-1).requestId);
+  media.answer(media.lastRequest.id);
   await request;
 });
 
@@ -170,7 +161,7 @@ test("a progress request is on the control link", async t => {
   request.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   await flush();
   assert.equal(demand.link, "control");
-  control.answer(control.sent.at(-1).requestId);
+  control.answer(control.lastRequest.id);
   await request;
 });
 
@@ -183,12 +174,12 @@ test("a request body large enough for the media association puts its demand on t
   refused.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   await flush();
   assert.equal(demand.link, "media");
-  assert.ok(media.sent.some(message => message.type === "request-start"));
+  assert.equal(media.requests.length, 1);
   abort.abort();
   await refused;
 });
 
-test("an aborted media request sends request-cancel and closes once as cancelled with the bytes so far", async t => {
+test("an aborted media request sends http.cancel and closes once as cancelled with the bytes so far", async t => {
   const { proxy, media } = await connect(t);
   const transport = ProxyTransport.fromWebRtc(proxy);
   const abort = new AbortController();
@@ -197,14 +188,14 @@ test("an aborted media request sends request-cancel and closes once as cancelled
   const refused = assert.rejects(request, { name: "AbortError" });
   refused.catch(() => {}); // a failed assertion below must not leave this rejection unhandled
   await flush();
-  const { requestId } = media.sent.at(-1);
-  media.receive({ type: "response-start", requestId, status: 200 });
-  media.receive({ type: "response-chunk", requestId, data: btoa("abc") });
+  const requestId = media.lastRequest.id;
+  media.respond(requestId);
+  media.receiveFrame(0, requestId, "abc");
   assert.equal(transport.requestDemandSnapshot(performance.now()).open.find(entry => entry.path === path).receivedBytes, 3);
   abort.abort();
   await refused;
-  assert.ok(media.sent.some(message => message.type === "request-cancel" && message.requestId === requestId));
-  media.receive({ type: "response-chunk", requestId, data: btoa("late"), done: true });
+  assert.deepEqual(eventsOf(media.sent, "http.cancel").map(cancel => cancel.causationid), [requestId]);
+  media.receiveFrame(1, requestId, "late");
   await flush();
   const { open, closed } = transport.requestDemandSnapshot(performance.now());
   assert.deepEqual(open.filter(entry => entry.path === path), []);
@@ -250,9 +241,9 @@ test("with waitTrace enabled a client-logs request is on the control link and wr
   const request = transport.fetch("/api/client-logs", { method: "POST", body: "[]" });
   request.catch(() => {});
   await flush();
-  const sent = control.sent.at(-1);
-  assert.equal(sent.path, "/api/client-logs");
-  control.answer(sent.requestId);
+  const sent = control.lastRequest;
+  assert.equal(sent.data.path, "/api/client-logs");
+  control.answer(sent.id);
   await request;
   const entry = transport.requestDemandSnapshot(performance.now()).closed.find(item => item.path === "/api/client-logs");
   assert.ok(entry, "the client-logs request is in the ledger");

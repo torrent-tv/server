@@ -6,19 +6,19 @@ the proxy-side design (proxy repo,
 `openspec/changes/chunked-request-bodies/design.md`). Read before coding:
 
 - `public/domain/webrtc-proxy.js`: `fetch()` (the single
-  `this.#channel.send(JSON.stringify({type:"request", …}))`),
+  send of its `http.request`),
   `#onChannelMessage` (string vs ArrayBuffer dispatch),
   `#onResponseBinaryChunk` (the response-frame PARSER whose layout the
   request-frame BUILDER mirrors), the class fields block.
 
 ## Wire protocol (browser side of the additions)
 
-    Sent to announce a chunked request (JSON string):
-      { type: "request-start", requestId, method, path, query, headers,
-        bodyBytes }
+    Sent for every request (a CloudEvent, change `message-contract`):
+      http.request, data { method, path, query, headers, bodyBytes };
+      its id is the requestId
 
     Sent as body frames (BINARY, ArrayBuffer):
-      byte 0        flags     bit 0: done, bit 1: aborted
+      byte 0        flags     bit 0: done
       byte 1        idLen     requestId length
       bytes 2..2+N  requestId (ASCII)
       bytes 2+N..   payload   UTF-8 bytes of the body string
@@ -40,13 +40,14 @@ Compute once per call: `bodyBytes = body == null ? null :
 new TextEncoder().encode(body)` (keep the Uint8Array — it IS the payload
 source; measure bytes, not string length).
 
-    body == null or bodyBytes.byteLength <= REQUEST_CHUNK_THRESHOLD_BYTES
-      → single message (exactly today's send)
-    else → chunked path
+    no body → `http.request` alone
+    bodyBytes.byteLength <= REQUEST_CHUNK_BYTES
+      → `http.request` and one last frame, sent in the same call
+    else → chunked path; above REQUEST_CHUNK_THRESHOLD_BYTES on the media channel
 
 ## Chunked send path
 
-1. Send `request-start` (JSON) with `bodyBytes = payload.byteLength`.
+1. Send `http.request` with `bodyBytes = payload.byteLength`.
 2. Loop over the payload in REQUEST_CHUNK_BYTES slices; each frame =
    `buildFrame(flags, requestId, slice)` where the LAST slice carries
    flags bit 0. Build with a small helper mirroring
@@ -57,27 +58,26 @@ source; measure bytes, not string length).
    channel creation) with the request's timeout still armed. The wait must
    also settle if the channel closes (listen once for `close` → reject).
 4. Abort: if the request's AbortSignal fires while frames remain, stop the
-   loop and send one frame with bit 1 (aborted) and empty payload —
+   loop and send one `http.cancel` with the requestId as `causationid` —
    best-effort (`try/catch`) — then reject with the AbortError exactly as
    the existing abort path does.
 5. Any synchronous `send()` throw → same conversion to a rejected promise
-   as the existing catch around the legacy send.
+   as the existing catch around the first send.
 6. The pending-entry lifecycle (timeout, resolve on response frames) is
    UNCHANGED — a chunked request's response arrives exactly like any other.
-   Register the pending entry BEFORE sending `request-start` (same order as
+   Register the pending entry BEFORE sending `http.request` (same order as
    today: entry first, then send), so an early response/error cannot race
    the writer.
 
 ## Rules — do NOT
 
-- Do NOT change the response handling, ping/pong, the legacy request
-  message shape, or the reconnect/adoption logic.
-- Do NOT chunk small or bodyless requests — the threshold keeps the common
-  path single-message.
+- Do NOT change the response handling, the ping, or the reconnect/adoption
+  logic.
+- Do NOT send a frame for a request without a body.
 - Do NOT add capability/version negotiation — POC decision; revisit only
   when the pool has independently-updated proxies.
 - Do NOT buffer-wait with polling; use the `bufferedamountlow` event.
 - Do NOT let a mid-send abort leave the writer looping or the proxy
-  waiting: abort frame + local reject, always.
+  waiting: `http.cancel` + local reject, always.
 - Frame layout is shared with the proxy design verbatim — if in doubt,
   match `#onResponseBinaryChunk`'s parsing byte-for-byte.

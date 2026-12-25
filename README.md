@@ -114,12 +114,14 @@ The provider-separated response format, anime routing and artwork selection are 
 
 Each proxy client opens one persistent WebSocket to this endpoint after starting. The server uses it for three purposes:
 
-- **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity-challenge` with a random nonce and is listed and relayed, and its record stored, only after an `identity-proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the server's own host from `SERVER_PUBLIC_HOST` (the request's `Host` header is not used); a wrong proof, or any proof while `SERVER_PUBLIC_HOST` is unset, closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A `SERVER_PUBLIC_HOST` that is set but is not a host (whitespace, `/`, `\`, `?`, `#` or `@` in it, or not parseable) is reported as invalid, quoted, at startup and on each refusal, and refuses every `k1-` proof like an unset one. A verified connection is never replaced by an unverified one. A replaced open connection logs `[tunnel] Proxy <id> replaced its connection (previous: <key proved|no proof>, new: <key proved|no proof>)`. A proxy with another id is accepted as legacy without a proof.
-- **Proxy state** — a proxy sends `proxy-state` (`metrics`, `holds`) when it changes and on every new connection; the server answers its keepalive `ping` with `rtt-probe`, and the proxy's `rtt-echo` gives the tunnel round trip on the server's own clock. Nothing is asked of a proxy when a viewer is placed.
+- **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity.challenge` with a random nonce and is listed and relayed, and its record stored, only after an `identity.proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the server's own host from `SERVER_PUBLIC_HOST` (the request's `Host` header is not used); a wrong proof, or any proof while `SERVER_PUBLIC_HOST` is unset, closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A `SERVER_PUBLIC_HOST` that is set but is not a host (whitespace, `/`, `\`, `?`, `#` or `@` in it, or not parseable) is reported as invalid, quoted, at startup and on each refusal, and refuses every `k1-` proof like an unset one. A verified connection is never replaced by an unverified one. A replaced open connection logs `[tunnel] Proxy <id> replaced its connection (previous: <key proved|no proof>, new: <key proved|no proof>)`. A proxy with another id is accepted as legacy without a proof.
+- **Proxy state** — a proxy sends `proxy-state` (`metrics`, `holds`) when it changes and on every new connection; the server answers its keepalive `link.ping` with a `link.probe`, and the proxy's `link.echo` gives the tunnel round trip on the server's own clock. Nothing is asked of a proxy when a viewer is placed.
 - **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser. A proxy without an open tunnel gets nothing and the server keeps nothing: see "A proxy without a tunnel" below.
 - **Reachability** — a proxy that opened a port on its router sends `proxy-endpoint` with `endpoint: { externalIp, externalPort, protocol }`; the server requests `/healthz` there and repeats it every 5 minutes (`services/reachability-prober.js`). An address in any other form is refused, with the line `[reachability] <id>: endpoint refused (<field>)` for the first one of a connection. Only a public address is connected to; any other one is recorded as `reachable: false`. A result is stored only while the connection its check was started for is the proxy's current one and the address the last one it reported.
 
-Every message on this socket, on `/ws/browser-signal` and on `/internal/hand-over` is checked before its use (`services/websocket-messages.js`; the fields are listed in `TUNNEL_MESSAGES` of `services/proxy-tunnel-server.js`, `PAGE_MESSAGES` of `services/signal-hub.js`, and `ASKED_MESSAGES` and `STARTER_MESSAGES` of `services/instance-role.js`). From a tunnel that a newer one of the same proxy replaced, a `signal` and a `can-serve-response` are taken until it closes, and every other message is dropped. A can-serve question ends when the tunnel it was asked on closes. A message with an unknown type or a field of a wrong type is dropped whole and the socket stays open. The first one dropped on a connection writes `[tunnel] <id>: message dropped (<reason>)`, `[signal] session <id8>: message dropped (<reason>)` or `[instance <slot>] peer: message dropped (<reason>)`; the first one whose handling fails writes the same beginning with `message failed (<type>: <error>)`. On every WebSocket route a message above 262,144 bytes, the largest message of the proxy's data channel, closes its socket with 1009 and is not parsed (`MAX_WEBSOCKET_MESSAGE_BYTES` in `server.js`).
+Every message on this socket, on `/ws/browser-signal` and on `/internal/hand-over` is checked before its use, each kind in one place. On this socket `identity.*` and `link.*` are CloudEvents of the package `@torrent-tv/contract`, whose `read` checks them whole by its schemas. `proxy-state`, `proxy-endpoint`, `signal` and `can-serve-response` still come in their own form without `specversion`, and their fields are checked by `TUNNEL_MESSAGES` of `services/proxy-tunnel-server.js`. The other two sockets have `PAGE_MESSAGES` of `services/signal-hub.js`, and `ASKED_MESSAGES` and `STARTER_MESSAGES` of `services/instance-role.js`; all these tables are applied by `services/websocket-messages.js`. From a tunnel that a newer one of the same proxy replaced, a `signal` and a `can-serve-response` are taken until it closes, and every other message is dropped. A can-serve question ends when the tunnel it was asked on closes.
+
+A message that fails its check is dropped whole and the socket stays open. A tunnel message that is no JSON object, has a type the server does not take, a `source` that is not this proxy or a content its schema refuses is logged as `[contract] dropped type=<type> reason=<size|json|type|source|schema> path=<path> from=<proxy id>`, at most 20 lines for each WebSocket and at its close `[contract] dropped more=<n> from=<proxy id>` for the rest; the id is cut to 200 characters. The first message a table refuses on a connection writes `[tunnel] <id>: message dropped (<reason>)`, `[signal] session <id8>: message dropped (<reason>)` or `[instance <slot>] peer: message dropped (<reason>)`; the first one whose handling fails writes the same beginning with `message failed (<type>: <error>)`. On every WebSocket route a message above 262,144 bytes, the contract's `MAX_MESSAGE_BYTES`, closes its socket with 1009 and is not parsed.
 
 ### WebRTC Signalling Flow
 
@@ -175,9 +177,9 @@ sequenceDiagram
   participant P as Proxy (each)
 
   P->>S: { type: "proxy-state", metrics, holds } when it changes
-  P->>S: { type: "ping" } keepalive
-  S->>P: { type: "rtt-probe", sentAt }
-  P->>S: { type: "rtt-echo", sentAt } → rttMs
+  P->>S: link.ping {} keepalive
+  S->>P: link.probe { sentAt }
+  P->>S: link.echo { sentAt } → rttMs
   B->>S: POST /api/proxy-clients/choose { infoHash, tried }
   Note over S: choose from the table: reachable, room, holds this film
   S-->>B: { chosen: { id, name, baseUrl, sameNetwork, holdsThisFilm } }
@@ -227,16 +229,20 @@ classDiagram
 
 ### Data Channel Wire Protocol
 
-Every browser ↔ proxy exchange over the data channel uses JSON messages:
+Text messages are CloudEvents in JSON, `type` with the prefix `courses.webauth.`; their schemas are in `@torrent-tv/contract` (`asyncapi.json`), which the page loads as plain modules through the import map of `index.html`:
 
-| Direction | Message type | Key fields |
-|-----------|-------------|------------|
-| Browser → Proxy | `request` | `requestId`, `method`, `path`, `query`, `headers`, `body` |
-| Proxy → Browser | `response-start` | `requestId`, `status`, `headers` |
-| Proxy → Browser | `response-chunk` | `requestId`, `data` (base64), `done` |
-| Proxy → Browser | `response-error` | `requestId`, `error` |
-| Browser → Proxy | `ping` | `id` |
-| Proxy → Browser | `pong` | `id` |
+| Direction | Event | `data` |
+|-----------|-------|--------|
+| Browser → Proxy | `http.request` | `method`, `path`, `query`, `headers`, `bodyBytes` |
+| Proxy → Browser | `http.response` | `status`, `headers` |
+| both | `http.cancel` | `reason` (optional) |
+| Browser → Proxy | `link.ping` | |
+| Proxy → Browser | `link.echo` | `sentAt` (optional) |
+| Proxy → Browser | `link.probe` | `sentAt`, `seq` |
+| Browser → Proxy | `link.report` | `seen`, `seenAt`, `sentAt`, `report` |
+| Browser → Proxy | `link.tunnel-unseen` | |
+
+`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. `viewer` (to the proxy) and `viewing-advice`, `session-gone`, `subtitle-cues` and `chapters-changed` (from it) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
 
 ### Component Layer (`public/components/`)
 
@@ -317,9 +323,9 @@ sequenceDiagram
   HLS->>L: load(context, config, callbacks)
   Note over L: extract path from fake URL
   L->>P: proxy.fetch(path)
-  P->>DC: send { type:"request", requestId, method, path }
+  P->>DC: send http.request { method, path, query, headers, bodyBytes }
   DC->>PR: JSON message
-  PR-->>DC: response-start + response-chunk(s)
+  PR-->>DC: http.response + binary body frames
   DC-->>P: assemble chunks → DataChannelResponse
   P-->>L: Response-like object
   L-->>HLS: callbacks.onSuccess({ data, url }, stats)

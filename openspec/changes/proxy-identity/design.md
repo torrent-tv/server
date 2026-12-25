@@ -27,20 +27,20 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
 2. Legacy (`!isKeyId(id)`): continue exactly as today, `registerConnection(id,
    socket, { followsMoves, verified: false })`. A `proof` message from a legacy
    connection is ignored.
-3. `k1-` id: send `{ type: "identity-challenge", nonce }`, start a timer of
+3. `k1-` id: send an `identity.challenge` with `{ nonce }` (its form: change `message-contract`), start a timer of
    `IDENTITY_PROOF_TIMEOUT_MS = 10_000` (owner's figure in the issue, "How" 2).
    Listen to every message until a valid proof. `host` is the server's own
    public host from the environment variable `SERVER_PUBLIC_HOST`, in the form
    of `URL.host` (host and port when not default), compared in lower case; the
    request's `Host` header is not used for the proof (see 2.5). When the
    variable is unset or empty, every proof is a failed proof.
-   - a message whose type is not `identity-proof` (a proxy sends `proxy-state`
+   - a message whose type is not `identity.proof` (a proxy sends `proxy-state`
      and `proxy-endpoint` at `open`, before it has the challenge): discarded,
      neither stored nor relayed; the connection stays open and the timer runs;
-   - an `identity-proof` that fails `verifyProof`: clear the timer, close 1008
+   - an `identity.proof` that fails `verifyProof`: clear the timer, close 1008
      `identity proof failed`, log the reason class (bad shape, id mismatch,
      signature) and the expected host, never the nonce or signature;
-   - a valid `identity-proof`: clear the timer, then do what the code does today
+   - a valid `identity.proof`: clear the timer, then do what the code does today
      after the checks: `upsertClient` (the base URL from the header, only
      now), `registerConnection(id, socket, { followsMoves, verified: true })`.
    - no valid proof within the timer: close 1008 `identity proof required`.

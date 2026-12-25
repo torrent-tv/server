@@ -1,6 +1,8 @@
+import { write } from "@torrent-tv/contract/envelope.js";
 import { loggedProxyId } from "../../../utils/proxy-id.js";
 import { isTokenValid } from "../../../utils/token.js";
 import { isKeyId, makeNonce, proofFailure } from "../../../services/proxy-identity-proof.js";
+import { createTunnelDropLog, readFromProxy } from "../../../services/proxy-tunnel-server.js";
 
 /** How long a `k1-` proxy has to answer the challenge (owner's figure, torrent-tv/meta#475 "How" 2). */
 const IDENTITY_PROOF_TIMEOUT_MS = 10_000;
@@ -80,10 +82,14 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
 
   const followsMoves = headerOf(req, "x-proxy-follows-moves") === "1";
 
+  // One log for the whole connection, so the proof does not start its limit again.
+  const drops = createTunnelDropLog(trimmedProxyId);
+  socket.on("close", () => drops.close());
+
   const register = (verified) => {
     clientsStore.upsertClient({ id: trimmedProxyId, baseUrl: headerOf(req, "x-proxy-base-url") });
     console.log(`[tunnel] Proxy connected: ${loggedProxyId(trimmedProxyId)}${followsMoves ? " (follows moves)" : ""}${verified ? " (key proved)" : " (legacy, no proof)"}`);
-    tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified });
+    tunnelServer.registerConnection(trimmedProxyId, socket, { followsMoves, verified, drops });
     socket.on("close", (code, reason) => {
       console.log(`[tunnel] Proxy disconnected: ${loggedProxyId(trimmedProxyId)} (code ${code}, ${JSON.stringify(reason.toString())})`);
     });
@@ -96,7 +102,9 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
 
   // A `k1-` id is registered only after a valid proof of its key. Until then
   // nothing is stored and nothing is relayed: messages other than the proof
-  // are discarded here and never reach the tunnel server.
+  // are discarded here and never reach the tunnel server. The kinds without
+  // `specversion` go without a line: a proxy sends its state as soon as the
+  // connection opens.
   const nonce = makeNonce();
   const judged = judgePublicHost(publicHost);
   const host = judged.state === "host" ? judged.host : "";
@@ -108,18 +116,14 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     socket.off("message", onProofMessage);
   };
   const onProofMessage = (rawData) => {
-    let message;
-    try {
-      message = JSON.parse(rawData.toString());
-    } catch {
-      return;
-    }
-    if (!message || typeof message !== "object" || message.type !== "identity-proof") return;
+    const result = readFromProxy(rawData, trimmedProxyId, ["identity.proof"]);
+    if (result.reason) drops.dropped(result);
+    if (!result.event) return;
     stop();
     const failure = host === "" ? "no-public-host" : proofFailure({
       proxyId: trimmedProxyId,
-      publicKey: message.publicKey,
-      signature: message.signature,
+      publicKey: result.event.data.publicKey,
+      signature: result.event.data.signature,
       nonce,
       host
     });
@@ -138,5 +142,5 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     socket.off("message", onProofMessage);
     if (socket.readyState < 2 /* CLOSING */) socket.close(1008, "identity proof required");
   }, IDENTITY_PROOF_TIMEOUT_MS);
-  socket.send(JSON.stringify({ type: "identity-challenge", nonce }));
+  socket.send(write("identity.challenge", tunnelServer.source, { nonce }).text);
 }

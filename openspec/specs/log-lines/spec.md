@@ -17,7 +17,8 @@ record stays one line.
   `msg` 2000. The line is `[client <tag> <sessionId>[ sig=<signalSessionId>][ batch=<seq>]] <ts> <level>: <msg>`.
 - **Every other value** SHALL be written through `JSON.stringify`, which adds quotes and escapes quotes, backslashes and control
   characters. A proxy id is cut to 200 characters, or to 8 where the line holds only its beginning; the error a page
-  gives for a proxy it could not reach to 300.
+  gives for a proxy it could not reach to 300. In a `[contract]` line the type and the path of a message are cut to 64 and escaped without
+  quotes, each character outside U+0021 to U+007E as `\uXXXX` (`message-contract`).
 
 #### Scenario: A page's line (AC-2.6)
 - **WHEN** a field of a page's log line, `ts` and `level` included, holds line breaks or other control characters

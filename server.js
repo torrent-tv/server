@@ -4,6 +4,7 @@ import fastifyCors from "@fastify/cors";
 import fastifyHelmet from "@fastify/helmet";
 import fastifyStatic from "@fastify/static";
 import fastifyWebsocket from "@fastify/websocket";
+import { MAX_MESSAGE_BYTES } from "@torrent-tv/contract/envelope.js";
 import getPort from "get-port";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +53,8 @@ const { version } = require("./package.json");
 const publicRoot = path.resolve(__dirname, "./public");
 const vendorRoot = path.resolve(__dirname, "./node_modules/hls.js/dist");
 const mediaChromeRoot = path.resolve(__dirname, "./node_modules/media-chrome/dist");
+const contractRoot = path.resolve(__dirname, "./node_modules/@torrent-tv/contract");
+const tinybaseRoot = path.resolve(__dirname, "./node_modules/tinybase/min");
 
 const preferredPort = Number(process.env.PORT ?? 8080);
 const serverToken = process.env.PROXY_TOKEN ?? "";
@@ -62,14 +65,6 @@ const app = Fastify({
   bodyLimit: 10 * 1024 * 1024
 });
 const shutdownTimeoutMs = 10_000;
-/**
- * The largest message a WebSocket of this server takes, in bytes; `ws` closes
- * the socket of a larger one with 1009 before it is parsed. It is the largest
- * message of the proxy's data channel (`MAX_DC_MESSAGE_BYTES`, proxy
- * `services/transport/webrtc-manager.js`), so one bound holds for every text
- * message of the product.
- */
-const MAX_WEBSOCKET_MESSAGE_BYTES = 256 * 1024;
 const shutdownState = {
   isShuttingDown: false
 };
@@ -142,7 +137,8 @@ app.addHook("onClose", async () => {
 });
 
 await app.register(fastifyWebsocket, {
-  options: { maxPayload: MAX_WEBSOCKET_MESSAGE_BYTES },
+  // `ws` closes the socket of a larger message with 1009 before it is parsed.
+  options: { maxPayload: MAX_MESSAGE_BYTES },
   // The errors of every WebSocket route: one its handler throws and one `ws`
   // raises for a frame it does not take. For the second `ws` has already begun
   // to close with the code of the error; the plugin's own handler would end
@@ -303,6 +299,17 @@ await app.register(fastifyStatic, {
 await app.register(fastifyStatic, {
   root: mediaChromeRoot,
   prefix: "/vendor/media-chrome/",
+  decorateReply: false
+});
+// The import map of index.html leads to these two.
+await app.register(fastifyStatic, {
+  root: contractRoot,
+  prefix: "/vendor/contract/",
+  decorateReply: false
+});
+await app.register(fastifyStatic, {
+  root: tinybaseRoot,
+  prefix: "/vendor/tinybase/",
   decorateReply: false
 });
 

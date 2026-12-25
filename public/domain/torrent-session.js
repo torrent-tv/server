@@ -8,6 +8,7 @@ import { bufferedAheadSeconds as measureBufferedAheadSeconds } from "./buffer-me
 import { getEstimatedLinkMbps, getLatestLinkReading, startNetReporter, stopNetReporter } from "./net-report.js";
 import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
+import { VIEWER_ID } from "./viewer-id.js";
 
 function fileAtIndex(files, fileIndex) {
   return Array.isArray(files)
@@ -77,7 +78,7 @@ export class TorrentSession {
      * @type {Map<import("./webrtc-proxy.js").WebRtcProxy | string, Map<string, string>>}
      */
     this.registeredSourceKeys = new Map();
-    this.consumerId = buildConsumerId();
+    this.consumerId = VIEWER_ID;
     this.abortController = new AbortController();
     /**
      * Maps transcode sessionId → ProxyTransport that owns the session.
@@ -1742,13 +1743,6 @@ function nowHms() {
   // UTC HH:MM:SS.mmm — same timezone as the proxy logger, so browser and proxy
   // logs line up exactly when correlating them.
   return new Date().toISOString().slice(11, 23);
-}
-
-function buildConsumerId() {
-  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  return `consumer-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 /**

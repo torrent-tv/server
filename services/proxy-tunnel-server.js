@@ -1,24 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
+import { createDropLog, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { loggedProxyId } from "../utils/proxy-id.js";
-import { isObject, isText, onCheckedMessage, optional, wrongField } from "./websocket-messages.js";
+import { createMessageHandling, isObject, isText, optional, wrongField } from "./websocket-messages.js";
 
 const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
 
 /** The metrics of a `proxy-state` a proxy choice reads; no other is kept. */
 const KEPT_METRICS = ["cpuLoad", "memFree", "encodeSpeedX", "encodeOccupiedCostSec"];
 
+/** The events a registered proxy sends; the contract checks them whole. */
+const TUNNEL_EVENTS = ["link.ping", "link.echo"];
+
 /**
- * The messages a proxy sends, with the check of each field the server uses
- * (`openspec/specs/websocket-messages`). The address in `proxy-endpoint` is
+ * The messages a proxy still sends in the form without `specversion`, with the
+ * check of each field the server uses (`openspec/specs/websocket-messages`):
+ * the contract has no schema for them. The address in `proxy-endpoint` is
  * checked by `ENDPOINT_CHECKS`: a refused one has its own log line.
  *
  * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
  */
 const TUNNEL_MESSAGES = new Map([
-  ["ping", []],
-  ["rtt-echo", [["sentAt", ({ sentAt }) => Number.isFinite(sentAt)]]],
   ["proxy-state", [
     ["metrics", ({ metrics }) => isObject(metrics)],
     ["metrics.cpuLoad", ({ metrics }) => optional(Number.isFinite)(metrics.cpuLoad)],
@@ -82,6 +85,35 @@ function isProxyOwnStop(code, reason) {
 }
 
 /**
+ * Read a message of a proxy's tunnel. An event is then checked whole; of a kind
+ * in the form without `specversion` only the type is known, and its fields are
+ * checked by `TUNNEL_MESSAGES`.
+ *
+ * @param {Buffer | string} rawData
+ * @param {string} proxyId - The proxy the tunnel belongs to, and so the only accepted sender.
+ * @param {string[]} types - The events accepted now.
+ * @returns {ReturnType<typeof read>}
+ */
+export function readFromProxy(rawData, proxyId, types) {
+  return read(rawData.toString(), { source: sourceOf("proxies", proxyId), types, legacy: [...TUNNEL_MESSAGES.keys()] });
+}
+
+/**
+ * The lines about the messages of one tunnel WebSocket the contract refuses.
+ * The id is cut and quoted as in the other `[tunnel]` lines; the control
+ * characters, line separators and direction marks `JSON.stringify` leaves are
+ * escaped too.
+ *
+ * @param {string} proxyId
+ * @returns {ReturnType<typeof createDropLog>}
+ */
+export function createTunnelDropLog(proxyId) {
+  const from = loggedProxyId(proxyId).replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return createDropLog({ from, warn: (line) => console.warn(line) });
+}
+
+/**
  * A WebRTC signal object forwarded between browser and proxy.
  *
  * @typedef {{ type: string, sdp?: string, candidate?: string, mid?: string }} WebRtcSignal
@@ -91,10 +123,14 @@ function isProxyOwnStop(code, reason) {
  * Public API of the server-side tunnel manager.
  *
  * @typedef {Object} ProxyTunnelServer
- * @property {(proxyId: string, socket: import("ws").WebSocket, options?: { followsMoves?: boolean }) => void} registerConnection
+ * @property {string} source
+ *   The `source` of every event this server process sends, on every tunnel.
+ * @property {(proxyId: string, socket: import("ws").WebSocket, options?: { followsMoves?: boolean, verified?: boolean, drops?: ReturnType<typeof createTunnelDropLog> }) => void} registerConnection
  *   Register (or replace) the WebSocket connection for a proxy. `followsMoves`
  *   says the proxy opens a new connection when asked to move and answers each
- *   request on the connection it arrived on.
+ *   request on the connection it arrived on. `drops` is the socket's log of
+ *   dropped messages, closed by whoever made it; without it the connection
+ *   makes and closes its own.
  * @property {() => { proxyId: string, followsMoves: boolean }[]} connectedProxies
  *   Every proxy with an open tunnel connection now.
  * @property {(options?: { signal?: AbortSignal }) => Promise<void>} waitForFirstConnection
@@ -159,6 +195,7 @@ function isProxyOwnStop(code, reason) {
  * @returns {ProxyTunnelServer}
  */
 export function createProxyTunnelServer() {
+  const source = sourceOf("servers", randomUUID());
   /** @type {Map<string, import("ws").WebSocket>} */
   const connections = new Map();
   /**
@@ -286,8 +323,8 @@ export function createProxyTunnelServer() {
   }
 
   /**
-   * Process a single message received from a proxy, already checked against
-   * `TUNNEL_MESSAGES`.
+   * Process a single message received from a proxy, already checked by the
+   * contract or against `TUNNEL_MESSAGES`.
    * Routes the message to the correct pending request by requestId,
    * or forwards WebRTC signal / endpoint messages to their handlers.
    * A replaced connection gives on messages until it has closed. Its answers
@@ -308,17 +345,17 @@ export function createProxyTunnelServer() {
     // once: the echo measures the tunnel round trip on this server's own clock,
     // with no timer of its own. A message and not a WebSocket ping frame: on
     // the field path (Cloudflare, nginx) a ping frame's pong never came back.
-    if (message.type === "ping") {
+    if (message.type === "link.ping") {
       if (socket.readyState === 1 /* OPEN */) {
-        socket.send(JSON.stringify({ type: "rtt-probe", sentAt: Date.now() }));
+        socket.send(write("link.probe", source, { sentAt: Date.now() }).text);
       }
       return;
     }
 
     // The proxy's echo of that probe.
-    if (message.type === "rtt-echo") {
-      const { sentAt } = message;
-      if (sentAt <= Date.now()) {
+    if (message.type === "link.echo") {
+      const { sentAt } = message.data;
+      if (sentAt !== undefined && sentAt <= Date.now()) {
         roundTrips.set(proxyId, Date.now() - sentAt);
       }
       return;
@@ -360,6 +397,8 @@ export function createProxyTunnelServer() {
   }
 
   return {
+    source,
+
     /**
      * Register a WebSocket connection for the given proxy ID.
      * If a previous connection exists it is closed and replaced, unless it
@@ -367,10 +406,10 @@ export function createProxyTunnelServer() {
      *
      * @param {string} proxyId
      * @param {import("ws").WebSocket} socket
-     * @param {{ followsMoves?: boolean, verified?: boolean }} [options]
+     * @param {{ followsMoves?: boolean, verified?: boolean, drops?: ReturnType<typeof createTunnelDropLog> }} [options]
      * @returns {void}
      */
-    registerConnection(proxyId, socket, { followsMoves = false, verified = false } = {}) {
+    registerConnection(proxyId, socket, { followsMoves = false, verified = false, drops } = {}) {
       const previousSocket = connections.get(proxyId);
       const previousOpen = previousSocket && previousSocket.readyState < 2 /* CLOSING */;
       if (previousOpen && !verified && verifiedSockets.has(previousSocket)) {
@@ -390,10 +429,21 @@ export function createProxyTunnelServer() {
       if (followsMoves) {
         followingMoves.add(socket);
       }
-      onCheckedMessage(socket, {
+      const dropLog = drops ?? createTunnelDropLog(proxyId);
+      if (!drops) socket.on("close", () => dropLog.close());
+      const { take } = createMessageHandling({
         name: `[tunnel] ${loggedProxyId(proxyId)}`,
-        types: TUNNEL_MESSAGES,
         handle: (message) => onMessage(message, proxyId, socket)
+      });
+      socket.on("message", (rawData) => {
+        const result = readFromProxy(rawData, proxyId, TUNNEL_EVENTS);
+        if (result.reason) {
+          dropLog.dropped(result);
+        } else if (result.event) {
+          take(result.event, []);
+        } else {
+          take(result.legacy, TUNNEL_MESSAGES.get(result.legacy.type));
+        }
       });
       socket.on("close", (code, reason) => {
         for (const [requestId, pending] of pendingCanServeRequests) {

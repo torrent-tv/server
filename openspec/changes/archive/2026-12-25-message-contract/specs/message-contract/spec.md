@@ -1,0 +1,112 @@
+# message-contract Specification delta
+
+What the server and the page send and accept. Types, data and reasons: the proxy's `openspec/specs/message-contract`.
+
+## ADDED Requirements
+
+### Requirement: Each kind has one form
+
+Server and page SHALL send and accept the link, identity and HTTP kinds only as events, and the kinds still in today's
+form only in that form. Every text message of a tunnel and of a data channel SHALL go through `read` before any use. A dropped
+message SHALL change nothing, close nothing and write a `[contract] dropped type= reason= path= from=` line with
+`console.warn`. A message in today's form with a wrong field passes `read`: on a tunnel `websocket-messages` states its check and its
+line. `from` SHALL be escaped, so that a line stays one line whatever the proxy's id holds. One tunnel WebSocket, before and after the
+proof together, and one peer connection of the page SHALL write at most 20 such lines, and at their end
+`[contract] dropped more=<n> from=<who>` when there were more.
+
+#### Scenario: Each bad message on a tunnel (AC 2.2)
+- **WHEN** broken JSON, an unknown type, a message whose `source` is another proxy, or an event with one wrong field arrives
+- **THEN** one line is written, no round trip, state or answer changes, and the next valid message is handled
+
+#### Scenario: Each bad message on a data channel (AC 2.2)
+- **WHEN** the same arrive at the page on the media or the control channel
+- **THEN** one line is written, no request is settled, no probe is counted on either connection, and the next valid message is handled
+
+#### Scenario: A wrong field in today's form
+- **WHEN** a registered proxy sends a `signal` without its `sessionId`, and broken JSON before and after it
+- **THEN** the `signal` has the one line of `websocket-messages`, and each broken text a `[contract]` line
+
+#### Scenario: Before the proof
+- **WHEN** a `k1-` proxy sends `proxy-state` before its `identity.proof`
+- **THEN** it is discarded without a line, whatever its fields hold, and the proof registers the proxy
+
+#### Scenario: Dropped messages before and after the proof
+- **WHEN** a `k1-` proxy sends 15 bad messages, its valid proof, 15 more bad messages, and closes
+- **THEN** 20 lines and one line with `more=10` are written
+
+#### Scenario: A proxy's id with control characters
+- **WHEN** a message is dropped of a proxy whose id holds a line break or U+0085
+- **THEN** the page and the server each write one line, with that character as an escape
+
+#### Scenario: A replayed proof
+- **WHEN** a proof signed for the nonce of another connection arrives with the `causationid` of this connection's challenge
+- **THEN** the connection closes with 1008 and nothing is registered; a proof signed for this connection's nonce registers the proxy
+  whatever UUID its `causationid` is
+
+#### Scenario: A frame with a flag other than the last-frame bit
+- **WHEN** the page gets such a frame, or one shorter than its header says
+- **THEN** it is dropped with `type=- reason=frame path=-`
+
+### Requirement: A page is one sender
+
+Every event of one page load SHALL have the same `source`, `/viewers/<id>`, where `<id>` is the viewer's id that the page also
+gives in `viewer` and in its requests.
+
+#### Scenario: A reconnect
+- **WHEN** the page makes a second `WebRtcProxy`, to the same proxy or another
+- **THEN** the events of both, on media and control channels, have the same `source`, and its id is `TorrentSession.consumerId`
+
+### Requirement: A probe counts once for each connection
+
+The page SHALL take the `seq` of a `link.probe` only from an accepted event, for its report and for the silence watch of the
+control connection.
+
+#### Scenario: A probe of the control channel
+- **WHEN** a valid `link.probe` arrives on `proxy-control`
+- **THEN** the next `link.report` names its `seq`, and the control connection's watch has it as its newest probe
+
+### Requirement: A request's end reaches its caller
+
+A request of the page SHALL be one `http.request` followed by its body frames on the same channel, and SHALL end by the last
+frame of its answer, by `http.cancel` of the proxy, by the caller's abort, or with its connection.
+
+#### Scenario: A refusal of the proxy
+- **WHEN** the proxy answers with status 400 and a problem body
+- **THEN** `fetch` resolves with `ok` false, `status` 400 and that body
+
+#### Scenario: An answer that breaks off
+- **WHEN** an `http.cancel` with `reason` `"boom"` arrives after the status and some frames
+- **THEN** `fetch` rejects with the message `boom`, and later frames of the request are ignored
+
+#### Scenario: A message of a request that names a ping
+- **WHEN** an `http.response`, an `http.cancel` or a frame carries the id of a waiting `link.ping`
+- **THEN** it is ignored without a line, and the `link.echo` still ends the ping
+
+#### Scenario: A long body on the control channel
+- **WHEN** a body of more than one frame waits for the control channel's buffer
+- **THEN** it goes on once the buffer has fallen to the low-water mark of the media channel
+
+#### Scenario: A small body
+- **WHEN** a POST with a body of 10 bytes is sent
+- **THEN** one `http.request` with `bodyBytes` 10 and one last frame go out on the control channel, with no wait between them
+
+#### Scenario: The caller aborts
+- **WHEN** the caller aborts while the body is being sent
+- **THEN** one `http.cancel` with the request's id goes out, no further frame, and `fetch` rejects with `AbortError`
+
+### Requirement: A WebSocket message is bounded
+
+The server SHALL accept at most 262 144 bytes in one WebSocket message on every route.
+
+#### Scenario: One byte too many
+- **WHEN** a message of 262 145 bytes arrives
+- **THEN** the connection closes with 1009, and one of 262 144 bytes is read
+
+### Requirement: The page loads the contract as plain modules
+
+The server SHALL serve the contract at `/vendor/contract/` and TinyBase at `/vendor/tinybase/`, and `index.html` SHALL map the
+package names to them before its first module script.
+
+#### Scenario: Every mapped module is served
+- **WHEN** each address of the import map is requested, with `envelope.js`, `validators.js` and `replica.js` for the contract
+- **THEN** each is answered 200 with a JavaScript content type, and every import inside them resolves through the map or beside the file

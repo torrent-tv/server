@@ -5,10 +5,10 @@
 ### Requirement: A `k1-` proxy is registered only after a valid proof
 
 After a proxy tunnel WebSocket opens with an `x-proxy-id` that starts with
-`k1-`, the server SHALL send `{ type: "identity-challenge", nonce }` (32 random
+`k1-`, the server SHALL send an `identity.challenge` with `{ nonce }` (32 random
 bytes, base64url) and SHALL NOT register the proxy, list it, or relay any
-message of that connection until it receives `{ type: "identity-proof",
-publicKey, signature }` that is valid. A proof is valid when `x-proxy-id` equals
+message of that connection until it receives an `identity.proof` with
+`{ publicKey, signature }` that is valid. A proof is valid when `x-proxy-id` equals
 `k1-` plus the hex SHA-256 of the 32-byte raw `publicKey` and `signature` is an
 Ed25519 signature by that key over the UTF-8 text
 `torrent-tv proxy tunnel v1\n<nonce>\n<host>`, `<host>` being the server's

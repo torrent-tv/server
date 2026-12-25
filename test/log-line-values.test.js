@@ -6,6 +6,7 @@
  */
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { handleApiClientLogsPost } from "../routes/api/client-logs/post.js";
@@ -14,6 +15,7 @@ import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createReachabilityProber } from "../services/reachability-prober.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { eventFrom, proxySource } from "./fixtures/contract-events.js";
 
 const BOUND = { timeout: 5_000 };
 
@@ -163,6 +165,7 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
     connect();
     const socket = connect();
     socket.emit("message", Buffer.from("{}"));
+    socket.emit("message", Buffer.from('{"type":"signal"}'));
     socket.emit("message", Buffer.from('{"type":"proxy-endpoint","endpoint":7}'));
     socket.emit("close", 1000, Buffer.from("shutdown"));
     const connected = `[tunnel] Proxy connected: ${written} (legacy, no proof)`;
@@ -170,7 +173,8 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
       connected,
       connected,
       `[tunnel] Proxy ${written} replaced its connection (previous: no proof, new: no proof)`,
-      `[tunnel] ${written}: message dropped (no type)`,
+      `[contract] dropped type=- reason=type path=/type from=${written}`,
+      `[tunnel] ${written}: message dropped ("signal": sessionId)`,
       `[reachability] ${written}: endpoint refused (endpoint)`,
       `[tunnel] Proxy disconnected: ${written} (code 1000, "shutdown")`
     ]);
@@ -184,7 +188,8 @@ test("the lines of a key that is not proved hold the proxy id escaped and cut", 
     const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore(), serverToken: "", publicHost: "server.example" };
     const [silent, wrong] = [fakeSocket(), fakeSocket()];
     for (const socket of [silent, wrong]) handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id } }, deps);
-    wrong.emit("message", Buffer.from('{"type":"identity-proof"}'));
+    const proof = eventFrom(proxySource(id), "identity.proof", { publicKey: "a", signature: "a" }, { causationid: randomUUID() });
+    wrong.emit("message", Buffer.from(JSON.stringify(proof)));
     t.mock.timers.tick(10_000);
     assert.equal(lines.length, 2);
     assert.ok(lines[0].startsWith(`[tunnel] Identity proof failed for ${written}: `), lines[0]);

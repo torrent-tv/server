@@ -6,16 +6,14 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { request } from "node:http";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import getPort from "get-port";
 import { WebSocket, WebSocketServer } from "ws";
+import { eventFrom, proxySource } from "./fixtures/contract-events.js";
+import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
 
 const WIRE_BOUND = { timeout: 60_000 };
-const serverEntry = fileURLToPath(new URL("../server.js", import.meta.url));
 
 /** The ways to write a path that the router accepts for its route, the plain one first. */
 const waysToWrite = (path) => {
@@ -38,28 +36,11 @@ const otherPaths = (path) => [
 ];
 
 /** Start `server.js`; resolves when its output matches `ready`. */
-async function startServer(t, ready, peerPort) {
-  const port = await getPort();
-  const env = { ...process.env, PORT: String(port), SERVER_SLOT: "b", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN: "" };
+async function startServer(t, ready, peer) {
+  const env = { ...process.env, SERVER_SLOT: "b", SERVER_CACHE_DIR: "", TMDB_READ_TOKEN: "" };
   delete env.SERVER_PEER;
-  if (peerPort) env.SERVER_PEER = `127.0.0.1:${peerPort}`;
-  const child = spawn(process.execPath, [serverEntry], { env, stdio: ["ignore", "pipe", "pipe"] });
-  const exited = once(child, "exit");
-  t.after(async () => {
-    child.kill("SIGKILL");
-    await exited;
-  });
-  let output = "";
-  await new Promise((resolve, reject) => {
-    exited.then(() => reject(new Error(`the server ended: ${output}`)));
-    for (const stream of [child.stdout, child.stderr]) {
-      stream.setEncoding("utf8");
-      stream.on("data", (chunk) => {
-        output += chunk;
-        if (ready.test(output)) resolve();
-      });
-    }
-  });
+  if (peer) env.SERVER_PEER = peer;
+  const { port } = await startServerProcess(t, { env, ready });
   return {
     /** The status of a GET whose request target is `target` as it stands. */
     async get(target) {
@@ -113,7 +94,7 @@ async function startPeer(t, version) {
     });
   });
   await once(peer, "listening");
-  return peer.address().port;
+  return `127.0.0.1:${peer.address().port}`;
 }
 
 const SERVES = /\] serving v/;
@@ -121,6 +102,7 @@ const HANDOVER = "/internal/hand-over";
 const TUNNEL = "/ws/proxy-tunnel";
 const hello = { type: "hello", slot: "a", version: "0.0.1" };
 const PROXY = { "x-proxy-id": "proxy-1" };
+const ping = eventFrom(proxySource("proxy-1"), "link.ping", {});
 
 /** What each target of a list is answered with, by target. */
 async function answers(targets, ask) {
@@ -133,7 +115,7 @@ const each = (targets, answer) => Object.fromEntries(targets.map((target) => [ta
 
 for (const header of ["x-forwarded-for", "x-real-ip"]) {
   test(`a handover request with ${header} is answered 404 however its path is written`, { ...WIRE_BOUND }, async (t) => {
-    const server = await startServer(t, SERVES, await getPort());
+    const server = await startServer(t, SERVES, await silentPeer(t));
     const targets = waysToWrite(HANDOVER);
     assert.deepEqual(
       await answers(targets, (target) => server.ask(target, hello, { [header]: "203.0.113.9" })),
@@ -149,13 +131,13 @@ test("an instance without a peer answers a handover request 404 however its path
 });
 
 test("the peer that connects directly is answered with the instance's state", { ...WIRE_BOUND }, async (t) => {
-  const server = await startServer(t, SERVES, await getPort());
+  const server = await startServer(t, SERVES, await silentPeer(t));
   const targets = waysToWrite(HANDOVER);
   assert.deepEqual(await answers(targets, (target) => server.ask(target, hello)), each(targets, { status: 101, answer: "state" }));
 });
 
 test("a path the router does not accept for the handover does not reach it", { ...WIRE_BOUND }, async (t) => {
-  const server = await startServer(t, SERVES, await getPort());
+  const server = await startServer(t, SERVES, await silentPeer(t));
   for (const target of otherPaths(HANDOVER)) {
     assert.equal((await server.ask(target, hello)).answer, null, target);
   }
@@ -173,26 +155,26 @@ test("an instance taking over accepts a proxy's tunnel however its path is writt
   const server = await startServer(t, /: take-over\n/, await startPeer(t, "0.0.1"));
   const targets = waysToWrite(TUNNEL);
   assert.deepEqual(
-    await answers(targets, (target) => server.ask(target, { type: "ping" }, PROXY)),
-    each(targets, { status: 101, answer: "rtt-probe" })
+    await answers(targets, (target) => server.ask(target, ping, PROXY)),
+    each(targets, { status: 101, answer: "courses.webauth.link.probe" })
   );
   assert.equal(await server.get("/"), 503);
 });
 
 test("an instance handing over answers a proxy's tunnel 503 however its path is written, and takes pages", { ...WIRE_BOUND }, async (t) => {
-  const server = await startServer(t, SERVES, await getPort());
+  const server = await startServer(t, SERVES, await silentPeer(t));
   // No proxy has to move, so the instance says `serve` at once and hands over until it is told `serving`.
   assert.equal((await server.ask(HANDOVER, { type: "take-over", slot: "a" }, {}, { stay: true })).answer, "serve");
   const targets = waysToWrite(TUNNEL);
   assert.deepEqual(
-    await answers(targets, (target) => server.ask(target, { type: "ping" }, PROXY)),
+    await answers(targets, (target) => server.ask(target, ping, PROXY)),
     each(targets, { status: 503, answer: null })
   );
   assert.equal(await server.get("/"), 200);
 });
 
 test("a text that is no message leaves the instance and the handover working", { ...WIRE_BOUND }, async (t) => {
-  const server = await startServer(t, SERVES, await getPort());
+  const server = await startServer(t, SERVES, await silentPeer(t));
   assert.deepEqual(await server.ask(HANDOVER, [null, hello]), { status: 101, answer: "state" });
   assert.equal(await server.get("/healthz"), 200);
 });

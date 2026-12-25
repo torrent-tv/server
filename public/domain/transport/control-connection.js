@@ -99,19 +99,13 @@ export class ControlConnection {
       current.arrivalAt = at;
       current.handled++;
       current.stalled = false;
-      if (typeof event.data === "string") {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type === "probe" && Number.isFinite(message.seq) &&
-              (current.probe === null || message.seq > current.probe.seq)) {
-            if (current.probe !== null) current.estimate = noteProbeGap(current.estimate, at - current.probe.at);
-            current.probe = { seq: message.seq, at };
-          }
-        } catch {
-          // silent-ok: the common response reader reports malformed messages.
-        }
+      // The accepted event, or null: only a checked probe counts into the rhythm.
+      const accepted = this.#options.onMessage(event.data);
+      const seq = accepted?.type === "link.probe" ? accepted.data.seq : undefined;
+      if (seq !== undefined && (current.probe === null || seq > current.probe.seq)) {
+        if (current.probe !== null) current.estimate = noteProbeGap(current.estimate, at - current.probe.at);
+        current.probe = { seq, at };
       }
-      this.#options.onMessage(event.data);
       this.noteRequest();
     });
     channel.addEventListener("close", () => reject(new Error("Control data channel closed.")));

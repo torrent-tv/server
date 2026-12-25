@@ -1,10 +1,11 @@
 /**
  * @file How a WebSocket of this server takes a message: the text is read, its
  * fields are checked against the table of its socket, and only then is it
- * handed on (`openspec/specs/websocket-messages`). The proxy tunnel
- * (`proxy-tunnel-server.js`), the page's signalling socket (`signal-hub.js`)
- * and the handover between two instances (`instance-role.js`) hold their own
- * tables.
+ * handed on (`openspec/specs/websocket-messages`). The page's signalling
+ * socket (`signal-hub.js`) and the handover between two instances
+ * (`instance-role.js`) hold their own tables. The proxy tunnel
+ * (`proxy-tunnel-server.js`) reads by the contract and has a table only for the
+ * kinds the contract has no schema for.
  */
 
 /** How much of an unknown type a log line holds (`openspec/specs/websocket-messages`). */
@@ -43,6 +44,9 @@ export function wrongField(checks, message) {
   return checks.find(([, accepts]) => !accepts(message))?.[0] ?? null;
 }
 
+/** @param {{ type: string }} message */
+const loggedType = ({ type }) => JSON.stringify(type.slice(0, LOGGED_TYPE_LENGTH));
+
 /**
  * Read a text as a JSON object with a text `type`.
  *
@@ -60,19 +64,17 @@ function readMessage(rawData) {
 }
 
 /**
- * Hand every accepted message of a socket to `handle`. Any other message is
- * dropped whole, and an error of `handle` ends with its message; the socket
- * stays open in both cases. The first message dropped and the first one failed
- * on a socket each write one line, later ones nothing.
+ * How the messages of one socket end. `take` hands a message that passes the
+ * checks to `handle`; any other is dropped whole, and an error of `handle` ends
+ * with its message. The first message dropped and the first one failed each
+ * write one line, later ones nothing.
  *
- * @param {import("ws").WebSocket} socket
  * @param {object} options
  * @param {string} options.name - How the log lines of this socket begin.
- * @param {Map<string, FieldCheck[]>} options.types - The types the socket takes, with their checks.
  * @param {(message: any) => void} options.handle
- * @returns {void}
+ * @returns {{ drop: (reason: string) => void, take: (message: { type: string }, checks: FieldCheck[]) => void }}
  */
-export function onCheckedMessage(socket, { name, types, handle }) {
+export function createMessageHandling({ name, handle }) {
   let dropLogged = false;
   let failureLogged = false;
 
@@ -82,18 +84,8 @@ export function onCheckedMessage(socket, { name, types, handle }) {
     console.log(`${name}: message dropped (${reason})`);
   };
 
-  socket.on("message", (rawData) => {
-    const message = readMessage(rawData);
-    if (!message) {
-      drop("no type");
-      return;
-    }
-    const type = JSON.stringify(message.type.slice(0, LOGGED_TYPE_LENGTH));
-    const checks = types.get(message.type);
-    if (!checks) {
-      drop(`${type}: unknown type`);
-      return;
-    }
+  const take = (message, checks) => {
+    const type = loggedType(message);
     const field = wrongField(checks, message);
     if (field !== null) {
       drop(`${type}: ${field}`);
@@ -107,5 +99,35 @@ export function onCheckedMessage(socket, { name, types, handle }) {
       const reason = error instanceof Error ? error.message : String(error);
       console.log(`${name}: message failed (${type}: ${JSON.stringify(reason)})`);
     }
+  };
+
+  return { drop, take };
+}
+
+/**
+ * Hand every accepted message of a socket to `handle`. The socket stays open
+ * whatever it receives.
+ *
+ * @param {import("ws").WebSocket} socket
+ * @param {object} options
+ * @param {string} options.name - How the log lines of this socket begin.
+ * @param {Map<string, FieldCheck[]>} options.types - The types the socket takes, with their checks.
+ * @param {(message: any) => void} options.handle
+ * @returns {void}
+ */
+export function onCheckedMessage(socket, { name, types, handle }) {
+  const { drop, take } = createMessageHandling({ name, handle });
+  socket.on("message", (rawData) => {
+    const message = readMessage(rawData);
+    if (!message) {
+      drop("no type");
+      return;
+    }
+    const checks = types.get(message.type);
+    if (!checks) {
+      drop(`${loggedType(message)}: unknown type`);
+      return;
+    }
+    take(message, checks);
   });
 }

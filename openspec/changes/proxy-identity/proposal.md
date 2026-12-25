@@ -23,9 +23,9 @@ id. - можно так.", "Доказательство при подключе
 
 ## What changes
 
-1. After the WebSocket opens, the server sends `identity-challenge` with a
+1. After the WebSocket opens, the server sends `identity.challenge` with a
    random nonce and, for a `k1-` id, registers nothing and relays nothing until a
-   valid `identity-proof` arrives. A wrong proof closes with 1008
+   valid `identity.proof` arrives. A wrong proof closes with 1008
    `identity proof failed`; none within 10 s closes with 1008
    `identity proof required`.
 2. A verified connection may replace a connection with the same id; an

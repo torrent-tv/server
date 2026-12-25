@@ -248,6 +248,17 @@
 
     <script src="/env.js"></script>
     <script src="/vendor/hls.min.js"></script>
+    <!-- The packages the page's modules import by name. Stands before the first module script. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "@torrent-tv/contract/": "/vendor/contract/",
+          "tinybase/min/mergeable-store": "/vendor/tinybase/mergeable-store/index.js",
+          "tinybase/min/middleware": "/vendor/tinybase/middleware/index.js",
+          "tinybase/min/synchronizers": "/vendor/tinybase/synchronizers/index.js"
+        }
+      }
+    </script>
     <!-- media-chrome player UI (custom elements register on import). -->
     <script type="module" src="/vendor/media-chrome/index.js"></script>
     <script type="module" src="/vendor/media-chrome/menu/index.js"></script>
