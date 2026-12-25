@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import { isObject, isText, onCheckedMessage, optional, wrongField } from "./websocket-messages.js";
 
 const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
@@ -116,11 +117,16 @@ function isProxyOwnStop(code, reason) {
  * @property {(handler: (proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => void) => void} setEndpointHandler
  *   Wire up the callback that receives `proxy-endpoint` reports (the UPnP-mapped
  *   external endpoint). Called once during server bootstrap.
+ * @property {(proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => () => boolean} endpointWatch
+ *   Returns a function that says whether the proxy's connection of this moment
+ *   is still its current one and `endpoint` still the last address it reported.
+ *   An address counts as the last one until the connection reports another.
  * @property {(proxyId: string) => ProxyState | null} stateOf
  *   What a connected proxy last said about itself (`proxy-state`), with the
  *   tunnel round trip last measured; `null` before it has said anything.
  * @property {(proxyId: string, mediaInfo: object, timeoutMs?: number) => Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>} requestCanServe
- *   Ask a proxy whether it could sustain a file it is only told about.
+ *   Ask a proxy whether it could sustain a file it is only told about. Rejects
+ *   when the time runs out or the connection it was asked on closes.
  * @property {(proxyId: string, sessionId: string, signal: WebRtcSignal) => boolean} sendSignal
  *   Forward a WebRTC signal from the browser to a proxy. Returns `true` when it
  *   was sent and `false` when the proxy has no open tunnel; nothing is kept then.
@@ -196,6 +202,8 @@ export function createProxyTunnelServer() {
   const verifiedSockets = new WeakSet();
   /** Sockets on which a refused address was logged. @type {WeakSet<import("ws").WebSocket>} */
   const refusedEndpointLogged = new WeakSet();
+  /** The last address taken on each connection. @type {WeakMap<import("ws").WebSocket, object>} */
+  const reportedEndpoints = new WeakMap();
 
   const connectedProxies = () => {
     const proxies = [];
@@ -222,6 +230,7 @@ export function createProxyTunnelServer() {
    * @property {(result: { offer: object | null, rttMs: number }) => void} resolve
    * @property {(error: Error) => void} reject
    * @property {number} sentAt - `Date.now()` at the time the request was sent.
+   * @property {import("ws").WebSocket} socket - The connection it was asked on; its close ends the request.
    */
 
   /**
@@ -266,7 +275,9 @@ export function createProxyTunnelServer() {
     const refused = wrongField(ENDPOINT_CHECKS, endpoint);
     if (refused === null) {
       const { externalIp, externalPort, protocol } = endpoint;
-      onEndpointFromProxy?.(proxyId, { externalIp, externalPort, protocol });
+      const reported = { externalIp, externalPort, protocol };
+      reportedEndpoints.set(socket, reported);
+      onEndpointFromProxy?.(proxyId, reported);
     } else if (!refusedEndpointLogged.has(socket)) {
       refusedEndpointLogged.add(socket);
       console.log(`[reachability] ${JSON.stringify(proxyId)}: endpoint refused (${refused})`);
@@ -278,6 +289,10 @@ export function createProxyTunnelServer() {
    * `TUNNEL_MESSAGES`.
    * Routes the message to the correct pending request by requestId,
    * or forwards WebRTC signal / endpoint messages to their handlers.
+   * A replaced connection gives on messages until it has closed. Its answers
+   * and signals are taken, because a proxy answers on the connection a request
+   * came in on; what the proxy says of itself is taken only from its current
+   * connection (`proxy-pool`).
    *
    * @param {any} message
    * @param {string} proxyId - The proxy that owns this tunnel connection.
@@ -285,6 +300,9 @@ export function createProxyTunnelServer() {
    * @returns {void}
    */
   function onMessage(message, proxyId, socket) {
+    const isAnswer = message.type === "signal" || message.type === "can-serve-response";
+    if (!isAnswer && connections.get(proxyId) !== socket) return;
+
     // Keepalive ping from the proxy, answered with a probe the proxy echoes at
     // once: the echo measures the tunnel round trip on this server's own clock,
     // with no timer of its own. A message and not a WebSocket ping frame: on
@@ -299,7 +317,7 @@ export function createProxyTunnelServer() {
     // The proxy's echo of that probe.
     if (message.type === "rtt-echo") {
       const { sentAt } = message;
-      if (sentAt <= Date.now() && connections.get(proxyId) === socket) {
+      if (sentAt <= Date.now()) {
         roundTrips.set(proxyId, Date.now() - sentAt);
       }
       return;
@@ -377,6 +395,12 @@ export function createProxyTunnelServer() {
         handle: (message) => onMessage(message, proxyId, socket)
       });
       socket.on("close", (code, reason) => {
+        for (const [requestId, pending] of pendingCanServeRequests) {
+          if (pending.socket === socket) {
+            pendingCanServeRequests.delete(requestId);
+            pending.reject(new Error("Proxy tunnel closed."));
+          }
+        }
         if (connections.get(proxyId) === socket) {
           connections.delete(proxyId);
           states.delete(proxyId);
@@ -503,6 +527,12 @@ export function createProxyTunnelServer() {
       onEndpointFromProxy = handler;
     },
 
+    endpointWatch(proxyId, endpoint) {
+      const socket = connections.get(proxyId);
+      return () => socket !== undefined && connections.get(proxyId) === socket &&
+        isDeepStrictEqual(reportedEndpoints.get(socket) ?? endpoint, endpoint);
+    },
+
     /**
      * What a connected proxy last said about itself, and the tunnel round trip
      * last measured to it. `null` while it has said nothing yet — a proxy that
@@ -547,7 +577,8 @@ export function createProxyTunnelServer() {
         pendingCanServeRequests.set(requestId, {
           resolve: (result) => { clearTimeout(timer); resolve(result); },
           reject: (err) => { clearTimeout(timer); reject(err); },
-          sentAt
+          sentAt,
+          socket
         });
 
         socket.send(JSON.stringify({ type: "can-serve-request", requestId, mediaInfo }));
