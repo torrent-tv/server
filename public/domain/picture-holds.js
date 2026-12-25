@@ -62,6 +62,11 @@ export class PictureHolds {
     this.release(seekOwner(seq));
   }
 
+  /** Whether another owner, not the current seek gate, holds release. */
+  get heldBeyondSeek() {
+    return [...this.#owners].some(owner => !owner.startsWith("seek:"));
+  }
+
   get held() {
     return this.#owners.size > 0;
   }

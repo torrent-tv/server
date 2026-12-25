@@ -78,7 +78,7 @@ export class WaitingOverlay {
     document.addEventListener(PROXY_EVENTS.MEASURED, this.#onProxyMeasured);
     document.addEventListener(LOADING_EVENTS.FILE_CHOSEN, this.#onFileChosen);
     document.addEventListener(PLAYER_EVENTS.BUFFER, this.#onBuffer);
-    document.addEventListener(PLAYER_EVENTS.FIRST_FRAME, this.#onFirstFrame);
+    document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, this.#onFrameEndpoint);
     document.addEventListener(WAITING_EVENTS.STEP, this.#onStep);
     document.addEventListener(APP_EVENTS.STATE_CHANGED, this.#onStateChanged);
   }
@@ -238,7 +238,7 @@ export class WaitingOverlay {
     if (typeof state !== "string" || isWaiting(state) || state === APP_STATE.PAUSED) {
       return;
     }
-    this.#model.reset();
+    this.#model.reset({ retainFrameEndpoint: state === APP_STATE.ADVANCING });
     this.#forecastHeldAt = null;
     this.#noForecastSaid = false;
     this.#bufferedAhead = null;
@@ -254,7 +254,7 @@ export class WaitingOverlay {
     if (detail?.originalOpen !== true && this.#awaitingFirstPresentedFrame && this.#waitFileIndex === fileIndex) {
       return;
     }
-    this.#model.reset();
+    this.#model.reset({ retainFrameEndpoint: true });
     this.#bufferedAhead = null;
     this.#measurements = {};
     this.#pipelineStep = "";
@@ -270,13 +270,16 @@ export class WaitingOverlay {
       `fileIndex=${fileIndex ?? "-"}${detail?.originalOpen === true ? " originalOpen=true" : ""}`);
   };
 
-  #onFirstFrame = (event) => {
-    const waitSequence = event instanceof CustomEvent ? event.detail?.waitSequence : null;
-    if (waitSequence === this.#waitSequence) {
+  #onFrameEndpoint = (event) => {
+    const endpoint = event.detail;
+    const unified = this.#model.update({ frameEndpoint: endpoint });
+    this.#measurements.etaSeconds = unified.etaSeconds ?? undefined;
+    if (unified.frameEndpoint === endpoint && endpoint?.state === "observed") {
       this.#awaitingFirstPresentedFrame = false;
       this.#waitStartedAt = null;
       this.#waitFileIndex = null;
     }
+    this.#render();
   };
 
   /**

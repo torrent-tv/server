@@ -8,7 +8,8 @@ import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
-import { APP_EVENTS, signalApp } from "../public/shared/events.js";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
+import { APP_EVENTS, PLAYER_EVENTS, signalApp } from "../public/shared/events.js";
 import { StateDerivedView } from "../public/shared/state-derived-view.js";
 import { viewerNotWaiting } from "./fixtures/forecast-stub.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
@@ -227,7 +228,8 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
   const Page = new Function("HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "subtitleStartHold", "observeReadiness",
     "nextSeekHoldAsk", "sourceFileIndexesForOperations", "pausedSeekDone", "viewerHasStopped", "PROXY_EVENTS", "APP_EVENT", "APP_EVENTS",
     "APP_STATE", "signalApp", "document", "CustomEvent", "waitTrace", "setTimeout", "clearTimeout", "performance",
-    "reportNow", "readUrlState", "location", "PictureHolds", "env", `
+    "reportNow", "readUrlState", "location", "PictureHolds", "env", "sameFrameScope", "forecastFirstAdvancingFrame",
+    "observeFirstAdvancingFrame", "coversFrame", "PLAYER_EVENTS", `
     return class {
       #playbackEpoch = 0; #playbackLive = true; #anotherProxyMayServe = true;
       ${pageHolds}
@@ -283,7 +285,8 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
     // The clock is a fake that never moves on its own: a timer is recorded and never fires, so a wait that only a timer
     // ends (S2.6's poll cadence) stays waiting.
     (_callback, ms) => { env.timers.push(ms); return env.timers.length; }, () => {}, { now: () => env.clock.now },
-    () => { env.reports += 1; }, () => ({}), { search: "" }, PictureHolds, env);
+    () => { env.reports += 1; }, () => ({}), { search: "" }, PictureHolds, env,
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PLAYER_EVENTS);
   const page = new Page();
   env.holds = page.holds;
 

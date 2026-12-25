@@ -13,7 +13,7 @@ function method(name) {
 // same on either side, and does not name them.
 const pageHelpers = [...source.matchAll(/^function \w*[wW]aitEstimate\w*\(.*?^}$/gms)].map(match => match[0]).join("\n");
 const publishMethod = method("#publishTranscodeMeasurements(progress) {");
-const holdMethod = method("async #holdSeekUntilReady(seq, epoch, reportedAt) {");
+const holdMethod = method("async #holdSeekUntilReady(");
 
 function publisher(events) {
   const Component = new Function("document", "CustomEvent", "PROXY_EVENTS", `

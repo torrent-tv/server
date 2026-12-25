@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -134,7 +135,8 @@ const CLASS = `return class {${HARNESS}
 const create = new Function("env", "PlaybackTasks", "SeekPosition", "HTMLVideoElement", "reportNow", "bufferedAheadSeconds",
   "bufferedEndSeconds", "pauseWithoutIntent", "subtitleStartHold", "readinessVerdict", "observeReadiness", "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS",
   "document", "CustomEvent", "waitTrace", "setTimeout", "Loading", "LOADING_EVENTS", "RECONNECT_SAME_PROXY_ATTEMPTS",
-  "RECONNECT_TOTAL_ATTEMPTS", "RECONNECT_CONNECT_TIMEOUT_MS", "RECONNECT_MAX_CYCLES", "console", CLASS);
+  "RECONNECT_TOTAL_ATTEMPTS", "RECONNECT_CONNECT_TIMEOUT_MS", "RECONNECT_MAX_CYCLES", "console",
+  "sameFrameScope", "forecastFirstAdvancingFrame", "observeFirstAdvancingFrame", "coversFrame", CLASS);
 
 const FILES = { files: [{ index: 1, isVideo: true }, { index: 2, isVideo: true }, { index: 3, isVideo: true }] };
 // The proxy still holds the session after the loss and answers its progress.
@@ -166,7 +168,8 @@ function page({ activeFileIndex = -1, videoSeconds = 0 } = {}) {
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, open() { return () => {}; }, run(_name, action) { return action(); } },
     setTimer, { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) }, { SHOW: "show" }, 2, 3, 10_000, 3,
-    { debug() {}, warn() {} });
+    { debug() {}, warn() {}, error(...args) { env.logged.push(args.map(String).join(" ")); } },
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame);
   const component = new Component();
   return {
     env, component,

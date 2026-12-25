@@ -6,7 +6,6 @@ import { ChapterTimeline } from "./chapter-timeline.js";
 import {
   APP_VIEW,
   APP_EVENT,
-  APP_STATE,
   MEDIA_INTENT,
   acceptsPlaybackInput,
   acceptsPlaybackIntent,
@@ -87,9 +86,8 @@ export class Player extends StateDerivedView {
   /** @type {ReturnType<typeof setTimeout> | null} Copied-feedback reset timer. */
   #shareCopiedTimer = null;
   #sourceEpoch = 0;
-  #waitSequence = 0;
-  #waitStartedAt = null;
-  #awaitingFirstPresentedFrame = false;
+  #frameAction = null;
+  #frameEndpoint = null;
   #firstFrameCallbackId = null;
   #activePanel = null;
 
@@ -148,16 +146,6 @@ export class Player extends StateDerivedView {
    * @returns {void}
    */
   applyAppState(state, belongsOnScreen) {
-    const wasWaiting = isWaiting(this.#state);
-    const waiting = isWaiting(state);
-    if (waiting && !wasWaiting && !this.#awaitingFirstPresentedFrame) {
-      this.#waitSequence += 1;
-      this.#waitStartedAt = performance.now();
-      this.#awaitingFirstPresentedFrame = true;
-    }
-    if (!waiting && state !== APP_STATE.ADVANCING) {
-      this.#awaitingFirstPresentedFrame = false;
-    }
     if (!belongsOnScreen && this.onScreen) {
       // Leaving the player entirely — the picker or the error screen. Let go of
       // the media: a hidden <video> still holds its source and still emits
@@ -182,40 +170,55 @@ export class Player extends StateDerivedView {
     this.#applyMediaIntent(state);
   }
 
-  #watchFirstPresentedFrame(waitSequence, sourceEpoch) {
-    if (!this.#awaitingFirstPresentedFrame || waitSequence !== this.#waitSequence) {
-      return;
-    }
-    if (this.#firstFrameCallbackId !== null && typeof this.#video.cancelVideoFrameCallback === "function") {
-      this.#video.cancelVideoFrameCallback(this.#firstFrameCallbackId);
+  #stopFrameSampling() {
+    this.#frameAction = null;
+    if (this.#firstFrameCallbackId !== null) {
+      this.#video.cancelVideoFrameCallback?.(this.#firstFrameCallbackId);
       this.#firstFrameCallbackId = null;
     }
-    if (typeof this.#video.requestVideoFrameCallback !== "function") {
+  }
+
+  #onFrameEndpoint = (event) => {
+    const { action, state } = event.detail ?? {};
+    if (!action) return;
+    const previous = this.#frameEndpoint;
+    const same = previous?.action.id === action.id;
+    if (previous && ((same && (action.revision < previous.action.revision ||
+        (action.revision === previous.action.revision && (previous.state === "observed" || previous.state === "cancelled")))) ||
+        (!same && action.startedAt < previous.action.startedAt))) return;
+    this.#frameEndpoint = event.detail;
+    if (state === "observed" || state === "cancelled") {
+      this.#stopFrameSampling();
       return;
     }
-    const observe = (_now, metadata) => {
-      if (!this.#awaitingFirstPresentedFrame || waitSequence !== this.#waitSequence || sourceEpoch !== this.#sourceEpoch) {
-        this.#firstFrameCallbackId = null;
-        return;
-      }
-      if (metadata.presentedFrames > 0) {
-        const elapsedMs = this.#waitStartedAt === null ? null : performance.now() - this.#waitStartedAt;
-        const aheadSeconds = bufferedAheadSeconds(this.#video);
-        this.#logEvt(`[first-frame] wait=${waitSequence} elapsedMs=${elapsedMs?.toFixed(3) ?? "?"} ` +
-          `mediaTime=${metadata.mediaTime.toFixed(6)} currentTime=${this.#video.currentTime.toFixed(6)} ` +
-          `bufferedAhead=${aheadSeconds.toFixed(3)}s readyState=${this.#video.readyState} ` +
-          `presentedFrames=${metadata.presentedFrames}`);
-        document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.FIRST_FRAME, {
-          detail: { waitSequence, elapsedMs, mediaTime: metadata.mediaTime, bufferedAhead: aheadSeconds }
-        }));
-        this.#awaitingFirstPresentedFrame = false;
-        this.#waitStartedAt = null;
-        this.#firstFrameCallbackId = null;
-        return;
-      }
-      this.#firstFrameCallbackId = this.#video.requestVideoFrameCallback(observe);
+    if (state !== "pending" && state !== "external") return;
+    if (this.#frameAction?.id === action.id && this.#frameAction.revision === action.revision) return;
+    this.#stopFrameSampling();
+    this.#frameAction = action;
+    const scope = { id: action.id, revision: action.revision };
+    const observe = (at, metadata) => {
+      if (this.#frameAction !== action) return;
+      this.#firstFrameCallbackId = null;
+      document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.FRAME_SAMPLE, { detail: {
+        scope, at, mediaTime: metadata.mediaTime, presentedFrames: metadata.presentedFrames,
+        paused: this.#video.paused, seeking: this.#video.seeking,
+        audioDecodedBytes: Number.isFinite(this.#video.webkitAudioDecodedByteCount)
+          ? this.#video.webkitAudioDecodedByteCount : null
+      } }));
+      if (this.#frameAction === action) this.#firstFrameCallbackId = this.#video.requestVideoFrameCallback(observe);
     };
-    this.#firstFrameCallbackId = this.#video.requestVideoFrameCallback(observe);
+    if (typeof this.#video.requestVideoFrameCallback === "function") {
+      this.#firstFrameCallbackId = this.#video.requestVideoFrameCallback(observe);
+    }
+    this.#permission(this.#video.paused ? "pending" : "granted");
+  };
+
+  #permission(state, reason = null, action = this.#frameAction) {
+    if (!action || this.#frameAction !== action) return;
+    const scope = { id: action.id, revision: action.revision };
+    document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.PLAY_PERMISSION, {
+      detail: { scope, at: performance.now(), state, reason }
+    }));
   }
 
   /**
@@ -274,9 +277,11 @@ export class Player extends StateDerivedView {
       // anything was shown. On iOS autoplay outside a user gesture is refused
       // and the viewer starts it from the play button, hence the catch.
       this.#logEvt("player.play reason=state");
+      const action = this.#frameAction;
+      this.#permission("pending", null, action);
       const started = waitTrace.run("C5.play", () => this.#video.play());
       if (started && typeof started.catch === "function") {
-        started.catch((error) => {
+        started.then(() => this.#permission("granted", null, action), (error) => {
           if (error?.name === "AbortError") return;
           if (error?.name !== "NotAllowedError") {
             console.error("[torrent-tv] playback start failed:", error);
@@ -291,6 +296,8 @@ export class Player extends StateDerivedView {
           // seek — a seek is a user gesture, and a gesture lifts the refusal.
           // Marked as ours so it is not mistaken for a decision, and said out
           // loud so it is never again invisible.
+          if (action !== this.#frameAction) return;
+          this.#permission("external", "autoplay-user-gesture", action);
           pauseWithoutIntent(this.#video);
           console.warn(
             `[evt] player.play refused: ${error?.name ?? "error"} — ` +
@@ -611,15 +618,7 @@ export class Player extends StateDerivedView {
   /** @param {CustomEvent} event */
   #onFileChosenForPoster = (event) => {
     // A new load of a file begins, so a new picture is chosen for it.
-    const detail = event instanceof CustomEvent ? event.detail : null;
-    const previousFileIndex = this.#activeFileIndex;
     this.#onActiveFileForPoster(event);
-    if (Number.isFinite(detail?.startedAt) &&
-      !(this.#awaitingFirstPresentedFrame && previousFileIndex === detail.fileIndex)) {
-      this.#waitSequence += 1;
-      this.#waitStartedAt = detail.startedAt;
-      this.#awaitingFirstPresentedFrame = true;
-    }
   };
 
   /** @param {CustomEvent} event */
@@ -724,11 +723,15 @@ export class Player extends StateDerivedView {
       this.#video.addEventListener("loadedmetadata", this.#onMediaMetadata);
       this.#video.addEventListener("durationchange", this.#onMediaMetadata);
       this.#video.addEventListener("play", this.#onPlayAttempt);
+      this.#video.addEventListener("play", () => {
+        if (!this.#video.paused) this.#permission("granted");
+      });
       this.#video.addEventListener("playing", () => {
         this.#playbackStarted = true;
         document.querySelector("#player__poster").classList.remove("player__poster--shown");
-        this.#watchFirstPresentedFrame(this.#waitSequence, this.#sourceEpoch);
+        this.#permission("granted");
       });
+      document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, this.#onFrameEndpoint);
       this.#video.addEventListener("emptied", () => { this.#playbackStarted = false; this.#applyPoster(); });
       new ResizeObserver(() => this.#applyPoster()).observe(this.#video);
       window.addEventListener("resize", () => this.#applyPoster());
@@ -811,11 +814,7 @@ export class Player extends StateDerivedView {
   /** Restore source-dependent presentation without changing application flow. */
   reset = () => {
     this.#sourceEpoch += 1;
-    this.#awaitingFirstPresentedFrame = false;
-    if (this.#firstFrameCallbackId !== null && typeof this.#video.cancelVideoFrameCallback === "function") {
-      this.#video.cancelVideoFrameCallback(this.#firstFrameCallbackId);
-      this.#firstFrameCallbackId = null;
-    }
+    this.#stopFrameSampling();
     this.#clearTrackMenu(this.#audioMenu, this.#audioButton);
     this.#clearTrackMenu(this.#subtitleMenu, this.#subtitleButton);
     this.#chapterTimeline.clear();

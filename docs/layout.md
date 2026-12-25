@@ -27,6 +27,28 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   changes) and `readiness observed <gate>` (at the release, the forecast beside
   the actual time). The same facts go to the wait trace as `C1.observation` and
   `S2.observation`.
+- `domain/first-advancing-frame.js` joins current, action-scoped completion
+  marks and observes presentation from advancing media time and frame counters.
+  `components/loading/loading.js` composes gate, actual hold, track range and
+  permission facts, owns the action revision and publishes `PLAYER:FRAME_ENDPOINT`.
+  `components/player/player.js` supplies the element's callback samples and
+  play permission; the loading owner emits `PLAYER:FIRST_FRAME` once with its
+  original frame mark and separate confirmation mark. The endpoint is the first
+  advancing frame with required selected audio buffered and decoded in the
+  current action, or a declared video-only frame. A paused target is not that
+  endpoint. Native aggregate ranges do not prove selected audio coverage.
+  The proxy readiness answer remains a release prerequisite, not this endpoint.
+  Unsupported decoder/presentation service leaves the numeric endpoint unknown;
+  a refused autoplay or stopped viewer is an external wait. Optional wait
+  traces and the proxy-consumed first-frame observation record use the same
+  canonical frame mark. A pending seek report has its own remaining duration
+  even when another predecessor is unknown; a prepared hold-free seek does not
+  charge its background report. A reconnect keeps the original pending action
+  and renews its observation after the retained player resumes or the source
+  is rebuilt. An interrupted necessary seek report is restated on the new
+  connection, or settled by a successful new output at its target; a late
+  reply from the old attempt cannot settle it. C6 encloses a seek and C6a measures
+  only the applicable post-playing tail, never additional work.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
   a private candidate is seen. It hands the proxy's pushed `viewing-advice` and

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -8,6 +9,8 @@ import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
 import { withPageMembers } from "./fixtures/page-source.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
+
+const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
 
 // While the picture is held after a seek, the seek hold loop (`#holdSeekUntilReady`) is the one reader of the
 // proxy's progress: the buffering poll (`#showBuffering`) reads nothing until the last loop has ended, the loop
@@ -127,7 +130,7 @@ function environment({ progress, statsMs = 0, activeFileIndex = PLAYING_FILE }) 
 }
 
 function page(env) {
-  const Page = new Function("pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
+  const Page = new Function(...Object.keys(frameScope), "pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
     "subtitleStartHold", "observeReadiness", "sourceFileIndexesForOperations", "PROXY_EVENTS", "document", "CustomEvent", "waitTrace", "setTimeout", "performance",
     "window", "env", withPageMembers(source, `
     return class {
@@ -153,7 +156,7 @@ function page(env) {
       held() { return this.#lastDownloadStats; }
       newPlayback() { this.#playbackEpoch += 1; }
     };
-  `))(pausedSeekDone, HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, subtitleStartHold, observeReadiness,
+  `))(...Object.values(frameScope), pausedSeekDone, HTMLVideoElement, () => 0, readinessVerdict, nextSeekHoldAsk, subtitleStartHold, observeReadiness,
     sourceFileIndexesForOperations, { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
     { event() {}, open() { return () => {}; }, run: (_name, action) => action() },
     (callback, ms) => { env.timeouts.push({ ms, fire: callback }); return 0; }, { now: () => env.clock.now },

@@ -6,6 +6,7 @@ import { bufferedAheadSeconds, bufferedEndSeconds } from "../public/domain/buffe
 import { stopNetReporter } from "../public/domain/net-report.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { pausedSeekDone } from "../public/domain/playback-intent.js";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
@@ -150,6 +151,7 @@ async function playing(t, { subtitles = EMBEDDED, sidecars = [SIDECAR], late = f
   env.session.fetchActiveTranscodeProgressVia = progress;
 
   const scope = { env, PlaybackTasks, SeekPosition, SubtitlePlayback, HTMLVideoElement, bufferedAheadSeconds, bufferedEndSeconds,
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame,
     subtitleStartHold, readinessVerdict, observeReadiness, nextSeekHoldAsk, pausedSeekDone,
     waitTrace: { current: null, event() {}, finish() {}, open: () => () => {}, run: (_name, action) => action() },
     Loading: { MESSAGES: {} }, LOADING_EVENTS: { SHOW: "loading:show" }, RECONNECT_SAME_PROXY_ATTEMPTS: 2, RECONNECT_TOTAL_ATTEMPTS: 3,

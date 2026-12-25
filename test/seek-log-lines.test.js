@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
+import { coversFrame, sameFrameScope } from "../public/domain/first-advancing-frame.js";
 import { PictureHolds } from "../public/domain/picture-holds.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
@@ -46,7 +47,7 @@ const debounce = /^const SEEK_REPORT_DEBOUNCE_MS = (\d+);$/m.exec(source);
 assert.ok(debounce, "public/components/loading/loading.js has SEEK_REPORT_DEBOUNCE_MS");
 const SEEK_REPORT_DEBOUNCE_MS = Number(debounce[1]);
 
-const CUT = ["#onMediaSeekRequest", "#reportSeekIntent", "#beginSeekWaitTrace", "#moveToPosition"].map(cut);
+const CUT = ["#onMediaSeekRequest", "#reportSeekIntent", "#beginSeekWaitTrace", "#moveToPosition", "#frameRanges", "#frameAudioRequirement", "#beginFrameReport", "#settleFrameReport"].map(cut);
 const MEMBERS = `
     #seekPosition = new SeekPosition();
     #seekReportTimer = null; #seekIntentTraceEnd = null; #seekTraceWaitId = null; #pendingCurrentTime = null;
@@ -54,7 +55,9 @@ const MEMBERS = `
     #activeFileIndex = -1;
     #videoElement = env.video; #holds = new PictureHolds({ held() {}, released() {} });
     #waitingModel = { reset() {} };
-    #hlsPlayer = { isActive: () => true, stopLoad() {}, seekTo() {}, wasOwnMove: () => null };
+    #hlsPlayer = { isActive: () => true, stopLoad() {}, seekTo() {}, wasOwnMove: () => null,
+      getBufferedRanges: video => ({ video: env.aheadSeconds > 0 ? [{ start: video.currentTime, end: video.currentTime + env.aheadSeconds }] : [] }) };
+    #audioInventoryKnown = true; #audioInventoryPending = false; #audioRequired = false; #audioTracks = [];
     #session = env.session;
     #writeHistory() {}
     #holdSeekUntilReady() {}
@@ -74,7 +77,7 @@ const stubs = [...used].map(([name, kind]) => kind === "call" ? `${name}() {}` :
 
 const Page = new Function("pausedSeekDone", "SeekPosition", "reportNow", "waitTrace", "readUrlState", "location", "window",
   "clearTimeout", "document", "SEEK_REPORT_DEBOUNCE_MS",
-  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "performance", "env", `return class {
+  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "performance", "env", "coversFrame", "sameFrameScope", `return class {
     ${MEMBERS}
     ${stubs.join("\n    ")}
     ${CUT.join("\n")}
@@ -141,7 +144,7 @@ function newPage(t, session) {
   const page = new (Page(pausedSeekDone, SeekPosition, () => {}, waitTrace, () => ({}), { search: "" },
     { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout }, clock.clearTimeout,
     { getElementById: id => (id === controller.id ? controller : null) }, SEEK_REPORT_DEBOUNCE_MS,
-    () => env.aheadSeconds, seekFramePrerequisites, PictureHolds, { now: clock.now }, env))();
+    () => env.aheadSeconds, seekFramePrerequisites, PictureHolds, { now: clock.now }, env, coversFrame, sameFrameScope))();
   return { page, env, clock, said: () => [...env.logged, ...lines] };
 }
 

@@ -73,8 +73,11 @@ export const PLAYER_EVENTS = {
    * owner per fact.
    */
   BUFFER: "PLAYER:BUFFER",
-  /** `{ waitSequence, elapsedMs, mediaTime, bufferedAhead }` — first presented frame after a wait. */
+  /** Canonical advancing audio-ready frame of the current action. */
   FIRST_FRAME: "PLAYER:FIRST_FRAME",
+  FRAME_ENDPOINT: "PLAYER:FRAME_ENDPOINT",
+  FRAME_SAMPLE: "PLAYER:FRAME_SAMPLE",
+  PLAY_PERMISSION: "PLAYER:PLAY_PERMISSION",
   /** `{ attemptId, ceilingSeconds }` — the active HLS playback attempt's buffer ceiling. */
   BUFFER_CEILING: "PLAYER:BUFFER_CEILING",
   SHOW: "PLAYER:SHOW",

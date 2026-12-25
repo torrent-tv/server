@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import * as playbackIntent from "../public/domain/playback-intent.js";
 import { NoCapacityError } from "../public/domain/proxy-outcome.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
@@ -128,7 +129,7 @@ function newHarness(extra = {}) {
 }
 
 function scopeOf(harness) {
-  return {
+  return { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame,
     NoCapacityError, HTMLVideoElement, pausedSeekDone, FakeEvent, CustomEvent: FakeEvent, harness, nextSeekHoldAsk, subtitleStartHold, readinessVerdict, observeReadiness,
     reportNow: () => {}, bufferedAheadSeconds: () => 0, bufferedEndSeconds: () => 0, pauseWithoutIntent: () => {},
     PROXY_EVENTS: { MEASURED: "measured" }, PREBUFFER_NUDGE_AFTER_MS: 60_000,
