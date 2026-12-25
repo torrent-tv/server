@@ -1,8 +1,11 @@
 # Release property resolution
 
 `parseReleaseName()` returns `release.sources` with unchanged GuessIt and Anitomy
-outputs. `release.candidates` retains every observation, its original value,
-source and field path. `release.normalized` contains resolved values or `null`.
+outputs. `anitomy` 0.0.35 throws on some names, such as `&a`: such a name has no
+Anitomy output, the other evidence is read as usual, and the first such error
+since the start is logged without the name. `release.candidates` retains every
+observation, its original value, source and field path. `release.normalized`
+contains resolved values or `null`.
 `release.resolutions` records status, applied rules, rejection reasons,
 alternatives and provenance. `release.conflicts` lists incompatible remaining
 values. These diagnostics are returned in metadata identification responses.
