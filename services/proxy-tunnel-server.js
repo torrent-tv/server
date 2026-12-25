@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
+import { loggedProxyId } from "../utils/proxy-id.js";
 import { isObject, isText, onCheckedMessage, optional, wrongField } from "./websocket-messages.js";
 
 const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
@@ -280,7 +281,7 @@ export function createProxyTunnelServer() {
       onEndpointFromProxy?.(proxyId, reported);
     } else if (!refusedEndpointLogged.has(socket)) {
       refusedEndpointLogged.add(socket);
-      console.log(`[reachability] ${JSON.stringify(proxyId)}: endpoint refused (${refused})`);
+      console.log(`[reachability] ${loggedProxyId(proxyId)}: endpoint refused (${refused})`);
     }
   }
 
@@ -378,7 +379,7 @@ export function createProxyTunnelServer() {
       }
       if (previousOpen) {
         const stateOf = (isVerified) => (isVerified ? "key proved" : "no proof");
-        console.log(`[tunnel] Proxy ${JSON.stringify(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
+        console.log(`[tunnel] Proxy ${loggedProxyId(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
         previousSocket.close(1000, "replaced");
       }
       departures.delete(proxyId);
@@ -390,7 +391,7 @@ export function createProxyTunnelServer() {
         followingMoves.add(socket);
       }
       onCheckedMessage(socket, {
-        name: `[tunnel] ${JSON.stringify(proxyId)}`,
+        name: `[tunnel] ${loggedProxyId(proxyId)}`,
         types: TUNNEL_MESSAGES,
         handle: (message) => onMessage(message, proxyId, socket)
       });

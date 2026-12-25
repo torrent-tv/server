@@ -1,0 +1,37 @@
+# log-lines delta
+
+## ADDED Requirements
+
+### Requirement: A value from outside stands on one line of the log with a bounded length
+
+Every value from outside that a log line of the server holds SHALL be cut to a stated length and then written so that the
+record stays one line.
+
+- **A page's own log lines** (`POST /api/client-logs`) stay readable text: each control character (U+0000 to U+001F and U+007F)
+  SHALL be replaced by one space, in every field, and nothing else SHALL be changed: quotes, backslashes and letters of any
+  language stand as they were sent. The lengths, in characters: `tag` 40, `sessionId` 16, `signalSessionId` 36, `ts` 16, `level` 8,
+  `msg` 2000. The line is `[client <tag> <sessionId>[ sig=<signalSessionId>][ batch=<seq>]] <ts> <level>: <msg>`.
+- **Every other value** SHALL be written through `JSON.stringify`, which adds quotes and escapes quotes, backslashes and control
+  characters. A proxy id is cut to 200 characters, or to 8 where the line holds only its beginning; the error a page
+  gives for a proxy it could not reach to 300.
+
+#### Scenario: A page's line (AC-2.6)
+- **WHEN** a field of a page's log line, `ts` and `level` included, holds line breaks or other control characters
+- **THEN** one line is written, with a space for each of them
+
+#### Scenario: A page's text stays readable (AC-2.6)
+- **WHEN** a page's log line holds quotes, backslashes or letters that are not Latin
+- **THEN** they are written as they were sent
+
+#### Scenario: A field that is too long (AC-2.6)
+- **WHEN** a field is one character longer than its length above
+- **THEN** the line holds it without its last character
+
+#### Scenario: A proxy a page could not reach (AC-2.6)
+- **WHEN** a page names a tried proxy with its error
+- **THEN** the line is `[proxy-choice] a viewer could not connect to proxy <id8>: <error>`, `<id8>` the first 8 characters of the id, both
+  through `JSON.stringify`; a missing error is `""`
+
+#### Scenario: A proxy id in a line (AC-2.6)
+- **WHEN** a proxy id with line breaks and quotes, or longer than 200 characters, is in a line of the tunnel or of the reachability check
+- **THEN** the line is one line and holds at most 200 characters of the id, through `JSON.stringify`

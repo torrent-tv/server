@@ -16,6 +16,7 @@
  */
 
 import { BlockList, isIPv4 } from "node:net";
+import { loggedProxyId } from "../utils/proxy-id.js";
 import { nowIso } from "../utils/time.js";
 
 /** How long to wait for the proxy's /healthz before declaring it unreachable. */
@@ -124,7 +125,7 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
       if (current) {
         clientsStore.setReachability(proxyId, { endpoint, reachable, lastProbedAt: nowIso() });
       }
-      console.log(`[reachability] ${proxyId}: ${result}${current ? "" : "; not stored, the connection or the address is no longer current"}`);
+      console.log(`[reachability] ${loggedProxyId(proxyId)}: ${result}${current ? "" : "; not stored, the connection or the address is no longer current"}`);
     };
 
     if (endpoint.externalIp && !isPublicAddress(endpoint.externalIp)) {
@@ -170,7 +171,7 @@ export function createReachabilityProber({ clientsStore, tunnelServer }) {
       await check(proxyId, endpoint);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.log(`[reachability] ${JSON.stringify(proxyId)}: check failed (${JSON.stringify(message)})`);
+      console.log(`[reachability] ${loggedProxyId(proxyId)}: check failed (${JSON.stringify(message)})`);
     }
   }
 

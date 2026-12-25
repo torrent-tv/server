@@ -16,6 +16,8 @@ const MAX_MSG_LEN = 2000;
 const MAX_TAG_LEN = 40;
 const MAX_SID_LEN = 16;
 const MAX_SIGNAL_SID_LEN = 36;
+const MAX_TS_LEN = 16;
+const MAX_LEVEL_LEN = 8;
 
 /**
  * @param {unknown} value
@@ -74,8 +76,8 @@ export async function handleApiClientLogsPost(req, reply) {
     : `[client ${sanitizeLine(tag)} ${sanitizeLine(sessionId)}${batch}]`;
   for (const line of lines) {
     const entry = line && typeof line === "object" ? line : {};
-    const level = safeString(entry.level, 8) || "log";
-    const ts = safeString(entry.ts, 16);
+    const level = sanitizeLine(safeString(entry.level, MAX_LEVEL_LEN)) || "log";
+    const ts = sanitizeLine(safeString(entry.ts, MAX_TS_LEN));
     const msg = sanitizeLine(safeString(entry.msg, MAX_MSG_LEN));
     console.log(`${prefix} ${ts} ${level}: ${msg}`);
   }

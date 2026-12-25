@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.39
+
+### Patch Changes
+
+- Each record of the server log stays on one line, and the values from pages and proxies in it have a bounded length.
+
 ## 0.69.38
 
 ### Patch Changes
