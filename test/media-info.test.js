@@ -24,6 +24,11 @@ import {
   workIdentityFor
 } from "../public/domain/media-info.js";
 import { playlistRows } from "../public/domain/playlist-groups.js";
+import * as mediaInfo from "../public/domain/media-info.js";
+import { LOADING_EVENTS, MEDIA_INFO_EVENTS } from "../public/shared/events.js";
+import * as before from "./fixtures/page-before-linear.js";
+import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 const marker = (season, episodes, extra = {}) => ({
   season,
@@ -527,4 +532,235 @@ test("the work the address names, and when the torrent was made, go with every r
     assert.equal(body.torrentCreatedAt, 1482921955);
   }
   assert.deepEqual(pending[1].body.episodeNumbers, [{ season: null, episode: 1 }, { season: null, episode: 2 }]);
+});
+
+// The work on a release's files stays in proportion to their number (torrent-tv/meta#584).
+
+test("the episode evidence of many titled episodes of one season is made in time proportional to them",
+  async () => {
+    await assertTimeInProportion({
+      n: 1000,
+      prepare: (n) => {
+        const items = Array.from({ length: n }, (_value, index) =>
+          ({ episode: marker(1, [index + 1], { titleHint: `Title ${index}` }) }));
+        return () => episodeEvidenceOf(items);
+      }
+    });
+  });
+
+/**
+ * The page's media information, on a release whose series is identified.
+ *
+ * @param {{ items: object[], work: object, onEpisodes?: (body: string) => void, wantedEarlier?: number[] }} release
+ * @returns {Promise<(fileIndexes: number[]) => void>} Asks for the names of those files.
+ */
+async function identifiedSeries({ items, work, onEpisodes = () => {}, wantedEarlier = [], files = [],
+  workNow = () => work }) {
+  // The module makes its own controller on the document it is first imported under.
+  globalThis.document = new EventTarget();
+  const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
+  const target = new EventTarget();
+  globalThis.document = target;
+  globalThis.fetch = (url, init) => {
+    if (url !== "/api/metadata/episodes") return Promise.resolve(Response.json({ status: "identified", work: workNow() }));
+    onEpisodes(init.body);
+    // Never answered; one promise for each request, so that what waits for it can be collected.
+    return new Promise(() => {});
+  };
+  new MediaInfoController();
+  let identified = false;
+  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => { identified ||= Boolean(event.detail?.work); });
+  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const want = (fileIndexes) => send(MEDIA_INFO_EVENTS.WANT_FILES, { fileIndexes });
+  send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Show"] });
+  send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Show", shape: "series", items }, files });
+  want(wantedEarlier);
+  while (!identified) await new Promise((resolve) => setImmediate(resolve));
+  return want;
+}
+
+test("the seasons of many files, each of its own season, are asked in time proportional to them",
+  async () => {
+    await assertTimeInProportion({
+      n: 2000,
+      runs: 3,
+      prepare: async (n) => {
+        const items = Array.from({ length: n }, (_value, index) => ({ fileIndex: index, episode: marker(index + 1, [1]) }));
+        const work = { kind: "tv", tmdbId: 7, seasons: items.map((_item, index) => ({ number: index + 1 })) };
+        const want = await identifiedSeries({ items, work });
+        const fileIndexes = items.map((item) => item.fileIndex);
+        return () => want(fileIndexes);
+      }
+    });
+  });
+
+/** Files with numbered seasons, with none and specials, and the works that hold them. */
+function generatedRelease(random) {
+  const unnumbered = random.chance(0.4);
+  const items = Array.from({ length: 1 + random.int(8) }, (_value, fileIndex) => ({
+    fileIndex,
+    episode: random.chance(0.15) ? null : marker(unnumbered ? null : random.pick([null, 1, 2, 3]), [fileIndex + 1], {
+      special: random.chance(0.15) || random.pick([false, undefined]),
+      part: random.pick([null, undefined, 1]),
+      titleHint: random.pick(["", "Pilot", "x".repeat(200)])
+    })
+  }));
+  const named = items.map((item) => item.episode?.season).filter(Number.isInteger);
+  const only = unnumbered || random.chance(0.3);
+  const numbers = new Set([0, ...named, ...(only && named.length === 0 ? [1] : []), ...(only ? [] : [4, 5])]);
+  return { items, work: { kind: "tv", tmdbId: 7, seasons: [...numbers].map((number) => ({ number })) } };
+}
+
+test("generated files are given the season and the season files they had before", () => {
+  const random = seeded(584_016);
+  for (let round = 0; round < 5_000; round += 1) {
+    const { items, work } = generatedRelease(random);
+    for (const item of items) assert.equal(mediaInfo.seasonOf(item.episode, work), before.seasonOf(item.episode, work));
+    for (let season = 0; season <= 5; season += 1) {
+      assert.deepEqual(seasonFiles(items, work, season), before.seasonFiles(items, work, season), JSON.stringify(items));
+    }
+  }
+});
+
+test("the season resolver answers for generated files as the season rule did", () => {
+  assert.equal(typeof mediaInfo.seasonResolver, "function", "public/domain/media-info.js exports seasonResolver");
+  const random = seeded(584_026);
+  for (let round = 0; round < 5_000; round += 1) {
+    const { items, work } = generatedRelease(random);
+    const resolve = mediaInfo.seasonResolver(work);
+    for (const item of items) assert.equal(resolve(item.episode), before.seasonOf(item.episode, work));
+  }
+  // Season 0 stated by a marker that does not call itself special stays season 0.
+  assert.equal(mediaInfo.seasonResolver({ seasons: [{ number: 2 }] })(marker(0, [1])), 0);
+});
+
+test("the files of generated releases are grouped by season as each season's files were", () => {
+  assert.equal(typeof mediaInfo.seasonFilesBySeason, "function",
+    "public/domain/media-info.js exports seasonFilesBySeason");
+  const random = seeded(584_036);
+  for (let round = 0; round < 5_000; round += 1) {
+    const { items, work } = generatedRelease(random);
+    const bySeason = mediaInfo.seasonFilesBySeason(items, work);
+    for (let season = 0; season <= 5; season += 1) {
+      assert.deepEqual(bySeason.get(season) ?? [], before.seasonFiles(items, work, season), JSON.stringify(items));
+    }
+  }
+});
+
+test("generated items give the episode evidence they gave before", () => {
+  const random = seeded(584_007);
+  for (let round = 0; round < 3_000; round += 1) {
+    const items = Array.from({ length: random.int(random.chance(0.02) ? 120 : 8) }, () => ({
+      episode: random.chance(0.1) ? null : marker(random.pick([0, 1, 2, 3, null, "1"]), [1], {
+        special: random.chance(0.1),
+        part: random.pick([null, null, undefined, 1]),
+        titleHint: random.pick(["", " ", "A", " B ", "x".repeat(200), undefined])
+      })
+    }));
+    assert.deepEqual(episodeEvidenceOf(items), before.episodeEvidenceOf(items), JSON.stringify(items));
+  }
+});
+
+test("the same seasons are asked for, in the same order and with the same files, as before", async () => {
+  const random = seeded(584_046);
+  for (let round = 0; round < 300; round += 1) {
+    const { items, work } = generatedRelease(random);
+    const wanted = () => random.list(6, () => random.int(items.length + 1));
+    const earlier = wanted();
+    const later = wanted();
+    const asked = [];
+    const want = await identifiedSeries({
+      items, work, wantedEarlier: earlier,
+      onEpisodes: (body) => asked.push({ season: JSON.parse(body).season, files: JSON.parse(body).files })
+    });
+    want(later);
+
+    const expected = [];
+    const seasons = new Set();
+    for (const fileIndex of [...earlier, ...later]) {
+      const season = before.seasonOf(items[fileIndex]?.episode, work);
+      if (season === null || seasons.has(season)) continue;
+      seasons.add(season);
+      const files = before.seasonFiles(items, work, season);
+      if (files.length > 0) expected.push({ season, files });
+    }
+    assert.deepEqual(asked, JSON.parse(JSON.stringify(expected)), JSON.stringify({ items, earlier, later }));
+  }
+});
+
+test("the season group of a file with no season follows the work's regular seasons", () => {
+  const groupOf = (numbers) => playlistNaming({
+    work: numbers && { seasons: numbers.map((number) => ({ number })) },
+    markers: { 0: marker(null, [1]) },
+    episodes: {}
+  }).groupKey({ index: 0 });
+  assert.equal(groupOf([0, 3]), "season:3");
+  assert.equal(groupOf([1, 2]), null);
+  assert.equal(groupOf([0]), null);
+  assert.equal(groupOf([]), null);
+  assert.equal(groupOf(null), null);
+  const normalized = { normalized: { seasons: [{ number: 3 }] } };
+  assert.equal(playlistNaming({ work: normalized, markers: { 0: marker(null, [1]) }, episodes: {} })
+    .groupKey({ index: 0 }), "season:3");
+});
+
+test("the season groups of files with no season are found in time proportional to them", async () => {
+  await assertTimeInProportion({
+    n: 1000,
+    prepare: (size) => {
+      const files = Array.from({ length: size }, (_, index) => ({ index }));
+      const state = {
+        work: { seasons: files.map((file) => ({ number: file.index + 1 })) },
+        markers: Object.fromEntries(files.map((file) => [file.index, marker(null, [file.index + 1])])),
+        episodes: {}
+      };
+      return () => {
+        const naming = playlistNaming(state);
+        for (const file of files) naming.groupKey(file);
+      };
+    }
+  });
+});
+
+/** Two files of two seasons of one series, and what the page asks of their episodes. */
+async function twoSeasons(wantedEarlier) {
+  const items = [1, 2].map((season, fileIndex) => ({ fileIndex, episode: marker(season, [1]) }));
+  const seasons = [{ number: 1 }, { number: 2 }];
+  let work = { kind: "tv", tmdbId: 7, seasons };
+  const asked = [];
+  await identifiedSeries({
+    items, work, wantedEarlier, workNow: () => work,
+    files: items.map(({ fileIndex }) => ({ index: fileIndex, name: `Show ${fileIndex}.mkv` })),
+    onEpisodes: (body) => asked.push(JSON.parse(body).season)
+  });
+  return {
+    asked,
+    chooseAnotherWork: () => { work = { kind: "tv", tmdbId: 8, seasons }; },
+    send: (type, detail) => globalThis.document.dispatchEvent(new CustomEvent(type, { detail })),
+    settled: async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); }
+  };
+}
+
+test("the season of the file being played is asked for", async () => {
+  const page = await twoSeasons([]);
+  page.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 1 });
+  assert.deepEqual(page.asked, [2]);
+});
+
+test("when another work is chosen for the release, the seasons asked before are asked again", async () => {
+  const page = await twoSeasons([]);
+  // Asked for the file being played, which is not kept among the files whose names are wanted.
+  page.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 1 });
+  page.chooseAnotherWork();
+  page.send(MEDIA_INFO_EVENTS.PROBED, { selection: 1, fileIndex: 0, durationSeconds: 1200 });
+  await page.settled();
+  assert.deepEqual(page.asked, [2, 2]);
+});
+
+test("a work confirmed by a file's hash has the season of every file asked for", async () => {
+  const page = await twoSeasons([]);
+  page.chooseAnotherWork();
+  page.send(MEDIA_INFO_EVENTS.HASH_IDENTITY, { selection: 1, fileIndex: 0, identity: { tmdbId: 8, kind: "series" } });
+  await page.settled();
+  assert.deepEqual(page.asked, [1, 2]);
 });

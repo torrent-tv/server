@@ -27,11 +27,15 @@ export function audioMenuItems(tracks, activeIndex = 0) {
         const choices = language.tracks.map((track) => audioTrackItem(track, language, false, activeIndex));
         const labelCounts = new Map();
         for (const choice of choices) labelCounts.set(choice.text, (labelCounts.get(choice.text) ?? 0) + 1);
+        const trackByKey = new Map();
+        for (const item of language.tracks) {
+          if (!trackByKey.has(String(item.index))) trackByKey.set(String(item.index), item);
+        }
         return [
           ...rows,
           ...choices.map((choice) => {
             if (labelCounts.get(choice.text) < 2) return choice;
-            const track = language.tracks.find((item) => String(item.index) === choice.key);
+            const track = trackByKey.get(choice.key);
             const suffix = `Track ${Number(track?.index ?? 0) + 1}`;
             return {
               ...choice,

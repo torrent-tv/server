@@ -5,6 +5,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { isTypingTarget, subtitleMenuItems, subtitleToggleKey } from "../public/domain/subtitle-menu.js";
+import * as before from "./fixtures/page-before-linear.js";
+import { assertTimeInProportion, withinBackstop } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 test("a language with one subtitle is itself the selectable row", () => {
   const items = subtitleMenuItems([{
@@ -171,4 +174,112 @@ test("a key pressed while typing is not the page's", () => {
   assert.equal(isTypingTarget({ tagName: "DIV", isContentEditable: true }), true);
   assert.equal(isTypingTarget({ tagName: "MEDIA-CONTROLLER" }), false);
   assert.equal(isTypingTarget(null), false);
+});
+
+// The work on many tracks stays in proportion to their number (torrent-tv/meta#584).
+
+/** @param {(index: number) => object} differ - What one track states that the others do not. */
+const tracksOf = (count, differ = () => ({})) => Array.from({ length: count }, (_value, index) =>
+  ({ key: String(index), language: "en", source: "OpenSubtitles", ...differ(index) }));
+
+const menuInProportion = (n, differ) => assertTimeInProportion({
+  n,
+  prepare: (size) => {
+    const entries = tracksOf(size, differ);
+    return () => subtitleMenuItems(entries);
+  }
+});
+
+test("the menu of many tracks alike is made in time proportional to them", async () => {
+  await menuInProportion(150);
+});
+
+test("the menu of many tracks, each of its own team, is made in time proportional to them", async () => {
+  await menuInProportion(50, (index) => ({ team: `Team ${index}`, downloads: index }));
+});
+
+test("the menu of many tracks, each of its own source, is made in time proportional to them", async () => {
+  await menuInProportion(50, (index) => ({ source: `Source ${index}` }));
+});
+
+test("the menu of many tracks that their cue counts tell apart is made in time proportional to them", async () => {
+  await menuInProportion(500, (index) => ({ cueCount: index }));
+});
+
+test("the menu of many tracks, all but two told apart, is made in time proportional to them", async () => {
+  // The two alike make the further fields be tried; no uploader tells them apart.
+  await menuInProportion(500, (index) => index < 2 ? { cueCount: 0 } : { cueCount: index, uploaderName: `u${index}` });
+});
+
+test("tracks that no field tells apart keep equal labels, in the order given", () => {
+  const items = subtitleMenuItems([
+    { key: "z", language: "en", source: "OpenSubtitles" },
+    { key: "a", language: "en", source: "OpenSubtitles" },
+    { key: "m", language: "en", source: "OpenSubtitles" }
+  ]);
+  assert.deepEqual(items.map(({ key, text }) => [key, text]), [
+    ["language:en", "English"],
+    ["z", "English"],
+    ["a", "English"],
+    ["m", "English"]
+  ]);
+});
+
+test("generated tracks are listed in the menu as before", () => {
+  const random = seeded(584_010);
+  const track = (index) => ({
+    key: String(index),
+    language: random.pick(["en", "en", "en", "ru", "zh-CN", "und", "", undefined]),
+    provider: random.pick(["", "opensubtitles", undefined]),
+    source: random.pick(["In container", "In torrent", "OpenSubtitles", "Jimaku", "", undefined]),
+    team: random.pick([undefined, null, "Team A", "Team B", "Standard"]),
+    trackTitle: random.pick(["", "Forced", "Full", "SDH | Team B", "Full|FOCS", "Team A", "rus | Jaskier", undefined]),
+    release: random.pick(["", "Film.BluRay", "Film.WEB-DL", "Film.UHD.BDRip", undefined]),
+    uploaderName: random.pick(["", "ann", "bob", undefined]),
+    uploadDate: random.pick(["", "2024-01-02T03:04:05Z", "2025-01-02T03:04:05Z", "x"]),
+    cueCount: random.pick([null, 1, 2000, undefined]),
+    downloads: random.pick([null, 0, 5, 7000]),
+    aiTranslated: random.chance(0.15),
+    machineTranslated: random.chance(0.15),
+    forced: random.chance(0.15),
+    hearingImpaired: random.chance(0.15),
+    showing: random.chance(0.1),
+    disabled: random.chance(0.1)
+  });
+  for (let round = 0; round < 5_000; round += 1) {
+    const entries = random.list(7, track);
+    const statuses = random.chance(0.1) ? [{ key: "a:status:b", text: "Retry", disabled: true }] : undefined;
+    assert.deepEqual(subtitleMenuItems(entries, statuses), before.subtitleMenuItems(entries, statuses),
+      JSON.stringify(entries));
+  }
+});
+
+// A list of 200,000 rows cannot be passed as the arguments of one call.
+const LONG = 200_000;
+const rowsOf = (entries) => withinBackstop(() => subtitleMenuItems(entries).length);
+
+test("the menu of 200,000 tracks of one source, two to a team, is made without throwing", () => {
+  const entries = tracksOf(LONG, (index) => ({ team: `Team ${index >> 1}` }));
+  assert.equal(rowsOf(entries), 1 + LONG / 2 + LONG, "the language, a heading for each team and each track");
+});
+
+test("the menu of a team of nearly 200,000 tracks is made without throwing", () => {
+  const entries = tracksOf(LONG, (index) => ({ team: index === 0 ? "Other" : "Team" }));
+  assert.equal(rowsOf(entries), 1 + 1 + LONG, "the language, the heading of the large team and each track");
+});
+
+test("the menu of 200,000 tracks that name no team is made without throwing", () => {
+  assert.equal(rowsOf(tracksOf(LONG)), 1 + LONG, "the language and each track");
+});
+
+test("a team named as a flag is labelled is not taken for that flag when labels are compared", () => {
+  const entries = [
+    { key: "a", team: "Machine-translated", uploaderName: "ann" },
+    { key: "b", machineTranslated: true, uploaderName: "bob" },
+    { key: "c" },
+    { key: "d" }
+  ].map((entry) => ({ language: "en", source: "OpenSubtitles", ...entry }));
+  const texts = subtitleMenuItems(entries).filter(({ kind }) => kind === "radio").map(({ text }) => text);
+  // The first is compared by team with all four, where its labels differ from those of the flagged one.
+  assert.equal(texts[0], "Machine-translated", JSON.stringify(texts));
 });

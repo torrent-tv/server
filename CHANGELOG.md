@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.69.44
+
+### Patch Changes
+
+- The page stays responsive while it prepares file names, the playlist, the subtitle and audio menus and the chapters.
+
 ## 0.69.43
 
 ### Patch Changes

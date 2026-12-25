@@ -424,8 +424,8 @@ export class SubtitlePlayback {
    * @returns {void}
    */
   toggle() {
-    const preferredKey = this.#openedWithKey ??
-      this.#menuKeyWhere((entry) => this.#subtitleShouldShow(entry.textTrack, entry));
+    const shows = this.#showTest();
+    const preferredKey = this.#openedWithKey ?? this.#menuKeyWhere((entry) => shows(entry.textTrack, entry));
     this.select(subtitleToggleKey({
       entries: this.#menuEntriesNow(),
       lastChosenKey: this.#lastChosenKey,
@@ -972,7 +972,7 @@ export class SubtitlePlayback {
         track.src = blobUrl;
         // No `default`. A subtitle FILE lying beside the video says nothing
         // about whether the viewer wants subtitles — only the container can say
-        // that, and it is read in `#subtitleShouldShow`.
+        // that, and it is read in `#showTest`.
         this.#getVideoElement().appendChild(track);
         // While another track is shown, Chrome turns on an added track whose
         // mode has never changed, and `disabled` on a new track changes nothing.
@@ -1061,7 +1061,7 @@ export class SubtitlePlayback {
       this.#getVideoElement().appendChild(el);
       this.#embeddedTextTracks.set(track.index, el.track);
       this.#embeddedTrackElements.set(track.index, el);
-      this.#addMenuEntry(`${epoch}:embedded:${track.index}`, el.track, track.index, undefined, {
+      const menu = {
         language: trackLanguageTag(track),
         source: "In container",
         team: null,
@@ -1070,7 +1070,11 @@ export class SubtitlePlayback {
         hearingImpaired: track.isHearingImpaired === true,
         machineTranslated: false,
         cueCount: null
-      });
+      };
+      // Not `#addMenuEntry`: that publishes the menu, and the menu of all the
+      // tracks is published once, after the loop.
+      this.#menuEntries.set(`${epoch}:embedded:${track.index}`,
+        { textTrack: el.track, planIndex: track.index, fileIndex, menu });
       // What this track IS, for carrying a choice of it to the next episode.
       // Corrected in `#refineSubtitleLabel` if the container said nothing and
       // the cues answer later.
@@ -1081,6 +1085,7 @@ export class SubtitlePlayback {
 
       void this.#armThenFeed({ track, el, fileIndex, transport, sourceKey, epoch });
     }
+    this.#publishMenu();
   }
 
   /**
@@ -1582,7 +1587,7 @@ export class SubtitlePlayback {
     const epoch = this.#subtitleEpoch;
     const asked = [];
     for (const track of tracks) {
-      const element = this.#trackElementFor(track.index);
+      const element = this.#embeddedTrackElements.get(track.index);
       // A track still being armed has its own first seed coming, and that one
       // asks from the beginning; a second request now would ask from a cursor
       // this page has not yet caught up to.
@@ -1608,28 +1613,6 @@ export class SubtitlePlayback {
     void Promise.allSettled(asked).then(() => {
       this.#subtitleResubscribing = false;
     });
-  }
-
-  /**
-   * The `<track>` element carrying one source track index, found through the
-   * `TextTrack` it owns. Every element's `src` is the same empty document, and
-   * none carries an attribute naming the index, so the map built when they were
-   * created is the only link between the two.
-   *
-   * @param {number} trackIndex
-   * @returns {HTMLTrackElement | null}
-   */
-  #trackElementFor(trackIndex) {
-    const textTrack = this.#embeddedTextTracks.get(trackIndex);
-    if (!textTrack || !(this.#getVideoElement() instanceof HTMLVideoElement)) {
-      return null;
-    }
-    for (const element of this.#getVideoElement().querySelectorAll("track")) {
-      if (element.track === textTrack) {
-        return element;
-      }
-    }
-    return null;
   }
 
   /**
@@ -1670,7 +1653,7 @@ export class SubtitlePlayback {
    * an external subtitle FILE sitting beside the video carries no such thing,
    * so it is never turned on by itself. A viewer who wants subtitles asks for
    * them in the menu, and from then on a track is shown only if it is the one
-   * the viewer chose (`#subtitleShouldShow`).
+   * the viewer chose (`#showTest`).
    *
    * **Only ever the track just inserted, and never any other.** This is the
    * whole of what keeps a viewer's choice from being undone, and the first
@@ -1693,13 +1676,13 @@ export class SubtitlePlayback {
    *
    * @param {TextTrack} textTrack - The track that has just been appended.
    * @param {{ planIndex: number | null, fileIndex: number }} source - Where it
-   *   comes from; see `#subtitleShouldShow`.
+   *   comes from; see `#showTest`.
    * @param {number} epoch - The set of tracks this one belongs to, the current
    *   one: the callers leave a track of a previous file alone.
    * @returns {void}
    */
   #applySubtitleMode(textTrack, source, epoch) {
-    const shown = this.#subtitleShouldShow(textTrack, source);
+    const shown = this.#showTest()(textTrack, source);
     if (shown) {
       this.#subtitleShowingWeApplied = textTrack;
       // A choice made in this file was reported when it was made.
@@ -1716,7 +1699,8 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Whether THIS track is the one to draw for this file.
+   * Whether a track is the one to draw for this file, worked out once for as
+   * many tracks as are asked about.
    *
    * Once the viewer has chosen in this file: the chosen track and no other.
    * Until then two rules, in order, and the second is the one that has always
@@ -1733,15 +1717,15 @@ export class SubtitlePlayback {
    *    alternatives — the file's own default plays, exactly as it does when the
    *    first episode is opened.
    *
-   * @param {TextTrack} textTrack
-   * @param {{ planIndex: number | null, fileIndex?: number }} source - Its index
-   *   among the plan's subtitle tracks, null for a subtitle FILE, and the file
-   *   that holds it: the subtitle file itself, or the video.
-   * @returns {boolean}
+   * @returns {(textTrack: TextTrack, source: { planIndex: number | null, fileIndex?: number }) => boolean}
+   *   The test. `source` is the track's index among the plan's subtitle tracks,
+   *   null for a subtitle FILE, and the file that holds it: the subtitle file
+   *   itself, or the video.
    */
-  #subtitleShouldShow(textTrack, { planIndex, fileIndex }) {
-    if (this.#chosenHere !== undefined) {
-      return textTrack === this.#chosenHere;
+  #showTest() {
+    const chosen = this.#chosenHere;
+    if (chosen !== undefined) {
+      return (textTrack) => textTrack === chosen;
     }
     const choice = subtitleStartChoice({
       tracks: this.#planTracks?.subtitles,
@@ -1752,9 +1736,11 @@ export class SubtitlePlayback {
       // The files are fetched one after another in this order, so the first one
       // attached stays the first when a later one loads.
       const attached = new Set([...this.#menuEntries.values()].map((entry) => entry.fileIndex));
-      return fileIndex === choice.fileIndexes.find((index) => attached.has(index));
+      const first = choice.fileIndexes.find((index) => attached.has(index));
+      return (_textTrack, { fileIndex }) => fileIndex === first;
     }
-    return choice !== null && "planIndex" in choice && planIndex === choice.planIndex;
+    const named = choice !== null && "planIndex" in choice;
+    return (_textTrack, { planIndex }) => named && planIndex === choice.planIndex;
   }
 
   /**

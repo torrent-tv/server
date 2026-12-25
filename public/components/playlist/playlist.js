@@ -201,7 +201,9 @@ export class Playlist {
           this.#wantNames(memberIndexes);
         }
       });
-      if (fixed || initiallyOpen) inView.push(...memberIndexes);
+      if (fixed || initiallyOpen) {
+        for (const index of memberIndexes) inView.push(index);
+      }
       group.append(summary, files);
       item.append(group);
       this.#root.append(item);

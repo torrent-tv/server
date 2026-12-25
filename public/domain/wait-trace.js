@@ -285,9 +285,13 @@ function processForRequest(path) {
   if (/\/api\/transcode-sessions(?:\?|$)/.test(path)) return "B1";
   if (/\/api\/transcode-sessions\/[^/]+\/net-report(?:\?|$)/.test(path)) return "B2";
   if (/\/api\/transcode-sessions\/[^/]+\/seek(?:\?|$)/.test(path)) return "B4";
-  if (/\/transcode\/.*\.m3u8(?:\?|$)/.test(path)) return "B3";
-  if (/\/transcode\/.*(?:init|\.mp4)(?:\?|$)/.test(path)) return "B6";
-  if (/\/transcode\/.*(?:\.m4s|\.ts)(?:\?|$)/.test(path)) return "B7";
+  // Each line from its first "/transcode/", which reaches every ending a later one reaches. A line keeps its
+  // terminator, so `$` still means the end of the path.
+  const transcodeLines = path.match(/\/transcode\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]?/g) ?? [];
+  const asksTranscode = (ending) => transcodeLines.some((line) => ending.test(line));
+  if (asksTranscode(/\.m3u8(?:\?|$)/)) return "B3";
+  if (asksTranscode(/(?:init|\.mp4)(?:\?|$)/)) return "B6";
+  if (asksTranscode(/(?:\.m4s|\.ts)(?:\?|$)/)) return "B7";
   if (/\/api\/session-progress(?:\?|$)/.test(path)) return "P14";
   if (/\/api\/sources\/[^/]+\/(?:fingerprint|container-metadata|audio|cover)(?:\?|$)/.test(path)) return "A13";
   if (/\/api\/sources\/[^/]+\/subtitles(?:\?|$)/.test(path)) return "A14";

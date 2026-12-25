@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WaitTrace, waitTrace, observeHlsWait } from "../public/domain/wait-trace.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
+import * as before from "./fixtures/page-before-linear.js";
+import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 test("a proxy retry retains the action origin and identifies each attempt", async () => {
   let now = 100;
@@ -301,3 +304,30 @@ test("disabled observation returns the original promise without extra settlement
 // Video presentation is no longer an independent trace-only detector.
 // Its canonical frame and trace agreement are exercised through the real
 // player and loading owners in first-advancing-frame-page.test.js.
+
+// The process of a request is read in time proportional to its path (torrent-tv/meta#584).
+
+test("a path that repeats the transcode folder is read in time proportional to it", async () => {
+  await assertTimeInProportion({
+    n: 250,
+    prepare: (n) => {
+      const trace = new WaitTrace();
+      const path = "/transcode/".repeat(n);
+      return () => trace.request(path, "GET");
+    }
+  });
+});
+
+test("generated request paths are given the process they had before", () => {
+  const random = seeded(584_005);
+  const pieces = ["/transcode/", "/transcode/", "/api/sources/", "/api/sources", "/api/transcode-sessions", "a", "/", "?",
+    ".m3u8", "init", ".mp4", ".m4s", ".ts", "/files", "/stats", "/net-report", "/seek", "/audio", "/subtitles",
+    "/api/session-progress", "/api/playback-plan", "/api/proxy-clients/choose", "\n", "\r", "\u2028", "\u2029"];
+  const trace = new WaitTrace({ enabled: true, emit: () => {} });
+  trace.begin("torrent-file");
+  for (let round = 0; round < 30_000; round += 1) {
+    const path = random.text(6, pieces);
+    assert.equal(trace.request(path, "GET").headers["x-ttv-wait-process"], before.processForRequest(path) ?? "",
+      JSON.stringify(path));
+  }
+});

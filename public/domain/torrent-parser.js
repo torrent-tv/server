@@ -160,6 +160,90 @@ export function mediaFilesFrom(files, items) {
   };
 }
 
+/*
+ * A release's parts are looked for in every name. A part holds one "]", its last
+ * character, so it can only end at a "]" of a name and begins after the "]"
+ * before it. With the parts sorted by their characters read from the last one
+ * back, each such span of a name is walked backwards once, narrowing the parts
+ * that still match. No tree of the characters is built: it would take about two
+ * hundred bytes for each character of a name.
+ */
+
+/** The bracketed parts of a name; a "[" with no "]" after it is read once, to the end. */
+function bracketedPartsOf(name) {
+  return (name.match(/\[[^\]]*\]?/g) ?? []).filter((part) => part.endsWith("]"));
+}
+
+/** The code `back` characters before the last one, or -1 when the text is shorter. */
+function codeFromEnd(text, back) {
+  return back < text.length ? text.charCodeAt(text.length - 1 - back) : -1;
+}
+
+function byEnding({ text: left }, { text: right }) {
+  let back = 0;
+  while (back < left.length && codeFromEnd(left, back) === codeFromEnd(right, back)) back += 1;
+  return codeFromEnd(left, back) - codeFromEnd(right, back);
+}
+
+/** The first index in `[low, high)` whose part has `code` or more at `back`; `high` when none has. */
+function firstFrom(parts, low, high, back, code) {
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (codeFromEnd(parts[middle].text, back) < code) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function eachPartIn(name, parts, found) {
+  let floor = 0;
+  for (let close = name.indexOf("]"); close !== -1; close = name.indexOf("]", floor)) {
+    let low = 0;
+    let high = parts.length;
+    for (let back = 0; low < high && back <= close - floor; back += 1) {
+      const code = name.charCodeAt(close - back);
+      low = firstFrom(parts, low, high, back, code);
+      high = firstFrom(parts, low, high, back, code + 1);
+      // A part that ends here sorts before the longer ones with the same ending.
+      if (low < high && parts[low].text.length === back + 1) found(parts[low], close - back, close);
+    }
+    floor = close + 1;
+  }
+}
+
+/** Where several shared parts end at one "]", the one first in the first name is cut. */
+function withoutSharedParts(name, parts, nameCount) {
+  let shown = "";
+  let kept = 0;
+  // Only the last cut is held, until a part is found at a later "]": `eachPartIn` finds them in ascending order, and
+  // one entry for each cut would cost far more memory than the name.
+  let cutFrom = 0;
+  let cutClose = -1;
+  let cutOrder = 0;
+  const cut = () => {
+    if (cutClose === -1) return;
+    shown += `${name.slice(kept, cutFrom)} `;
+    kept = cutClose + 1;
+  };
+  eachPartIn(name, parts, (part, from, close) => {
+    if (part.names !== nameCount) return;
+    if (close !== cutClose) cut();
+    else if (cutOrder < part.order) return;
+    cutFrom = from;
+    cutClose = close;
+    cutOrder = part.order;
+  });
+  cut();
+  return shown + name.slice(kept);
+}
+
+function withoutTrailingSeparators(name) {
+  const text = name.trimEnd();
+  let end = text.length;
+  while (end > 0 && "-–—_.".includes(text[end - 1])) end -= 1;
+  return end === text.length ? name : text.slice(0, end).trimEnd();
+}
+
 /**
  * What to show for each file, with the release's own furniture taken off.
  *
@@ -187,24 +271,25 @@ function withDisplayNames(files) {
   if (files.length < 2) {
     return files.map((file) => ({ ...file, displayName: pathOf(file) }));
   }
-  const bracketsIn = (text) => (text.match(/\[[^\]]*\]/g) ?? []).map((token) => token.trim());
+  const names = files.map(pathOf);
+  const parts = [...new Set(bracketedPartsOf(names[0]))]
+    .map((text, order) => ({ text, order, names: 0 }))
+    .sort(byEnding);
   // Present in every name, so it describes the release rather than the file.
-  const shared = bracketsIn(pathOf(files[0])).filter((token) =>
-    files.every((file) => pathOf(file).includes(token))
-  );
+  names.forEach((name, position) => {
+    eachPartIn(name, parts, (part) => {
+      if (part.names === position) part.names = position + 1;
+    });
+  });
   return files.map((file) => {
     const full = pathOf(file);
-    let shown = full;
-    for (const token of shared) {
-      shown = shown.split(token).join(" ");
-    }
-    shown = shown
+    const cut = withoutSharedParts(full, parts, names.length)
       // The extension names the container, which is the same for every file of
       // a release and never tells a viewer which episode they are choosing.
       .replace(/\.[a-z0-9]{2,4}$/i, "")
       // Separators the removals left facing nothing.
-      .replace(/\s{2,}/g, " ")
-      .replace(/\s*[-–—_.]+\s*$/, "")
+      .replace(/\s{2,}/g, " ");
+    const shown = withoutTrailingSeparators(cut)
       .replace(/^\s*[-–—_.]+\s*/, "")
       .trim();
     // Everything was furniture, so nothing is left to identify the file by.

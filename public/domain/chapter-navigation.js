@@ -25,13 +25,20 @@ export function playbackSectionIntervals(sections, duration) {
   if (!Number.isFinite(duration) || duration <= 0) return [];
   const ordered = navigableSections(sections).filter((section) => section.startSeconds < duration);
   const byId = new Map(ordered.map((section) => [section.id, section]));
+  // The next entry under the same parent, for each entry: one walk from the end.
+  const nextSiblings = new Array(ordered.length);
+  const later = new Map();
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    nextSiblings[index] = later.get(ordered[index].parentId);
+    later.set(ordered[index].parentId, ordered[index]);
+  }
 
   return ordered.flatMap((section, index) => {
     const startSeconds = section.startSeconds;
     if (section.endSeconds !== null && section.endSeconds !== undefined &&
       (!Number.isFinite(section.endSeconds) || section.endSeconds <= startSeconds)) return [];
     const parent = byId.get(section.parentId);
-    const nextSibling = ordered.slice(index + 1).find((candidate) => candidate.parentId === section.parentId);
+    const nextSibling = nextSiblings[index];
     const explicitEnd = Number.isFinite(section.endSeconds) && section.endSeconds > startSeconds
       ? section.endSeconds
       : null;
@@ -54,21 +61,80 @@ export function playbackSectionIntervals(sections, duration) {
   });
 }
 
+/**
+ * How deep each section stands: the steps from its `parentId` upward through
+ * `byId` until the id is not there, was already met, or is the section's own.
+ * Every id is followed once; its chain ends outside the list or on a cycle.
+ *
+ * @param {Map<string, { parentId?: string | null }>} byId
+ * @returns {(section: { id: string, parentId?: string | null }) => number}
+ */
+function chapterDepths(byId) {
+  /** id -> `length`: distinct ids from it upward; `ring`, `at`: the cycle its chain ends on and where it enters. */
+  const chains = new Map();
+  /** Ids outside a cycle, each after its parent. */
+  const branches = [];
+  const ringMembers = [];
+  for (const start of byId.keys()) {
+    const path = [];
+    const onPath = new Map();
+    let id = start;
+    while (byId.has(id) && !chains.has(id) && !onPath.has(id)) {
+      onPath.set(id, path.length);
+      path.push(id);
+      id = byId.get(id).parentId;
+    }
+    if (onPath.has(id)) {
+      const members = path.splice(onPath.get(id));
+      const ring = { size: members.length };
+      members.forEach((member, at) => {
+        chains.set(member, { length: members.length, ring, at, inRing: true, size: 1 });
+        ringMembers.push(member);
+      });
+    }
+    for (let index = path.length - 1; index >= 0; index -= 1) {
+      const above = chains.get(byId.get(path[index]).parentId);
+      chains.set(path[index], { length: (above?.length ?? 0) + 1, ring: above?.ring, at: above?.at, inRing: false, size: 1 });
+      branches.push(path[index]);
+    }
+  }
+  // Number every branch so that the ids below one id form one interval: whether one stands on the chain of another
+  // is then one comparison.
+  for (let index = branches.length - 1; index >= 0; index -= 1) {
+    const above = chains.get(byId.get(branches[index]).parentId);
+    if (above) above.size += chains.get(branches[index]).size;
+  }
+  let free = 0;
+  const place = (chain, above) => {
+    chain.from = above ? above.next : free;
+    if (above) above.next += chain.size;
+    else free += chain.size;
+    chain.next = chain.from + 1;
+  };
+  for (const member of ringMembers) place(chains.get(member));
+  for (const id of branches) place(chains.get(id), chains.get(byId.get(id).parentId));
+
+  return ({ id, parentId }) => {
+    const above = chains.get(parentId);
+    if (!above) return 0;
+    const own = chains.get(id);
+    if (own.inRing) {
+      if (own.ring !== above.ring) return above.length;
+      const { size } = own.ring;
+      return above.length - size + ((own.at - above.at + size) % size);
+    }
+    // A repeated id whose sections name different parents can stand on the chain of this section's parent; the
+    // steps then end there.
+    const onChain = own.from <= above.from && above.from < own.from + own.size;
+    return onChain ? above.length - own.length : above.length;
+  };
+}
+
 /** Return the section covering the viewer's current position, or null in a gap. */
 export function currentSectionId(sections, currentTime, duration) {
   if (!Number.isFinite(currentTime) || currentTime < 0) return null;
   const byId = new Map(navigableSections(sections).map((section) => [section.id, section]));
-  const depthOf = (section) => {
-    let depth = 0;
-    let parentId = section.parentId;
-    const visited = new Set([section.id]);
-    while (byId.has(parentId) && !visited.has(parentId)) {
-      visited.add(parentId);
-      parentId = byId.get(parentId).parentId;
-      depth++;
-    }
-    return depth;
-  };
+  const depthOf = chapterDepths(byId);
 
   let active = null;
   let activeDepth = -1;

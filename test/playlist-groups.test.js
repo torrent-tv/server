@@ -10,6 +10,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { initialOpenSeason, playlistRows } from "../public/domain/playlist-groups.js";
+import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
+import * as before from "./fixtures/page-before-linear.js";
+import { assertTimeInProportion, withinBackstop } from "./fixtures/page-time-ratio.js";
+import { seeded } from "./fixtures/seeded-input.js";
 
 /**
  * @param {string[]} paths - Pictures, in the order the proxy gave them.
@@ -98,4 +102,105 @@ test("a folder name is shown as the release wrote it", () => {
     rows.map((row) => row.label),
     ["S.W.A.T", "Other"]
   );
+});
+
+// The work on a long list of files stays in proportion to it (torrent-tv/meta#584).
+
+test("the rows of many files in one folder are made in time proportional to them", async () => {
+  await assertTimeInProportion({
+    n: 1000,
+    prepare: (n) => {
+      const files = filesOf(Array.from({ length: n }, (_value, index) => `Show/e${index}.mkv`));
+      return () => playlistRows(files);
+    }
+  });
+});
+
+test("generated files are laid out in the rows they had before", () => {
+  const random = seeded(584_006);
+  const folders = ["", "A", "B", "A/C", "Season 1", "/x", "season:2"];
+  for (let round = 0; round < 5_000; round += 1) {
+    const files = random.list(8, (index) => ({
+      index,
+      relativePath: random.pick([`${random.pick(folders)}/e${index}.mkv`, `e${index}.mkv`, undefined]),
+      displayName: random.pick([undefined, "", `A/e${index}`, `e${index}`]),
+      name: random.pick([undefined, `e${index}.mkv`]),
+      season: random.pick([null, 1, 2])
+    }));
+    const naming = random.pick([undefined, {}, {
+      groupKey: (file) => file.season === null ? null : `season:${file.season}`,
+      groupLabel: (folder, members) => members.length > 1 ? `${folder} (${members.length})` : null,
+      fileLabel: (file, { grouped }) => grouped && file.index % 2 === 0 ? `Episode ${file.index}` : null
+    }]);
+    assert.deepEqual(playlistRows(files, naming), before.playlistRows(files, naming), JSON.stringify(files));
+  }
+});
+
+/** As much of an element as the playlist touches. */
+class ListElement {
+  dataset = {};
+  children = [];
+  append(...children) { for (const child of children) this.children.push(child); }
+  addEventListener() {}
+  querySelectorAll() { return []; }
+}
+
+/** A `document` whose listeners are called straight from `dispatchEvent`, so that what one throws reaches the test. */
+function playlistPage() {
+  const listeners = new Map();
+  const root = new ListElement();
+  return {
+    readyState: "complete",
+    querySelector: () => root,
+    createElement: () => new ListElement(),
+    addEventListener: (type, listener) => listeners.set(type, [...(listeners.get(type) ?? []), listener]),
+    dispatchEvent: (event) => {
+      for (const listener of listeners.get(event.type) ?? []) listener(event);
+      return true;
+    }
+  };
+}
+
+/** The page the playlist module made its one playlist on. */
+let drawnPage = null;
+
+async function playlistModulePage() {
+  if (!drawnPage) {
+    drawnPage = playlistPage();
+    globalThis.document = drawnPage;
+    await import("../public/components/playlist/playlist.js");
+  }
+  globalThis.document = drawnPage;
+  return drawnPage;
+}
+
+test("the names of the files of the season that starts open are asked for", async () => {
+  const page = await playlistModulePage();
+  let wanted = [];
+  page.addEventListener(MEDIA_INFO_EVENTS.WANT_FILES, (event) => { wanted = event.detail.fileIndexes; });
+  const video = [0, 1, 2, 3].map((index) => ({ index, relativePath: `Show/e${index}.mkv` }));
+  const markers = Object.fromEntries(video.map(({ index }) =>
+    [index, { season: index < 2 ? 1 : 2, episodes: [index + 1], part: null, special: false }]));
+  page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
+    { detail: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } }));
+
+  page.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, { detail: { video } }));
+
+  assert.deepEqual(wanted, [0, 1]);
+});
+
+test("a folder of 200,000 files is drawn without throwing", async () => {
+  const count = 200_000;
+  const page = await playlistModulePage();
+  let wanted = [];
+  page.addEventListener(MEDIA_INFO_EVENTS.WANT_FILES, (event) => { wanted = event.detail.fileIndexes; });
+  const video = Array.from({ length: count }, (_value, index) => ({ index, relativePath: `Show/e${index}.mkv` }));
+  const markers = Object.fromEntries(video.map(({ index }) =>
+    [index, { season: 1, episodes: [index + 1], part: null, special: false }]));
+  page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
+    { detail: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } }));
+
+  withinBackstop(() => page.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, { detail: { video } })));
+
+  assert.equal(wanted.length, count, "the names of every file of the one season, which is in view, are asked for");
 });

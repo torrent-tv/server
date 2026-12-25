@@ -158,7 +158,9 @@ export function episodeEvidenceOf(items) {
     if (title.length === 0) {
       continue;
     }
-    bySeason.set(episode.season, [...(bySeason.get(episode.season) ?? []), title.slice(0, 160)]);
+    const titles = bySeason.get(episode.season) ?? [];
+    titles.push(title.slice(0, 160));
+    bySeason.set(episode.season, titles);
   }
   let best = null;
   for (const [season, titles] of [...bySeason].sort((left, right) => left[0] - right[0])) {
@@ -230,17 +232,28 @@ export function seasonsAgree(items, work) {
  * @returns {number | null}
  */
 export function seasonOf(episode, work) {
-  if (!episode) {
-    return null;
-  }
-  if (episode.special) {
-    return 0;
-  }
-  if (Number.isInteger(episode.season)) {
-    return episode.season;
-  }
+  return seasonResolver(work)(episode);
+}
+
+/**
+ * The rule of `seasonOf` for many pictures of one work, which reads the work's
+ * seasons once.
+ *
+ * @param {{ seasons?: Array<{ number: number }> }} work
+ * @returns {(episode: { season?: number | null, special?: boolean } | null | undefined) => number | null}
+ */
+export function seasonResolver(work) {
   const regular = (work?.seasons ?? []).filter((season) => season.number > 0);
-  return regular.length === 1 ? regular[0].number : null;
+  const sole = regular.length === 1 ? regular[0].number : null;
+  return (episode) => {
+    if (!episode) {
+      return null;
+    }
+    if (episode.special) {
+      return 0;
+    }
+    return Number.isInteger(episode.season) ? episode.season : sole;
+  };
 }
 
 /**
@@ -252,15 +265,35 @@ export function seasonOf(episode, work) {
  * @returns {Array<{ key: string, episodes: number[], part: number | null, special: boolean, titleHint: string }>}
  */
 export function seasonFiles(items, work, season) {
-  return items
-    .filter((item) => seasonOf(item.episode, work) === season)
-    .map((item) => ({
+  return seasonFilesBySeason(items, work).get(season) ?? [];
+}
+
+/**
+ * The pictures of every season, each as `seasonFiles` returns it, in one walk.
+ *
+ * @param {Array<{ fileIndex: number, episode?: object | null }>} items
+ * @param {object} work
+ * @returns {Map<number, ReturnType<typeof seasonFiles>>}
+ */
+export function seasonFilesBySeason(items, work) {
+  const resolve = seasonResolver(work);
+  const bySeason = new Map();
+  for (const item of items) {
+    const season = resolve(item.episode);
+    if (season === null) {
+      continue;
+    }
+    const files = bySeason.get(season) ?? [];
+    files.push({
       key: String(item.fileIndex),
       episodes: item.episode.episodes,
       part: item.episode.part ?? null,
       special: item.episode.special === true,
       titleHint: String(item.episode.titleHint ?? "").slice(0, 160)
-    }));
+    });
+    bySeason.set(season, files);
+  }
+  return bySeason;
 }
 
 /**
@@ -512,11 +545,12 @@ export function playlistNaming(state) {
   const matchOf = (file) => isPlaceholder(file) ? null : state.episodes?.[String(file?.index)] ?? null;
   const seasonsMatched = new Set(Object.values(state.episodes ?? {}).map((match) => match.season));
   const spansSeasons = seasonsMatched.size > 1;
+  const seasonFor = seasonResolver(state.work?.normalized ?? state.work);
   return {
     groupKey(file) {
       const marker = markerOf(file);
       if (!marker) return null;
-      const season = marker?.season ?? matchOf(file)?.season ?? seasonOf(marker, state.work?.normalized ?? state.work);
+      const season = marker?.season ?? matchOf(file)?.season ?? seasonFor(marker);
       return Number.isInteger(season) ? "season:" + season : null;
     },
     fileLabel(file, { grouped }) {

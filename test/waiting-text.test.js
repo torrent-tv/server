@@ -171,3 +171,10 @@ test("the page names the reasons it has text for", () => {
 test("the text of a wait that is not confirmed is exported for the overlay's log line", () => {
   assert.equal(waitingText.UNCONFIRMED_TEXT, NOT_CONFIRMED);
 });
+
+test("the output paths of 200,000 operations are written without throwing (torrent-tv/meta#584)", () => {
+  const operations = Array.from({ length: 200_000 }, () => ({ operation: "copy", track: "video" }));
+  // The second line joins the paths with " • ".
+  const paths = formatWaitingText({ operations }).split("\n")[1].split(" • ");
+  assert.equal(paths.filter((path) => path === "Video output path: copy").length, 200_000);
+});

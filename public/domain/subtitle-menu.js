@@ -63,19 +63,22 @@ export function subtitleMenuItems(entries, statuses = []) {
     languages.set(language.code, group);
   }
 
+  const detailsOf = detailsReader();
   const grouped = [...languages.values()]
     .sort((a, b) => a.unknown - b.unknown || a.name.localeCompare(b.name) || a.code.localeCompare(b.code))
     .flatMap((language) => {
       if (language.tracks.length === 1) {
         const entry = language.tracks[0];
-        const details = trackDetails(entry, language.tracks, false);
+        const details = detailsOf(entry, language.tracks);
         const text = details.length ? `${language.name} (${details.join(" · ")})` : language.name;
         return [trackItem(entry, language.name, [], text, 0)];
       }
       const rows = [heading(`language:${language.code}`, language.name, "language", 0)];
       const sources = groupBy(language.tracks, entry => textOf(entry.source) || "Subtitles")
         .sort((a, b) => sourceRank(a.name) - sourceRank(b.name));
-      for (const source of sources) rows.push(...sourceItems(source.items, language, sources, language.tracks));
+      for (const source of sources) {
+        for (const row of sourceItems(source.items, language, sources, language.tracks, detailsOf)) rows.push(row);
+      }
       return rows;
     });
 
@@ -89,7 +92,7 @@ export function subtitleMenuItems(entries, statuses = []) {
   return [...grouped, ...actions];
 }
 
-function sourceItems(tracks, language, sources, languageTracks) {
+function sourceItems(tracks, language, sources, languageTracks, detailsOf) {
   const source = textOf(tracks[0]?.source) || "Subtitles";
   const localSource = source === "In container" || source === "In torrent";
   const showSource = sources.length > 1 && !localSource && tracks.length > 1;
@@ -105,27 +108,48 @@ function sourceItems(tracks, language, sources, languageTracks) {
     const team = group.name;
     if (teamsDiffer && team && group.items.length > 1) {
       rows.push(heading(`team:${encodeURIComponent(language.code)}:${encodeURIComponent(source)}:${encodeURIComponent(team)}`, team, "team", sourceDepth));
-      rows.push(...trackItems(group.items, language, [...sourceLabels, team], sourceDepth + 1, group.items, false));
+      const members = trackItems(group.items, language, [...sourceLabels, team], sourceDepth + 1, detailsOf);
+      for (const row of members) rows.push(row);
       continue;
     }
     const parentLabels = [...sourceLabels, ...(teamsDiffer && team && group.items.length > 1 ? [team] : [])];
     const collapsedSource = sources.length > 1 && !showSource && group.items.length === 1;
     const comparison = collapsedSource ? languageTracks : teamsDiffer ? tracks : group.items;
-    rows.push(...trackItems(group.items, language, parentLabels, sourceDepth, comparison, teamsDiffer && Boolean(team), collapsedSource));
+    const choices = trackItems(group.items, language, parentLabels, sourceDepth, detailsOf, comparison,
+      teamsDiffer && Boolean(team), collapsedSource);
+    for (const row of choices) rows.push(row);
   }
   return rows;
 }
 
-function trackItems(tracks, language, parentLabels, depth, comparison = tracks, includeTeam = false, includeSource = false) {
+function trackItems(tracks, language, parentLabels, depth, detailsOf, comparison = tracks, includeTeam = false,
+  includeSource = false) {
   return tracks.map(entry => {
-    const details = trackDetails(entry, comparison, includeTeam, includeSource);
+    const details = detailsOf(entry, comparison, includeTeam, includeSource);
     const text = details.join(" · ") || language.name;
     return trackItem(entry, language.name, parentLabels, text, depth);
   });
 }
 
-function trackDetails(entry, comparison, includeTeam, includeSource) {
-  const entries = Array.isArray(comparison) ? comparison : [entry];
+/**
+ * The labels that tell an entry from the others of a compared list. A list is
+ * worked out once for each pair `includeTeam`, `includeSource` it is asked
+ * with, for as long as the reader lives.
+ */
+function detailsReader() {
+  const read = new Map();
+  return (entry, comparison, includeTeam = false, includeSource = false) => {
+    const byFields = read.get(comparison) ?? new Map();
+    read.set(comparison, byFields);
+    const fields = `${includeTeam} ${includeSource}`;
+    const labels = byFields.get(fields) ?? trackDetails(comparison, includeTeam, includeSource);
+    byFields.set(fields, labels);
+    return labels.get(entry);
+  };
+}
+
+/** @returns {Map<object, string[]>} The labels of each entry of the list. */
+function trackDetails(entries, includeTeam, includeSource) {
   const distinguishingFields = [
     ["cueCount", item => Number.isSafeInteger(item.cueCount) && item.cueCount >= 0 ? `${item.cueCount.toLocaleString()} cues` : "", true],
     ["kind", item => subtitleKinds(item).join(" · "), false],
@@ -140,7 +164,7 @@ function trackDetails(entry, comparison, includeTeam, includeSource) {
     ["date", item => uploadDateLabel(item.uploadDate), false],
     ["source", item => textOf(item.source) && item.source !== "In container" && item.source !== "In torrent" ? textOf(item.source) : "", false]
   ];
-  const labels = [];
+  const labels = entries.map(() => []);
   const signatures = entries.map(() => []);
   const addFields = (fields, onlyWhileDuplicates) => {
     for (const [name, valueOf, requireComplete] of fields) {
@@ -150,19 +174,31 @@ function trackDetails(entry, comparison, includeTeam, includeSource) {
       const values = entries.map(item => valueOf(item));
       if (requireComplete && values.some(value => !value)) continue;
       if (new Set(values).size < 2) continue;
-      if (onlyWhileDuplicates && !values.some((value, left) => values.some((other, right) => left < right && value !== other && signatures[left].every((item, index) => item === signatures[right][index])))) continue;
-      values.forEach((value, index) => signatures[index].push(value));
-      const value = valueOf(entry);
-      if (value) labels.push(value);
+      if (onlyWhileDuplicates && !tellsApart(values, signatures)) continue;
+      values.forEach((value, index) => {
+        signatures[index].push(value);
+        if (value) labels[index].push(value);
+      });
     }
   };
   addFields(distinguishingFields, false);
   addFields(fallbackFields, true);
-  return labels;
+  return new Map(entries.map((entry, index) => [entry, labels[index]]));
 }
 
+// Every value of a signature is a string, so its JSON names it exactly.
 function hasDuplicateSignatures(signatures) {
-  return signatures.some((signature, index) => signatures.slice(index + 1).some(other => signature.every((value, valueIndex) => value === other[valueIndex])));
+  return new Set(signatures.map(signature => JSON.stringify(signature))).size < signatures.length;
+}
+
+/** Whether the field has different values for two entries whose signatures are equal. */
+function tellsApart(values, signatures) {
+  const first = new Map();
+  return values.some((value, index) => {
+    const signature = JSON.stringify(signatures[index]);
+    if (!first.has(signature)) first.set(signature, value);
+    return first.get(signature) !== value;
+  });
 }
 
 function subtitleKinds(entry) {

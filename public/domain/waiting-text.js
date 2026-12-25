@@ -280,7 +280,7 @@ export function formatWaitingText(measurements = {}) {
   const details = [];
   const supply = supplyLine(measurements);
   if (supply.length > 0) details.push(supply);
-  details.push(...processing);
+  for (const line of processing) details.push(line);
   // One line per encoder still running. With a single run — every session today
   // — this is the one line it always was. With several, which is what quality
   // switching without an interruption will bring, each says what it is making
