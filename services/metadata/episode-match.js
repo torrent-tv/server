@@ -73,7 +73,12 @@ export function matchSeason(files, season) {
   for (const episode of season.episodes) {
     const title = normalizeTitle(episode.name);
     if (title.length > 0) {
-      byTitle.set(title, [...(byTitle.get(title) ?? []), episode]);
+      const named = byTitle.get(title);
+      if (named) {
+        named.push(episode);
+      } else {
+        byTitle.set(title, [episode]);
+      }
     }
   }
 
@@ -134,7 +139,12 @@ export function matchSeason(files, season) {
   const claims = new Map();
   for (const reading of readings) {
     for (const episode of reading.episodes) {
-      claims.set(episode.number, [...(claims.get(episode.number) ?? []), reading]);
+      const claimants = claims.get(episode.number);
+      if (claimants) {
+        claimants.push(reading);
+      } else {
+        claims.set(episode.number, [reading]);
+      }
     }
   }
   for (const claimants of claims.values()) {

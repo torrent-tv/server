@@ -81,7 +81,7 @@ export class ThePornDbProvider extends MetadataProvider {
       const found = new Map();
       for (const name of (request.names ?? []).slice(0, 4)) {
         for (const scene of await this.#scenes(new URLSearchParams({ parse: name, per_page: "5" }))) {
-          if (matchesAdultNameEvidence({ ...request, names: [name] }, scene)) found.set(scene.id, scene);
+          if (await matchesAdultNameEvidence({ ...request, names: [name] }, scene)) found.set(scene.id, scene);
         }
       }
       if (found.size === 1) return this.#identified([...found.values()][0]);

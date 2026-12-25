@@ -192,4 +192,15 @@ export class MetadataProvider {
   fields(_record) {
     throw new Error("MetadataProvider.fields must be implemented");
   }
+
+  /**
+   * `fields` as the registry asks for it. A source that reads release names to
+   * answer reads them one per turn of the event loop.
+   *
+   * @param {object} record
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async fieldsInTurns(record) {
+    return this.fields(record);
+  }
 }

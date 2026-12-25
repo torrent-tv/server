@@ -62,7 +62,8 @@ export function createProxyClientsStore() {
      */
     upsertClient({ id, baseUrl }) {
       const trimmedId = id.trim();
-      const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+      // The lookbehind tries a run of slashes once, from its start.
+      const normalizedBaseUrl = baseUrl.trim().replace(/(?<!\/)\/+$/, "");
       const existing = clients.get(trimmedId);
       const record = {
         id: trimmedId,

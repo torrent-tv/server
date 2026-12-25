@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { assertLinearTime, seededRandom } from "./fixtures/linear-time.js";
 
 test("disconnected proxy records expire after their idle period", () => {
   const store = createProxyClientsStore();
@@ -52,4 +53,19 @@ test("a reachability report keeps the base URL of a stored proxy and adds no nam
 
   assert.equal(record.baseUrl, "http://192.168.1.7:9090");
   assert.equal("name" in record, false);
+});
+
+test("a base URL of many slashes is trimmed in time in proportion to it", () => {
+  const store = createProxyClientsStore();
+  assertLinearTime((baseUrl) => store.upsertClient({ id: "proxy-1", baseUrl }), (n) => `${"/".repeat(n)}x`, 2_000);
+});
+
+test("a base URL is trimmed as before", () => {
+  const store = createProxyClientsStore();
+  const { text } = seededRandom(583);
+  const named = ["", "/", "////", "http://a", "http://a///", "http://a/b//", " http://a/ ", "http://a/ /", "//x"];
+  const generated = Array.from({ length: 20_000 }, () => text(["/", "/", "a", ":", " ", "\t", "\n", "\u00a0"], 12));
+  for (const baseUrl of [...named, ...generated]) {
+    assert.equal(store.upsertClient({ id: "proxy-1", baseUrl }).baseUrl, baseUrl.trim().replace(/\/+$/, ""), JSON.stringify(baseUrl));
+  }
 });

@@ -11,6 +11,7 @@ import { parseReleaseName } from "../services/metadata/release-name.js";
 import { decideIdentity } from "../services/metadata/identification.js";
 import { rankCandidates } from "../services/metadata/candidate-score.js";
 import { normalizeTitle } from "../services/metadata/title.js";
+import { assertLinearTime, seededRandom } from "./fixtures/linear-time.js";
 
 test("two spellings of one title compare equal", () => {
   assert.equal(normalizeTitle("Agatha Christie`s Poirot"), normalizeTitle("Agatha Christie's Poirot"));
@@ -252,4 +253,33 @@ test("a work whose alternative titles hold the searched spelling is identified b
   );
   assert.equal(decideByAlternativeTitles({ checked: [], queries, uncheckedRemain: true }).status, "undetermined");
   assert.equal(decideByAlternativeTitles({ checked: [{ candidate: candidate(5), titles: ["Other"] }], queries, uncheckedRemain: false }).status, "not-found");
+});
+
+test("a title with a long run of combining marks is normalized in time in proportion to it", () => {
+  assertLinearTime(normalizeTitle, (n) => `а${"\u0301\u0316".repeat(n / 2)}`, 4_000);
+});
+
+test("generated titles with marks and compatibility characters are normalized as before", () => {
+  const previous = (text) => String(text ?? "")
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/['’‘`´ʼ]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  const parts = [
+    "a", "A", "ä", "é", "й", "ё", "Й", "İ", "ί", "한", "ﬁ", "①", "½", "㎒", "Ａ", "_", "-", " ", "1", "&",
+    "'", "’", "‘", "`", "´", "ʼ",
+    "\u0301", "\u0316", "\u0308", "\u0306", "\u0345", "\u0903", "\u093e", "\u20dd", "\u0f73", "\u0f81",
+    "\u037a", "\u309b", "\uff9e", "\u3099", "\u0e33"
+  ];
+  const { text } = seededRandom(583);
+  for (const title of ["", "Nausicaä", "Nausicaa\u0308", "Кутузов й", "a\u0316\u0301b", null, undefined]) {
+    assert.equal(normalizeTitle(title), previous(title), JSON.stringify(title));
+  }
+  for (let count = 0; count < 20_000; count += 1) {
+    const title = text(parts, 12);
+    assert.equal(normalizeTitle(title), previous(title), JSON.stringify(title));
+  }
 });

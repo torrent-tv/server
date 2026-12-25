@@ -21,7 +21,7 @@
 import { decideByAlternativeTitles, decideByEpisodeTitles, decideIdentity, preferYearMatches } from "./identification.js";
 import { rankCandidates } from "./candidate-score.js";
 import { matchSeason } from "./episode-match.js";
-import { parseReleaseName } from "./release-name.js";
+import { readReleaseNames } from "./read-release-name.js";
 import { MetadataUnavailableError } from "./RequestGate.js";
 import { providerFailure } from "./provider-diagnostics.js";
 import { normalizeTitle } from "./title.js";
@@ -205,7 +205,7 @@ export class MetadataService {
   async identifyTransliterated({ names, kindHint, subtitleEvidence = null, language, signal }) {
     const diagnostics = { mode: "transliteration", searches: [], candidates: [], checked: [], selection: null };
     if (!this.#source) return { status: "unavailable", diagnostics };
-    const readings = names.map(parseReleaseName);
+    const readings = await readReleaseNames(names);
     const years = [...new Set([...readings.map(reading => reading.years?.from), ...(subtitleEvidence?.years ?? [])].filter(Number.isInteger))];
     const titles = [...new Set(readings.flatMap(reading => reading.titles).map(normalizeTitle))];
     const latin = titles.filter(title => /^[a-z0-9 ]+$/u.test(title));
@@ -368,14 +368,15 @@ export class MetadataService {
 
   async identify({ names, kindHint, episodeEvidence = null, durationSeconds = null, torrentCreatedAt = null, episodeNumbers = [], audioLanguages = [], statedYears: sourceYears = [], language, signal }) {
     if (episodeEvidence) {
-      episodeEvidence = { ...episodeEvidence, titles: episodeEvidence.titles.filter(title => parseReleaseName(title).titles.length > 0) };
+      const evidenceReadings = await readReleaseNames(episodeEvidence.titles);
+      episodeEvidence = { ...episodeEvidence, titles: episodeEvidence.titles.filter((_, index) => evidenceReadings[index].titles.length > 0) };
       if (!episodeEvidence.titles.length) episodeEvidence = null;
     }
     if (!this.#source) {
       return { status: "unavailable", diagnostics: { stages: [{ name: "search", status: "unavailable" }] } };
     }
     const hasDuration = Number.isFinite(durationSeconds) && durationSeconds > 0;
-    const readings = names.map(parseReleaseName);
+    const readings = await readReleaseNames(names);
     const hasSupplementalEvidence = Boolean(hasDuration || episodeNumbers.length || audioLanguages.length || episodeEvidence ||
       readings.some((reading) => reading.titles.some((title) => /\p{Script=Cyrillic}/u.test(title))));
     const deadlineAt = this.#now() + (hasSupplementalEvidence ? EVIDENCE_REQUEST_BUDGET_MS : REQUEST_BUDGET_MS);

@@ -1,4 +1,4 @@
-import { normalizeTitle } from "./title.js";
+import { MAX_NAME_LENGTH, normalizeTitle } from "./title.js";
 
 const LETTERS = {
   а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "(?:yo|jo|e)",
@@ -28,6 +28,9 @@ export function matchesRussianTransliteration(latin, russian) {
   const mixedScriptTitle = russianLookalikeTitle(latin);
   if (mixedScriptTitle && mixedScriptTitle === normalizedRussian) return true;
   if (!/^[a-z0-9 ]+$/u.test(normalizeTitle(latin))) return false;
+  // NFC orders a run of combining marks in quadratic time, and the marks cannot
+  // be removed here: `й` and `ё` are composed from them.
+  if (String(russian).length > MAX_NAME_LENGTH) return false;
   const pattern = [...String(russian).normalize("NFC").toLowerCase()].map(letter => {
     if (Object.hasOwn(LETTERS, letter)) return LETTERS[letter];
     if (/[a-z0-9]/u.test(letter)) return letter;

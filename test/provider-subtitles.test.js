@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { SubtitleService, validateSubtitleQuery } from "../services/subtitles/SubtitleService.js";
 import { OpenSubtitles } from "../services/subtitles/OpenSubtitles.js";
@@ -7,6 +8,7 @@ import { SubtitleProvider } from "../services/subtitles/SubtitleProvider.js";
 import { MetadataCache } from "../services/metadata/MetadataCache.js";
 import { ProviderHttp, retryAt } from "../services/subtitles/ProviderHttp.js";
 import { subtitleVtt } from "../services/subtitles/convert.js";
+import { assertLinearTime, seededRandom } from "./fixtures/linear-time.js";
 import { filterSubtitleOffers, providerSubtitleLabel, providerSubtitleQuery } from "../public/domain/provider-subtitles.js";
 import { ProviderSubtitles } from "../public/components/loading/ProviderSubtitles.js";
 import { RequestGate } from "../services/metadata/RequestGate.js";
@@ -334,4 +336,191 @@ test("OpenSubtitles receives numeric IMDb IDs without redirect-producing leading
   } });
   await provider.search({ kind: "movie", tmdbId: 1368, imdbId: "tt0083944" });
   assert.equal(address.search, "?imdb_id=83944&type=movie");
+});
+
+const assFile = (body) => Buffer.from(`[Events]\n${body}\n`);
+const assDialogue = (...lines) => assFile(`Format: Start, End, Text\n${lines.join("\n")}`);
+const cueOf = (text, second = 1) => `Dialogue: 0:00:0${second}.00,0:00:0${second + 1}.00,${text}`;
+const convertAss = (bytes) => subtitleVtt(bytes, "film.ass");
+
+test("a drawing check over a long run of opening braces takes time in proportion to it", () => {
+  assertLinearTime(convertAss, (n) => assDialogue(cueOf(`${"{".repeat(n)}}`), cueOf("plain", 3)), 2_000);
+});
+
+test("removing override blocks from a long unclosed run takes time in proportion to it", () => {
+  assertLinearTime(convertAss, (n) => assDialogue(cueOf(`${"{".repeat(n)}a`)), 2_000);
+});
+
+test("a long Format line with many dialogue lines converts in time in proportion to them", () => {
+  assertLinearTime(convertAss, (n) => assFile([
+    `Format: ${"x,".repeat(n / 2)}start,end,text`,
+    ...Array(n / 2).fill("Dialogue:"),
+    `Dialogue: ${",".repeat(n / 2)}0:00:01.00,0:00:02.00,hello`
+  ].join("\n")), 4_000);
+});
+
+test("override blocks, drawings and unclosed braces give the cues they gave", () => {
+  const rows = [
+    ["{\\an8}top {\\i1}words{\\i0}", "top words"],
+    ["x{\\pos(1,2)}y", "xy"],
+    ["{\\p0}kept", "kept"],
+    ["open {never closed", "open {never closed"],
+    ["a}b{c}d", "a}bd"],
+    ["{a{b}c", "c"],
+    ["{\\p1}m 0 0 l 10{\\p0}", null],
+    ["{\\p1 never closed", null],
+    ["{{\\p1}tail", null],
+    ["}{\\p4", null]
+  ];
+  for (const [text, shown] of rows) {
+    const vtt = convertAss(assDialogue(cueOf(text), cueOf("after", 3)));
+    const first = shown === null ? "" : `00:00:01.000 --> 00:00:02.000\n${shown}\n\n`;
+    assert.equal(vtt, `WEBVTT\n\n${first}00:00:03.000 --> 00:00:04.000\nafter\n`, text);
+  }
+});
+
+test("columns are found by name at every Format line", () => {
+  const vtt = convertAss(assFile([
+    "Format: End, Start, start, Text",
+    "Dialogue: 0:00:02.00,0:00:01.00,0:00:09.00,first",
+    "Format: Start, End, Text",
+    "Dialogue: 0:00:03.00,0:00:04.00,second"
+  ].join("\n")));
+  assert.equal(vtt, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nfirst\n\n00:00:03.000 --> 00:00:04.000\nsecond\n");
+  assert.throws(() => convertAss(assFile("Format: End, Text\nDialogue: 0:00:02.00,x")), /no supported text cues/u);
+});
+
+/** The ASS conversion as it was before the change. */
+function previousAss(text) {
+  const cues = [];
+  let columns = null;
+  let events = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*\[.*\]\s*$/u.test(line)) { events = /^\s*\[Events\]\s*$/iu.test(line); continue; }
+    if (!events) continue;
+    if (/^\s*Format:/iu.test(line)) { columns = line.split(":").slice(1).join(":").split(",").map(c => c.trim().toLowerCase()); continue; }
+    if (!columns || !/^\s*Dialogue:/iu.test(line) || columns.at(-1) !== "text") continue;
+    const fields = line.replace(/^\s*Dialogue:/iu, "").split(",");
+    const start = fields[columns.indexOf("start")]?.trim();
+    const end = fields[columns.indexOf("end")]?.trim();
+    if (!/^\d+:\d{2}:\d{2}\.\d{1,2}$/u.test(start ?? "") || !/^\d+:\d{2}:\d{2}\.\d{1,2}$/u.test(end ?? "")) continue;
+    const stamp = t => { const [h, m, s] = t.split(":"); return `${h.padStart(2, "0")}:${m}:${s.padEnd(6, "0")}`; };
+    const raw = fields.slice(columns.length - 1).join(",");
+    if (/\{[^}]*\\p[1-9]/u.test(raw)) continue;
+    const clean = raw.replace(/\{[^}]*\}/gu, "").replace(/\\[Nn]/gu, "\n").replace(/\\h/gu, " ");
+    const escaped = clean.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+    if (clean.trim()) cues.push(`${stamp(start)} --> ${stamp(end)}\n${escaped}`);
+  }
+  return cues.length ? `WEBVTT\n\n${cues.join("\n\n")}\n` : "no cues";
+}
+
+test("generated ASS files convert as they did before", () => {
+  const { below, pick, text } = seededRandom(583);
+  const parts = ["{", "{", "}", "}", "\\", "p", "P", "0", "1", "9", "\\p", "\\p1", "\\p0", "{\\p1}", "{\\an8}",
+    "\\N", "\\n", "\\h", ",", ":", "a", " ", "&", "<", ">", "[", "]", "start", "end", "text", "Format:", "Dialogue:"];
+  const names = ["Layer", "Start", " end ", "End", "start", "Style", "TEXT", "x", ""];
+  const times = ["0:00:01.00", "0:00:02.5", "12:34:56.78", " 0:00:03.00 ", "1:2", ""];
+  let converted = 0;
+  let refused = 0;
+  for (let file = 0; file < 3_000; file += 1) {
+    const lines = ["[Events]"];
+    let columns = [];
+    for (let count = below(8) + 1; count > 0; count -= 1) {
+      if (!columns.length || below(5) === 0) {
+        columns = Array.from({ length: below(4) }, () => pick(names));
+        if (below(5) > 0) columns.splice(below(columns.length + 1), 0, "Start");
+        if (below(5) > 0) columns.splice(below(columns.length + 1), 0, "End");
+        if (below(8) > 0) columns.push("Text");
+        lines.push(`${pick(["Format:", "  format:", "FORMAT: "])}${columns.join(",")}`);
+      }
+      const fields = columns.slice(0, -1).map((name) => (/start|end/iu.test(name) ? pick(times) : pick(["", "0", "Default"])));
+      if (below(10) === 0) fields.pop();
+      lines.push(`${pick(["Dialogue:", " dialogue: ", "Comment:"])}${[...fields, text(parts, 10)].join(",")}`);
+      if (below(20) === 0) lines.push(pick(["[V4+ Styles]", "[Events]", "junk"]));
+    }
+    const source = lines.join("\n");
+    const expected = previousAss(source);
+    let actual;
+    try {
+      actual = convertAss(Buffer.from(source));
+      converted += 1;
+    } catch (error) {
+      assert.match(error.message, /no supported text cues/u);
+      actual = "no cues";
+      refused += 1;
+    }
+    assert.equal(actual, expected, source);
+  }
+  assert.ok(converted > 0 && refused > 0, `${converted} converted, ${refused} without cues`);
+});
+
+test("generated braces and line ends lose the override blocks the old expression removed", () => {
+  const { text } = seededRandom(5831);
+  // U+2028 and U+2029 end a line inside one Dialogue text; a line feed ends the text itself.
+  const parts = ["{", "{", "}", "}", "a", "b", " ", "\u2028", "\u2029", "\n"];
+  let openAfterLastClose = 0;
+  for (let file = 0; file < 3_000; file += 1) {
+    const body = text(parts, 30);
+    const source = assDialogue(cueOf(body), cueOf("after", 3));
+    if (body.lastIndexOf("{") > body.lastIndexOf("}")) openAfterLastClose += 1;
+    assert.equal(convertAss(source), previousAss(source.toString("utf8")), JSON.stringify(body));
+  }
+  assert.ok(openAfterLastClose > 0);
+});
+
+/** The largest subtitle file the download route reads (`ProviderHttp.file`). */
+const FILE_LIMIT = 4 * 1024 * 1024;
+
+/**
+ * Run in its own process, so that the peak of its memory is that of one conversion. The file is one ASS dialogue
+ * text that repeats `unit` up to the route's limit.
+ */
+const CONVERT_AT_LIMIT = `
+  import { existsSync, readFileSync } from "node:fs";
+  const [moduleUrl, size, unit] = process.argv.slice(1);
+  const { subtitleVtt } = await import(moduleUrl);
+  const head = "[Events]\\nFormat: Start, End, Text\\nDialogue: 0:00:01.00,0:00:02.00,";
+  const tail = "\\nDialogue: 0:00:03.00,0:00:04.00,plain\\n";
+  const bytes = Buffer.alloc(Number(size));
+  bytes.fill(unit);
+  bytes.write(head, 0);
+  bytes.write(tail, bytes.length - tail.length);
+  subtitleVtt(bytes, "film.ass");
+  // Linux carries maxRSS over exec, so there it starts at the resident memory of this test file's process, which
+  // would hide a smaller peak of the child. VmHWM belongs to the child's own memory. Both are in KiB.
+  const peak = existsSync("/proc/self/status")
+    ? /^VmHWM:\\s*(\\d+) kB/mu.exec(readFileSync("/proc/self/status", "utf8"))[1]
+    : process.resourceUsage().maxRSS;
+  process.stdout.write(String(peak));
+`;
+
+function peakMib(unit) {
+  const child = spawnSync(process.execPath, [
+    "--input-type=module", "--eval", CONVERT_AT_LIMIT,
+    new URL("../services/subtitles/convert.js", import.meta.url).href, String(FILE_LIMIT), unit
+  ], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(child.status, 0, `${child.signal ?? child.status}: ${child.stderr?.slice(-2000)}`);
+  return Number(child.stdout) / 1024;
+}
+
+function assertPeakNearPlainText(unit, mostAddedMib) {
+  const plain = peakMib("a");
+  const peak = peakMib(unit);
+  assert.ok(peak - plain < mostAddedMib,
+    `${JSON.stringify(unit)} peaked at ${Math.round(peak)} MiB, a plain text of the same length at ${Math.round(plain)} MiB`);
+}
+
+// Measured 2026-12-25 on an Apple M5 Pro, 5 runs each, peak in MiB, on macOS with Node 24.23.0 and in Linux with Node
+// 24.22.3 (design.md S2 has the table of the replacements). `{}` repeated: plain text 55 and 62, the code 57 and 68,
+// with a replacement callback per match 344 to 345 and 338 to 339. The bound is the geometric mean of the most the code
+// adds to the plain text, 6, and the least the callback adds, 276.
+test("converting a file of empty override blocks takes memory near that of plain text", () => {
+  assertPeakNearPlainText("{}", 40);
+});
+
+// `}` repeated, same measurement: plain text 55 and 62, the code 58 to 59 and 70, with a drawing check that splits the
+// text at every `}` 118 to 119 and 114. The bound is half of the 63 the split adds to the plain text on macOS; in Linux
+// the split adds 52 and the code 8.
+test("converting a file of closing braces takes memory near that of plain text", () => {
+  assertPeakNearPlainText("}", 32);
 });

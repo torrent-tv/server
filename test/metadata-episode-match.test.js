@@ -19,6 +19,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { matchSeason } from "../services/metadata/episode-match.js";
+import { normalizeTitle } from "../services/metadata/title.js";
+import { assertLinearTime, seededRandom } from "./fixtures/linear-time.js";
 
 const poirot = JSON.parse(readFileSync(new URL("./fixtures/poirot.json", import.meta.url), "utf8"));
 
@@ -154,4 +156,109 @@ test("two files claiming one episode are both ambiguous", () => {
     season
   );
   assert.deepEqual(matches.map((one) => one.status), ["ambiguous", "ambiguous"]);
+});
+
+test("many files claiming one episode are matched in time in proportion to them", () => {
+  assertLinearTime(
+    (files) => matchSeason(files, { number: 1, name: "", episodes: [episode(1, "One")] }),
+    (n) => Array.from({ length: n }, (_, index) => ({ key: String(index), episodes: [1] })),
+    2_000
+  );
+});
+
+test("many episodes of one name are matched in time in proportion to them", () => {
+  assertLinearTime(
+    (season) => matchSeason([], season),
+    (n) => ({ number: 1, name: "", episodes: Array.from({ length: n }, (_, index) => episode(index + 1, "Homecoming")) }),
+    2_000
+  );
+});
+
+/** `matchSeason` as it was before the change. */
+function previousMatchSeason(files, season) {
+  const byNumber = new Map(season.episodes.map((one) => [one.number, one]));
+  const byTitle = new Map();
+  for (const one of season.episodes) {
+    const title = normalizeTitle(one.name);
+    if (title.length > 0) byTitle.set(title, [...(byTitle.get(title) ?? []), one]);
+  }
+  let renumbered = false;
+  const readings = files.map((file) => {
+    const title = normalizeTitle(file.titleHint ?? "");
+    const titled = title.length > 0 ? (byTitle.get(title) ?? []) : [];
+    if (titled.length > 1) return { file, status: "ambiguous", episodes: [] };
+    const titleEpisode = titled[0] ?? null;
+    const numbers = Array.isArray(file.episodes) ? file.episodes : [];
+    if (file.part != null || file.special) {
+      if (file.part != null && titleEpisode && !(numbers.length === 1 && numbers[0] === titleEpisode.number)) renumbered = true;
+      return titleEpisode ? { file, status: "strong", episodes: [titleEpisode] } : { file, status: "unmatched", episodes: [] };
+    }
+    if (numbers.length > 1) {
+      const episodes = numbers.map((number) => byNumber.get(number));
+      if ((titleEpisode && !episodes.includes(titleEpisode)) || !episodes.every(Boolean)) {
+        renumbered = true;
+        return { file, status: "unmatched", episodes: [] };
+      }
+      return { file, status: "provisional", episodes };
+    }
+    const numbered = numbers.length === 1 ? (byNumber.get(numbers[0]) ?? null) : null;
+    if (titleEpisode) {
+      if (titleEpisode !== numbered) renumbered = true;
+      return { file, status: "strong", episodes: [titleEpisode] };
+    }
+    if (!numbered) {
+      renumbered = true;
+      return { file, status: "unmatched", episodes: [] };
+    }
+    return { file, status: "provisional", episodes: [numbered] };
+  });
+  if (renumbered) {
+    for (const reading of readings) {
+      if (reading.status === "provisional") {
+        reading.status = "unmatched";
+        reading.episodes = [];
+      }
+    }
+  }
+  const claims = new Map();
+  for (const reading of readings) {
+    for (const one of reading.episodes) claims.set(one.number, [...(claims.get(one.number) ?? []), reading]);
+  }
+  for (const claimants of claims.values()) {
+    if (claimants.length < 2) continue;
+    const parts = claimants.map((reading) => reading.file.part);
+    if (!(parts.every((part) => part != null) && new Set(parts).size === parts.length)) {
+      for (const reading of claimants) {
+        reading.status = "ambiguous";
+        reading.episodes = [];
+      }
+    }
+  }
+  return readings.map((reading) => ({
+    key: reading.file.key,
+    status: reading.status === "strong" || reading.status === "provisional" ? "matched" : reading.status,
+    episodes: reading.episodes.map((one) => ({ number: one.number, name: one.name, still: one.still })),
+    part: reading.file.part ?? null
+  }));
+}
+
+test("generated seasons are matched as before", () => {
+  const { below, pick } = seededRandom(583);
+  const names = ["One", "one!", "Two", "Three", "Four", "Pilot", "", "Ünder", "Under"];
+  const number = () => below(5) + 1;
+  const statuses = new Set();
+  for (let count = 0; count < 5_000; count += 1) {
+    const season = { number: 1, name: "", episodes: Array.from({ length: below(5) }, (_, index) => episode(index + 1, pick(names))) };
+    const files = Array.from({ length: below(5) + 1 }, (_, index) => ({
+      key: String(index),
+      episodes: pick([[], [number()], [number()], [number()], [number(), number()]]),
+      part: pick([null, null, null, null, 1, 2]),
+      special: below(8) === 0,
+      titleHint: pick(["", "", "", ...names])
+    }));
+    const matches = matchSeason(files, season);
+    assert.deepEqual(matches, previousMatchSeason(files, season), JSON.stringify({ files, season }));
+    for (const match of matches) statuses.add(match.status);
+  }
+  assert.deepEqual([...statuses].sort(), ["ambiguous", "matched", "unmatched"]);
 });
