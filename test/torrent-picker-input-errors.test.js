@@ -44,7 +44,11 @@ async function mountPicker({ search = "" } = {}) {
     validationMessage = "";
     reported = [];
     setCustomValidity(message) { this.validationMessage = String(message); }
-    reportValidity() { this.reported.push(this.validationMessage); return this.validationMessage === ""; }
+    reportValidity() {
+      this.reported.push(this.validationMessage);
+      this.dispatchEvent(new Event("fixture:reported-validity"));
+      return this.validationMessage === "";
+    }
   }
   class Dialog extends Node {
     get open() { return this.hasAttribute("open"); }
@@ -88,21 +92,53 @@ async function mountPicker({ search = "" } = {}) {
   document.addEventListener(TORRENT_EVENTS.FILE_DETAILS_READY, event => seen.files.push(event.detail));
   document.addEventListener(TORRENT_EVENTS.MAGNET_READY, event => seen.magnets.push(event.detail));
 
-  await import(`../public/components/torrent/torrent.js?run=${runs++}`);
-  const settle = () => new Promise(resolve => setTimeout(resolve, 25));
-  await settle();
+  // Register before the action: rejection via constraint validation may be
+  // synchronous, while FILE_DETAILS_READY follows asynchronous byte hashing.
+  // Each test owns these globals until the actual terminal outcome, not until
+  // an arbitrary sleep that may expire before the next fixture replaces them.
+  const awaitOutcome = async start => {
+    const signals = [[document, TORRENT_EVENTS.FILE_DETAILS_READY], [document, TORRENT_EVENTS.MAGNET_READY],
+      [document, ERROR_EVENTS.SHOW], [fileInput, "fixture:reported-validity"], [magnetInput, "fixture:reported-validity"]];
+    let complete;
+    let timeout;
+    const outcome = new Promise((resolve, reject) => {
+      complete = resolve;
+      timeout = setTimeout(() => reject(new Error("Picker did not produce a terminal outcome within 2000ms")), 2000);
+    });
+    for (const [target, event] of signals) target.addEventListener(event, complete);
+    try {
+      await Promise.all([outcome, Promise.resolve().then(start)]);
+    } finally {
+      clearTimeout(timeout);
+      for (const [target, event] of signals) target.removeEventListener(event, complete);
+    }
+  };
+  const restore = () => {
+    for (const key of keys) {
+      if (saved[key]) Object.defineProperty(globalThis, key, saved[key]);
+      else delete globalThis[key];
+    }
+  };
+  const bootstrap = () => import(`../public/components/torrent/torrent.js?run=${runs++}`);
+  try {
+    if (search) await awaitOutcome(bootstrap);
+    else await bootstrap();
+  } catch (error) {
+    restore();
+    throw error;
+  }
 
-  const drop = files => {
+  const drop = files => awaitOutcome(() => {
     const event = new Event("drop", { cancelable: true });
     Object.defineProperty(event, "dataTransfer", { value: { files } });
     document.dispatchEvent(event);
-  };
-  const choose = files => {
+  });
+  const choose = files => awaitOutcome(() => {
     fileInput.files = files;
     const event = new Event("change");
     Object.defineProperty(event, "currentTarget", { value: fileInput });
     fileInput.dispatchEvent(event);
-  };
+  });
   const clickInput = () => {
     const event = new Event("click");
     Object.defineProperty(event, "currentTarget", { value: fileInput });
@@ -115,13 +151,7 @@ async function mountPicker({ search = "" } = {}) {
     Object.defineProperty(event, "target", { value: document });
     document.dispatchEvent(event);
   };
-  const restore = () => {
-    for (const key of keys) {
-      if (saved[key]) Object.defineProperty(globalThis, key, saved[key]);
-      else delete globalThis[key];
-    }
-  };
-  return { fileInput, magnetInput, form, seen, drop, choose, clickInput, clickDemo, paste, settle, restore };
+  return { fileInput, magnetInput, form, seen, drop, choose, clickInput, clickDemo, paste, restore };
 }
 
 function assertReportedInline(picker, expectedMessage) {
@@ -138,8 +168,7 @@ function assertReportedInline(picker, expectedMessage) {
 test("dropping a .mkv is reported on the file input and does not dispatch ERROR:SHOW", async () => {
   const picker = await mountPicker();
   try {
-    picker.drop([new File(["x"], "movie.mkv", { type: "video/x-matroska" })]);
-    await picker.settle();
+    await picker.drop([new File(["x"], "movie.mkv", { type: "video/x-matroska" })]);
     assertReportedInline(picker, "Only .torrent files are accepted.");
   } finally { picker.restore(); }
 });
@@ -147,8 +176,7 @@ test("dropping a .mkv is reported on the file input and does not dispatch ERROR:
 test("choosing a .mkv in the file dialog is reported on the file input", async () => {
   const picker = await mountPicker();
   try {
-    picker.choose([new File(["x"], "movie.mkv", { type: "video/x-matroska" })]);
-    await picker.settle();
+    await picker.choose([new File(["x"], "movie.mkv", { type: "video/x-matroska" })]);
     assertReportedInline(picker, "Only .torrent files are accepted.");
   } finally { picker.restore(); }
 });
@@ -156,8 +184,7 @@ test("choosing a .mkv in the file dialog is reported on the file input", async (
 test("a .torrent that does not parse is reported on the file input", async () => {
   const picker = await mountPicker();
   try {
-    picker.drop([new File(["this is not bencode"], "broken.torrent")]);
-    await picker.settle();
+    await picker.drop([new File(["this is not bencode"], "broken.torrent")]);
     assertReportedInline(picker, "Could not parse torrent file.");
   } finally { picker.restore(); }
 });
@@ -165,7 +192,6 @@ test("a .torrent that does not parse is reported on the file input", async () =>
 test("a bad ?torrent= base64 is reported on the file input", async () => {
   const picker = await mountPicker({ search: "?torrent=%25%25not-base64%25%25" });
   try {
-    await picker.settle();
     assertReportedInline(picker);
   } finally { picker.restore(); }
 });
@@ -174,8 +200,7 @@ test("a valid .torrent still proceeds as before", async () => {
   const picker = await mountPicker();
   try {
     const file = new File([validTorrentBytes()], "a.torrent", { type: "application/x-bittorrent" });
-    picker.drop([file]);
-    await picker.settle();
+    await picker.drop([file]);
     assert.equal(picker.seen.files.length, 1, "FILE_DETAILS_READY is dispatched once");
     assert.equal(picker.seen.files[0].file, file);
     assert.ok(picker.seen.files[0].torrentBytes instanceof Uint8Array);
@@ -188,11 +213,9 @@ test("a valid .torrent still proceeds as before", async () => {
 test("a valid .torrent clears the message an earlier wrong file left", async () => {
   const picker = await mountPicker();
   try {
-    picker.drop([new File(["x"], "movie.mkv")]);
-    await picker.settle();
+    await picker.drop([new File(["x"], "movie.mkv")]);
     assert.notEqual(picker.fileInput.validationMessage, "", "the wrong file is reported first");
-    picker.drop([new File([validTorrentBytes()], "a.torrent", { type: "application/x-bittorrent" })]);
-    await picker.settle();
+    await picker.drop([new File([validTorrentBytes()], "a.torrent", { type: "application/x-bittorrent" })]);
     assert.equal(picker.seen.files.length, 1);
     assert.equal(picker.fileInput.validationMessage, "", "a good file clears the earlier message");
   } finally { picker.restore(); }
@@ -210,7 +233,6 @@ test("the magnet field keeps its constraint validation", async () => {
 
     picker.magnetInput.value = MAGNET;
     picker.magnetInput.dispatchEvent(new Event("input"));
-    await picker.settle();
     assert.equal(picker.magnetInput.validationMessage, "");
     assert.equal(picker.seen.magnets.length, 1);
     assert.equal(picker.seen.magnets[0].magnetUri, MAGNET);
@@ -229,12 +251,10 @@ for (const [label, makeFile] of BAD_FILES) {
   test(`after ${label}, a magnet typed into the field still starts`, async () => {
     const picker = await mountPicker();
     try {
-      picker.drop([makeFile()]);
-      await picker.settle();
+      await picker.drop([makeFile()]);
       assert.notEqual(picker.fileInput.validationMessage, "");
       picker.magnetInput.value = MAGNET;
       picker.magnetInput.dispatchEvent(new Event("input"));
-      await picker.settle();
       assert.equal(picker.seen.magnets.length, 1, "MAGNET_READY is dispatched");
       assert.equal(picker.seen.magnets[0].magnetUri, MAGNET);
     } finally { picker.restore(); }
@@ -243,8 +263,8 @@ for (const [label, makeFile] of BAD_FILES) {
   test(`after ${label}, pressing Enter / Play magnet in the field still submits`, async () => {
     const picker = await mountPicker();
     try {
-      picker.drop([makeFile()]);
-      await picker.settle();
+      await picker.drop([makeFile()]);
+
       picker.magnetInput.value = MAGNET;
       picker.form.requestSubmit();
       assert.equal(picker.seen.magnets.length, 1, "MAGNET_READY is dispatched");
@@ -254,10 +274,9 @@ for (const [label, makeFile] of BAD_FILES) {
   test(`after ${label}, a pasted magnet still starts`, async () => {
     const picker = await mountPicker();
     try {
-      picker.drop([makeFile()]);
-      await picker.settle();
+      await picker.drop([makeFile()]);
+
       picker.paste(MAGNET);
-      await picker.settle();
       assert.equal(picker.seen.magnets.length, 1, "MAGNET_READY is dispatched");
       assert.equal(picker.seen.magnets[0].magnetUri, MAGNET);
     } finally { picker.restore(); }
@@ -266,10 +285,9 @@ for (const [label, makeFile] of BAD_FILES) {
   test(`after ${label}, the demo button still starts the demo`, async () => {
     const picker = await mountPicker();
     try {
-      picker.drop([makeFile()]);
-      await picker.settle();
+      await picker.drop([makeFile()]);
+
       picker.clickDemo();
-      await picker.settle();
       assert.equal(picker.seen.magnets.length, 1, "MAGNET_READY is dispatched");
       assert.match(picker.seen.magnets[0].magnetUri, /^magnet:\?xt=urn:btih:08ada5a7/);
     } finally { picker.restore(); }
@@ -278,11 +296,10 @@ for (const [label, makeFile] of BAD_FILES) {
   test(`after ${label}, choosing a new .torrent via the dialog works`, async () => {
     const picker = await mountPicker();
     try {
-      picker.drop([makeFile()]);
-      await picker.settle();
+      await picker.drop([makeFile()]);
+
       picker.clickInput();
-      picker.choose([goodTorrent()]);
-      await picker.settle();
+      await picker.choose([goodTorrent()]);
       assert.equal(picker.seen.files.length, 1);
       assert.equal(picker.fileInput.validationMessage, "");
     } finally { picker.restore(); }
@@ -292,10 +309,9 @@ for (const [label, makeFile] of BAD_FILES) {
 test("after a wrong file, dropping a new .torrent works", async () => {
   const picker = await mountPicker();
   try {
-    picker.drop([badFile()]);
-    await picker.settle();
-    picker.drop([goodTorrent()]);
-    await picker.settle();
+    await picker.drop([badFile()]);
+
+    await picker.drop([goodTorrent()]);
     assert.equal(picker.seen.files.length, 1);
   } finally { picker.restore(); }
 });
@@ -303,11 +319,9 @@ test("after a wrong file, dropping a new .torrent works", async () => {
 test("after a bad ?torrent=, a magnet typed into the field still starts", async () => {
   const picker = await mountPicker({ search: "?torrent=%25%25not-base64%25%25" });
   try {
-    await picker.settle();
     assert.notEqual(picker.fileInput.validationMessage, "");
     picker.magnetInput.value = MAGNET;
     picker.magnetInput.dispatchEvent(new Event("input"));
-    await picker.settle();
     assert.equal(picker.seen.magnets.length, 1);
   } finally { picker.restore(); }
 });
@@ -315,9 +329,8 @@ test("after a bad ?torrent=, a magnet typed into the field still starts", async 
 test("after a bad ?torrent=, the demo button still starts the demo", async () => {
   const picker = await mountPicker({ search: "?torrent=%25%25not-base64%25%25" });
   try {
-    await picker.settle();
+
     picker.clickDemo();
-    await picker.settle();
     assert.equal(picker.seen.magnets.length, 1);
   } finally { picker.restore(); }
 });
@@ -325,10 +338,9 @@ test("after a bad ?torrent=, the demo button still starts the demo", async () =>
 test("after a bad ?torrent=, choosing a new .torrent works", async () => {
   const picker = await mountPicker({ search: "?torrent=%25%25not-base64%25%25" });
   try {
-    await picker.settle();
+
     picker.clickInput();
-    picker.choose([goodTorrent()]);
-    await picker.settle();
+    await picker.choose([goodTorrent()]);
     assert.equal(picker.seen.files.length, 1);
   } finally { picker.restore(); }
 });
@@ -339,7 +351,6 @@ test("a ?magnet= link starts through the form on a clean picker", async () => {
   // the same page load, since it returns before ?torrent= is read).
   const picker = await mountPicker({ search: `?magnet=${encodeURIComponent(MAGNET)}` });
   try {
-    await picker.settle();
     assert.equal(picker.seen.magnets.length, 1);
     assert.equal(picker.seen.magnets[0].magnetUri, MAGNET);
   } finally { picker.restore(); }

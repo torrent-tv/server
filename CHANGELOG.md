@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.6
+
+### Patch Changes
+
+- Make picker input tests wait for their actual completion events before restoring the fixture, avoiding unrelated failures when hashing takes longer under load. No application behavior changes.
+
 ## 0.70.5
 
 ### Patch Changes
