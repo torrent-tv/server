@@ -20,6 +20,8 @@ function publisher(events) {
     ${pageHelpers}
     return class {
       #lastDownloadStats = { downloadSpeed: 120 };
+      #frameForecastEvidence = null;
+      #refreshFrameEndpoint() {}
       ${publishMethod}
       publish(progress) { this.#publishTranscodeMeasurements(progress); }
     };

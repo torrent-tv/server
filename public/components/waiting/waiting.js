@@ -26,10 +26,16 @@ import { carriesForecast, readinessVerdict } from "../../domain/readiness-gate.j
  */
 export class WaitingOverlay {
   static SELECTOR = {
-    text: "#player__buffering-peers"
+    text: "#player__buffering-peers",
+    overlay: "#player__buffering",
+    player: "#player"
   };
 
   #text;
+  #overlay;
+  #player;
+  #state = null;
+  #lastVisibleEstimate = null;
 
   /**
    * Everything measured so far about the current wait. Fields arrive
@@ -72,6 +78,8 @@ export class WaitingOverlay {
 
   constructor() {
     this.#text = document.querySelector(WaitingOverlay.SELECTOR.text);
+    this.#overlay = document.querySelector(WaitingOverlay.SELECTOR.overlay);
+    this.#player = document.querySelector(WaitingOverlay.SELECTOR.player);
     if (!this.#text) {
       return;
     }
@@ -80,7 +88,11 @@ export class WaitingOverlay {
     document.addEventListener(PLAYER_EVENTS.BUFFER, this.#onBuffer);
     document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, this.#onFrameEndpoint);
     document.addEventListener(WAITING_EVENTS.STEP, this.#onStep);
-    document.addEventListener(APP_EVENTS.STATE_CHANGED, this.#onStateChanged);
+    document.addEventListener(APP_EVENTS.STATE_CHANGED, event => {
+      this.#state = event.detail?.state;
+      this.#onStateChanged(event);
+      this.#render();
+    });
   }
 
   /**
@@ -131,6 +143,9 @@ export class WaitingOverlay {
       cushionPercent: usable ? unified.cushionPercent ?? undefined : undefined,
       cushionRemainingSeconds: usable ? unified.cushionRemainingSeconds ?? undefined : undefined,
       etaSeconds: unified.etaSeconds ?? undefined,
+      frameDeadline: unified.deadline,
+      frameAction: unified.frameEndpoint?.action,
+      forecastRevision: unified.frameEndpoint?.forecastRevision,
       readinessReason: unified.reason,
       readinessUnavailable
     });
@@ -218,23 +233,6 @@ export class WaitingOverlay {
       this.#waitFileIndex = null;
     }
     this.#wasWaiting = waiting;
-    if (waiting && this.#timer === null) {
-      // Spend at most four percent of the current wait on a stale displayed
-      // value, leaving room for the duration formatter's rounding.
-      const refresh = () => {
-        if (this.#timer === null) return;
-        const estimate = this.#model.update({}).etaSeconds ?? undefined;
-        this.#measurements.etaSeconds = estimate;
-        this.#render();
-        const delay = typeof estimate === "number" && estimate > 0
-          ? Math.min(100, Math.max(1, estimate * 40)) : 100;
-        this.#timer = setTimeout(refresh, delay);
-      };
-      this.#timer = setTimeout(refresh, 100);
-    } else if (!isWaiting(state) && this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-    }
     if (typeof state !== "string" || isWaiting(state) || state === APP_STATE.PAUSED) {
       return;
     }
@@ -243,6 +241,13 @@ export class WaitingOverlay {
     this.#noForecastSaid = false;
     this.#bufferedAhead = null;
     this.#measurements = {};
+    if (state === APP_STATE.ADVANCING && this.#awaitingFirstPresentedFrame) {
+      const current = this.#model.update();
+      this.#measurements.etaSeconds = current.etaSeconds ?? undefined;
+      this.#measurements.frameDeadline = current.deadline;
+      this.#measurements.frameAction = current.frameEndpoint?.action;
+      this.#measurements.forecastRevision = current.frameEndpoint?.forecastRevision;
+    }
     this.#pipelineStep = "";
     this.#render();
   };
@@ -274,7 +279,10 @@ export class WaitingOverlay {
     const endpoint = event.detail;
     const unified = this.#model.update({ frameEndpoint: endpoint });
     this.#measurements.etaSeconds = unified.etaSeconds ?? undefined;
-    if (unified.frameEndpoint === endpoint && endpoint?.state === "observed") {
+    this.#measurements.frameDeadline = unified.deadline;
+    this.#measurements.frameAction = unified.frameEndpoint?.action;
+    this.#measurements.forecastRevision = unified.frameEndpoint?.forecastRevision;
+    if (unified.frameEndpoint === endpoint && (endpoint?.state === "observed" || endpoint?.state === "cancelled")) {
       this.#awaitingFirstPresentedFrame = false;
       this.#waitStartedAt = null;
       this.#waitFileIndex = null;
@@ -298,21 +306,65 @@ export class WaitingOverlay {
     }
   }
 
-  #render() {
-    const text = formatWaitingText(this.#measurements);
-    if (text === this.#lastRenderedText) {
+  #refreshWhileVisible(counting, estimate) {
+    // One timer belongs to the currently rendered state, never to an action
+    // or to the response that supplied its estimate. A prepared native seek
+    // can start an advancing tail without entering any waiting state.
+    if (!counting) {
+      if (this.#timer !== null) clearTimeout(this.#timer);
+      this.#timer = null;
       return;
     }
-    // `replaceChildren` rather than `textContent`: it removes whatever is there
-    // first, whoever put it there, so the node cannot accumulate.
-    this.#text.replaceChildren(text);
-    this.#text.style.visibility = text.length > 0 ? "visible" : "hidden";
-    this.#lastRenderedText = text;
+    if (this.#timer !== null) return;
+    // Spend at most four percent of the predicted remaining time on stale text.
+    const delay = typeof estimate === "number" && estimate > 0
+      ? Math.min(100, Math.max(1, estimate * 40)) : 100;
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      this.#render();
+    }, delay);
+  }
+
+  #render() {
+    const current = this.#model.update();
+    this.#measurements.etaSeconds = current.etaSeconds ?? undefined;
+    this.#measurements.frameDeadline = current.deadline;
+    this.#measurements.frameAction = current.frameEndpoint?.action;
+    this.#measurements.forecastRevision = current.frameEndpoint?.forecastRevision;
+    const text = formatWaitingText(this.#measurements);
     const estimate = this.#measurements.etaSeconds;
-    if (typeof estimate === "number" && Number.isFinite(estimate)) {
+    const numeric = typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0;
+    // In a waiting state the existing gate owns the spinner. In ADVANCING the
+    // only reason to keep the overlay visible is a supported pending endpoint;
+    // it has no influence on the player's permission to play. Convey that
+    // presentation fact to the player, whose state listener may run after ours.
+    const tail = this.#state === APP_STATE.ADVANCING && numeric;
+    this.#refreshWhileVisible(isWaiting(this.#state) || tail, estimate);
+    if (this.#overlay) {
+      this.#overlay.toggleAttribute("data-frame-countdown", tail);
+      this.#overlay.hidden = !(isWaiting(this.#state) || tail);
+    }
+    if (text !== this.#lastRenderedText) {
+      // `replaceChildren` avoids accumulating the previously rendered rows.
+      this.#text.replaceChildren(text);
+      this.#text.style.visibility = text.length > 0 ? "visible" : "hidden";
+      this.#lastRenderedText = text;
+    }
+    const visible = numeric && this.#overlay && !this.#overlay.hidden && this.#player && !this.#player.hidden &&
+      this.#text.style.visibility !== "hidden";
+    if (!visible) {
+      this.#lastVisibleEstimate = null;
+      return;
+    }
+    const estimateKey = `${this.#waitSequence}:${current.frameEndpoint?.action.id}:${current.frameEndpoint?.action.revision}:` +
+      `${current.frameEndpoint?.forecastRevision}:${current.deadline}:${text}`;
+    if (estimateKey !== this.#lastVisibleEstimate) {
+      this.#lastVisibleEstimate = estimateKey;
       console.debug(`[wait-estimate] wait=${this.#waitSequence} renderedAt=${performance.now().toFixed(3)}ms ` +
         `elapsedMs=${this.#waitStartedAt === null ? "?" : (performance.now() - this.#waitStartedAt).toFixed(3)} ` +
         `seconds=${estimate.toFixed(6)} reason=${this.#measurements.readinessReason ?? "unknown"} ` +
+        `action=${this.#measurements.frameAction?.id ?? "-"} attempt=${this.#measurements.frameAction?.revision ?? "-"} ` +
+        `forecastRevision=${this.#measurements.forecastRevision ?? "-"} deadline=${this.#measurements.frameDeadline ?? "unknown"} ` +
         `label=${JSON.stringify(text.split("\n").at(-1))}`);
     }
   }

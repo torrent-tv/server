@@ -272,6 +272,10 @@
       player-loader-flip 1.6s infinite linear;
   }
 
+  #player__buffering[data-frame-countdown]::before {
+    display: none;
+  }
+
   /* The small peer-count pill below the spinner (shown only when the count is
      known). This is the only "plate" — the spinner itself stays bare. */
   #player__buffering-peers {

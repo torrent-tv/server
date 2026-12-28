@@ -5,6 +5,7 @@ export class WaitingModel {
   #readiness = null;
   #bufferedAhead = null;
   #frameEndpoint = null;
+  #frameOrder = null;
 
   /**
    * @param {object} facts
@@ -28,23 +29,38 @@ export class WaitingModel {
     }
     if (Object.hasOwn(facts, "frameEndpoint")) {
       const next = facts.frameEndpoint;
-      const previous = this.#frameEndpoint;
+      const previous = this.#frameOrder;
       const same = next?.action?.id === previous?.action?.id;
-      if (!next || !previous || (!same && next.action.startedAt >= previous.action.startedAt) ||
+      const valid = next?.action && typeof next.action.id === "string" && Number.isFinite(next.action.startedAt) &&
+        Number.isSafeInteger(next.action.revision) && next.action.revision >= 0 &&
+        Number.isSafeInteger(next.forecastRevision) && next.forecastRevision >= 0 && Number.isFinite(next.at);
+      const laterAction = !same && previous && /^frame-\d+$/.test(next?.action?.id ?? "") &&
+        /^frame-\d+$/.test(previous.action.id)
+        ? Number(next.action.id.slice(6)) > Number(previous.action.id.slice(6))
+        : !same && next?.action?.startedAt > previous?.action?.startedAt;
+      if (next === null || (valid && (!previous || laterAction ||
           (same && (next.action.revision > previous.action.revision ||
             (next.action.revision === previous.action.revision && previous.state !== "observed" &&
-              previous.state !== "cancelled" && next.at >= previous.at)))) this.#frameEndpoint = next;
+              previous.state !== "cancelled" && next.forecastRevision > previous.forecastRevision)))))) {
+        this.#frameEndpoint = next;
+        if (next) this.#frameOrder = next;
+        else if (previous) this.#frameOrder = { ...previous, state: "cancelled" };
+      }
     }
     const readiness = this.#readiness;
     const reserve = Number(readiness?.reserveSeconds);
     const proxyBuffer = Number(readiness?.bufferedSeconds);
     const ahead = this.#bufferedAhead ?? (Number.isFinite(proxyBuffer) ? proxyBuffer : null);
     const ready = readiness?.ready === true;
-    // Partial proxy estimates do not cover the complete path to an advancing,
-    // audio-ready frame. Keep the time unknown until that model exists.
-    const point = this.#frameEndpoint?.state === "pending" &&
-      this.#frameEndpoint.forecast?.state === "forecast" ? this.#frameEndpoint.forecast.pointMs : null;
-    const etaSeconds = Number.isFinite(point) && point >= 0 ? point / 1000 : null;
+    // The full endpoint owns its original browser mark. A repeated answer or
+    // a rendering tick neither extends it nor turns an unobserved expiry into zero.
+    const endpoint = this.#frameEndpoint;
+    const point = endpoint?.state === "pending" && endpoint.forecast?.state === "forecast"
+      ? endpoint.forecast.pointMs : null;
+    const deadline = Number.isFinite(point) && point > 0 && Number.isFinite(endpoint?.at) && endpoint.at <= performance.now()
+      ? endpoint.at + point : null;
+    const remaining = deadline === null ? null : deadline - performance.now();
+    const etaSeconds = Number.isFinite(remaining) && remaining > 0 ? remaining / 1000 : null;
     const cushionRemainingSeconds = Number.isFinite(reserve) && reserve > 0 && ahead !== null
       ? Math.max(0, reserve - ahead)
       : null;
@@ -57,6 +73,7 @@ export class WaitingModel {
     return {
       etaSeconds,
       frameEndpoint: this.#frameEndpoint,
+      deadline: etaSeconds === null ? null : deadline,
       reason: readiness?.reason ?? "forecast-not-received",
       cushionPercent,
       cushionRemainingSeconds,
@@ -68,6 +85,8 @@ export class WaitingModel {
   reset({ retainFrameEndpoint = false } = {}) {
     this.#readiness = null;
     this.#bufferedAhead = null;
-    if (!retainFrameEndpoint) this.#frameEndpoint = null;
+    if (!retainFrameEndpoint) {
+      this.#frameEndpoint = null;
+    }
   }
 }

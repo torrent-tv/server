@@ -50,3 +50,9 @@ export function requestSnapshotAgeRange({ requestStartedAt, responseReceivedAt, 
   if (maximumAgeMs < minimumAgeMs) return null;
   return { minimumAgeMs, maximumAgeMs, measuredAtBrowser: responseReceivedAt };
 }
+
+/** A transport capture can price a forecast only with two known matching clock identities. */
+export function hasCaptureClock(requestClockEpoch, snapshotClockEpoch) {
+  return Number.isFinite(requestClockEpoch) && Number.isFinite(snapshotClockEpoch) &&
+    requestClockEpoch === snapshotClockEpoch;
+}

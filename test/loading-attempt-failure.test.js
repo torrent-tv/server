@@ -22,6 +22,7 @@ function loading(events, logged = []) {
     #playbackTasks = new PlaybackTasks();
     #cancelRequested = false;
     #frameAction = null; #frameObserver = null; #frameComplete = false; #frameAttemptSuspended = false;
+    #frameTailSamples = []; #frameTailCandidate = null; #frameForecastRevision = 0;
     #frameAudioSwitchPending = false; #audioInventoryKnown = false; #audioInventoryPending = false;
     #frameReportRequired = false; #frameReportState = "not-scheduled"; #seekPosition;
     #openingFileIndex; #browserBufferLimitSeconds; #hasPlayedOnce;
@@ -46,6 +47,12 @@ function loading(events, logged = []) {
       "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
       "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint"].map(method).join("\n")}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }
+    testPriorService() {
+      this.#frameTailSamples = [{ durationMs: 40 }];
+      this.#frameTailCandidate = { durationsMs: [40] };
+      this.#beginPlaybackAttempt();
+      return { samples: this.#frameTailSamples, candidate: this.#frameTailCandidate };
+    }
     waitForFailedOutput() { return this.start(async () => {
       const controller = new AbortController();
       const stop = this.#startTranscodeProgressPoll(error => controller.abort(error));
@@ -105,4 +112,8 @@ test("a failed output ends opening before the media element has metadata", async
     VIEWER_FAILURE_MESSAGES.final
   ]);
   assert.ok(logged.some(line => line.includes("source-input-exceeds-memory-capacity")), logged.join(" | "));
+});
+
+test("replacement playback clears previously measured presentation service", () => {
+  assert.deepEqual(loading([]).testPriorService(), { samples: [], candidate: null });
 });
