@@ -15,6 +15,7 @@ import { MetadataCache } from "./MetadataCache.js";
 import { readBoundedBody } from "./bounded-body.js";
 import { preferYearMatches } from "./identification.js";
 import { providerFailure, providerResponseError } from "./provider-diagnostics.js";
+import { statedWaitEnd } from "./stated-wait.js";
 
 const QUERY = `query($search:String!, $page:Int!) {
   Page(page:$page, perPage:50) {
@@ -242,8 +243,9 @@ export class AniListProvider extends MetadataProvider {
         });
       } catch (cause) { throw new MetadataUnavailableError("AniList did not answer", { cause }); }
       if (response.status === 429 || response.headers.get("x-ratelimit-remaining") === "0") {
-        const retry = Number(response.headers.get("retry-after"));
-        this.#gate.pause(Date.now() + (retry > 0 ? retry : 60) * 1000);
+        const now = Date.now();
+        const end = statedWaitEnd(response.headers.get("retry-after"), now, "anilist");
+        this.#gate.pause(end > now ? end : now + 60_000);
       }
       // A record AniList does not hold is an answer about the id.
       if (what === "lookup" && response.status === 404) {

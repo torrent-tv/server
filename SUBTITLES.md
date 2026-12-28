@@ -22,7 +22,11 @@ Task: [meta#103](https://github.com/torrent-tv/meta/issues/103).
    provider, one concurrent request and at most 16 queued requests. Downloads
    precede queued searches. `429`, remaining-count headers, reset headers and
    `Retry-After` govern pauses. OpenSubtitles download exhaustion separately stops
-   new downloads until the reset; cached files remain available. A paid download
+   new downloads until the reset of the quota (`reset_time_utc` of an answer with
+   none left or of a `406`; 24 hours when none is stated); cached files remain
+   available. A stated wait
+   or reset lasts at most 24 hours (`services/metadata/stated-wait.js`), after
+   which the provider is asked again. A paid download
    is never retried automatically after an ambiguous failure.
 5. `SubtitlePlayback` remains the only owner of track modes. The menu sorts
    embedded tracks, torrent sidecars and provider variants independently of

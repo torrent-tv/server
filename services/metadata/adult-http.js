@@ -6,6 +6,7 @@
 import { readBoundedBody } from "./bounded-body.js";
 import { MetadataUnavailableError } from "./RequestGate.js";
 import { providerResponseError } from "./provider-diagnostics.js";
+import { statedWaitEnd } from "./stated-wait.js";
 
 /** Largest answer read from an adult database, in bytes. A stated limit. */
 const MAX_ANSWER_BYTES = 256 * 1024;
@@ -34,8 +35,9 @@ export function requestJson({ fetch, gate, label, url, init }) {
       throw new MetadataUnavailableError(`${label} did not answer`, { cause });
     }
     if (response.status === 429) {
-      const retry = Number(response.headers.get("retry-after"));
-      gate.pause(Date.now() + (retry > 0 ? retry : 60) * 1000);
+      const now = Date.now();
+      const end = statedWaitEnd(response.headers.get("retry-after"), now, new URL(url).hostname);
+      gate.pause(end > now ? end : now + 60_000);
     }
     if (!response.ok) throw new MetadataUnavailableError(`${label} refused the request`, { cause: await providerResponseError(response) });
     try {

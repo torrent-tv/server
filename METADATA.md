@@ -66,6 +66,11 @@ list. A source states the evidence it takes (`names`, `release`, `fingerprint`,
 (AniList, asked with the answer so far) or evidence only (the media container).
 The registry never asks a source about evidence it does not take.
 
+A provider that states how long to wait (`Retry-After` in seconds or as a date)
+is not asked until then, and for at most 24 hours
+(`stated-wait.js`). A shortened wait writes a `[provider]` line with the stated
+and the applied seconds.
+
 1. Each source keeps its own record. `fields(record)` reduces it to the common
    format of `normalize-work.js`; a field the record does not state is
    `undefined`, so the next source supplies it.

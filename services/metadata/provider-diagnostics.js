@@ -54,7 +54,8 @@ export async function providerResponseError(response) {
     try { body = JSON.parse(text); } catch { body = null; }
     error.providerMessage = body ? [body.status_message, body.message, typeof body.error === "string" ? body.error : null,
       ...(Array.isArray(body.errors) ? body.errors.map(item => item?.message ?? item) : [])].filter(Boolean).join("; ") : text;
-    if (body?.reset_time_utc) error.resetAt = Date.parse(body.reset_time_utc);
+    // Kept as sent: it is a wait only to the caller that has a quota.
+    if (body) error.statedReset = body.reset_time_utc;
   } catch (cause) { error.cause = cause; }
   return error;
 }
