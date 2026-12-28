@@ -49,7 +49,6 @@ export class Player extends StateDerivedView {
     buffering: "#player__buffering",
     bufferingPeers: "#player__buffering-peers",
     share: "#player__share",
-    shareMenu: "#player__share-menu",
   };
 
   static CLASSES = {
@@ -80,12 +79,8 @@ export class Player extends StateDerivedView {
   #buffering;
   #bufferingPeers;
   #share;
-  #shareMenu;
   /** @type {string} Shareable URL for the current source (empty = nothing to share). */
   #shareUrl = "";
-  /** @type {ReturnType<typeof setTimeout> | null} Copied-feedback reset timer. */
-  #shareCopiedTimer = null;
-  #sourceEpoch = 0;
   #frameAction = null;
   #frameEndpoint = null;
   #firstFrameCallbackId = null;
@@ -491,54 +486,16 @@ export class Player extends StateDerivedView {
     this.#share.hidden = url.length === 0;
   };
 
-  /** Open (or toggle) the share menu, positioned over the share button. */
-  #onShareClick = () => {
+  /** Copy the share link at the playback position at activation. */
+  #onShareClick = async () => {
     if (this.#shareUrl.length === 0) {
       return;
     }
-    if (this.#shareMenu.matches(":popover-open")) {
-      this.#shareMenu.hidePopover();
-      return;
-    }
-    const rect = this.#share.getBoundingClientRect();
-    // Right-align to the button (it sits near the control bar's right edge, so
-    // extending leftward keeps the menu on screen) and sit just above it.
-    this.#shareMenu.style.left = "auto";
-    this.#shareMenu.style.right = `${Math.max(0, window.innerWidth - rect.right)}px`;
-    this.#shareMenu.style.top = `${rect.top}px`;
-    this.#shareMenu.style.transform = "translateY(-100%) translateY(-0.5rem)";
-    try {
-      this.#shareMenu.showPopover();
-    } catch {
-      // silent-ok: the menu is already open, or this browser has no popover —
-      // in both cases the state the caller wanted is the state that holds.
-    }
-  };
-
-  /** Copy the chosen share link (from start, or carrying the current time). */
-  #onShareMenuClick = async (event) => {
-    const target = event.target;
-    const item = target instanceof Element ? target.closest("button[data-share]") : null;
-    if (!item) {
-      return;
-    }
-    const url = this.#buildShareUrl(item.dataset.share === "currentTime");
-    const sourceEpoch = this.#sourceEpoch;
-    try {
-      this.#shareMenu.hidePopover();
-    } catch {
-      // silent-ok: closing a menu that is already closed. The click that got
-      // here is served either way.
-    }
+    const url = this.#buildShareUrl();
     try {
       await navigator.clipboard.writeText(url);
-      if (sourceEpoch === this.#sourceEpoch) this.#flashShareCopied();
+      console.info("[torrent-tv][share] the link was copied");
     } catch (error) {
-      // The viewer pressed a button and nothing happened: no link on the
-      // clipboard, and no sign of why. This is the rule's second half — a
-      // branch that changes what the viewer sees — so it is said out loud and
-      // names the condition, which is nearly always a refused permission or a
-      // page that is not a secure context.
       console.warn(
         `[torrent-tv][share] the link could not be copied: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -546,37 +503,27 @@ export class Player extends StateDerivedView {
   };
 
   /**
+   * Let the native button handle its activation keys. media-chrome's parent
+   * controller otherwise prevents Space's default action and toggles playback.
+   */
+  #onShareKey = (event) => {
+    if (event.key === " " || event.key === "Enter") event.stopPropagation();
+  };
+
+  /**
    * The share URL, optionally with the current playback position appended as
    * `&currentTime=<seconds>` so the recipient resumes there. The query name
    * matches `video.currentTime` — the same name is used across every layer.
    *
-   * @param {boolean} withCurrentTime
    * @returns {string}
    */
-  #buildShareUrl(withCurrentTime) {
-    if (!withCurrentTime) {
-      return this.#shareUrl;
-    }
+  #buildShareUrl() {
     const currentTime = Math.floor(this.#video instanceof HTMLVideoElement ? this.#video.currentTime : 0);
     if (!Number.isFinite(currentTime) || currentTime <= 0) {
       return this.#shareUrl;
     }
     const separator = this.#shareUrl.includes("?") ? "&" : "?";
     return `${this.#shareUrl}${separator}currentTime=${currentTime}`;
-  }
-
-  /** Brief "copied" affordance on the share button. */
-  #flashShareCopied() {
-    this.#share.classList.add("player__button--copied");
-    this.#share.setAttribute("aria-label", "Link copied");
-    if (this.#shareCopiedTimer !== null) {
-      clearTimeout(this.#shareCopiedTimer);
-    }
-    this.#shareCopiedTimer = setTimeout(() => {
-      this.#share.classList.remove("player__button--copied");
-      this.#share.setAttribute("aria-label", "Copy a share link for what you are watching");
-      this.#shareCopiedTimer = null;
-    }, 1500);
   }
 
   #onBackToPlaylist = () => {
@@ -747,14 +694,13 @@ export class Player extends StateDerivedView {
     this.#buffering = document.querySelector(Player.SELECTOR.buffering);
     this.#bufferingPeers = document.querySelector(Player.SELECTOR.bufferingPeers);
     this.#share = document.querySelector(Player.SELECTOR.share);
-    this.#shareMenu = document.querySelector(Player.SELECTOR.shareMenu);
 
     if (
       !this.#root || !this.#controller || !timeRange || !this.#currentChapter || !this.#panel || !this.#panelTitle || !this.#video || !this.#playButton || !this.#playlistToggle || !this.#chaptersToggle ||
       !this.#closeButton || !this.#audioButton || !this.#audioMenu ||
       !this.#subtitleButton || !this.#subtitleMenu ||
       !this.#buffering || !this.#bufferingPeers ||
-      !this.#share || !this.#shareMenu
+      !this.#share
     ) {
       throw new Error(Player.MESSAGES.missingDomNodes);
     }
@@ -790,7 +736,8 @@ export class Player extends StateDerivedView {
     document.addEventListener(ERROR_EVENTS.SHOW, this.#onPlaylistClose);
     document.addEventListener(PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE, this.#onActiveFileForPoster);
     this.#share.addEventListener("click", this.#onShareClick);
-    this.#shareMenu.addEventListener("click", this.#onShareMenuClick);
+    this.#share.addEventListener("keydown", this.#onShareKey);
+    this.#share.addEventListener("keyup", this.#onShareKey);
 
     this.#root.addEventListener('transitionend', (event) => {
       if (event.target !== this.#root || event.propertyName !== 'translate') return;
@@ -813,7 +760,6 @@ export class Player extends StateDerivedView {
 
   /** Restore source-dependent presentation without changing application flow. */
   reset = () => {
-    this.#sourceEpoch += 1;
     this.#stopFrameSampling();
     this.#clearTrackMenu(this.#audioMenu, this.#audioButton);
     this.#clearTrackMenu(this.#subtitleMenu, this.#subtitleButton);
@@ -824,11 +770,6 @@ export class Player extends StateDerivedView {
     this.#root.classList.remove(Player.CLASSES.isAnimated);
     this.#shareUrl = "";
     this.#share.hidden = true;
-    if (this.#shareMenu.matches(":popover-open")) this.#shareMenu.hidePopover();
-    if (this.#shareCopiedTimer !== null) clearTimeout(this.#shareCopiedTimer);
-    this.#shareCopiedTimer = null;
-    this.#share.classList.remove("player__button--copied");
-    this.#share.setAttribute("aria-label", "Copy a share link for what you are watching");
     this.#declaredTracks = null;
     this.#bufferSamples = [];
     this.#media = null;

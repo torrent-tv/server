@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.4
+
+### Patch Changes
+
+- Copy the video link at the current playback position with one click, without a menu or red feedback.
+
 ## 0.70.3
 
 ### Patch Changes

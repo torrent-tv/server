@@ -4,7 +4,7 @@
   overflow: clip;
   background: #000;
   /* Nothing above this element names a family, so without it every text of
-     ours in the player — the waiting overlay, the share menu, the peer count —
+     ours in the player — the waiting overlay, the peer count —
      fell back to the browser's default, which is a serif face. media-chrome's
      own controls live in its shadow DOM and carry their own sans-serif stack. */
   font-family: system-ui, sans-serif;
@@ -236,11 +236,6 @@
     }
   }
 
-  /* Brief affordance after the share link is copied to the clipboard. */
-  .player__button--copied {
-    color: #c00;
-  }
-
   /* Transient buffering/seeking indicator over the video (data starvation): a
      bare spinner with a small peer-count pill below it. A transparent container
      — no plate around the spinner itself. Centered by the centered-chrome slot;
@@ -304,41 +299,6 @@
        already relies on this same property) — without it the browser default
        collapses the newline into a space and the two lines run together. */
     white-space: pre-line;
-  }
-
-  /* Share menu popover (two copy-link choices). position:fixed + coordinates
-     set by player.js over the share button; rendered in the top layer, so it is
-     not clipped by the player's overflow. */
-  .player__share-menu {
-    position: fixed;
-    margin: 0;
-    padding: 0.25rem;
-    border: none;
-    border-radius: 0.5rem;
-    list-style: none;
-    background: var(--media-control-background, rgb(20 20 30 / 0.7));
-    color: var(--media-primary-color, rgb(238 238 238));
-    box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.45);
-  }
-
-  .player__share-menu button {
-    display: block;
-    inline-size: 100%;
-    padding: 0.5rem 0.75rem;
-    border: none;
-    border-radius: 0.375rem;
-    background: none;
-    color: inherit;
-    font: inherit;
-    font-size: 0.875rem;
-    text-align: start;
-    white-space: nowrap;
-    cursor: pointer;
-
-    &:hover,
-    &:focus-visible {
-      background: var(--media-control-hover-background, rgb(50 50 70 / 0.7));
-    }
   }
 
   /* media-chrome components (and .player__button) set their own display,

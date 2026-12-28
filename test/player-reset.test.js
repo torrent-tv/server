@@ -78,13 +78,11 @@ test("player resets source controls on close and replacement through its owning 
       assert.equal(node("#player__controller").lastEvent.detail, 42);
       node("#player__audio-menu").hidden = false;
       node("#player__subtitle-menu").hidden = false;
-      node("#player__share-menu").popover = true;
       send(resetEvent, { selection: 2, names: ["Next"] });
       assert.equal(node("#player__panel-title").textContent, "", "source reset clears the previous work title");
       for (const selector of ["audio-button", "subtitle-button", "playlist-toggle", "chapters-toggle", "share", "audio-menu", "subtitle-menu"]) assert.equal(node("#player__" + selector).hidden, true, selector);
       assert.equal(node("#player__audio-menu").children.length, 0);
       assert.equal(node("#player__subtitle-menu").children.length, 0);
-      assert.equal(node("#player__share-menu").popover, false);
       assert.equal(node("#player__playlist-toggle").getAttribute("aria-expanded"), "false");
       assert.equal(node("#player").classList.contains("player--panel"), false);
       send(MEDIA_INFO_EVENTS.CHAPTERS, { state: "available", complete: true, sections: [] });
