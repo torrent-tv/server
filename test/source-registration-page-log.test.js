@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { FrameForecastEvidence } from "../public/domain/frame-forecast-evidence.js";
 
 // The session the page builds writes its source registration line to the field log channel (`[evt]` on
 // `console.debug`), with control characters of the proxy's source key escaped (torrent-tv/meta#247, AC-8, review of
@@ -14,8 +15,16 @@ const LOG_EVT = (() => {
   const match = /^  #logEvt\(/m.exec(source);
   return source.slice(match.index, source.indexOf("\n  }\n", match.index) + 4);
 })();
+const EVIDENCE = (() => {
+  const match = /^  #frameEvidenceForRead\(/m.exec(source);
+  return source.slice(match.index, source.indexOf("\n  }", match.index) + 4);
+})();
 const CLASS = `return class {
   #session;
+  #frameForecastEvidence = null;
+  #currentFrameScope() { return null; }
+  #refreshFrameEndpoint() {}
+  ${EVIDENCE}
   ${LOG_EVT}
   build() { ${BUILD} return this.#session; }
 }`;
@@ -25,7 +34,7 @@ const TORRENT = { type: "torrent", sourceType: "magnet", sourceValue: "magnet:?x
 async function registerOnPagesSession(sourceKey) {
   const lines = [];
   const fakeConsole = { debug: line => lines.push(line), log() {}, warn() {}, error() {} };
-  const Page = new Function("TorrentSession", "console", CLASS)(TorrentSession, fakeConsole);
+  const Page = new Function("TorrentSession", "FrameForecastEvidence", "console", CLASS)(TorrentSession, FrameForecastEvidence, fakeConsole);
   const session = new Page().build();
   session.current = TORRENT;
   const connection = {

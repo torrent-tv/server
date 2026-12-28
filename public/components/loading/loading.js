@@ -59,7 +59,9 @@ import { PictureHolds, nextSeekHoldAsk } from "../../domain/picture-holds.js";
 import { readinessVerdict } from "../../domain/readiness-gate.js";
 import { observeReadiness, seekFramePrerequisites } from "../../domain/readiness-observation.js";
 import { startPageTimings, timed } from "../../domain/page-timings.js";
-import { requestSnapshotAgeRange } from "../../domain/progress-snapshot-age.js";
+import { SAMPLE_WINDOW_MS } from "../../domain/fragment-service.js";
+import { FrameForecastEvidence } from "../../domain/frame-forecast-evidence.js";
+import { requestSnapshotAgeRange, hasCaptureClock } from "../../domain/progress-snapshot-age.js";
 import { mediaTrackLanguageInfo, trackLanguageTag, trackLanguageCode } from "../../domain/track-language.js";
 import { SubtitlePlayback } from "./SubtitlePlayback.js";
 import { subtitleStartHold } from "../../domain/subtitle-start.js";
@@ -476,6 +478,7 @@ export class Loading extends StateDerivedView {
   #holds = new PictureHolds({
     held: () => {
       this.#frameObserver?.interrupt();
+      this.#frameTailCandidate = null;
       this.#refreshFrameEndpoint();
       signalApp(APP_EVENT.SWITCH_REQUESTED);
     },
@@ -879,6 +882,21 @@ export class Loading extends StateDerivedView {
   #frameDiagnostic = null;
   #frameLoggedStatus = null;
   #frameFile = null;
+  #frameTailSamples = [];
+  #frameTailCandidate = null;
+  #frameForecastRevision = 0;
+  #frameForecastEvidence = null;
+
+  #frameEvidenceForRead() {
+    this.#frameForecastEvidence ??= new FrameForecastEvidence(() => this.#currentFrameScope(), () => this.#refreshFrameEndpoint());
+    return this.#frameForecastEvidence;
+  }
+
+  #currentFrameScope() {
+    if (!this.#frameAction || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return null;
+    return { action: this.#frameAction, sourceKey: this.#activeSourceKey, fileIndex: this.#frameFile,
+      playbackEpoch: this.#playbackEpoch, transport: this.#transport, connection: this.#proxy };
+  }
 
   #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null) {
     const previous = this.#frameAction;
@@ -902,7 +920,9 @@ export class Loading extends StateDerivedView {
     this.#frameReportRequired = report?.required ?? false;
     this.#frameReportSubmission = report?.submission ?? null;
     this.#framePlayingAt = null;
+    this.#frameTailCandidate = null;
     this.#frameDiagnostic = null;
+    this.#frameForecastRevision = 0;
     this.#frameLoggedStatus = null;
     this.#frameObserver = observeFirstAdvancingFrame({ action,
       audioDecodedBaseline: this.#videoElement?.webkitAudioDecodedByteCount ?? null,
@@ -913,6 +933,7 @@ export class Loading extends StateDerivedView {
   #cancelFrameAction() {
     this.#frameObserver?.cancel();
     this.#frameObserver = null;
+    this.#frameTailCandidate = null;
     if (this.#frameAction && !this.#frameComplete && !this.#frameAttemptSuspended) this.#publishFrameEndpoint("cancelled");
     this.#frameAction = null;
   }
@@ -920,6 +941,8 @@ export class Loading extends StateDerivedView {
   // Keep the original viewer action but revoke the callbacks and decoder evidence
   // immediately at an attempt boundary, before the next source can attach.
   #suspendFrameAttempt() {
+    this.#frameTailSamples = [];
+    this.#frameTailCandidate = null;
     if (!this.#frameAction || this.#frameComplete || this.#frameAttemptSuspended) return;
     this.#frameObserver?.cancel();
     this.#frameObserver = null;
@@ -989,11 +1012,22 @@ export class Loading extends StateDerivedView {
   #publishFrameEndpoint(state, forecast = null, observed = null, report = null, at = performance.now()) {
     const action = this.#frameAction;
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.FRAME_ENDPOINT, {
-      detail: { action, at, state, forecast, observed, ...(report ? { report } : {}) }
+      detail: { action, at, state, forecast, observed, forecastRevision: ++this.#frameForecastRevision,
+        ...(report ? { report } : {}) }
     }));
   }
 
-  #refreshFrameEndpoint() {
+  #presentationKey(requirement) {
+    const rate = this.#videoElement?.playbackRate;
+    if (!Number.isFinite(rate) || rate <= 0 || !this.#activeSourceKey || this.#frameAudioSwitchPending ||
+        !Number.isSafeInteger(this.#frameFile) || this.#frameFile < 0) return null;
+    return JSON.stringify([this.#activeSourceKey, this.#frameFile, this.#playbackEpoch,
+      this.#frameAction?.kind, this.#selectedAudioTrackIndex, this.#hlsPlayer.currentAudioTrack?.(),
+      this.#playingHeight, this.#videoIsReencoded, this.#videoElement?.videoWidth, this.#videoElement?.videoHeight,
+      requirement, rate]);
+  }
+
+  #refreshFrameEndpoint(fromPlaying = false) {
     const action = this.#frameAction;
     if (!action || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return;
     const now = performance.now();
@@ -1023,25 +1057,60 @@ export class Loading extends StateDerivedView {
     const permission = viewerHasStopped(this.#videoElement) ?
       { state: "external", scope, reason: "viewer-paused" } :
       this.#framePermission ?? unknown("play-permission-unavailable");
-    const forecast = forecastFirstAdvancingFrame({ action, now, required: {
-      video, audio, metadata: this.#videoElement?.readyState >= 1 ? done : unknown("metadata-unavailable"),
-      gate, report, holds: this.#holds.heldBeyondSeek ? unknown("hold-release-unavailable") : done
-    }, permission, presentation: unknown(requirement === "required" && !Number.isFinite(this.#videoElement?.webkitAudioDecodedByteCount)
-      ? "audio-decoder-evidence-unavailable" : "decode-presentation-service-unavailable") });
+    const required = { video, audio, metadata: this.#videoElement?.readyState >= 1 ? done : unknown("metadata-unavailable"),
+      gate, report, holds: this.#holds.heldBeyondSeek ? unknown("hold-release-unavailable") : done };
+    const decoder = this.#videoElement?.webkitAudioDecodedByteCount;
+    const completeDependencies = Object.values(required).every(fact => ["done", "not-required"].includes(fact.state)) &&
+      permission.state === "done" && !this.#holds.held && !this.#videoElement?.paused &&
+      !this.#videoElement?.seeking && (requirement === "absent" || Number.isFinite(decoder));
+    const key = completeDependencies ? this.#presentationKey(requirement) : null;
+    if (fromPlaying && key !== null && !this.#frameTailCandidate) {
+      this.#frameTailSamples = this.#frameTailSamples.filter(sample => sample.completedAt >= now - SAMPLE_WINDOW_MS);
+      this.#frameTailCandidate = { key, startedAt: this.#framePlayingAt, decoder,
+        durationsMs: this.#frameTailSamples.filter(sample => sample.key === key).map(sample => sample.durationMs) };
+    }
+    const candidate = this.#frameTailCandidate;
+    if (candidate && (key === null || key !== candidate.key ||
+        (requirement === "required" && (!Number.isFinite(decoder) || decoder < candidate.decoder)))) {
+      this.#frameTailCandidate = null;
+    } else if (candidate && requirement === "required") candidate.decoder = decoder;
+
+    const service = this.#frameTailCandidate;
+    const presentation = service?.durationsMs.length > 0
+      ? { state: "empirical", scope, startedAt: service.startedAt, durationsMs: service.durationsMs }
+      : unknown(requirement === "required" && !Number.isFinite(decoder)
+        ? "audio-decoder-evidence-unavailable" : "decode-presentation-service-unavailable");
+    const forecast = forecastFirstAdvancingFrame({ action, now, required, permission, presentation });
+    const proxyInput = this.#frameForecastEvidence?.latest();
+    if (proxyInput) forecast.proxyInput = { ...proxyInput.evidence, age: proxyInput.age, capture: proxyInput.capture };
     const state = forecast.state === "external" ? "external" : "pending";
-    const diagnostic = JSON.stringify({ state, forecast, report: reportStatus });
+    // Comparing absolute completion marks (not a freshly computed relative
+    // countdown) prevents ordinary browser time from renewing the deadline.
+    const diagnostic = JSON.stringify({ state, forecast: { ...forecast,
+      earliestAt: forecast.support ? forecast.support.startedAt + forecast.support.minimumMs : forecast.earliestAt,
+      pointMs: forecast.pointAt ?? forecast.pointMs,
+      proxyInput: proxyInput ? { phase: proxyInput.evidence.phase, state: proxyInput.evidence.state,
+        reason: proxyInput.evidence.reason, capture: proxyInput.capture } : null,
+      releaseEarliestAt: forecast.releaseEarliestAt === now ? "done" : forecast.releaseEarliestAt,
+      releaseLatestAt: forecast.releaseLatestAt === now ? "done" : forecast.releaseLatestAt
+    }, report: forecast.support && !reportStatus.required ? { ...reportStatus, remainingMs: null } : reportStatus });
     if (diagnostic === this.#frameDiagnostic) return;
     this.#frameDiagnostic = diagnostic;
-    const loggedStatus = JSON.stringify({ state, reason: forecast.reason, reportState: reportStatus.state, required: reportStatus.required });
+    const loggedStatus = JSON.stringify({ state, reason: forecast.reason, pointAt: forecast.pointAt,
+      support: forecast.support, proxyInput: forecast.proxyInput, reportState: reportStatus.state, required: reportStatus.required });
     if (loggedStatus !== this.#frameLoggedStatus) {
       this.#frameLoggedStatus = loggedStatus;
-      this.#logEvt(`[frame-endpoint] action=${action.id} revision=${action.revision} state=${state} reason=${forecast.reason ?? "none"} report=${reportStatus.state} required=${reportStatus.required} remainingMs=${reportStatus.remainingMs ?? "unknown"}`);
+      const age = proxyInput?.age;
+      this.#logEvt(`[frame-endpoint] action=${action.id} revision=${action.revision} state=${state} reason=${forecast.reason ?? "none"} report=${reportStatus.state} required=${reportStatus.required} remainingMs=${reportStatus.remainingMs ?? "unknown"}` +
+        ` forecastRevision=${this.#frameForecastRevision + 1} deadline=${forecast.pointAt ?? "unknown"} support=${forecast.support?.samples ?? 0}` +
+        ` phase=${proxyInput?.evidence.phase ?? "-"} ageMs=${age ? `${age.minimumAgeMs}-${age.maximumAgeMs}` : "unknown"}`);
     }
     this.#publishFrameEndpoint(state, forecast, null, reportStatus, now);
   }
 
   #setFrameGate(action, result, at, released = false) {
     if (!sameFrameScope(this.#frameAction, action) || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return;
+    if (!released && this.#frameGate?.state === "done") return;
     const scope = { id: action.id, revision: action.revision };
     this.#frameGate = released ? { state: "done", scope, at } :
       Number.isFinite(result?.earliestMs) && Number.isFinite(result?.latestMs) ?
@@ -1078,8 +1147,17 @@ export class Loading extends StateDerivedView {
 
   #completeFrame(result) {
     if (!sameFrameScope(this.#frameAction, result.action) || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return;
-    this.#frameComplete = true;
     const { action, frameAt, confirmedAt, elapsedMs, mediaTime } = result;
+    const candidate = this.#frameTailCandidate;
+    if (candidate && candidate.key === this.#presentationKey(this.#frameAudioRequirement()) &&
+        result.audioReady && frameAt >= candidate.startedAt && Number.isFinite(frameAt - candidate.startedAt)) {
+      const durationMs = frameAt - candidate.startedAt;
+      if (candidate.startedAt + durationMs === frameAt) {
+        this.#frameTailSamples.push({ key: candidate.key, durationMs, completedAt: frameAt });
+      }
+    }
+    this.#frameTailCandidate = null;
+    this.#frameComplete = true;
     const playingAt = this.#framePlayingAt;
     const start = action.kind === "seek" ? action.startedAt : playingAt;
     if (Number.isFinite(start) && start <= frameAt) {
@@ -1146,6 +1224,7 @@ export class Loading extends StateDerivedView {
           noteElementRecovered(videoElement);
         }
         this.#reportSeekIntent(name, videoElement);
+        if (["seeking", "waiting", "pause", "stalled", "error", "ended"].includes(name)) this.#frameTailCandidate = null;
         if (name === "pause") {
           this.#frameObserver?.interrupt();
           if (pauseCause === PAUSE_CAUSE.VIEWER) this.#framePermission = { state: "external",
@@ -1153,7 +1232,7 @@ export class Loading extends StateDerivedView {
         }
         if (name === "playing") this.#framePlayingAt = performance.now();
         if (name === "ended") this.#cancelFrameAction();
-        else this.#refreshFrameEndpoint();
+        else this.#refreshFrameEndpoint(name === "playing");
         // Whether the picture is moving is a fact the proxy orders its work by:
         // a viewer who has stopped consumes nothing, so nothing in front of them
         // falls due and the work goes to whoever is watching. Sent the moment it
@@ -1175,7 +1254,7 @@ export class Loading extends StateDerivedView {
       });
     }
     videoElement.addEventListener("emptied", () => this.#suspendFrameAttempt());
-    for (const name of ["progress", "loadedmetadata", "loadeddata", "canplay", "timeupdate"]) {
+    for (const name of ["progress", "loadedmetadata", "loadeddata", "canplay", "timeupdate", "ratechange"]) {
       videoElement.addEventListener(name, () => {
         if (name === "loadedmetadata" && this.#frameAttemptSuspended && this.#frameEpoch === this.#playbackEpoch) this.#renewFrameAttempt();
         this.#refreshFrameEndpoint();
@@ -1196,6 +1275,7 @@ export class Loading extends StateDerivedView {
       // the state is SWITCHING when the player reads acceptsPlaybackInput and
       // the player prevents the play of the element until a ready forecast.
       if (signal === APP_EVENT.PAUSED_BY_VIEWER) {
+        this.#frameTailCandidate = null;
         this.#frameObserver?.interrupt();
         this.#refreshFrameEndpoint();
       }
@@ -2575,7 +2655,7 @@ export class Loading extends StateDerivedView {
       throw new Error(Loading.MESSAGES.missingDomNodes);
     }
 
-    this.#session = new TorrentSession((line) => this.#logEvt(line));
+    this.#session = new TorrentSession((line) => this.#logEvt(line), () => this.#currentFrameScope(), this.#frameEvidenceForRead());
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
@@ -3269,6 +3349,11 @@ export class Loading extends StateDerivedView {
         query.set("linkMbps", String(link.linkMbps));
         query.set("linkSampleAgeMs", String(link.linkSampleAgeMs));
       }
+      const generation = this.#session.viewGeneration;
+      const epoch = this.#playbackEpoch;
+      const request = this.#frameEvidenceForRead().begin(query, { phase: "file", generation, sourceKey,
+        current: () => this.#session.viewGeneration === generation && this.#playbackEpoch === epoch });
+      const requestStartedAt = performance.now();
       const response = await transport.fetch(
         `/api/sources/${encodeURIComponent(sourceKey)}/files?${query}`,
         { signal: this.#session.abortController.signal, timeoutMs: 0 }
@@ -3276,6 +3361,22 @@ export class Loading extends StateDerivedView {
       this.#throwIfCancelled();
       if (response.ok) {
         const body = await response.json();
+        this.#throwIfCancelled(epoch);
+        if (request && this.#frameForecastEvidence.current(request)) {
+          const timing = body?.sourceSnapshotTransport;
+          const responseReceivedAt = performance.now();
+          const age = hasCaptureClock(timing?.clockEpoch, timing?.snapshotClockEpoch)
+            ? requestSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
+              requestReceivedAtProxy: timing?.requestReceivedAtProxyMs,
+              snapshotStartedAtProxy: timing?.snapshotStartedAtProxyMs,
+              snapshotCompletedAtProxy: timing?.snapshotCompletedAtProxyMs,
+              responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
+              requestClockEpoch: timing.clockEpoch, snapshotClockEpoch: timing.snapshotClockEpoch }) : null;
+          const selected = body?.files?.find(file => file?.index === request.fileIndex);
+          this.#frameForecastEvidence.receive(request, selected?.frameForecast, age,
+            age ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
+              completedAt: timing.snapshotCompletedAtProxyMs } : null);
+        }
         if (!body?.pending) {
           // A STATEMENT, or nothing — the difference is `statesWhatIsInTheTorrent`
           // and is explained there. Retryable, because the next attempt may be
@@ -5000,6 +5101,8 @@ export class Loading extends StateDerivedView {
         // on a diagnostic being tagged.
       }
     }
+    this.#frameTailSamples = [];
+    this.#frameTailCandidate = null;
     this.#proxy = proxy;
     this.#tunnelWatch.start();
     if (this.#transport && !this.#transport.isHttp) {
@@ -5566,6 +5669,8 @@ export class Loading extends StateDerivedView {
         this.#logEvt(`audio track ${trackIndex}: no live session to prepare it on; rebuilding the session with it`);
       }
       if (prepared && this.#hlsPlayer.audioTracks().length > 1) {
+        this.#frameTailSamples = [];
+        this.#frameTailCandidate = null;
         this.#frameAudioSwitchPending = true;
         this.#renewFrameAttempt();
       }
@@ -6542,6 +6647,8 @@ export class Loading extends StateDerivedView {
             getStartPositionSeconds: () => this.#seekPosition.value,
             onLevelSwitched: (height) => this.#onHlsLevelSwitched(height),
             onAudioSwitching: () => {
+              this.#frameTailSamples = [];
+              this.#frameTailCandidate = null;
               this.#frameAudioSwitchPending = true;
               if (!this.#frameAttemptSuspended) this.#renewFrameAttempt();
             },
@@ -7097,6 +7204,16 @@ export class Loading extends StateDerivedView {
    * @returns {void}
    */
   #publishTranscodeMeasurements(progress) {
+    if (progress?.frameForecast) {
+      // The response may have waited for a stats read before it reached here.
+      // Only the accepted, still-current read may change endpoint diagnostics.
+      const current = this.#frameForecastEvidence?.latest();
+      if (current?.evidence === progress.frameForecast) this.#refreshFrameEndpoint();
+      else {
+        const { frameForecast: _obsolete, ...remaining } = progress;
+        progress = remaining;
+      }
+    }
     document.dispatchEvent(new CustomEvent(PROXY_EVENTS.MEASURED, {
       detail: {
         downloadStats: { ...this.#lastDownloadStats },
@@ -7258,6 +7375,7 @@ export class Loading extends StateDerivedView {
 
     const poll = async () => {
       while (!stopped) {
+        let request = null;
         try {
           const query = new URLSearchParams({
             fileIndex: String(fileIndex),
@@ -7269,6 +7387,10 @@ export class Loading extends StateDerivedView {
             query.set("linkMbps", String(link.linkMbps));
             query.set("linkSampleAgeMs", String(link.linkSampleAgeMs));
           }
+          const generation = this.#session.viewGeneration;
+          const epoch = this.#playbackEpoch;
+          request = this.#frameEvidenceForRead().begin(query, { phase: "source", generation, sourceKey, fileIndex,
+            current: () => !stopped && epoch === this.#playbackEpoch && generation === this.#session.viewGeneration });
           const requestStartedAt = performance.now();
           const sourceWaitContext = waitTrace.current ? { ...waitTrace.current } : null;
           const resp = await transport.fetch(
@@ -7279,25 +7401,36 @@ export class Loading extends StateDerivedView {
             const stats = await resp.json();
             const responseReceivedAt = performance.now();
             const timing = stats?.sourceSnapshotTransport;
-            const ageRange = requestSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
+            const ageRange = hasCaptureClock(timing?.clockEpoch, timing?.snapshotClockEpoch)
+              ? requestSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
               requestReceivedAtProxy: timing?.requestReceivedAtProxyMs,
               snapshotStartedAtProxy: timing?.snapshotStartedAtProxyMs,
               snapshotCompletedAtProxy: timing?.snapshotCompletedAtProxyMs,
               responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
-              requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch });
+              requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch }) : null;
             if (ageRange) {
               stats.sourceSnapshotAgeRangeMs = ageRange;
               waitTrace.event("A5.source-snapshot-age", { process: "A5", phase: "event",
                 fileIndex, minimumAgeMs: ageRange.minimumAgeMs, maximumAgeMs: ageRange.maximumAgeMs }, sourceWaitContext);
             }
-            if (!stopped) {
+            const current = !stopped && epoch === this.#playbackEpoch && generation === this.#session.viewGeneration;
+            if (current && (!request || this.#frameForecastEvidence.current(request))) {
+              const frame = request ? this.#frameForecastEvidence.receive(request, stats.frameForecast, ageRange,
+                ageRange ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
+                  completedAt: timing.snapshotCompletedAtProxyMs } : null) : null;
+              if (frame) stats.frameForecast = frame;
+              else delete stats.frameForecast;
+              if (!ageRange) delete stats.sourceSnapshotAgeRangeMs;
               this.#updateMetadataStatus(stats);
               document.dispatchEvent(new CustomEvent(PROXY_EVENTS.MEASURED, {
                 detail: { downloadStats: stats }
               }));
             }
+          } else if (request) {
+            this.#frameForecastEvidence.receive(request, null, null);
           }
         } catch (error) {
+          if (request) this.#frameForecastEvidence.receive(request, null, null);
           // The file's own metadata line under the waiting interface. Losing it
           // leaves that line empty for the rest of the wait.
           if (!this.#metadataPollFailing) {
@@ -7554,8 +7687,13 @@ export class Loading extends StateDerivedView {
 
   #onHlsLevelSwitched(height) {
     if (height > 0) {
+      if (height !== this.#playingHeight) {
+        this.#frameTailSamples = [];
+        this.#frameTailCandidate = null;
+      }
       this.#logEvt(`quality: now playing ${height}p`);
       this.#playingHeight = height;
+      this.#refreshFrameEndpoint();
       // A switch is an event, and the proxy decides which rung's encoder is
       // this viewer's from it: said now, not at the next tick of the report.
       reportNow();

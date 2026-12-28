@@ -1,13 +1,14 @@
 /** @import { ProxyTransport } from './proxy-transport.js' */
 
 import { PLAYER_EVENTS } from "../shared/events.js";
-import { browserCaptureAgeRange, progressSnapshotAgeRange, proxyInputAgeRange } from "./progress-snapshot-age.js";
+import { browserCaptureAgeRange, progressSnapshotAgeRange, proxyInputAgeRange, hasCaptureClock } from "./progress-snapshot-age.js";
 import { pauseWithoutIntent, viewerHasStopped } from "./playback-intent.js";
 import { pickWebSeedUrl, probeWebSeed } from "./webseed.js";
 import { bufferedAheadSeconds as measureBufferedAheadSeconds } from "./buffer-metrics.js";
 import { getEstimatedLinkMbps, getLatestLinkReading, startNetReporter, stopNetReporter } from "./net-report.js";
 import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
+import { FrameForecastEvidence } from "./frame-forecast-evidence.js";
 import { VIEWER_ID } from "./viewer-id.js";
 
 function fileAtIndex(files, fileIndex) {
@@ -69,7 +70,10 @@ export class TorrentSession {
     console.warn(`[progress] proxy refused generation ${generation} of the current viewing (409)`);
   };
 
-  constructor(onLog) {
+  #frameEvidence;
+
+  constructor(onLog, getFrameScope = () => null, frameEvidence = new FrameForecastEvidence(getFrameScope)) {
+    this.#frameEvidence = frameEvidence;
     this.onLog = onLog;
     this.current = null;
     /**
@@ -296,8 +300,16 @@ export class TorrentSession {
     if (!poll || typeof poll.progressUrl !== "string" || poll.progressUrl.length === 0) {
       return null;
     }
-    return fetchTranscodeProgress(this.#progressUrlForGeneration(poll.progressUrl), this.abortController.signal,
-      poll.fetchFn, () => this.#viewGeneration, this.#noteGenerationRefused);
+    return this.#readFrameProgress(poll.progressUrl, this.abortController.signal, poll.fetchFn, poll);
+  }
+
+  #readFrameProgress(url, signal, fetchFn, poll) {
+    const parsed = new URL(this.#progressUrlForGeneration(url));
+    const generation = this.#viewGeneration;
+    const valid = () => poll === this.activeProgressPoll && this.#viewGeneration === generation && !signal?.aborted;
+    const request = this.#frameEvidence.begin(parsed.searchParams, { phase: "active", generation, sourceKey: poll?.sourceKey, fileIndex: poll?.fileIndex, current: valid });
+    return fetchTranscodeProgress(parsed.toString(), signal, fetchFn, () => this.#viewGeneration,
+      this.#noteGenerationRefused, this.#frameEvidence, request);
   }
 
   #progressUrlForGeneration(url) {
@@ -1278,13 +1290,15 @@ export class TorrentSession {
     // live status AFTER the playlist is ready, while the first segment is being
     // produced and buffered (waitForHlsPlaylist returns immediately for the
     // synthetic VOD playlist, so it cannot drive that part of the UI).
-    this.activeProgressPoll = progressUrl ? { progressUrl, fetchFn } : null;
+    this.activeProgressPoll = progressUrl ? { progressUrl, fetchFn, sourceKey, fileIndex } : null;
 
     // The MEDIA playlist, never the master. What is being waited for is a
     // playable segment list, and a master carries none — only pointers to the
     // variants. Waiting on one never finishes.
+    const activePoll = this.activeProgressPoll;
     await waitForHlsPlaylist(mediaPlaylistUrl, {
       progressUrl,
+      readProgress: (url, signal, fetchFn) => this.#readFrameProgress(url, signal, fetchFn, activePoll),
       progressUrlForGeneration: url => this.#progressUrlForGeneration(url),
       getGeneration: () => this.#viewGeneration,
       fetchFn,
@@ -1459,7 +1473,9 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
     }
     const now = Date.now();
     if (progressUrl && onProgress && now - lastProgressPollMs >= 1000) {
-      const progress = await fetchTranscodeProgress(progressUrlForGeneration(progressUrl), signal, fetchFn, getGeneration);
+      const progress = typeof telemetry.readProgress === "function"
+        ? await telemetry.readProgress(progressUrl, signal, fetchFn)
+        : await fetchTranscodeProgress(progressUrlForGeneration(progressUrl), signal, fetchFn, getGeneration);
       if (progress) {
         await onProgress(progress);
       }
@@ -1558,7 +1574,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
  *   the proxy refuses the generation that is still the page's current one.
  */
 async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getGeneration = null,
-  onGenerationRefused = null) {
+  onGenerationRefused = null, frameEvidence = null, frameRequest = null) {
   try {
     const generationParam = new URL(progressUrl, globalThis.location?.href ?? "http://localhost")
       .searchParams.get("generation");
@@ -1575,6 +1591,8 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
       // and said when the request's is still the page's current one, because
       // then no later request of this viewing is answered either.
       const body = await response.json().catch(() => null);
+      if (frameRequest && !frameEvidence.current(frameRequest)) return null;
+      if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       if (body?.outcome === "no-capacity") throw new NoCapacityError(body);
       if (hasStatedGeneration && typeof getGeneration === "function" && getGeneration() === statedGeneration) {
         onGenerationRefused?.(statedGeneration);
@@ -1582,6 +1600,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
       return null;
     }
     if (!response.ok) {
+      if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, `the proxy answered ${response.status}`);
       return null;
     }
@@ -1592,17 +1611,26 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
         Number.isSafeInteger(payload?.snapshotTransport?.generation) &&
         payload.snapshotTransport.generation !== statedGeneration)) return null;
     if (!payload || typeof payload !== "object") {
+      if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, "the answer was not an object");
       return null;
     }
     progressComplainedAbout.delete(progressUrl);
     const timing = payload.snapshotTransport;
-    const ageRange = progressSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
+    const ageRange = hasCaptureClock(timing?.clockEpoch, timing?.snapshotClockEpoch)
+      ? progressSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
       requestReceivedAtProxy: timing?.requestReceivedAtProxyMs,
       snapshotAtProxy: timing?.snapshotAtProxyMs,
       responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
-      requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch });
+      requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch }) : null;
     if (ageRange) payload.snapshotAgeRangeMs = ageRange;
+    else delete payload.snapshotAgeRangeMs;
+    if (frameRequest && !frameEvidence.current(frameRequest)) return null;
+    const frame = frameRequest ? frameEvidence.receive(frameRequest, payload.frameForecast, ageRange,
+      ageRange ? { clockEpoch: timing.clockEpoch, completedAt: timing.snapshotAtProxyMs,
+        delayStatedAt: timing.delayStatedAtProxyMs } : null) : null;
+    if (frame) payload.frameForecast = frame;
+    else delete payload.frameForecast;
     // What `readiness-observation.js` needs of this request. The stated delay has an age of its own: it counts from
     // `delayStatedAtProxyMs`, which is not the snapshot's mark.
     payload.readinessTiming = {
@@ -1611,11 +1639,11 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
       proxyMs: Number.isFinite(timing?.requestReceivedAtProxyMs) && Number.isFinite(timing?.responsePreparedAtProxyMs)
         ? timing.responsePreparedAtProxyMs - timing.requestReceivedAtProxyMs
         : null,
-      statedAgeRangeMs: progressSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
+      statedAgeRangeMs: proxyInputAgeRange({ requestStartedAt, responseReceivedAt,
         requestReceivedAtProxy: timing?.requestReceivedAtProxyMs,
-        snapshotAtProxy: timing?.delayStatedAtProxyMs,
         responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
-        requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.clockEpoch })
+        requestClockEpoch: timing?.clockEpoch, captureClockEpoch: timing?.clockEpoch,
+        captureStartedAt: timing?.delayStatedAtProxyMs, captureCompletedAt: timing?.delayStatedAtProxyMs })
     };
     const captures = payload.playbackReadiness?.inputCaptures;
     if (captures) {
@@ -1656,6 +1684,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
     if (isAbortError(error) || error instanceof NoCapacityError) {
       throw error;
     }
+    if (frameRequest) frameEvidence.receive(frameRequest, null, null);
     noteProgressUnreadable(progressUrl, error instanceof Error ? error.message : String(error));
     return null;
   }

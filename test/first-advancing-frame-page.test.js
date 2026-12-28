@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS } from "../public/shared/events.js";
+import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS } from "../public/shared/events.js";
 import { WaitingModel } from "../public/domain/waiting-model.js";
+import { forecastFirstAdvancingFrame } from "../public/domain/first-advancing-frame.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 
 const endpointEvent = PLAYER_EVENTS.FRAME_ENDPOINT ?? "PLAYER:FRAME_ENDPOINT";
@@ -10,7 +11,7 @@ const sampleEvent = PLAYER_EVENTS.FRAME_SAMPLE ?? "PLAYER:FRAME_SAMPLE";
 const permissionEvent = PLAYER_EVENTS.PLAY_PERMISSION ?? "PLAYER:PLAY_PERMISSION";
 const action = { id: "seek-1", revision: 1, kind: "seek", startedAt: 100, targetSeconds: 20 };
 const scope = { id: action.id, revision: action.revision };
-const pending = (forAction = action) => ({ action: forAction, at: 100, state: "pending", observed: null,
+const pending = (forAction = action) => ({ action: forAction, forecastRevision: 0, at: 100, state: "pending", observed: null,
   forecast: { state: "unknown", reason: "decode-presentation-service-unavailable", earliestAt: null, latestAt: null,
     pointMs: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
 const observed = { action, frameAt: 140, confirmedAt: 180, elapsedMs: 40, mediaTime: 20.04,
@@ -44,6 +45,7 @@ class Video extends Node {
   seeking = false;
   ended = false;
   muted = false;
+  playbackRate = 1;
   readyState = 4;
   currentTime = 20;
   duration = 100;
@@ -66,7 +68,7 @@ class Video extends Node {
 }
 
 /** Real player and overlay component constructors over fake element/document; explicit events are the boundary. */
-async function page(t, enabled = false) {
+async function page(t, enabled = false, waitingFirst = false) {
   const traces = [];
   const savedTrace = { ...waitTrace };
   const globals = ["document", "window", "HTMLVideoElement", "ResizeObserver", "customElements", "location", "performance", "fetch"];
@@ -99,8 +101,8 @@ async function page(t, enabled = false) {
   });
   const { Player } = await import("../public/components/player/player.js");
   const { WaitingOverlay } = await import("../public/components/waiting/waiting.js");
-  new Player();
-  new WaitingOverlay();
+  if (waitingFirst) { new WaitingOverlay(); new Player(); }
+  else { new Player(); new WaitingOverlay(); }
   const send = (type, detail) => document.dispatchEvent(new CustomEvent(type, { detail }));
   return { video, node, clock, send, document, traces,
     fireTimer(ms) {
@@ -199,19 +201,20 @@ test("actual autoplay rejection reports external permission for the active actio
   assert.equal(external?.reason, "autoplay-user-gesture");
 });
 
-test("waiting consumes the supported current point without replacing the readiness/cushion facts", () => {
+test("waiting consumes the supported current point without replacing the readiness/cushion facts", t => {
+  t.mock.method(performance, "now", () => 100);
   const model = new WaitingModel();
   const ready = { version: 1, ready: false, reason: "minimum-safe-delay", delaySeconds: 7.5,
     bufferedSeconds: 2, reserveSeconds: 10 };
   const initial = model.update({ playbackReadiness: ready });
   assert.equal(initial.etaSeconds, null);
-  const endpoint = { ...pending(), forecast: { state: "forecast", earliestAt: 2200, latestAt: 2200,
+  const endpoint = { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2200, latestAt: 2200,
     pointMs: 2100, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } };
   const estimate = model.update({ frameEndpoint: endpoint });
   assert.equal(estimate.etaSeconds, 2.1, "supported full-frame point, not proxy readiness");
   assert.equal(estimate.cushionPercent, initial.cushionPercent);
   assert.equal(estimate.reason, initial.reason);
-  assert.equal(model.update({ frameEndpoint: pending() }).etaSeconds, null, "unsupported presentation clears the point");
+  assert.equal(model.update({ frameEndpoint: { ...pending(), forecastRevision: 2 } }).etaSeconds, null, "unsupported presentation clears the point");
 });
 
 test("the production overlay renders the supported endpoint but not the safe-continuity delay", { timeout: 10000 }, async t => {
@@ -221,13 +224,13 @@ test("the production overlay renders the supported endpoint but not the safe-con
     delaySeconds: 7.5, bufferedSeconds: 2, reserveSeconds: 10 }, transcodeProgress: { state: "running" } });
   p.send(endpointEvent, pending());
   const partial = line.textContent;
-  p.send(endpointEvent, { ...pending(), forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
+  p.send(endpointEvent, { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
     pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
   assert.notEqual(line.textContent, partial, "the running overlay consumes the frame endpoint event");
-  p.send(endpointEvent, { action, at: 500, state: "observed", observed, forecast: null });
+  p.send(endpointEvent, { action, forecastRevision: 2, at: 500, state: "observed", observed, forecast: null });
   p.send(PLAYER_EVENTS.FIRST_FRAME, observed);
   const complete = line.textContent;
-  p.send(endpointEvent, { ...pending(), at: 600, forecast: { state: "forecast", pointMs: 9000,
+  p.send(endpointEvent, { ...pending(), forecastRevision: 3, at: 600, forecast: { state: "forecast", pointMs: 9000,
     earliestAt: 9600, latestAt: 9600, reason: null, releaseEarliestAt: 600, releaseLatestAt: 600 } });
   assert.equal(line.textContent, complete, "a later same-action forecast cannot retract the observed frame");
 });
@@ -312,6 +315,8 @@ async function loadingOver(p, edge = {}) {
   fixtureStartHls() { return this.#playWithProxyTranscode(0); }
   fixtureMove(position) { return this.#moveToPosition(position, "native-seeking-event"); }
   fixtureBeginOpen(startedAt) { this.#beginFrameAction("open", startedAt, null, 0); }
+  fixtureFileList(transport) { return this.#askWhatIsInTheTorrent(transport, "fixture"); }
+  fixtureStats(transport) { return this.#startTorrentStatsPoll(transport, "fixture", 0); }
   fixtureSetColdStages(stages) { this.#coldStartStages = stages; }
   fixtureSelectAudio(index) { return this.#onSelectAudioTrack(new CustomEvent(PLAYER_EVENTS.SELECT_AUDIO_TRACK, {
     detail: { trackIndex: index } })); }
@@ -577,7 +582,7 @@ test("the waiting overlay retains the owner endpoint across FILE_CHOSEN and ADVA
     const p = await page(t);
     const line = p.node("#player__buffering-peers");
     const open = { id: "original-open", revision: 1, kind: "open", startedAt: 100, targetSeconds: null };
-    const exact = { ...pending(open), forecast: { state: "forecast", pointMs: 2000, earliestAt: 2100,
+    const exact = { ...pending(open), forecastRevision: 1, forecast: { state: "forecast", pointMs: 2000, earliestAt: 2100,
       latestAt: 2100, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } };
     p.send(endpointEvent, exact);
     assert.match(line.textContent, /until playback/);
@@ -589,13 +594,13 @@ test("the waiting overlay retains the owner endpoint across FILE_CHOSEN and ADVA
     p.send(PROXY_EVENTS.MEASURED, { playbackReadiness: { version: 1, ready: true, reason: "trajectory-safe-now" },
       transcodeProgress: { state: "running" } });
     assert.match(line.textContent, /until playback/, "ADVANCING is permission to play, not observed frame completion");
-    p.send(endpointEvent, { action: { ...open, revision: 0 }, at: 400, state: "observed", forecast: null,
+    p.send(endpointEvent, { action: { ...open, revision: 0 }, forecastRevision: 2, at: 400, state: "observed", forecast: null,
       observed: { ...observed, action: { ...open, revision: 0 } } });
     assert.match(line.textContent, /until playback/, "stale observed cannot consume the current action");
-    p.send(endpointEvent, { action: open, at: 500, state: "observed", forecast: null,
+    p.send(endpointEvent, { action: open, forecastRevision: 2, at: 500, state: "observed", forecast: null,
       observed: { ...observed, action: open } });
     assert.doesNotMatch(line.textContent, /until playback/);
-    p.send(endpointEvent, { ...exact, at: 600 });
+    p.send(endpointEvent, { ...exact, forecastRevision: 3, at: 600 });
     assert.doesNotMatch(line.textContent, /until playback/, "later same-action forecast cannot restore obsolete numeric ETA");
   });
 
@@ -831,3 +836,644 @@ test("required report settlement follows the issued place and scope, not an earl
     assert.deepEqual(endpoints.at(-1).report, { state: "settled", required: false, remainingMs: 0 },
       "actual accepted request at the issued position settles this revision");
   });
+
+
+test("an opening's file and source reads carry one viewer action and ascending request revisions",
+  { timeout: 10000 }, async t => {
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const action = endpoints.at(-1).action;
+    const paths = [];
+    const transport = { fetch: async path => {
+      paths.push(new URL(path, "https://proxy.invalid"));
+      if (path.includes("/files?")) return { ok: true, json: async () => ({ files: [{ index: 0, isVideo: true }], items: [{ fileIndex: 0 }] }) };
+      return { ok: false };
+    } };
+    await p.loading.fixtureFileList(transport);
+    const stop = p.loading.fixtureStats(transport);
+    stop();
+    assert.equal(paths.length, 2);
+    for (const path of paths) {
+      assert.equal(path.searchParams.get("frameAction"), action.id);
+      assert.equal(path.searchParams.get("frameRevision"), String(action.revision));
+      assert.match(path.searchParams.get("frameRequest") ?? "", /^\d+$/);
+    }
+    assert.ok(Number(paths[1].searchParams.get("frameRequest")) > Number(paths[0].searchParams.get("frameRequest")));
+  });
+
+function grantAndPlay(p, endpoints, at) {
+  p.clock.now = at;
+  const scope = endpoints.at(-1).action;
+  p.send(permissionEvent, { scope, state: "granted", at });
+  p.video.dispatchEvent(new Event("playing"));
+}
+
+async function measurePreparedTail(p, endpoints) {
+  startSeek(p);
+  grantAndPlay(p, endpoints, 120);
+  frameAt(p, 160, 20.04, 1);
+  frameAt(p, 240, 20.08, 2);
+  assert.equal(endpoints.find(value => value.state === "observed")?.observed.frameAt, 160);
+  assert.equal(endpoints.find(value => value.state === "observed")?.observed.confirmedAt, 240);
+}
+
+test("a matching measured final service reaches the production frame join and waiting overlay",
+  { timeout: 10000 }, async t => {
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    await measurePreparedTail(p, endpoints);
+    p.clock.now = 300;
+    p.video.currentTime = 25;
+    startSeek(p);
+    grantAndPlay(p, endpoints, 320);
+    const estimate = endpoints.at(-1);
+    assert.equal(estimate.forecast.pointMs, 40, "the independent sample is 160 - 120, not confirmation at 240");
+    assert.match(p.node("#player__buffering-peers").textContent, /0\.040 seconds until playback/);
+    assert.ok(Number.isSafeInteger(estimate.forecastRevision), "published point carries a revision");
+  });
+
+test("a newer unavailable forecast clears the overlay and an older reply cannot restart it",
+  { timeout: 10000 }, async t => {
+    const p = await page(t);
+    const line = p.node("#player__buffering-peers");
+    const valid = { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
+      pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } };
+    p.send(endpointEvent, valid);
+    assert.match(line.textContent, /2\.00 seconds until playback/);
+    p.clock.now = 200;
+    p.send(endpointEvent, { ...pending(), at: 200, forecastRevision: 2 });
+    assert.doesNotMatch(line.textContent, /until playback/);
+    p.clock.now = 300;
+    p.send(endpointEvent, { ...valid, at: 300 });
+    assert.doesNotMatch(line.textContent, /until playback/);
+  });
+
+test("source statistics parsed after the playback attempt changes cannot apply the old forecast",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    const measurements = capture(p, PROXY_EVENTS.MEASURED);
+    p.loading.fixtureBeginOpen(100);
+    const original = endpoints.at(-1).action;
+    let started;
+    const parsing = new Promise(resolve => { started = resolve; });
+    let finish;
+    const body = new Promise(resolve => { finish = resolve; });
+    const stop = p.loading.fixtureStats({ fetch: async path => ({ ok: true, json: () => {
+      started(new URL(path, "https://proxy.invalid"));
+      return body;
+    } }) });
+    const url = await parsing;
+    p.clock.now = 200;
+    p.loading.fixtureBeginAttempt();
+    p.loading.fixtureBeginOpen(100);
+    const current = endpoints.at(-1).action;
+    assert.ok(current.revision > original.revision);
+    const forecast = { endpoint: "first-advancing-audio-ready-frame", action: { id: original.id, revision: original.revision },
+      requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+      phase: "source", state: "available", reason: null, pointMs: null };
+    finish({ frameForecast: forecast });
+    await body;
+    await Promise.resolve();
+    stop();
+    assert.ok(!measurements.some(event => event.downloadStats?.frameForecast?.action.revision === original.revision),
+      "an old forecast is not applied by the source measurement path");
+  });
+
+test("the final service sample's rate and required audio evidence constrain the next prepared seek",
+  { timeout: 10000 }, async t => {
+    const p = await page(t);
+    const ranges = await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    await measurePreparedTail(p, endpoints);
+    p.clock.now = 300;
+    p.video.currentTime = 25;
+    startSeek(p);
+    grantAndPlay(p, endpoints, 320);
+    assert.equal(endpoints.at(-1).forecast.pointMs, 40, "the matching case establishes the sample is usable");
+    p.video.playbackRate = 2;
+    p.clock.now = 330;
+    p.video.dispatchEvent(new Event("progress"));
+    assert.equal(endpoints.at(-1).forecast.pointMs, null, "rate changed, so the prior service cannot price this tail");
+    p.video.playbackRate = 1;
+    ranges.audio = [];
+    p.video.dispatchEvent(new Event("progress"));
+    assert.equal(endpoints.at(-1).forecast.pointMs, null, "video coverage is insufficient without required audio");
+    assert.equal(endpoints.at(-1).forecast.reason, "audio-range-unavailable");
+  });
+
+test("the overlay timer counts down and expires without receiving another forecast",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t);
+    const line = p.node("#player__buffering-peers");
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    p.send(endpointEvent, { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
+      pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
+    assert.match(line.textContent, /2\.00 seconds until playback/);
+    p.clock.now = 600;
+    t.mock.timers.tick(100);
+    assert.match(line.textContent, /1\.50 seconds until playback/);
+    p.clock.now = 2100;
+    t.mock.timers.tick(1000);
+    assert.doesNotMatch(line.textContent, /until playback/);
+  });
+
+test("source capture keeps asymmetric ages and rejects missing clock evidence",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    const measurements = capture(p, PROXY_EVENTS.MEASURED);
+    p.loading.fixtureBeginOpen(100);
+    const current = endpoints.at(-1).action;
+    const readSource = async (now, clockEpoch) => {
+      p.clock.now = now;
+      let delivered;
+      const saw = new Promise(resolve => { delivered = resolve; });
+      const listener = event => {
+        if (event.detail?.downloadStats?.frameForecast?.phase !== "source" && !event.detail?.downloadStats?.sourceSnapshotTransport) return;
+        delivered(event.detail.downloadStats);
+      };
+      p.document.addEventListener(PROXY_EVENTS.MEASURED, listener);
+      const stop = p.loading.fixtureStats({ fetch: async path => ({ ok: true, json: async () => {
+        const url = new URL(path, "https://proxy.invalid");
+        p.clock.now = now + 100;
+        return { sourceSnapshotTransport: { clockEpoch, snapshotClockEpoch: 17, requestReceivedAtProxyMs: 4000,
+          snapshotStartedAtProxyMs: 4015, snapshotCompletedAtProxyMs: 4025, responsePreparedAtProxyMs: 4035 },
+        frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: current.id, revision: current.revision },
+          requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+          phase: "source", state: "available", reason: null, pointMs: null } };
+      } }) });
+      try { return await saw; }
+      finally { stop(); p.document.removeEventListener(PROXY_EVENTS.MEASURED, listener); }
+    };
+    const valid = await readSource(100, 17);
+    assert.deepEqual(valid.sourceSnapshotAgeRangeMs, { minimumAgeMs: 10, maximumAgeMs: 85, measuredAtBrowser: 200 });
+    assert.equal(valid.frameForecast.state, "available");
+    const invalid = await readSource(300, undefined);
+    assert.equal(invalid.sourceSnapshotAgeRangeMs ?? null, null);
+    assert.equal(measurements.length, 2);
+  });
+
+function empirical(durationsMs, { now = 120, startedAt = 100, changedScope = scope, video = null } = {}) {
+  const done = { state: "done", scope, at: now };
+  return forecastFirstAdvancingFrame({ action, now, required: { video: video ?? done,
+    audio: done, metadata: done, report: done, gate: done, holds: done }, permission: done,
+    presentation: { state: "empirical", scope: changedScope, startedAt, durationsMs } });
+}
+
+test("empirical presentation reports sorted support and a relative-loss median from the original playing mark", () => {
+  const result = empirical([200, 40, 100]);
+  assert.equal(result.state, "forecast");
+  assert.equal(result.earliestAt, 140);
+  assert.equal(result.latestAt, 300);
+  assert.deepEqual(result.support, { startedAt: 100, samples: 3, immediateProbability: 0, minimumMs: 40, maximumMs: 200 });
+  assert.equal(result.pointMs, 20, "duration 40 carries more absolute-relative-loss weight than 100 and 200 combined");
+  assert.equal(empirical([200, 40, 100], { now: 130 }).pointMs, 10);
+});
+
+test("an immediate empirical outcome has no positive point and expired support remains unavailable", () => {
+  const mixed = empirical([0, 40], { now: 100 });
+  assert.equal(mixed.pointMs, null);
+  assert.equal(mixed.state, "forecast");
+  assert.equal(mixed.support.immediateProbability, 0.5);
+  const expired = empirical([0, 40], { now: 140 });
+  assert.equal(expired.state, "unknown");
+  assert.equal(expired.pointMs, null);
+  assert.equal(empirical([40, 200], { now: 140 }).pointMs, null, "the median itself can expire before maximum support");
+});
+
+test("empirical service cannot price an unfinished prerequisite, stale action or invalid observed interval", () => {
+  const future = { state: "forecast", scope, earliestAt: 160, latestAt: 160, evidence: { kind: "exact", source: "video" } };
+  assert.equal(empirical([40], { video: future }).pointMs, null);
+  assert.equal(empirical([40], { changedScope: { ...scope, revision: 2 } }).pointMs, null);
+  for (const invalid of [{ startedAt: 99 }, { startedAt: 121 }]) {
+    assert.equal(empirical([40], invalid).pointMs, null);
+  }
+  const invalid = empirical([40, -1]);
+  assert.equal(invalid.state, "unknown");
+  assert.equal(invalid.reason, "decode-presentation-service-unavailable");
+});
+
+test("the final service sample expires before a later seek", { timeout: 10000 }, async t => {
+  const p = await page(t);
+  await loadingOver(p);
+  const endpoints = capture(p, endpointEvent);
+  await measurePreparedTail(p, endpoints);
+  p.clock.now = 70000;
+  p.video.currentTime = 25;
+  startSeek(p);
+  grantAndPlay(p, endpoints, 70020);
+  assert.equal(endpoints.at(-1).forecast.pointMs, null);
+});
+
+test("a later seek at a different playback rate cannot reuse an earlier service sample", { timeout: 10000 }, async t => {
+  const p = await page(t);
+  await loadingOver(p);
+  const endpoints = capture(p, endpointEvent);
+  await measurePreparedTail(p, endpoints);
+  p.clock.now = 300;
+  p.video.currentTime = 25;
+  p.video.playbackRate = 2;
+  startSeek(p);
+  grantAndPlay(p, endpoints, 320);
+  assert.equal(endpoints.at(-1).forecast.pointMs, null);
+});
+
+for (const interruption of ["waiting", "decoder-reset"]) {
+  test(`a ${interruption} before the advancing frame invalidates its service sample`, { timeout: 10000 }, async t => {
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    startSeek(p);
+    grantAndPlay(p, endpoints, 120);
+    p.clock.now = 140;
+    if (interruption === "decoder-reset") {
+      p.video.webkitAudioDecodedByteCount = 0;
+      p.video.dispatchEvent(new Event("progress"));
+    } else p.video.dispatchEvent(new Event(interruption));
+    frameAt(p, 160, 20.04, 1);
+    frameAt(p, 240, 20.08, 2);
+    p.clock.now = 300;
+    p.video.currentTime = 25;
+    startSeek(p);
+    grantAndPlay(p, endpoints, 320);
+    assert.equal(endpoints.at(-1).forecast.pointMs, null);
+  });
+}
+
+
+test("resetting the decoder counter during a prepared seek clears the previously supported point", { timeout: 10000 }, async t => {
+  const p = await page(t);
+  await loadingOver(p);
+  const endpoints = capture(p, endpointEvent);
+  await measurePreparedTail(p, endpoints);
+  p.clock.now = 300;
+  p.video.currentTime = 25;
+  startSeek(p);
+  grantAndPlay(p, endpoints, 320);
+  assert.equal(endpoints.at(-1).forecast.pointMs, 40);
+  p.clock.now = 330;
+  p.video.webkitAudioDecodedByteCount = 0;
+  p.video.dispatchEvent(new Event("progress"));
+  assert.equal(endpoints.at(-1).forecast.pointMs, null);
+});
+
+test("unscoped source statistics parsed after replacing the attempt are not delivered", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = await page(t);
+  await loadingOver(p);
+  const measurements = capture(p, PROXY_EVENTS.MEASURED);
+  let started;
+  const parsing = new Promise(resolve => { started = resolve; });
+  let finish;
+  const body = new Promise(resolve => { finish = resolve; });
+  const stop = p.loading.fixtureStats({ fetch: async path => ({ ok: true, json: () => {
+    started(new URL(path, "https://proxy.invalid"));
+    return body;
+  } }) });
+  const url = await parsing;
+  assert.equal(url.searchParams.has("frameAction"), false);
+  p.loading.fixtureBeginAttempt();
+  finish({ downloaded: 100 });
+  await body;
+  await Promise.resolve();
+  stop();
+  assert.deepEqual(measurements, []);
+});
+
+/** Exercise the real Player and WaitingOverlay through the app-state boundary
+ * before the canonical first frame. The fake element's play request resolves
+ * independently of frame presentation, as it does in the browser. */
+async function supportedVisibleTail(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = await page(t);
+  await loadingOver(p);
+  const endpoints = capture(p, endpointEvent);
+  await measurePreparedTail(p, endpoints);
+  let plays = 0;
+  p.video.play = () => { plays += 1; return Promise.resolve(); };
+  const root = p.node("#player");
+  const overlay = p.node("#player__buffering");
+  const line = p.node("#player__buffering-peers");
+  const renders = [];
+  t.mock.method(console, "debug", message => {
+    if (typeof message === "string" && message.startsWith("[wait-estimate]")) {
+      renders.push({ message, hidden: root.hidden || overlay.hidden || line.style.visibility === "hidden" });
+    }
+  });
+  p.clock.now = 300;
+  p.video.currentTime = 25;
+  startSeek(p);
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  assert.equal(plays, 0, "the switching hold has not released playback");
+  assert.equal(overlay.hidden, false, "the ordinary waiting view is still visible during the hold");
+  p.clock.now = 320;
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(plays, 1, "play starts immediately upon the real gate release, not after the ETA");
+  await Promise.resolve();
+  p.video.paused = false;
+  p.video.dispatchEvent(new Event("playing"));
+  const supported = endpoints.at(-1);
+  assert.equal(supported.forecast.pointMs, 40, "an observed previous service supports the current tail");
+  assert.equal(root.hidden, false);
+  assert.match(line.textContent, /0\.040 seconds until playback/);
+  return { p, endpoints, overlay, line, renders, supported, plays: () => plays };
+}
+
+test("a supported presentation tail is visible to the viewer after real play permission without delaying play", { timeout: 10000 }, async t => {
+  const { overlay, renders, plays } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false, "the user can actually see the estimate");
+  assert.equal(overlay.hasAttribute("data-frame-countdown"), true, "the advancing estimate does not carry the full loading spinner");
+  assert.ok(renders.length > 0);
+  assert.ok(renders.every(render => !render.hidden), "numeric display logs correspond to visible text");
+  assert.equal(plays(), 1);
+});
+
+test("the visible tail is removed on the canonical observed advancing frame, not the play command", { timeout: 10000 }, async t => {
+  const { p, endpoints, overlay, line, supported, plays } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false, "the supported tail must have been visible before observing it");
+  frameAt(p, 340, 25.04, 3);
+  frameAt(p, 350, 25.08, 4);
+  assert.equal(endpoints.at(-1).state, "observed");
+  assert.equal(overlay.hidden, true);
+  assert.doesNotMatch(line.textContent, /until playback/);
+  p.send(endpointEvent, { ...supported, forecastRevision: supported.forecastRevision + 100 });
+  assert.equal(overlay.hidden, true, "terminal action cannot re-show obsolete countdown");
+  assert.equal(plays(), 1);
+});
+
+test("invalidating a supported tail clears its visible countdown and rejects older revisions", { timeout: 10000 }, async t => {
+  const { p, endpoints, overlay, line, supported, plays } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false, "the supported point must have reached the viewer before invalidation");
+  p.clock.now = 330;
+  p.video.playbackRate = 2;
+  p.video.dispatchEvent(new Event("ratechange"));
+  assert.equal(endpoints.at(-1).forecast.pointMs, null);
+  assert.equal(overlay.hidden, true);
+  assert.doesNotMatch(line.textContent, /until playback/);
+  p.send(endpointEvent, supported);
+  assert.equal(overlay.hidden, true, "stale supported point cannot reopen the overlay");
+  assert.equal(plays(), 1);
+});
+
+test("cancelling an advancing tail removes the estimate and cannot restart the element", { timeout: 10000 }, async t => {
+  const { p, endpoints, overlay, line, supported, plays } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false, "the tail must be visible while it is pending");
+  p.loading.fixtureBeginAttempt();
+  assert.equal(endpoints.at(-1).state, "cancelled");
+  assert.equal(overlay.hidden, true);
+  assert.doesNotMatch(line.textContent, /until playback/);
+  p.send(endpointEvent, { ...supported, forecastRevision: supported.forecastRevision + 100 });
+  assert.equal(overlay.hidden, true);
+  assert.equal(plays(), 1);
+});
+
+test("an unobserved countdown expiry hides the advancing tail without starting playback again", { timeout: 10000 }, async t => {
+  const { p, overlay, line, plays } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false, "the original point was visible");
+  p.clock.now = 361;
+  t.mock.timers.tick(100);
+  assert.equal(overlay.hidden, true);
+  assert.doesNotMatch(line.textContent, /until playback/);
+  assert.equal(plays(), 1);
+});
+
+test("numeric forecast text in a hidden picker screen is not counted as a rendered estimate", { timeout: 10000 }, async t => {
+  const p = await page(t);
+  const root = p.node("#player");
+  const overlay = p.node("#player__buffering");
+  const renders = [];
+  t.mock.method(console, "debug", message => {
+    if (typeof message === "string" && message.startsWith("[wait-estimate]")) renders.push(message);
+  });
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "IDLE" });
+  assert.equal(root.hidden, true);
+  p.send(endpointEvent, { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
+    pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
+  assert.equal(overlay.hidden, true);
+  assert.deepEqual(renders, [], "a forecast unseen by the viewer cannot be recorded as its delivered ETA");
+});
+
+
+const supportedEndpoint = () => ({ ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
+  pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
+
+test("the overlay remains visible and the player still starts when waiting receives the advancing state first", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = await page(t, false, true);
+  const overlay = p.node("#player__buffering");
+  let plays = 0;
+  p.video.play = () => { plays += 1; return Promise.resolve(); };
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  assert.equal(overlay.hidden, false);
+  assert.equal(overlay.hasAttribute("data-frame-countdown"), false);
+  p.send(endpointEvent, supportedEndpoint());
+  assert.equal(plays, 0);
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(overlay.hidden, false, "the later Player state listener cannot hide the pending tail");
+  assert.equal(overlay.hasAttribute("data-frame-countdown"), true);
+  assert.equal(plays, 1, "visible forecast is independent of play permission");
+});
+
+test("a visible estimate is logged once per identical presentation, and again if it was hidden then shown", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = await page(t);
+  const overlay = p.node("#player__buffering");
+  const renders = [];
+  t.mock.method(console, "debug", message => {
+    if (typeof message === "string" && message.startsWith("[wait-estimate]")) renders.push(message);
+  });
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  const endpoint = supportedEndpoint();
+  p.send(endpointEvent, endpoint);
+  p.send(endpointEvent, endpoint);
+  assert.equal(renders.length, 1);
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(overlay.hidden, false);
+  const prior = renders.length;
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "PAUSED" });
+  assert.equal(overlay.hidden, true);
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(overlay.hidden, false);
+  assert.equal(renders.length, prior + 1, "returning to view is a new presentation, even with an unchanged point");
+});
+
+for (const state of ["observed", "cancelled"]) {
+  test(`the ${state} first-frame result stops the advancing overlay timer`, { timeout: 10000 }, async t => {
+    const timers = new Set();
+    t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+      const token = { callback, delay };
+      timers.add(token);
+      return token;
+    });
+    t.mock.method(globalThis, "clearTimeout", token => timers.delete(token));
+    const p = await page(t);
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+    const refresh = [...timers].find(token => token.delay === 100);
+    assert.ok(refresh, "the visible waiting screen scheduled its next refresh");
+    p.send(endpointEvent, supportedEndpoint());
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    p.send(endpointEvent, { action, forecastRevision: 2, at: 100, state, forecast: null,
+      ...(state === "observed" ? { observed } : {}) });
+    assert.equal(timers.has(refresh), false, "terminal result releases the advancing timer");
+  });
+}
+
+test("an overlay refresh from a pipeline event cannot display an elapsed deadline", { timeout: 10000 }, async t => {
+  const { p, overlay, line } = await supportedVisibleTail(t);
+  assert.equal(overlay.hidden, false);
+  p.clock.now = 361;
+  p.send(WAITING_EVENTS.STEP, { value: "metadata" });
+  assert.equal(overlay.hidden, true);
+  assert.doesNotMatch(line.textContent, /until playback/);
+});
+
+test("a pending tail's spinner-free presentation survives a player reset until its action is replaced", { timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const p = await page(t);
+  const overlay = p.node("#player__buffering");
+  const supported = supportedEndpoint();
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  p.send(endpointEvent, supported);
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(overlay.hasAttribute("data-frame-countdown"), true);
+  p.send(APP_EVENTS.RESET_TO_PICKER, {});
+  assert.equal(overlay.hidden, false, "a reset notification is not yet a replacement app state");
+  p.send(endpointEvent, { ...supported, forecastRevision: supported.forecastRevision + 1, state: "cancelled", forecast: null });
+  assert.equal(overlay.hidden, true);
+});
+
+
+test("the advancing countdown marker suppresses the loading spinner without suppressing the ordinary spinner", () => {
+  const css = readFileSync(new URL("../public/components/player/player.css", import.meta.url), "utf8");
+  assert.match(css, /#player__buffering::before\s*\{[^}]*animation:/s);
+  assert.match(css, /#player__buffering\[data-frame-countdown\]::before\s*\{[^}]*display:\s*none;/s);
+});
+
+function advancingClock(t) {
+  const active = new Set();
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    const token = { callback, delay };
+    active.add(token);
+    return token;
+  });
+  t.mock.method(globalThis, "clearTimeout", token => active.delete(token));
+  return { active, tick() {
+    assert.equal(active.size, 1, "exactly one live presentation timer");
+    const token = [...active][0];
+    active.delete(token);
+    token.callback();
+  } };
+}
+
+test("a prepared native seek in advancing expires without additional media or app-state events",
+  { timeout: 10000 }, async t => {
+    const timer = advancingClock(t);
+    const p = await page(t);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    const states = capture(p, APP_EVENTS.STATE_CHANGED);
+    let plays = 0;
+    p.video.play = () => { plays += 1; return Promise.resolve(); };
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    await Promise.resolve();
+    await measurePreparedTail(p, endpoints);
+    assert.equal(timer.active.size, 0, "the earlier observed action has no remaining presentation timer");
+    const overlay = p.node("#player__buffering");
+    const line = p.node("#player__buffering-peers");
+    const originalPlays = plays;
+    p.clock.now = 300;
+    p.video.currentTime = 25;
+    startSeek(p);
+    grantAndPlay(p, endpoints, 320);
+    const supported = endpoints.at(-1);
+    assert.equal(supported.forecast.pointMs, 40);
+    assert.equal(overlay.hidden, false);
+    assert.match(line.textContent, /0\.040 seconds until playback/);
+    assert.deepEqual(states.map(value => value.state), ["ADVANCING"], "the prepared seek never entered a waiting state");
+    assert.equal(plays, originalPlays, "the forecast must not replay the element");
+    p.clock.now = 340;
+    timer.tick();
+    assert.match(line.textContent, /0\.020 seconds until playback/);
+    p.clock.now = 361;
+    timer.tick();
+    assert.equal(overlay.hidden, true);
+    assert.equal(overlay.hasAttribute("data-frame-countdown"), false);
+    assert.doesNotMatch(line.textContent, /until playback/);
+    assert.equal(timer.active.size, 0, "expired advancing presentation must stop refreshing");
+    assert.equal(plays, originalPlays);
+  });
+
+test("consecutive advancing actions retain one refresh, use the new deadline, and stop on terminal result",
+  { timeout: 10000 }, async t => {
+    const timer = advancingClock(t);
+    const p = await page(t);
+    let plays = 0;
+    p.video.play = () => { plays += 1; return Promise.resolve(); };
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    const overlay = p.node("#player__buffering");
+    const line = p.node("#player__buffering-peers");
+    const first = supportedEndpoint();
+    p.send(endpointEvent, first);
+    assert.equal(overlay.hidden, false);
+    assert.equal(timer.active.size, 1);
+    const refresh = [...timer.active][0];
+    p.send(endpointEvent, first);
+    assert.deepEqual([...timer.active], [refresh], "a duplicated result cannot reset or multiply the refresh");
+    p.clock.now = 500;
+    const replacement = { ...first, action: { ...first.action, id: "seek-2", startedAt: 500, revision: 2 }, at: 500,
+      forecast: { ...first.forecast, earliestAt: 3500, latestAt: 3500, pointMs: 3000 } };
+    p.send(endpointEvent, replacement);
+    assert.equal(timer.active.size, 1, "replacing an action retains exactly one refresh");
+    assert.match(line.textContent, /3\.00 seconds until playback/);
+    p.send(endpointEvent, { ...first, forecastRevision: 100 });
+    assert.match(line.textContent, /3\.00 seconds until playback/, "stale old action cannot replace the deadline");
+    p.clock.now = 2200;
+    timer.tick();
+    assert.equal(overlay.hidden, false, "the first action's expired deadline cannot hide the replacement");
+    assert.match(line.textContent, /1\.30 seconds until playback/);
+    p.send(endpointEvent, { ...replacement, forecastRevision: 2, at: 2200, state: "cancelled", forecast: null });
+    assert.equal(overlay.hidden, true);
+    assert.equal(timer.active.size, 0, "terminal replacement releases the timer");
+    assert.equal(plays, 1, "advancing action forecasts never trigger further play commands");
+  });
+
+test("advancing refresh cadence is bounded, stops when hidden, and restarts after a new pending action", { timeout: 10000 }, async t => {
+  const timer = advancingClock(t);
+  const p = await page(t);
+  const line = p.node("#player__buffering-peers");
+  const overlay = p.node("#player__buffering");
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(timer.active.size, 0, "unknown endpoint has no advancing timer");
+  const first = supportedEndpoint();
+  p.send(endpointEvent, { ...first, forecast: { ...first.forecast, earliestAt: 5100, latestAt: 5100, pointMs: 5000 } });
+  assert.equal([...timer.active][0]?.delay, 100, "long estimates refresh within 100ms");
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "PAUSED" });
+  assert.equal(timer.active.size, 0, "hidden estimate releases its timer");
+  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  assert.equal(timer.active.size, 1, "visible estimate restarts after becoming hidden");
+  p.send(endpointEvent, { ...first, forecastRevision: 2 });
+  p.clock.now = 2090;
+  timer.tick();
+  assert.match(line.textContent, /0\.010 seconds until playback/);
+  assert.equal([...timer.active][0]?.delay, 1, "short estimates cannot schedule submillisecond refreshes");
+  p.clock.now = 2101;
+  timer.tick();
+  assert.equal(timer.active.size, 0);
+  assert.equal(overlay.hidden, true);
+  const replacement = { ...first, action: { ...first.action, id: "seek-2", startedAt: 2101, revision: 2 }, at: 2101,
+    forecast: { ...first.forecast, earliestAt: 2151, latestAt: 2151, pointMs: 50 } };
+  p.send(endpointEvent, replacement);
+  assert.equal([...timer.active][0]?.delay, 2, "new short action starts a fresh proportional refresh");
+  p.send(endpointEvent, { ...replacement, forecastRevision: 2, forecast: null });
+  assert.equal(timer.active.size, 0, "invalidated point releases the timer before its deadline");
+  assert.equal(overlay.hidden, true);
+});

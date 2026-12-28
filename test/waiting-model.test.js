@@ -104,3 +104,82 @@ test("an answer whose reason is a string the page does not know is a forecast an
 
   assert.equal(answer.reason, "not-a-known-reason");
 });
+
+const frameAction = { id: "frame-1", revision: 0, kind: "seek", startedAt: 100, targetSeconds: 20 };
+function framePoint({ revision = 1, at = 100, pointMs = 2000, action = frameAction, state = "pending" } = {}) {
+  return { action, forecastRevision: revision, at, state, observed: null,
+    forecast: pointMs === null ? { state: "unknown", reason: "decode-presentation-service-unavailable", pointMs: null } :
+      { state: "forecast", reason: null, pointMs, earliestAt: at + pointMs, latestAt: at + pointMs } };
+}
+
+test("a repeated revision does not renew the original deadline and expires without a zero point", t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const model = new WaitingModel();
+  const endpoint = framePoint();
+  assert.equal(model.update({ frameEndpoint: endpoint }).etaSeconds, 2);
+  now = 600;
+  assert.equal(model.update({ frameEndpoint: { ...endpoint } }).etaSeconds, 1.5);
+  now = 1000;
+  assert.equal(model.update({ frameEndpoint: framePoint({ at: 1000, pointMs: 2000 }) }).etaSeconds, 1.1);
+  now = 2100;
+  assert.equal(model.update().etaSeconds, null, "a still unobserved endpoint expires rather than showing zero");
+});
+
+test("a newer unavailable revision is not undone by an older reply with a later receipt mark", t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const model = new WaitingModel();
+  assert.equal(model.update({ frameEndpoint: framePoint() }).etaSeconds, 2);
+  now = 200;
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 2, at: now, pointMs: null }) }).etaSeconds, null);
+  now = 300;
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 1, at: now }) }).etaSeconds, null);
+  now = 400;
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 3, at: now, pointMs: 750 }) }).etaSeconds, 0.75);
+});
+
+test("a lower forecast revision cannot clear the current supported countdown", t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const model = new WaitingModel();
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 2 }) }).etaSeconds, 2);
+  now = 200;
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 1, at: now, pointMs: null }) }).etaSeconds, 1.9);
+});
+
+test("a terminal action cannot be resumed by later evidence in that attempt", t => {
+  t.mock.method(performance, "now", () => 100);
+  for (const state of ["observed", "cancelled"]) {
+    const model = new WaitingModel();
+    assert.equal(model.update({ frameEndpoint: framePoint() }).etaSeconds, 2);
+    assert.equal(model.update({ frameEndpoint: framePoint({ revision: 2, state, pointMs: null }) }).etaSeconds, null);
+    assert.equal(model.update({ frameEndpoint: framePoint({ revision: 3 }) }).etaSeconds, null);
+    const newAttempt = { ...frameAction, revision: 1 };
+    assert.equal(model.update({ frameEndpoint: framePoint({ revision: 0, action: newAttempt }) }).etaSeconds, 2);
+  }
+});
+
+test("a new action cannot be replaced by an old action with a newer receipt mark", t => {
+  t.mock.method(performance, "now", () => 500);
+  const model = new WaitingModel();
+  const next = { ...frameAction, id: "frame-2", startedAt: 300 };
+  assert.equal(model.update({ frameEndpoint: framePoint({ action: next, at: 400 }) }).etaSeconds, 1.9);
+  assert.equal(model.update({ frameEndpoint: framePoint({ at: 500, revision: 100 }) }).etaSeconds, 1.9);
+});
+
+test("a point with a future browser mark or nonpending status is not shown", t => {
+  t.mock.method(performance, "now", () => 100);
+  for (const endpoint of [framePoint({ at: 101 }), framePoint({ state: "observed" }),
+    { ...framePoint(), forecast: { state: "unknown", pointMs: 2000 } }]) {
+    assert.equal(new WaitingModel().update({ frameEndpoint: endpoint }).etaSeconds, null);
+  }
+});
+
+test("clearing a forecast explicitly keeps obsolete answers cancelled", t => {
+  t.mock.method(performance, "now", () => 100);
+  const model = new WaitingModel();
+  assert.equal(model.update({ frameEndpoint: framePoint() }).etaSeconds, 2);
+  assert.equal(model.update({ frameEndpoint: null }).etaSeconds, null);
+  assert.equal(model.update({ frameEndpoint: framePoint({ revision: 2 }) }).etaSeconds, null);
+});

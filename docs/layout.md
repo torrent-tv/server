@@ -48,7 +48,32 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   is rebuilt. An interrupted necessary seek report is restated on the new
   connection, or settled by a successful new output at its target; a late
   reply from the old attempt cannot settle it. C6 encloses a seek and C6a measures
-  only the applicable post-playing tail, never additional work.
+  only the applicable post-playing tail, never additional work. When the
+  remaining service is observed independently after all current prerequisites
+  are met, matching uninterrupted playing-to-frame observations in the
+  browser's 30-second service window support an empirical remaining point.
+  The calculation retains the sample count and interval, and uses the
+  relative-error weighted median from the service's original playing mark.
+  The frame confirmation callback does not extend the service time. A rate,
+  track, quality, transport or decoder discontinuity invalidates the pending
+  service; unknown work still prevents an end-to-end point.
+- `domain/frame-forecast-evidence.js` scopes file, source and progress answers
+  to one action, attempt, transport and monotonic request order. The loading
+  owner and `domain/torrent-session.js` share this reader, accepting an
+  unavailable answer only for the current attempt and never revising an
+  active endpoint from an earlier source phase. Capture identity and the
+  asymmetric age bounds remain distinct from that request order. The proxy
+  contribution is not a full-frame point. The waiting model accepts increasing
+  endpoint revisions and stores their original deadlines; rendering counts
+  down on the page clock, expires to unknown and cannot extend the estimate.
+  The waiting overlay's presentation marker keeps only a supported numeric
+  tail visible in ADVANCING (without the waiting spinner); the player honours
+  it on state changes without delaying media permission. The marker clears
+  with invalid, expired or terminated evidence. A hidden estimate is not
+  logged as a delivered rendering. The single presentation refresh follows
+  the rendered state and starts for a supported prepared seek even if it
+  never enters a waiting state; it stops when an advancing tail is no longer
+  numeric. Repeated and replacement responses cannot multiply the timer.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
   a private candidate is seen. It hands the proxy's pushed `viewing-advice` and

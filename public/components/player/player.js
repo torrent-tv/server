@@ -5,6 +5,8 @@ import { navigableSections } from "../../domain/chapter-navigation.js";
 import { ChapterTimeline } from "./chapter-timeline.js";
 import {
   APP_VIEW,
+  APP_STATE,
+
   APP_EVENT,
   MEDIA_INTENT,
   acceptsPlaybackInput,
@@ -156,10 +158,10 @@ export class Player extends StateDerivedView {
     if (belongsOnScreen) {
       this.#logEvt(`view=player shown state=${state}`);
     }
-    // Whether the viewer is waiting is a property of the state. The text beside
-    // the spinner is not — it is measured (peers, speed) and keeps arriving on
-    // PLAYER:SET_BUFFERING.
-    this.#buffering.hidden = !(belongsOnScreen && isWaiting(state));
+    // The waiting screen owns the presentation tail marker. It may show a
+    // measured countdown while the element is already permitted to play.
+    this.#buffering.hidden = !(belongsOnScreen && (isWaiting(state) ||
+      (state === APP_STATE.ADVANCING && this.#buffering.hasAttribute?.("data-frame-countdown"))));
     this.#measureWhileWaiting(belongsOnScreen && isWaiting(state));
     this.#applyPlaybackInput(state);
     this.#applyMediaIntent(state);
@@ -775,7 +777,8 @@ export class Player extends StateDerivedView {
     this.#media = null;
     this.#activeFileIndex = -1;
     this.#updatePanelTitle();
-    this.#buffering.hidden = !(this.onScreen && isWaiting(this.#state));
+    this.#buffering.hidden = !(this.onScreen && (isWaiting(this.#state) ||
+      (this.#state === APP_STATE.ADVANCING && this.#buffering.hasAttribute?.("data-frame-countdown"))));
     this.#bufferingPeers.textContent = "";
     this.#applyPoster();
   };
