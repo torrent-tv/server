@@ -4,7 +4,7 @@ import { ProviderHttp } from "./ProviderHttp.js";
 export class SubtitleProvider {
   constructor({ name, origin, headers, fetch }) {
     this.name = name;
-    this.http = new ProviderHttp({ origin, headers, fetch });
+    this.http = new ProviderHttp({ name, origin, headers, fetch });
   }
 
   async search(_query) { throw new Error("SubtitleProvider.search must be implemented"); }

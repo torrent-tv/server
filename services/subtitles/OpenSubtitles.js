@@ -1,5 +1,6 @@
 import { SubtitleProvider } from "./SubtitleProvider.js";
 import { MetadataUnavailableError } from "../metadata/RequestGate.js";
+import { LONGEST_STATED_WAIT_MS, statedWaitEnd } from "../metadata/stated-wait.js";
 
 export class OpenSubtitles extends SubtitleProvider {
   #downloadsPausedUntil = 0;
@@ -93,6 +94,12 @@ export class OpenSubtitles extends SubtitleProvider {
     return { items, status: pages > readPages ? "partial" : "complete" };
   }
 
+  /** No download until the quota resets: when stated, and otherwise for a day. */
+  #pauseDownloads(statedReset) {
+    const now = Date.now();
+    this.#downloadsPausedUntil = statedWaitEnd([statedReset], now, this.name) ?? now + LONGEST_STATED_WAIT_MS;
+  }
+
   async download(item) {
     if (this.#downloadsPausedUntil > Date.now()) throw new MetadataUnavailableError("subtitle download quota exhausted");
     let data;
@@ -100,12 +107,10 @@ export class OpenSubtitles extends SubtitleProvider {
     catch (error) {
       // The provider's refusal may be quota-related. The shared HTTP pause
       // handles 429; do not retry a paid download automatically.
-      if (error.httpStatus === 406) this.#downloadsPausedUntil = error.resetAt;
+      if (error.httpStatus === 406) this.#pauseDownloads(error.cause.statedReset);
       throw error;
     }
-    if (data.remaining === 0) {
-      this.#downloadsPausedUntil = Date.parse(data.reset_time_utc) || Date.now() + 24 * 60 * 60_000;
-    }
+    if (data.remaining === 0) this.#pauseDownloads(data.reset_time_utc);
     if (typeof data.link !== "string") throw new MetadataUnavailableError("no subtitle download link");
     const bytes = await this.http.file(data.link, ["www.opensubtitles.com", "dl.opensubtitles.com", "vip-api.opensubtitles.com"]);
     return { bytes, filename: data.file_name ?? "subtitles.vtt" };

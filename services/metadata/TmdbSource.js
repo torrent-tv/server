@@ -5,7 +5,7 @@
  * a byte limit and reduced to the fields this product shows, so what is kept —
  * and what the cache holds — is small whatever TMDB sent.
  *
- * A `429` pauses the whole source for as long as `Retry-After` says. The request
+ * A `429` pauses the whole source for as long as `Retry-After` says, up to a day. The request
  * that received it is tried once more, and only if the pause ends before its
  * own deadline; everything else waiting is refused by the gate at once.
  */
@@ -13,6 +13,7 @@
 import { readBoundedBody } from "./bounded-body.js";
 import { MetadataUnavailableError } from "./RequestGate.js";
 import { providerFailure, providerResponseError, registerDiagnosticSecret } from "./provider-diagnostics.js";
+import { statedWaitEnd } from "./stated-wait.js";
 
 const API_ROOT = "https://api.themoviedb.org/3";
 
@@ -78,21 +79,6 @@ function yearOf(date) {
 function imageFile(path) {
   const match = /^\/([A-Za-z0-9]+\.(?:jpg|png))$/.exec(String(path ?? ""));
   return match ? match[1] : null;
-}
-
-/**
- * @param {Response} response
- * @param {number} now
- * @returns {number} When the pause ends.
- */
-function pauseEnd(response, now) {
-  const header = response.headers.get("retry-after");
-  const seconds = Number(header);
-  if (header !== null && header.trim() !== "" && Number.isFinite(seconds) && seconds >= 0) {
-    return now + seconds * 1000;
-  }
-  const date = Date.parse(header ?? "");
-  return Number.isFinite(date) ? date : now + DEFAULT_PAUSE_MS;
 }
 
 export class TmdbSource {
@@ -283,7 +269,8 @@ export class TmdbSource {
         if (response.status === 429) {
           const error = await providerResponseError(response);
           providerFailure("tmdb", path, error);
-          this.#gate.pause(pauseEnd(response, this.#now()));
+          const now = this.#now();
+          this.#gate.pause(statedWaitEnd(response.headers.get("retry-after"), now, "tmdb") ?? now + DEFAULT_PAUSE_MS);
           return { rateLimited: true };
         }
         if (!response.ok) {

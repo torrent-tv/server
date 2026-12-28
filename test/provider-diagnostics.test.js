@@ -21,7 +21,8 @@ test("provider HTTP errors retain exact messages and quota reset time", async ()
   const error = await providerResponseError(response);
   assert.equal(error.httpStatus, 406);
   assert.equal(error.providerMessage, "Download limit reached");
-  assert.equal(error.resetAt, Date.parse("2026-10-06T00:00:00Z"));
+  assert.equal(error.statedReset, "2026-10-06T00:00:00Z");
+  assert.equal(error.resetAt, undefined);
 });
 
 test("TMDB retains fetch and HTTP failure causes", async () => {
@@ -36,7 +37,7 @@ test("TMDB retains fetch and HTTP failure causes", async () => {
 test("subtitle HTTP errors keep quota status for the provider and exact text for logs", async () => {
   const http = new ProviderHttp({ origin: "https://provider.example", headers: { "Api-Key": "test-key" },
     fetch: async () => Response.json({ message: "Daily quota exhausted", reset_time_utc: "2026-10-06T00:00:00Z" }, { status: 406 }) });
-  await assert.rejects(http.json("/download", { file_id: 1 }), error => error.httpStatus === 406 && error.cause.providerMessage === "Daily quota exhausted" && error.resetAt > 0);
+  await assert.rejects(http.json("/download", { file_id: 1 }), error => error.httpStatus === 406 && error.cause.providerMessage === "Daily quota exhausted" && error.cause.statedReset === "2026-10-06T00:00:00Z" && error.resetAt === undefined);
 });
 
 test("request contexts remain separate across concurrent provider failures", async () => {
@@ -63,4 +64,16 @@ test("TMDB applies its default rate pause when Retry-After is missing", async ()
   await assert.rejects(source.search("movie", "Title", "en-US", 1, { deadlineAt: now + 1000 }), MetadataUnavailableError);
   assert.equal(calls, 1);
   assert.ok(gate.pausedUntil >= now + 10_000);
+});
+
+test("a body that is not JSON is the provider's message and no failure of its own", async () => {
+  const error = await providerResponseError(new Response("Service unavailable", { status: 503 }));
+  assert.equal(error.providerMessage, "Service unavailable");
+  assert.equal(error.cause, undefined);
+});
+
+test("a refused subtitle file download keeps the provider's message as its cause", async () => {
+  const http = new ProviderHttp({ origin: "https://provider.example", headers: {},
+    fetch: async () => Response.json({ message: "File gone" }, { status: 410 }) });
+  await assert.rejects(http.file("https://files.example/a.srt", ["files.example"]), error => error.cause.providerMessage === "File gone");
 });
