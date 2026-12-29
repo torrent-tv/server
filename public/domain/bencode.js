@@ -16,11 +16,12 @@ function readNumber(data, start, endByte) {
   return { value: Number(numberText), next: index + 1 };
 }
 
-function decodeNode(data, offset) {
+function decodeNode(data, offset, count) {
   if (offset >= data.length) {
     throw new Error("Unexpected end of bencode data.");
   }
 
+  count.values += 1;
   const marker = data[offset];
 
   if (marker === 0x69) {
@@ -32,7 +33,7 @@ function decodeNode(data, offset) {
     const list = [];
     let index = offset + 1;
     while (index < data.length && data[index] !== 0x65) {
-      const decoded = decodeNode(data, index);
+      const decoded = decodeNode(data, index, count);
       list.push(decoded.value);
       index = decoded.next;
     }
@@ -46,14 +47,14 @@ function decodeNode(data, offset) {
     const dictionary = {};
     let index = offset + 1;
     while (index < data.length && data[index] !== 0x65) {
-      const keyDecoded = decodeNode(data, index);
+      const keyDecoded = decodeNode(data, index, count);
       if (!(keyDecoded.value instanceof Uint8Array)) {
         throw new Error("Dictionary key is not a byte string.");
       }
       const key = textDecoder.decode(keyDecoded.value);
 
       const valueStart = keyDecoded.next;
-      const valueDecoded = decodeNode(data, valueStart);
+      const valueDecoded = decodeNode(data, valueStart, count);
       const valueEnd = valueDecoded.next;
 
       dictionary[key] = valueDecoded.value;
@@ -84,12 +85,18 @@ function decodeNode(data, offset) {
   throw new Error(`Unsupported bencode marker: ${marker}`);
 }
 
+/**
+ * @param {Uint8Array} data
+ * @returns {{ value: unknown, values: number }} `values`: how many strings, keys,
+ *   integers, lists and dictionaries the text states.
+ */
 export function decodeBencode(data) {
-  const decoded = decodeNode(data, 0);
+  const count = { values: 0 };
+  const decoded = decodeNode(data, 0, count);
   if (decoded.next !== data.length) {
     throw new Error("Trailing bytes after valid bencode payload.");
   }
-  return decoded.value;
+  return { value: decoded.value, values: count.values };
 }
 
 export function bytesToUtf8(value) {

@@ -43,7 +43,7 @@ existing text for no capacity, with a Retry that opens the same again.
 #### Scenario: A restriction to proxies that can serve a described file
 - **WHEN** a registration is refused while the page is restricted to them
 - **THEN** no proxy outside them is asked
-- **AND** the restriction holds for this viewing only: a later film or a Retry is asked of the whole pool, while a move to another proxy keeps it
+- **AND** the restriction holds for this viewing only: a later film or a Retry does not inherit it, while a move to another proxy keeps it
 
 #### Scenario: A chosen file that moved
 - **WHEN** its registration moved to another proxy
@@ -52,3 +52,25 @@ existing text for no capacity, with a Retry that opens the same again.
 #### Scenario: Another failure
 - **WHEN** a registration fails in any other way
 - **THEN** no other proxy is asked, and the failure is handled as before
+
+### Requirement: A proxy that refused a film is not chosen for it again
+
+During one viewing the page SHALL NOT go back to a proxy that refused its film because the file's name suggests that proxy.
+A name SHALL NOT replace a limit that comes from what the file was found to be. When none of the proxies a name suggests takes
+the torrent or can be reached, the page SHALL choose among all the others.
+
+#### Scenario: The name suggests the refuser
+- **WHEN** a proxy refused the file and another one, which takes it, is not among those the name suggests
+- **THEN** the file plays on the other one, and the refuser is not opened again
+
+#### Scenario: The name suggests only a proxy that does not take the film
+- **WHEN** the page left a proxy for the one that the name suggests, and that one refuses the torrent or cannot be reached
+- **THEN** the film opens on another one, the proxy it left included
+
+#### Scenario: A proxy that could not be reached
+- **WHEN** one proxy refuses the torrent, the next cannot be connected to and a third refuses it
+- **THEN** the fourth is asked, and the second is not tried again for this registration
+
+#### Scenario: The opening ends while the server is asked
+- **WHEN** an opening is cancelled while the server is asked whether to leave the proxy in hand
+- **THEN** the connection in hand stays open

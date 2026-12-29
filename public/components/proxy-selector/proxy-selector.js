@@ -29,19 +29,21 @@ const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
  *
  * The SERVER chooses (torrent-tv/meta#36): it keeps a table of the proxies,
  * which each proxy keeps current over its tunnel, and answers one request with
- * one proxy. The page names the film it is about to open; no answer states
- * which films a proxy holds, though `move` and the order of `candidates` follow
- * from it. When a proxy cannot be connected to, or refuses the torrent, the page
- * asks again naming it and the error, and is given the next.
+ * one proxy. The page names the film it is about to open and, for a `.torrent`,
+ * the size of its torrent; no answer states which films a proxy holds, though
+ * `move` and the order of `candidates` follow from it. When a proxy cannot be
+ * connected to, or refuses the torrent, the page asks again naming it and the
+ * error, and is given the next.
  */
 export class ProxySelector {
   /**
    * Ask the server which proxy to connect to.
    *
-   * @param {{ infoHash?: string, onlyIds?: string[] | null, tried?: Array<{ id: string, error: string }>, current?: string }} about
+   * @param {{ infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null,
+   *   tried?: Array<{ id: string, error: string }>, current?: string }} about
    * @returns {Promise<{ chosen: ChosenProxy | null, move: boolean, candidates: ChosenProxy[] }>}
    */
-  async #choose({ infoHash = "", onlyIds = null, tried = [], current = "", process = "A2.1",
+  async #choose({ infoHash = "", torrent = null, onlyIds = null, tried = [], current = "", process = "A2.1",
     waitForConnection = false, signal = null } = {}) {
     const traceContext = process === "A2.1" ? waitTrace.contextForOperation("A2") : null;
     const response = await waitTrace.run(`${process}.choose`, () => waitTrace.fetch("/api/proxy-clients/choose", {
@@ -50,6 +52,7 @@ export class ProxySelector {
       ...(signal ? { signal } : {}),
       body: JSON.stringify({
         ...(infoHash ? { infoHash } : {}),
+        ...(torrent ? { torrent } : {}),
         ...(Array.isArray(onlyIds) && onlyIds.length > 0 ? { onlyIds } : {}),
         ...(tried.length > 0 ? { tried } : {}),
         ...(current ? { current } : {}),
@@ -80,9 +83,11 @@ export class ProxySelector {
    * downloading and encoding it separately. The server keeps the current proxy
    * whenever it is among the best — holding the film when a proxy with room
    * does — and says `move` only for a proxy that holds this film and has room
-   * while the one in hand does not.
+   * while the one in hand does not, or for one that would take the torrent the
+   * one in hand would refuse.
    *
-   * @param {{ infoHash?: string, onlyIds?: string[] | null, current?: string }} about
+   * @param {{ infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null,
+   *   current?: string }} about
    * @returns {Promise<string>} The id to move to, or "" to stay.
    */
   async betterProxyIdFor(about = {}) {
@@ -107,13 +112,14 @@ export class ProxySelector {
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
    * thrown as it was.
    *
-   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, onlyIds?: string[] | null, refused?: string[], signal?: AbortSignal }} [options]
+   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, refused?: string[], signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
    *   local-address candidates are dropped, so the browser never asks for the
    *   local-network permission (same-LAN connects via router hairpin when
    *   supported). `onConnecting` fires once a proxy is chosen and the WebRTC
    *   connect is about to begin. `infoHash` is the film about to be opened,
-   *   when known; `onlyIds` the proxies that said they could sustain it after
+   *   when known; `torrent` the size of its `.torrent`, when the page has one;
+   *   `onlyIds` the proxies that said they could sustain it after
    *   another refused it; `refused` the proxies that refused its torrent, named
    *   as tried from the first question.
    * @returns {Promise<WebRtcProxy>} An open, ready-to-use `WebRtcProxy` instance.
@@ -123,6 +129,7 @@ export class ProxySelector {
     connectTimeoutMs,
     onConnecting,
     infoHash = "",
+    torrent = null,
     onlyIds = null,
     refused = [],
     signal = null
@@ -130,7 +137,7 @@ export class ProxySelector {
     /** @type {Array<{ id: string, error: string }>} */
     const tried = refused.map((id) => ({ id, error: "no-capacity" }));
     for (;;) {
-      const { chosen } = await this.#choose({ infoHash, onlyIds, tried, waitForConnection: true, signal });
+      const { chosen } = await this.#choose({ infoHash, torrent, onlyIds, tried, waitForConnection: true, signal });
       if (!chosen) {
         // Said to the viewer: no proxy is connected to the pool at all, or
         // none of them could be reached from here — a fact about now and not

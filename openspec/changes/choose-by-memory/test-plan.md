@@ -1,7 +1,7 @@
 # Test plan
 
 Issue torrent-tv/meta#588, criteria 8 (the page) and 10. Numbers of tests are those of `design.md`, "Tests".
-This plan covers commits 1 and 2; the part for commit 3 is added with it.
+This plan covers commits 1 to 4.
 
 ## Commit 1: answers with contact data only (AC 10)
 
@@ -130,3 +130,106 @@ Over the real `#beginPlaybackAttempt`, in the same file.
 
 The other tests of commit 2 are true of the code before and after the amendment and are unmarked. Exit: `npm test`, run
 in CI.
+
+## Commit 3: the choice by memory (AC 10)
+
+### Scope and risk
+
+| File | Tests | Depth |
+|---|---|---|
+| `services/proxy-choice.js` (the preference and `move`) | `proxy-preference`, `proxy-choice` | high: which proxy a viewer gets, and a reconnect |
+| `services/proxy-tunnel-server.js` (two metrics) | `websocket-messages` | high: input from a proxy |
+| `routes/api/proxy-clients/choose/post.js` (`torrent`, the log line) | `proxy-answers-contact`, `log-line-values` | high for the check of the input, low for the line |
+| `public/domain/bencode.js`, `torrent-parser.js`, `torrent-session.js` | `torrent-size`, new | high: the number the choice rests on |
+| `proxy-selector.js`, `loading.js` (the three questions) | `proxy-selector`, `proxy-choice-film`, `registration-moves-on` | high |
+| `routes/api/proxy-clients/can-serve/post.js`, `loading.js` (`#proxiesThatCanServe`) | `proxy-answers-contact`, `registration-moves-on` | high: the answer takes the page off a proxy |
+
+Out of scope: `README.md`. No torrent code is touched: every text of a torrent is written in the test, every proxy is a fake.
+
+### Types and levels
+
+Unit: `choosePool`, `chooseProxy`, `parseTorrentBytes`, `torrentSize`, the selector. Integration: the real route, store and
+tunnel server with fake sockets; the page's methods cut out of its text. No end-to-end run: memory narrows nothing without
+a real torrent on a proxy with little free memory; the field check is task 4.
+
+    node --test test/proxy-preference.test.js test/proxy-choice.test.js test/websocket-messages.test.js \
+      test/proxy-answers-contact.test.js test/log-line-values.test.js test/torrent-size.test.js \
+      test/proxy-selector.test.js test/proxy-choice-film.test.js test/registration-moves-on.test.js
+
+### Cases
+
+| Test | Positive | Negative and boundary |
+|---|---|---|
+| 10, `proxy-preference` | each number alone leaves a proxy out; equal is enough; the place in the order | nothing or one number stated; all refuse; no torrent; an unreachable proxy with memory |
+| 11, `proxy-choice` | `move` true: the one in hand would refuse | false: both would, or it was left out for its encoder or reachability |
+| 12, `websocket-messages` | both, one, neither of the two numbers | each wrong type, a number that is not finite |
+| 13, `proxy-answers-contact` | none, null, zeros are answered; the two numbers are in no answer | negative, fractional, unsafe, missing, text, array, not an object: `400` |
+| 14, `log-line-values` | numbers stated and not stated; with the reason `memory` | no proxy, no line |
+| 15, `torrent-size` | values of one file, of a list, of a dictionary, of a key; 100 files more give 600 | magnet before and after its files; no source |
+| 15, `proxy-selector`, `proxy-choice-film` | `torrent` in each question | a magnet link: no `torrent` |
+| 16, `proxy-answers-contact` | a proxy without the memory is neither asked nor named; the line with the counts and the size | each number alone and both, equal, one and none stated; all left out; no torrent and a null one ask everybody; a wrong `torrent` is `400`; no line when nobody is left out |
+| 17, `registration-moves-on` | after the move for memory the name of the file leaves the page where it is: the real `#preferProxyFromFilename` and `#proxiesThatCanServe` over the server's `can-serve` route | the refusing proxy is the only one the name suits |
+
+Not covered: a proxy that states one number only, in the log line (the design names the line for a proxy that sent none);
+`current` outside the proxies left after `tried` and `onlyIds` in `move`.
+
+### Changed tests
+
+| File, test | Change |
+|---|---|
+| `websocket-messages`, the stored metrics (two tests), marked `todo` | six metrics in the place of four |
+| `proxy-answers-contact`, the fake state | states the two numbers; still unmarked |
+| `proxy-choice-film`, `registration-moves-on` | the fake session answers `torrentSize`; the method that leaves the proxy for the film is found by its form, so its rename needs no edit |
+
+### Rules and exit
+
+Every test marked `588 AC 10` fails before the code: nothing reads `torrent` or the two metrics, no value is counted and
+`torrentSize` does not exist. Unmarked new tests pass before and after. Exit: `npm test`, run in CI.
+
+## Commit 4: a proxy that refused is not chosen again (AC 10)
+
+### Scope and risk
+
+| File | Tests | Depth |
+|---|---|---|
+| `public/components/loading/loading.js` (`#preferProxyFromFilename`, `#registerTorrent`, `#acquireTransport`, `#useProxyForTheFilm`) | `registration-moves-on` | high: the opening, its repetition and its cancel |
+| `public/components/proxy-selector/proxy-selector.js` (`tried`, `onUnreachable` of `chooseBestProxy`) | `proxy-selector` | high |
+
+Out of scope: the server, which already leaves out every proxy named in `tried`. No torrent code is touched; every
+proxy is a fake.
+
+### Types and levels
+
+Unit: `chooseBestProxy`. Integration: the page's methods cut out of its text over the real `ProxySelector`,
+`chooseProxy` and `can-serve` route. No end-to-end run: a proxy that refuses needs a real torrent.
+
+    node --test test/registration-moves-on.test.js test/proxy-selector.test.js
+
+### Cases
+
+| Test | Positive | Negative and boundary |
+|---|---|---|
+| 18, `registration-moves-on` | after a refusal of the plan the file plays on the other proxy | a page limited by the plan asks nothing of the name; a refuser is left out of the name's answer; nobody left is no restriction; with no refusal the name still moves the page |
+| 19, the same file | the fourth takes it, the unreachable second is connected to once and is named to the server with its error | a later registration tries the unreachable one again |
+| 19, `proxy-selector` | `tried` with its errors in the first question; `onUnreachable` gets each one not connected to | not one on the viewer's own network |
+| 20, `registration-moves-on` | the connection in hand stays open: the question about the film, and the question about the file's name, after which the next choice is not limited by the name | each cancelled, and replaced |
+| 21, `registration-moves-on` | the name suits the proxy in hand and another one; the one in hand states less than the torrent since it took it: nothing is closed, the plan is asked of it | the page is not limited by the name |
+| 21, `proxy-answers-contact` | `current` is asked and named whatever it states, and is not counted as left out | another one below the torrent is not asked; a `current` that is no text of at most `MAX_PROXY_ID_LENGTH` is `400`; none, `null` and the greatest length are answered |
+
+| 22, `registration-moves-on` | the one proxy the name suggests refuses, or cannot be connected to (on the viewer's own network too, tried on the public and the local path): the proxy left for it takes the file, each is connected to once, the page is not limited, the line is written once | a limit from the plan, set after one from the name, stays: refused or unreachable, the opening ends as before, and no line |
+
+In these set-ups a proxy that has taken the torrent states that much less, and is not lowered again by the same torrent.
+
+Not covered: the question whether to leave the proxy in hand does not name the proxies an earlier opening could not
+connect to (`design.md`, "Commit 4").
+
+### Changed tests
+
+| File, test | Old expectation | New expectation, marked `todo` |
+|---|---|---|
+| `proxy-selector`, test 9, the proxies that refused | `refused`, ids, sent as `no-capacity` | `tried`, `{ id, error }`, sent as given |
+
+### Rules and exit
+
+A repeated opening ends by a count of registrations and connections, not by the test's time limit. Every test marked
+`588 AC 10` fails before the code. Unmarked new tests pass before and after. Exit: `npm test`, run in CI.

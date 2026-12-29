@@ -3079,7 +3079,7 @@ export class Loading extends StateDerivedView {
       this.#throwIfCancelled();
       // The film is known now and the torrent has not been handed to anybody
       // yet: the last moment at which changing proxy is still cheap.
-      await waitTrace.run("A3.choose-holder", () => this.#useProxyThatHoldsTheFilm());
+      await waitTrace.run("A3.choose-holder", () => this.#useProxyForTheFilm());
       this.#throwIfCancelled();
       const { transport, sourceKey } = await waitTrace.run("A4.register", () => this.#registerTorrent());
       this.#activeSourceKey = sourceKey;
@@ -4719,8 +4719,10 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Which proxies say they could sustain this file, the one that refused
-   * excluded.
+   * Which proxies say they could sustain this file, the one in hand excluded
+   * unless `includeCurrent`. The server is told the size of the torrent in hand
+   * and names no proxy without the memory for it, save the one in hand when it
+   * is included: that one holds the torrent already.
    *
    * Costs one round trip for the whole pool: the server asks every connected
    * proxy over the tunnel it already holds, and each answers from its own
@@ -4737,7 +4739,13 @@ export class Loading extends StateDerivedView {
       const response = await waitTrace.fetch("/api/proxy-clients/can-serve", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mediaInfo, exclude: includeCurrent ? "" : (this.#proxy?.proxyId ?? "") })
+        body: JSON.stringify({
+          mediaInfo,
+          ...(includeCurrent
+            ? { current: this.#proxy?.proxyId ?? null }
+            : { exclude: this.#proxy?.proxyId ?? "" }),
+          torrent: this.#session?.torrentSize() ?? null
+        })
       }, process);
       if (!response.ok) {
         return [];
@@ -4932,7 +4940,7 @@ export class Loading extends StateDerivedView {
 
   /** What a choice of a proxy is told about the film in hand. */
   #filmForChoice() {
-    return { infoHash: this.#currentInfoHash() };
+    return { infoHash: this.#currentInfoHash(), torrent: this.#session?.torrentSize() ?? null };
   }
 
   /**
@@ -4945,9 +4953,10 @@ export class Loading extends StateDerivedView {
    * it was made with no film in hand, and `#acquireTransport` returns that
    * same connection to everyone who asks afterwards.
    *
-   * The page moves only when another proxy holds this film and has room while
-   * the one in hand does not hold it (torrent-tv/meta#36): a difference in
-   * load alone is not worth a reconnect.
+   * The page moves only for one of two reasons: another proxy holds this film
+   * and has room while the one in hand does not hold it (torrent-tv/meta#36),
+   * or the one in hand has no memory for the torrent and another has
+   * (torrent-tv/meta#588). A difference in load alone is not worth a reconnect.
    *
    * Field 2026-09-13: two viewers opened one film 76 seconds apart and landed
    * on two different proxies, each of which downloaded and encoded it
@@ -4962,7 +4971,7 @@ export class Loading extends StateDerivedView {
    *
    * @returns {Promise<void>}
    */
-  async #useProxyThatHoldsTheFilm() {
+  async #useProxyForTheFilm() {
     const infoHash = this.#currentInfoHash();
     if (!infoHash || !this.#proxy) {
       return;

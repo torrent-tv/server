@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.14
+
+### Patch Changes
+
+- A viewer is sent to a proxy that has the memory for the torrent.
+
 ## 0.70.13
 
 ### Patch Changes

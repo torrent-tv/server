@@ -56,6 +56,28 @@ test("the page is told to keep its proxy when the film held gives no reason to l
   }, { nobodyHolds: false, bothHold: false, holderHasNoRoom: false, noProxyInHand: false, noProxyLeft: false });
 });
 
+const TORRENT = { bodyBytes: 925_204, values: 2_355 };
+const takes = (bodyBytes) => ({ cpuLoad: 0.2, memFree: 0.5, takesBodyBytes: bodyBytes, takesValues: TORRENT.values });
+const REFUSES = takes(TORRENT.bodyBytes - 1);
+const TAKES = takes(TORRENT.bodyBytes);
+
+test("the page is told to leave a proxy that would refuse its torrent for one that would not", () => {
+  const { chosen, move } = chooseProxy([proxy("in-hand", { metrics: REFUSES }), proxy("other", { metrics: TAKES })],
+    { current: "in-hand", torrent: TORRENT });
+  assert.deepEqual({ chosen: chosen.id, move }, { chosen: "other", move: true });
+});
+
+test("the page keeps its proxy when its memory gives no reason to leave it", () => {
+  const move = (inHand, other) => chooseProxy([proxy("in-hand", inHand), proxy("other", other)],
+    { current: "in-hand", torrent: TORRENT }).move;
+  assert.deepEqual({
+    bothRefuse: move({ metrics: REFUSES }, { metrics: REFUSES }),
+    bothRefuseAndItsEncoderHasNoRoom:move({ metrics: { ...REFUSES, encodeSpeedX: 0.9 } }, { metrics: REFUSES }),
+    leftOutForItsEncoder: move({ metrics: { ...TAKES, encodeSpeedX: 0.9 } }, { metrics: TAKES }),
+    leftOutForReachability: move({ metrics: TAKES, reachable: false }, { metrics: TAKES })
+  }, { bothRefuse: false, bothRefuseAndItsEncoderHasNoRoom: false, leftOutForItsEncoder: false, leftOutForReachability: false });
+});
+
 async function waitFor(until, what, limit = 120_000) {
   const deadline = Date.now() + limit;
   while (!(await until())) {

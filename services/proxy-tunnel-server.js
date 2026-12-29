@@ -8,7 +8,7 @@ import { createMessageHandling, isObject, isText, optional, wrongField } from ".
 const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
 
 /** The metrics of a `proxy-state` a proxy choice reads; no other is kept. */
-const KEPT_METRICS = ["cpuLoad", "memFree", "encodeSpeedX", "encodeOccupiedCostSec"];
+const KEPT_METRICS = ["cpuLoad", "memFree", "encodeSpeedX", "encodeOccupiedCostSec", "takesBodyBytes", "takesValues"];
 
 /** The events a registered proxy sends; the contract checks them whole. */
 const TUNNEL_EVENTS = ["link.ping", "link.echo"];
@@ -28,6 +28,8 @@ const TUNNEL_MESSAGES = new Map([
     ["metrics.memFree", ({ metrics }) => optional(Number.isFinite)(metrics.memFree)],
     ["metrics.encodeSpeedX", ({ metrics }) => metrics.encodeSpeedX === null || optional(Number.isFinite)(metrics.encodeSpeedX)],
     ["metrics.encodeOccupiedCostSec", ({ metrics }) => optional(Number.isFinite)(metrics.encodeOccupiedCostSec)],
+    ["metrics.takesBodyBytes", ({ metrics }) => optional(Number.isFinite)(metrics.takesBodyBytes)],
+    ["metrics.takesValues", ({ metrics }) => optional(Number.isFinite)(metrics.takesValues)],
     ["holds", ({ holds }) => Array.isArray(holds) && holds.every(isObject)],
     ["holds.infoHash", ({ holds }) => holds.every(({ infoHash }) => isText(infoHash))]
   ]],
@@ -180,7 +182,8 @@ export function createTunnelDropLog(proxyId) {
  * What a proxy said about itself (`proxy-state`).
  *
  * @typedef {Object} ProxyState
- * @property {{ cpuLoad?: number, memFree?: number, encodeSpeedX?: number | null, encodeOccupiedCostSec?: number }} metrics
+ * @property {{ cpuLoad?: number, memFree?: number, encodeSpeedX?: number | null, encodeOccupiedCostSec?: number,
+ *   takesBodyBytes?: number, takesValues?: number }} metrics - `takes*`: the longest body and the most values it takes now.
  * @property {{ infoHash: string, progress: number | null, bytes: number, wholeFiles?: number[] }[]} holds - The films it holds.
  * @property {number} receivedAt - When it said it.
  * @property {number | null} rttMs - The tunnel round trip last measured.
@@ -200,7 +203,8 @@ export function createProxyTunnelServer() {
   const connections = new Map();
   /**
    * What each connected proxy last said about itself: its load and free
-   * memory, its room for one more encode, and the films it holds. The proxy
+   * memory, its room for one more encode, the largest torrent it takes, and
+   * the films it holds. The proxy
    * sends it when it changes (proxy `transport/proxy-state.js`), so a proxy
    * choice reads it here instead of asking every proxy and waiting
    * (torrent-tv/meta#36). Forgotten with the proxy's connection.

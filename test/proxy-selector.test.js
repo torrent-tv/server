@@ -104,3 +104,22 @@ test("with no refusal the first question has no tried", { ...BOUND }, async (t) 
   const [first] = await questionsOf(t, { infoHash: FILM });
   assert.equal("tried" in first, false);
 });
+
+const TORRENT = { bodyBytes: 925_204, values: 2_355 };
+
+test("both kinds of question of the selector state the torrent", { ...BOUND }, async (t) => {
+  const connecting = await questionsOf(t, { infoHash: FILM, torrent: TORRENT });
+  assert.deepEqual(connecting.map((body) => body.torrent), [TORRENT, TORRENT]);
+  let asked = null;
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    asked = JSON.parse(options.body);
+    return { ok: true, json: async () => ({ chosen: null, move: false, candidates: [] }) };
+  });
+  await new ProxySelector().betterProxyIdFor({ current: "proxy-in-hand", torrent: TORRENT });
+  assert.deepEqual(asked.torrent, TORRENT);
+});
+
+test("a question for a magnet link states no torrent", { ...BOUND }, async (t) => {
+  const bodies = await questionsOf(t, { infoHash: FILM, torrent: null });
+  assert.deepEqual(bodies.map((body) => "torrent" in body), [false, false]);
+});
