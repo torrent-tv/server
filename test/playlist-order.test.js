@@ -72,13 +72,13 @@ test("every entry keeps the torrent's own number", () => {
   assert.deepEqual(video.map((file) => file.index), [7, 3]);
 });
 
-test("the sound and the subtitles of each picture are offered with it", () => {
+test("the sound and the subtitles of each picture are offered with the pictures", () => {
   const files = [
     { index: 0, name: "ep 1.mkv", relativePath: "ep 1.mkv", length: 9, kind: "video" },
     { index: 1, name: "ep 1.mka", relativePath: "Rus Sound/ep 1.mka", length: 2, kind: "audio" },
     { index: 2, name: "ep 1.ass", relativePath: "Sub/ep 1.ass", length: 1, kind: "subtitle" }
   ];
-  const items = [{ fileIndex: 0, audio: [1], subtitles: [2] }];
+  const items = [{ fileIndex: 0 }];
 
   const { video, audio, subtitles } = mediaFilesFrom(files, items);
 
@@ -100,15 +100,19 @@ test("a soundtrack that belongs to no picture is still offered", () => {
   assert.deepEqual(audio.map((file) => file.index), [1]);
 });
 
-test("a file is never offered twice, however many ways it is named", () => {
+test("the kind and the order of the files decide the sound and the subtitles, each file once", () => {
   const files = [
     { index: 0, name: "film.mkv", relativePath: "film.mkv", length: 9, kind: "video" },
-    { index: 1, name: "dub.mka", relativePath: "dub.mka", length: 2, kind: "audio" }
+    { index: 1, name: "dub 1.mka", relativePath: "dub 1.mka", length: 2, kind: "audio" },
+    { index: 2, name: "dub 2.mka", relativePath: "dub 2.mka", length: 2, kind: "audio" },
+    { index: 3, name: "sub 1.ass", relativePath: "sub 1.ass", length: 1, kind: "subtitle" },
+    { index: 4, name: "sub 2.ass", relativePath: "sub 2.ass", length: 1, kind: "subtitle" }
   ];
 
-  const { audio } = mediaFilesFrom(files, [{ fileIndex: 0, audio: [1] }]);
+  const { audio, subtitles } = mediaFilesFrom(files, [{ fileIndex: 0, audio: [2, 1], subtitles: [4, 3] }]);
 
-  assert.equal(audio.length, 1, "the item's own list and the leftover sweep both took it");
+  assert.deepEqual(audio.map((file) => file.index), [1, 2]);
+  assert.deepEqual(subtitles.map((file) => file.index), [3, 4]);
 });
 
 test("what every name repeats is the release's, and comes off", () => {
@@ -156,4 +160,13 @@ test("a single file keeps its whole name, having nothing to be compared against"
   const { video } = mediaFilesFrom(contents.files, contents.items);
 
   assert.equal(video[0].displayName, "[Group] Show - 01 [1080p].mkv");
+});
+
+test("an item that names no file adds no picture, and the real one beside it stays", () => {
+  const contents = contentsOf(["film.mkv"]);
+  const items = [{ fileIndex: 99 }, ...contents.items];
+
+  const { video } = mediaFilesFrom(contents.files, items);
+
+  assert.deepEqual(video.map((file) => file.index), [0]);
 });

@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.16
+
+### Patch Changes
+
+- The page takes a film's sound and subtitle files from what the proxy says each file is.
+
 ## 0.70.15
 
 ### Patch Changes

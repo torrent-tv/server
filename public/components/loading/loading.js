@@ -3080,7 +3080,7 @@ export class Loading extends StateDerivedView {
       // WHAT IS IN THIS TORRENT COMES FROM THE PROXY, for a dropped `.torrent`
       // exactly as for a magnet. The bytes of the file say what the trackers
       // and the web seeds are, which nothing else can see; which files carry a
-      // picture, and what belongs to each of them, is one answer and it is
+      // picture, and what kind each other file is, is one answer and it is
       // given there.
       //
       // It costs a connection before the list of episodes appears, and that
@@ -3424,8 +3424,9 @@ export class Loading extends StateDerivedView {
   /**
    * ASK THE PROXY WHAT IS IN THIS TORRENT, and take its answer as the truth.
    *
-   * Which files carry a picture, and which soundtracks and subtitle files
-   * belong to each of them, is decided there and nowhere else. This page used
+   * Which files carry a picture, and which are soundtracks and subtitle files,
+   * is decided there and nowhere else; which of those belong to a picture comes
+   * with its playback plan. This page used
    * to decide it as well — a list of extensions in the torrent parser and a
    * second, shorter pair inside the picker — and the three answers had already
    * diverged: measured 2026-09-12, `.dat` was offered here as video and not
