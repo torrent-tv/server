@@ -259,10 +259,15 @@ async function loadingOver(p, edge = {}) {
   const from = source.indexOf("  constructor() {");
   const to = source.indexOf("\n  }\n", from) + 4;
   assert.ok(from >= 0 && to > from, "loading constructor boundary");
+  const sessionInit = source.indexOf("    this.#session = new TorrentSession(", from);
+  const afterSession = source.indexOf(";", sessionInit) + 1;
+  const timings = source.indexOf("    // The page's own long frames", afterSession);
+  assert.ok(sessionInit > from && timings > afterSession && timings < to, "session owner constructor boundary");
+  const ownerWiring = source.slice(afterSession, timings);
   const constructor = `  constructor(video, ranges, edge) {
     super(() => false);
     this.#videoElement = video;
-    this.#activeSourceKey = "fixture";
+    this.#activeSourceKey = edge.sourceKey ?? "fixture";
     this.#activeFileIndex = 0;
     this.#playbackLive = true;
     this.#playbackEpoch = 1;
@@ -287,8 +292,8 @@ async function loadingOver(p, edge = {}) {
     };
     this.#session = { viewGeneration: 1, consumerId: "fixture", current: { files: [{ index: 0, isVideo: true }] },
       prepareAudioTrack: () => edge.prepareAudio, noteSoundtrackStated() {},
-      abortController: new AbortController(), releaseActiveTranscodeSessions() {},
-      fetchActiveTranscodeProgress: async () => ({ state: "running" }),
+      abortController: new AbortController(), abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); }, releaseActiveTranscodeSessions() {},
+      fetchActiveTranscodeProgress: async () => edge.seekProgress ?? ({ state: "running" }),
       restateSoundtrack: async () => "restated",
       restateFile: async (_file, position) => {
         edge.restatedPosition = position();
@@ -302,12 +307,14 @@ async function loadingOver(p, edge = {}) {
       streamFileToVideoWithAudioTranscode: async (_index, video, options) =>
         options.playHls(video, "/fixture.m3u8")
     };
+    ${edge.preserveSessionBinding ? ownerWiring : ""}
     this.#subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {},
       onTransportReconnected() {}, restateChoice: async file => ({ file: await file, choice: "none" }) };
     this.#setupEventHandlers();
     this.#attachPlaybackDiagnostics(video);
   }
   fixtureBeginAttempt() { return this.#beginPlaybackAttempt(); }
+  fixtureFail(error) { this.#armRetryableStall(this.#activeFileIndex); return this.#failWith(this.#playbackEpoch, error, { canRetry: true }); }
   fixtureReconnect() { return this.#autoReconnect({ fileIndex: 0, positionSeconds: this.#videoElement.currentTime,
     sessionCurrent: this.#session.current, opening: false }); }
   fixtureRebuild() { return this.#resumePlayback({ fileIndex: 0, positionSeconds: this.#videoElement.currentTime,
@@ -341,6 +348,16 @@ async function loadingOver(p, edge = {}) {
       assert.ok(start >= 0 && end > start);
       body = body.slice(0, start) + replacement + body.slice(end);
     }
+  }
+  if (edge.manualRetry) {
+    // Manual Retry intentionally drops the old transport; substitute only
+    // connection acquisition, as the existing fixture does for the old one.
+    const fromTransport = body.indexOf("  async #acquireTransport(");
+    const endTransport = body.indexOf("\n  }\n", fromTransport) + 4;
+    assert.ok(fromTransport >= 0 && endTransport > fromTransport);
+    body = body.slice(0, fromTransport) +
+      "  async #acquireTransport() { return this.#transport = { isHttp: false, replaceWebRtcProxy() {} }; }" +
+      body.slice(endTransport);
   }
   const wired = body.replace(/from "(\.\.?\/[^"]+)"/g, (_match, path) => `from "${new URL(path, url).href}"`);
   const { Loading } = await import(`data:text/javascript;base64,${Buffer.from(wired).toString("base64")}`);
@@ -1477,3 +1494,480 @@ test("advancing refresh cadence is bounded, stops when hidden, and restarts afte
   assert.equal(timer.active.size, 0, "invalidated point releases the timer before its deadline");
   assert.equal(overlay.hidden, true);
 });
+
+function actualActions(p, phase) {
+  return p.traces.filter(record => record.version === 2 && record.event === "action" && record.phase === phase);
+}
+
+test("actual evidence uses the canonical open origin through retry and records only the advancing frame",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    p.clock.now = 130;
+    p.loading.fixtureBeginOpen(100);
+    const first = endpoints.at(-1).action;
+    frameAt(p, 140, 20.04, 1);
+    const obsolete = [...p.video.callbacks.values()][0];
+    p.clock.now = 150;
+    p.loading.fixtureBeginAttempt();
+    obsolete?.(155, { mediaTime: 20.08, presentedFrames: 2 });
+    p.clock.now = 170;
+    p.loading.fixtureBeginOpen(100);
+    const retry = endpoints.at(-1).action;
+    frameAt(p, 200, 20.04, 3);
+    frameAt(p, 240, 20.08, 4);
+    assert.equal(frames.length, 1);
+    const begun = actualActions(p, "begin").find(row => row.action === first.id);
+    assert.equal(begun?.originAt, 100, "the trace records original intent, not the owner attachment time");
+    assert.equal(begun.revision, first.revision);
+    assert.ok(typeof begun.page === "string" && begun.page.length > 0);
+    assert.equal(actualActions(p, "revise").find(row => row.action === first.id && row.revision === retry.revision)?.originAt, 100);
+    const terminal = actualActions(p, "end").filter(row => row.action === first.id && row.outcome === "success");
+    assert.equal(terminal.length, 1);
+    assert.equal(terminal[0].revision, retry.revision);
+    assert.equal(terminal[0].originAt, frames[0].action.startedAt);
+    assert.equal(terminal[0].at, frames[0].frameAt);
+  });
+
+test("actual evidence separates same-target new seek intent from an older completed seek",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    startSeek(p);
+    const first = endpoints[0].action;
+    frameAt(p, 140, 20.04, 1);
+    frameAt(p, 180, 20.08, 2);
+    p.clock.now = 300;
+    p.video.currentTime = 20;
+    startSeek(p);
+    const second = endpoints.filter(value => value.state === "pending").at(-1).action;
+    assert.notEqual(second.id, first.id, "the completed gesture cannot own another user seek");
+    frameAt(p, 340, 20.04, 3);
+    frameAt(p, 380, 20.08, 4);
+    const starts = actualActions(p, "begin");
+    assert.deepEqual(starts.map(row => [row.action, row.originAt]), [[first.id, 100], [second.id, 300]],
+      "actual event stream identifies each new gesture and its original clock mark");
+  });
+
+test("actual evidence on and off leaves the canonical playback result and visible overlay unchanged",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    startSeek(p);
+    frameAt(p, 140, 20.04, 1);
+    frameAt(p, 180, 20.08, 2);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].elapsedMs, 40);
+    const baseline = p.node("#player__buffering").hidden;
+    const before = p.traces.length;
+    waitTrace.enabled = false;
+    p.clock.now = 300;
+    p.video.currentTime = 20;
+    startSeek(p);
+    frameAt(p, 340, 20.04, 3);
+    frameAt(p, 380, 20.08, 4);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].elapsedMs, frames[0].elapsedMs);
+    assert.equal(p.node("#player__buffering").hidden, baseline);
+    assert.equal(p.traces.length, before);
+    assert.ok(actualActions(p, "begin").length, "opt-in stream records the action without changing the existing result");
+  });
+
+test("actual evidence binds a real transport request to its current viewer action and generation",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    const endpoints = capture(p, endpointEvent);
+    const headers = [];
+    const transport = ProxyTransport.fromWebRtc({
+      isOpen: true, fetch: async (path, options) => {
+        headers.push(new Headers(options.headers));
+        if (path.includes("/files?")) return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true }], items: [{ fileIndex: 0 }] }) };
+        return { ok: false, status: 503 };
+      }
+    });
+    waitTrace.begin("torrent-file", 80);
+    waitTrace.attempt(0, 80, true);
+    p.loading.fixtureBeginOpen(80);
+    const first = endpoints.at(-1).action;
+    await p.loading.fixtureFileList(transport);
+    const stop = p.loading.fixtureStats(transport);
+    stop();
+    assert.equal(headers.length, 2);
+    const contexts = headers.map(value => JSON.parse(value.get("x-ttv-actual-context") ?? "null"));
+    assert.ok(contexts.every(Boolean), "each outgoing request carries its actual-action context");
+    assert.ok(contexts.every(value => value.action === first.id && value.revision === first.revision));
+    assert.equal(contexts[0].page, contexts[1].page);
+    assert.ok(typeof contexts[0].page === "string" && contexts[0].page);
+    assert.notEqual(contexts[0].request, contexts[1].request);
+    assert.ok(headers.every(value => value.get("x-ttv-wait-operation")), "existing measurement headers remain alongside the context");
+    const identities = p.traces.filter(record => record.version === 2 && record.event === "identity");
+    assert.ok(contexts.every(value => identities.some(row => row.action === value.action && row.request === value.request)),
+      "the actual context has explicit browser-side identity edges");
+  });
+
+test("actual evidence keeps a retry's cancelled callback from ending the replacement open",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const first = endpoints.at(-1).action;
+    frameAt(p, 140, 20.04, 1);
+    const obsolete = [...p.video.callbacks.values()][0];
+    p.clock.now = 200;
+    p.loading.fixtureBeginAttempt();
+    startSeek(p);
+    const replacement = endpoints.at(-1).action;
+    assert.notEqual(replacement.id, first.id);
+    obsolete?.(210, { mediaTime: 20.08, presentedFrames: 2 });
+    const old = actualActions(p, "end").find(row => row.action === first.id);
+    assert.ok(old && ["cancelled", "superseded"].includes(old.outcome), "retired action has an explicit non-success outcome");
+    assert.equal(actualActions(p, "end").some(row => row.action === replacement.id && row.outcome === "success"), false);
+    frameAt(p, 240, 20.04, 3);
+    frameAt(p, 280, 20.08, 4);
+    assert.equal(actualActions(p, "end").filter(row => row.action === replacement.id && row.outcome === "success").length, 1);
+  });
+
+test("actual evidence starts the selected playlist file at choice, not the earlier torrent input",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    waitTrace.begin("torrent-file", 100);
+    p.clock.now = 600;
+    waitTrace.attempt(0, 600, false);
+    p.loading.fixtureBeginOpen(600);
+    const scope = endpoints.at(-1).action;
+    frameAt(p, 640, 20.04, 1);
+    frameAt(p, 680, 20.08, 2);
+    const start = actualActions(p, "begin").find(row => row.action === scope.id);
+    assert.equal(start?.originAt, 600, "playlist thinking time belongs outside the file wait");
+    assert.equal(actualActions(p, "end").find(row => row.action === scope.id && row.outcome === "success")?.at, 640);
+  });
+
+test("actual evidence retains one action through media reconnect and records the renewed scope",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p, { recoveryFixture: true });
+    const endpoints = capture(p, endpointEvent);
+    startSeek(p);
+    const original = endpoints.at(-1).action;
+    frameAt(p, 140, 20.04, 1);
+    p.clock.now = 160;
+    p.loading.fixtureBeginAttempt();
+    await p.loading.fixtureRebuild();
+    const renewed = endpoints.filter(value => value.state === "pending").at(-1).action;
+    frameAt(p, 200, 20.08, 2);
+    frameAt(p, 240, 20.12, 3);
+    assert.equal(actualActions(p, "begin").filter(row => row.action === original.id).length, 1,
+      "the reconnect must not begin a new viewer action");
+    assert.equal(actualActions(p, "revise").find(row => row.action === original.id && row.revision === renewed.revision)?.originAt, 100);
+    assert.equal(actualActions(p, "end").filter(row => row.action === original.id && row.outcome === "success").length, 1);
+  });
+
+function controllerSeekIntent(p, seconds) {
+  const controller = p.node("#player__controller");
+  p.document.getElementById = id => p.node(`#${id}`);
+  const intent = new CustomEvent("mediaseekrequest", { detail: seconds, bubbles: true, composed: true });
+  // The existing DOM fixture has independent EventTargets; the browser's
+  // composed path supplies the real controller origin at the document edge.
+  intent.composedPath = () => [controller, p.document];
+  p.document.dispatchEvent(intent);
+}
+
+test("actual evidence gives a new explicit same-target overlapping seek its own gesture origin",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    let oldAnswer, newAnswer;
+    const edge = {
+      firstSeekAnswer: new Promise(resolve => { oldAnswer = resolve; }),
+      recoverySeekAnswer: new Promise(resolve => { newAnswer = resolve; }),
+      seekProgress: { state: "running", playbackReadiness: {
+        version: 1, ready: true, reason: "trajectory-safe-now", delaySeconds: 0, reserveSeconds: 6
+      } }
+    };
+    await loadingOver(p, edge);
+    const endpoints = capture(p, endpointEvent);
+    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    const released = new Promise(resolve => {
+      p.document.addEventListener(APP_EVENTS.SIGNAL, event => {
+        if (event.detail?.event === "SWITCH_FINISHED") resolve();
+      });
+    });
+    controllerSeekIntent(p, 20);
+    const original = endpoints.at(-1)?.action;
+    assert.equal(original?.startedAt, 100);
+    frameAt(p, 140, 20.04, 1);
+    const stale = [...p.video.callbacks.values()][0];
+    p.clock.now = 150;
+    // A second explicit controller gesture asks for the exact same target
+    // while the earlier viewer gesture and its required report remain pending.
+    controllerSeekIntent(p, 20);
+    stale?.(160, { mediaTime: 20.08, presentedFrames: 2 });
+    assert.deepEqual(edge.seekRequests, [20, 20], "both gestures send real seek reports at the process edge");
+    const starts = actualActions(p, "begin");
+    p.clock.now = 170;
+    oldAnswer({ told: 1, addressed: 1 });
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+    assert.equal(endpoints.at(-1).report.required, true, "the obsolete answer must not satisfy the new request");
+    assert.deepEqual(frames, [], "no callback may complete while the new report and continuity gate are pending");
+    const earlySuccess = actualActions(p, "end").filter(row => row.action === starts[1]?.action && row.outcome === "success");
+    p.clock.now = 180;
+    newAnswer({ told: 1, addressed: 1 });
+    await released;
+    assert.equal(endpoints.at(-1).report.required, false, "the current report and real readiness gate have released");
+    frameAt(p, 200, 20.04, 3);
+    frameAt(p, 240, 20.08, 4);
+    assert.equal(frames.length, 1, "the real frame owner completes after the fake boundaries supply report and readiness");
+    assert.deepEqual(starts.map(row => row.originAt), [100, 150],
+      "an explicit second gesture is not a revision or a duplicated native seeking observation");
+    assert.notEqual(starts[1].action, starts[0].action);
+    assert.ok(actualActions(p, "end").some(row => row.action === starts[0].action && row.outcome === "superseded"));
+    assert.deepEqual(earlySuccess, []);
+    assert.equal(frames.filter(row => row.action.id === starts[1].action).length, 1);
+    assert.equal(actualActions(p, "end").find(row => row.action === starts[1].action && row.outcome === "success")?.at, 200);
+  });
+
+test("actual evidence begins at the actual audio picture hold, and ends only on the newly applied track's frame",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    let resolveAudio;
+    const edge = { recoveryFixture: true, appliedAudio: 0,
+      prepareAudio: new Promise(resolve => { resolveAudio = resolve; }) };
+    const ranges = await loadingOver(p, edge);
+    await p.loading.fixtureStartHls();
+    const signals = capture(p, APP_EVENTS.SIGNAL);
+    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    p.loading.fixtureBeginOpen(100);
+    frameAt(p, 140, 20.04, 1);
+    frameAt(p, 180, 20.08, 2);
+    assert.equal(frames.length, 1);
+    p.clock.now = 300;
+    await p.loading.fixtureSelectAudio(0);
+    assert.ok(!signals.some(row => row.event === "SWITCH_REQUESTED"), "selecting the playing track does not stop the picture");
+    const before = actualActions(p, "begin").length;
+    p.clock.now = 400;
+    const choose = p.loading.fixtureSelectAudio(1);
+    assert.ok(signals.some(row => row.event === "SWITCH_REQUESTED"), "real producer holds the picture before preparation");
+    const held = actualActions(p, "begin").slice(before);
+    p.clock.now = 450;
+    resolveAudio(true);
+    await choose;
+    assert.equal(edge.requestedAudio, 1);
+    assert.equal(held.length, 1, "picture-stopping change starts a new actual viewer wait even after the open completed");
+    assert.equal(held[0].originAt, 400);
+    assert.equal(actualActions(p, "end").filter(row => row.action === held[0].action && row.outcome === "success").length, 0);
+    edge.appliedAudio = 1;
+    p.clock.now = 500;
+    ranges.audio = [{ start: 20, end: 30 }];
+    edge.hlsOptions.onAudioSwitched(1);
+    frameAt(p, 520, 20.12, 3);
+    frameAt(p, 560, 20.16, 4);
+    const terminal = actualActions(p, "end").filter(row => row.action === held[0].action && row.outcome === "success");
+    assert.equal(terminal.length, 1);
+    assert.equal(terminal[0].at, 520);
+  });
+
+test("actual evidence explicitly joins pre-file input identity to the later real frame owner",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    waitTrace.begin("torrent-file", 100);
+    const beforeFile = p.traces.slice();
+    p.clock.now = 400;
+    waitTrace.attempt(0, 100, true);
+    p.loading.fixtureBeginOpen(100);
+    const owner = endpoints.at(-1).action;
+    const input = beforeFile.find(row => row.version === 2 && typeof row.input === "string" && row.at === 100);
+    assert.ok(input, "pre-file input mark has an opaque identity");
+    assert.ok(p.traces.some(row => row.version === 2 && row.event === "identity" &&
+      row.input === input.input && row.action === owner.id),
+      "the frame owner attaches by explicit evidence, not by nearest timestamp");
+    assert.equal(actualActions(p, "begin").find(row => row.action === owner.id)?.originAt, 100);
+  });
+
+test("actual evidence distinguishes two native pointer gestures while coalescing updates within one",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    p.document.getElementById = id => p.node(`#${id}`);
+    function pointer(type) {
+      const event = new Event(type);
+      event.composedPath = () => [p.video, p.document];
+      p.document.dispatchEvent(event);
+    }
+    pointer("pointerdown");
+    startSeek(p);
+    p.clock.now = 120;
+    p.video.currentTime = 21;
+    startSeek(p);
+    pointer("pointerup");
+    await Promise.resolve();
+    p.clock.now = 150;
+    pointer("pointerdown");
+    p.video.currentTime = 22;
+    startSeek(p);
+    pointer("pointerup");
+    await Promise.resolve();
+    const starts = actualActions(p, "begin");
+    assert.deepEqual(starts.map(row => row.originAt), [100, 150], "two native gestures are distinct despite pending playback");
+    assert.ok(actualActions(p, "revise").some(row => row.action === starts[0].action && row.originAt === 100),
+      "target updates within the first pointer gesture preserve its original clock mark");
+    assert.ok(actualActions(p, "end").some(row => row.action === starts[0].action && row.outcome === "superseded"));
+    const inputs = p.traces.filter(row => row.version === 2 && row.event === "input" && row.phase === "begin" && row.kind === "seek");
+    assert.deepEqual(inputs.map(row => row.originAt), [100, 150]);
+    assert.ok(starts.every(start => p.traces.some(row => row.version === 2 && row.event === "identity" && row.action === start.action && inputs.some(input => input.input === row.input))));
+  });
+
+test("actual evidence binds the real loading owner and overlay sequence to the viewer scope",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t, true);
+    const rawSourceKey = "torrent:fixture-sensitive-source";
+    await loadingOver(p, { preserveSessionBinding: true, sourceKey: rawSourceKey });
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const owner = endpoints.at(-1).action;
+    p.send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    p.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 0, startedAt: 100, originalOpen: true });
+    const links = p.traces.filter(row => row.version === 2 && row.event === "identity" && row.action === owner.id);
+    const sourceAlias = links.find(row => row.source !== undefined)?.source;
+    assert.match(sourceAlias ?? "", /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/, "the source owner gives an explicit bounded opaque association");
+    assert.notEqual(sourceAlias, rawSourceKey, "the browser never writes a raw torrent source key into an actual record");
+    assert.ok(links.some(row => row.file === 0), "file identity is not inferred from request timing");
+    assert.deepEqual(links.filter(row => Number.isSafeInteger(row.overlaySequence)).map(row => row.overlaySequence), [1, 2],
+      "both the waiting state and the file-choice boundary attach their real overlay sequences");
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    let header;
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+      header = new Headers(options.headers).get("x-ttv-actual-context"); return { ok: true, status: 200 };
+    } });
+    await transport.fetch("/api/status");
+    const context = JSON.parse(header ?? "null");
+    assert.equal(context?.consumer, "fixture", "plain transport requests use the Loading session owner");
+    assert.equal(context.generation, 1);
+    p.clock.now = 200;
+    p.loading.fixtureBeginAttempt();
+    p.loading.fixtureBeginOpen(100);
+    const revised = endpoints.filter(value => value.state === "pending").at(-1).action;
+    assert.equal(revised.id, owner.id);
+    assert.ok(revised.revision > owner.revision, "retry advances the revision on the original viewer action");
+    assert.ok(p.traces.some(row => row.version === 2 && row.event === "identity" && row.action === revised.id &&
+      row.revision === revised.revision && row.source === sourceAlias), "the same source has one opaque alias across action revisions");
+    assert.ok(!p.traces.filter(row => row.version === 2).some(row => JSON.stringify(row).includes(rawSourceKey)),
+      "no actual record discloses the raw source identity");
+  });
+
+test("actual evidence records the real file-list producer's response bracket instead of a guessed sample",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const action = endpoints.at(-1).action;
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+      const params = new URL(path, "https://proxy.invalid").searchParams;
+      p.clock.now = 200;
+      return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true,
+        frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: action.id, revision: action.revision },
+          requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+          phase: "file", state: "available", reason: null, pointMs: null } }], items: [{ fileIndex: 0 }],
+        sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+      }) };
+    } });
+    await p.loading.fixtureFileList(transport);
+    const clock = p.traces.find(row => row.version === 2 && row.event === "clock" && row.action === action.id);
+    assert.ok(clock, "the real file reader records the received sample in its own action");
+    assert.deepEqual([clock.sentAt, clock.receiptAt, clock.ageMinMs, clock.ageMaxMs], [100, 200, 10, 90]);
+    assert.deepEqual([clock.revision, clock.generation], [action.revision, 1], "file-list producer records its exact viewer scope");
+  });
+
+test("actual evidence records a real ended element before any advancing frame as no-frame",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const action = endpoints.at(-1).action;
+    p.clock.now = 150;
+    p.video.ended = true;
+    p.video.dispatchEvent(new Event("ended"));
+    const terminal = actualActions(p, "end").filter(row => row.action === action.id);
+    assert.deepEqual(terminal.map(row => row.outcome), ["no-frame"], "a media end is not a successful first frame");
+  });
+
+test("actual evidence retains original action through a retryable timeout and media rebuild",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t, true);
+    await loadingOver(p, { recoveryFixture: true, manualRetry: true });
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const original = endpoints.at(-1).action;
+    frameAt(p, 140, 20.04, 1);
+    const staleFrame = [...p.video.callbacks.values()][0];
+    assert.ok(staleFrame, "the failed attempt has an outstanding presented-frame callback");
+    p.clock.now = 150;
+    p.loading.fixtureFail(Object.assign(new Error("timeout"), { name: "TimeoutError" }));
+    const ended = actualActions(p, "end").find(row => row.action === original.id);
+    p.clock.now = 200;
+    const ready = new Promise(resolve => p.document.addEventListener(LOADING_EVENTS.PLAYBACK_READY, resolve, { once: true }));
+    p.send(APP_EVENTS.RETRY_PLAYBACK);
+    await ready;
+    const resumed = endpoints.filter(value => value.state === "pending").at(-1).action;
+    staleFrame(210, { mediaTime: 20.08, presentedFrames: 2 });
+    const oldCompletion = actualActions(p, "end").find(row => row.action === original.id && row.outcome === "success");
+    frameAt(p, 240, 20.08, 3);
+    frameAt(p, 280, 20.12, 4);
+    assert.equal(ended?.outcome, "timeout", "the failed attempt has an explicit terminal reason");
+    assert.equal(resumed.id, original.id, "retry keeps the original viewer action rather than charging from recovery");
+    assert.equal(actualActions(p, "begin").filter(row => row.action === original.id).length, 1, "retry must not begin the same action a second time");
+    assert.equal(actualActions(p, "revise").find(row => row.action === original.id)?.originAt, 100);
+    assert.equal(oldCompletion, undefined, "the failed attempt's late presentation cannot finish the retry");
+    const retry = actualActions(p, "revise").find(row => row.action === original.id && row.revision > ended.revision);
+    assert.ok(retry, "retry opens a strictly higher revision");
+    // Close the actual page emitter through its existing normal close
+    // boundary and replay the records that crossed the serialization edge.
+    waitTrace.actual?.close();
+    const rows = p.traces.filter(row => row.version === 2).map(row => JSON.parse(JSON.stringify(row)));
+    assert.equal(rows.at(-1)?.event, "stream");
+    assert.equal(rows.at(-1)?.phase, "end");
+    const contract = await import("@torrent-tv/contract/envelope.js");
+    const replay = contract.reconstructActualTrace(rows);
+    assert.ok(!replay.reasons.includes("conflicting-terminal"), `a real retried action must replay as one lifecycle: ${JSON.stringify(replay.reasons)}`);
+    assert.equal(retry.kind, "retry", "a post-terminal higher revision explicitly identifies a retry");
+    const action = replay.actions.find(row => row.action === original.id);
+    assert.ok(action);
+    assert.ok(action.events.every(row => row.originAt === 100));
+    assert.deepEqual(action.events.filter(row => row.phase === "end").map(row => row.outcome), ["timeout", "success"]);
+    assert.equal(action.events.at(-1).revision, resumed.revision);
+    assert.equal(replay.complete, true, JSON.stringify(replay.reasons));
+    assert.equal(actualActions(p, "end").find(row => row.action === original.id && row.outcome === "success")?.at, 240);
+  });
+
+test("actual evidence marks the real media-file choice before asynchronous playback preparation",
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t, true);
+    await loadingOver(p, { recoveryFixture: true });
+    p.loading.fixtureBeginOpen(100);
+    p.clock.now = 300;
+    const ready = new Promise(resolve => p.document.addEventListener(LOADING_EVENTS.PLAYBACK_READY, resolve, { once: true }));
+    p.send(PLAYER_EVENTS.SELECT_MEDIA_FILE, { fileIndex: 0 });
+    const beforePreparation = p.traces.slice();
+    p.clock.now = 400;
+    await ready;
+    const selected = beforePreparation.find(row => row.version === 2 && row.event === "input" && row.phase === "begin" && row.kind === "playlist");
+    assert.equal(selected?.originAt, 300, "the user's real selection mark precedes preparation and is not recreated later");
+    const action = actualActions(p, "begin").find(row => row.originAt === 300);
+    assert.ok(action, "the resulting action starts at the selection rather than preparation");
+  });

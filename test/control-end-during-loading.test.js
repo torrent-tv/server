@@ -636,7 +636,7 @@ async function page(t, { activeFileIndex = -1, videoSeconds = 0, current = FILES
     { MESSAGES: new Proxy({ connectionLost: CONNECTION_LOST }, { get: (messages, key) => messages[key] ?? String(key) }) },
     RECONNECT_MAX_CYCLES, { dispatchEvent(event) { env.events.push(event); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-    { current: null, event() {}, finish() {} });
+    { current: null, event() {}, finish() {}, actual: { input() {}, finishInput() {}, finish() {}, source() {}, manualRetry() {} } });
   const component = new Component();
   const failures = () => env.events.filter(event => event.type === LOADING_EVENTS.PLAYBACK_FAILED);
   // The source flow's body: it connects, adopts the connection and either waits for a control request or parks in its wait

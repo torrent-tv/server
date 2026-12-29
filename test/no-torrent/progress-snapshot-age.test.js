@@ -97,3 +97,41 @@ test("bounds browser-owned input on its own clock and rejects an old page epoch"
   assert.equal(browserCaptureAgeRange({ ...input, captureCompletedAt: 899 }), null);
   assert.equal(browserCaptureAgeRange({ ...input, captureCompletedAt: 1101 }), null);
 });
+
+import * as age from "../../public/domain/progress-snapshot-age.js";
+
+const actualCapture = {
+  requestStartedAt: 1000, responseReceivedAt: 1100,
+  requestReceivedAtProxy: 50, snapshotStartedAtProxy: 55,
+  snapshotCompletedAtProxy: 70, responsePreparedAtProxy: 80,
+  requestClockEpoch: 7, snapshotClockEpoch: 7,
+  requestId: "request-1", snapshotRequestId: "request-1",
+  revision: 2, snapshotRevision: 2
+};
+
+test("actual evidence bounds independently shifted clocks with asymmetric transit", () => {
+  const expected = { minimumAgeMs: 10, maximumAgeMs: 95, measuredAtBrowser: 1100 };
+  assert.deepEqual(age.actualSnapshotAge?.(actualCapture), expected, "capture must expose a bounded real age");
+  const shifted = {
+    ...actualCapture, requestStartedAt: 11000, responseReceivedAt: 11100,
+    requestReceivedAtProxy: 150, snapshotStartedAtProxy: 155,
+    snapshotCompletedAtProxy: 170, responsePreparedAtProxy: 180
+  };
+  assert.deepEqual(age.actualSnapshotAge(shifted), { ...expected, measuredAtBrowser: 11100 });
+});
+
+test("actual evidence gives invalid reasons rather than ages for stale or mismatched readings", () => {
+  for (const [change, label] of [
+    [{ snapshotRequestId: "another" }, "wrong request"],
+    [{ snapshotRevision: 1 }, "stale revision"],
+    [{ snapshotClockEpoch: 8 }, "restarted clock"],
+    [{ snapshotClockEpoch: null }, "unknown clock"],
+    [{ snapshotStartedAtProxy: 81 }, "reordered capture"],
+    [{ responsePreparedAtProxy: 200 }, "impossible transit"]
+  ]) {
+    const evidence = age.actualSnapshotAge?.({ ...actualCapture, ...change });
+    assert.ok(evidence?.reason, `${label} has a named reason`);
+    assert.equal(evidence.minimumAgeMs, undefined);
+    assert.equal(evidence.maximumAgeMs, undefined);
+  }
+});

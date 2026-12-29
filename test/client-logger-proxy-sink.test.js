@@ -124,3 +124,65 @@ test("a WebRTC transport is as open as the connection it holds now", async () =>
   assert.equal(transport.isOpen, true);
   assert.equal(ProxyTransport.fromHttp("http://192.168.1.5:9090").isOpen, true);
 });
+
+test("actual evidence makes pre-sink eviction visible in serialized wait records", { timeout: 10000 }, async () => {
+  let open = false;
+  const toProxy = [];
+  logger.setProxySink({ isOpen: () => open, send: async body => { toProxy.push(body); return { ok: true }; } });
+  const base = { version: 2, producer: "browser", incarnation: "overflow", at: 10 };
+  logger.recordWaitTrace({ ...base, sequence: 1, event: "stream", phase: "begin" });
+  for (let sequence = 2; sequence <= 5001; sequence++) {
+    logger.recordWaitTrace({ ...base, sequence, event: "action", phase: "begin",
+      page: "overflow", action: `action-${sequence}`, revision: 1, originAt: 10 });
+  }
+  open = true;
+  await flushOnce();
+  const rows = messagesOf(toProxy).filter(line => line.startsWith("[wait-trace] "))
+    .map(line => JSON.parse(line.slice("[wait-trace] ".length)));
+  assert.ok(rows.some(row => row.version === 2 && row.event === "loss"),
+    "pre-proxy queue overrun must be observable rather than silently losing the stream start");
+  assert.equal(rows.find(row => row.version === 2 && row.event === "loss" && row.reason === "pre-sink-overflow")?.owner, "overflow",
+    "the loss belongs to the evicted producer rather than an unrelated stream");
+  assert.ok(rows.some(row => row.incarnation === "overflow" && row.sequence === 5001), "the retained tail arrives intact");
+});
+
+test("actual evidence rejects sensitive and oversized fields before serialization", { timeout: 10000 }, async () => {
+  let open = false;
+  const toProxy = [];
+  logger.setProxySink({ isOpen: () => open, send: async body => { toProxy.push(body); return { ok: true }; } });
+  const secret = "private-secret-field";
+  const base = { version: 2, producer: "browser", incarnation: "redaction", at: 10 };
+  logger.recordWaitTrace({ ...base, sequence: 1, event: "action", phase: "begin",
+    page: "redaction", action: "valid-action", revision: 1, originAt: 10,
+    privateUrl: `https://user:${secret}@10.0.0.2/film.mkv?token=${secret}` });
+  logger.recordWaitTrace({ ...base, sequence: 2, event: "action", phase: "begin",
+    page: "redaction", action: "x".repeat(2500), revision: 1, originAt: 10 });
+  open = true;
+  await flushOnce();
+  const lines = messagesOf(toProxy).filter(line => line.startsWith("[wait-trace] "));
+  assert.equal(lines.some(line => line.includes(secret)), false, "unknown raw media fields must not enter the sink");
+  assert.ok(lines.every(line => line.length <= 2000), "no actual record exceeds the real line cap");
+  assert.ok(lines.some(line => JSON.parse(line.slice("[wait-trace] ".length)).event === "loss"),
+    "an oversized identity is a reported evidence gap, not clipped JSON");
+});
+
+test("actual evidence rejects foreign producer, mismatched page and private identity before server fallback",
+  { timeout: 10000 }, async () => {
+    const baseline = toServer.length;
+    logger.setProxySink({ isOpen: () => false, send: async () => assert.fail("the fake proxy is closed") });
+    const base = { version: 2, producer: "browser", incarnation: "fallback-owner", at: 10,
+      sequence: 2, event: "action", phase: "begin", page: "fallback-owner", action: "valid-action", revision: 1, originAt: 10 };
+    logger.recordWaitTrace(base);
+    logger.recordWaitTrace({ ...base, sequence: 3, producer: "proxy", action: "foreign-action" });
+    logger.recordWaitTrace({ ...base, sequence: 4, page: "wrong-page", action: "mismatched-action" });
+    logger.recordWaitTrace({ ...base, sequence: 5, action: "https://secret-token@10.0.0.2/source" });
+    logger.flushWaitTrace?.();
+    await flushOnce();
+    const lines = messagesOf(toServer.slice(baseline)).filter(line => line.startsWith("[wait-trace] "));
+    const rows = lines.map(line => JSON.parse(line.slice("[wait-trace] ".length)));
+    assert.ok(rows.some(row => row.action === "valid-action" && row.page === row.incarnation),
+      "a legitimate browser trace arrives at the actual server fallback sink");
+    assert.ok(!rows.some(row => row.action === "foreign-action" || row.action === "mismatched-action"));
+    assert.ok(!lines.some(line => line.includes("secret-token")), "raw private identifiers never reach the fallback sink");
+    assert.ok(rows.some(row => row.event === "loss"), "rejected records leave bounded evidence of loss");
+  });

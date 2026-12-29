@@ -10,6 +10,7 @@ import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
 import { FrameForecastEvidence } from "./frame-forecast-evidence.js";
 import { VIEWER_ID } from "./viewer-id.js";
+import { waitTrace } from "./wait-trace.js";
 
 /** The longest the page waits, in ms, before it asks again for what the proxy is still making. A chosen number. */
 const LONGEST_ASK_WAIT_MS = 3000;
@@ -1622,9 +1623,11 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, getG
     const payload = await response.json();
     const responseReceivedAt = performance.now();
     const responseReceivedAtBrowser = performance.timeOrigin + responseReceivedAt;
-    if (hasStatedGeneration && (typeof getGeneration === "function" && getGeneration() !== statedGeneration ||
-        Number.isSafeInteger(payload?.snapshotTransport?.generation) &&
-        payload.snapshotTransport.generation !== statedGeneration)) return null;
+    const sameGeneration = !hasStatedGeneration || (typeof getGeneration !== "function" || getGeneration() === statedGeneration) &&
+      (!Number.isSafeInteger(payload?.snapshotTransport?.generation) || payload.snapshotTransport.generation === statedGeneration);
+    waitTrace.actual.clock(response, payload?.snapshotTransport, frameRequest, payload?.frameForecast,
+      { current: sameGeneration && (!frameRequest || frameEvidence.current(frameRequest)) });
+    if (!sameGeneration) return null;
     if (!payload || typeof payload !== "object") {
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, "the answer was not an object");

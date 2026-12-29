@@ -10,6 +10,7 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 
 - `components/loading/loading.js` — the playback flow: transport orchestration,
   per-stream codec decisions, and the local-network permission steps.
+- `domain/actual-action-trace.js` — the opt-in bridge from existing input, frame, overlay and request owners to the shared versioned [actual evidence](actual-action-evidence.md). It does not decide readiness or playback.
 - `domain/torrent-session.js` — proxy registration, playback plan, HLS start.
   Seeking is server-side: the page does not restart its session to seek.
 - `domain/hls-player.js` — the hls.js wrapper.

@@ -288,6 +288,7 @@ export class Torrent extends StateDerivedView {
       // silent-ok: the file input reports it to the viewer (constraint
       // validation, like the magnet field); the app is in IDLE, which cannot
       // show the error view.
+      waitTrace.finish("error", { phase: "torrent-address" });
       this.#reportFileError(Torrent.MESSAGES.badAddressTorrent);
       return;
     }

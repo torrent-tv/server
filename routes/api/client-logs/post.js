@@ -11,6 +11,8 @@
  * prefix moves them into `server.log`.
  */
 
+import { validateActualTrace } from "@torrent-tv/contract/envelope.js";
+
 const MAX_LINES = 50;
 const MAX_MSG_LEN = 2000;
 const MAX_TAG_LEN = 40;
@@ -43,6 +45,24 @@ function sanitizeLine(s) {
     out += code < 0x20 || code === 0x7f ? " " : s[i];
   }
   return out;
+}
+
+/** Retain a validated v2 record whole; never echo an invalid trace payload. */
+function traceMessage(value) {
+  const marker = "[wait-trace]";
+  const prefix = marker + " ";
+  if (typeof value !== "string" || !value.includes(marker)) return safeString(value, MAX_MSG_LEN);
+  if (!value.startsWith(prefix) || value.indexOf(marker, prefix.length) !== -1) return "[wait-trace-loss] reason=invalid-record";
+  if (value.length > MAX_MSG_LEN) return "[wait-trace-loss] reason=size";
+  try {
+    const record = JSON.parse(value.slice(prefix.length));
+    if (record?.version === 1) return safeString(value, MAX_MSG_LEN);
+    return validateActualTrace(record) || record.producer !== "browser" ||
+      record.page !== undefined && record.page !== record.incarnation
+      ? "[wait-trace-loss] reason=invalid-record" : prefix + JSON.stringify(record);
+  } catch {
+    return "[wait-trace-loss] reason=invalid-json";
+  }
 }
 
 /**
@@ -78,7 +98,7 @@ export async function handleApiClientLogsPost(req, reply) {
     const entry = line && typeof line === "object" ? line : {};
     const level = sanitizeLine(safeString(entry.level, MAX_LEVEL_LEN)) || "log";
     const ts = sanitizeLine(safeString(entry.ts, MAX_TS_LEN));
-    const msg = sanitizeLine(safeString(entry.msg, MAX_MSG_LEN));
+    const msg = sanitizeLine(traceMessage(entry.msg));
     console.log(`${prefix} ${ts} ${level}: ${msg}`);
   }
 

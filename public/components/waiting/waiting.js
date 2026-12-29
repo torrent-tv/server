@@ -1,3 +1,4 @@
+import { waitTrace } from "../../domain/wait-trace.js";
 import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS } from "../../shared/events.js";
 import { APP_STATE, isWaiting } from "../../domain/app-state.js";
 import { formatWaitingText, hasReasonText, UNCONFIRMED_TEXT } from "../../domain/waiting-text.js";
@@ -219,6 +220,7 @@ export class WaitingOverlay {
     const waiting = isWaiting(state);
     if (waiting && !this.#wasWaiting && !this.#awaitingFirstPresentedFrame) {
       this.#waitSequence += 1;
+      waitTrace.actual.overlay(this.#waitSequence);
       this.#unmappedReasonsSaid.clear();
       this.#forecastHeldAt = null;
       this.#noForecastSaid = false;
@@ -264,6 +266,7 @@ export class WaitingOverlay {
     this.#measurements = {};
     this.#pipelineStep = "";
     this.#waitSequence += 1;
+    waitTrace.actual.overlay(this.#waitSequence);
     this.#unmappedReasonsSaid.clear();
     this.#forecastHeldAt = null;
     this.#noForecastSaid = false;

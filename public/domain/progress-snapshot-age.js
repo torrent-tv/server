@@ -56,3 +56,15 @@ export function hasCaptureClock(requestClockEpoch, snapshotClockEpoch) {
   return Number.isFinite(requestClockEpoch) && Number.isFinite(snapshotClockEpoch) &&
     requestClockEpoch === snapshotClockEpoch;
 }
+
+/** An observation is joinable only by the captured request, revision and clock. */
+export function actualSnapshotAge(input) {
+  const { requestId, snapshotRequestId, revision, snapshotRevision, requestClockEpoch, snapshotClockEpoch } = input;
+  if (requestId == null || snapshotRequestId !== requestId) return { reason: "request-mismatch" };
+  if (!Number.isSafeInteger(revision) || revision !== snapshotRevision) return { reason: "revision-mismatch" };
+  if (!hasCaptureClock(requestClockEpoch, snapshotClockEpoch)) return { reason: "clock-epoch" };
+  if (input.workerRequired && !input.workerBracket) return { reason: "worker-bracket-unavailable" };
+  if (![input.requestStartedAt, input.responseReceivedAt, input.requestReceivedAtProxy, input.snapshotStartedAtProxy,
+    input.snapshotCompletedAtProxy, input.responsePreparedAtProxy].every(value => Number.isFinite(value) && value >= 0)) return { reason: "invalid-interval" };
+  return requestSnapshotAgeRange(input) ?? { reason: "invalid-interval" };
+}

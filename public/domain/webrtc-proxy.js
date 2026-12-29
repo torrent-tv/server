@@ -1303,6 +1303,8 @@ export class WebRtcProxy {
       headers: { ...(options.headers ?? {}) },
       bodyBytes: payload.length
     });
+    // Observation-only relation to the actual CloudEvents request which the proxy uses to answer or cancel.
+    options.actualTraceWire?.(requestId);
     this.#pending.set(requestId, {
       resolve: (result) => { cleanup(); pendingResolve(result); },
       reject: (err) => { cleanup(); pendingReject(err); },

@@ -737,3 +737,14 @@ test("a media request the proxy refuses is not retried by the player, as before"
   const details = await failed;
   assert.deepEqual([details.canRetry, details.status], [false, 502]);
 });
+
+test("actual evidence identifies the real HTTP request sent over the data channel", BOUND, async t => {
+  const { proxy, control } = await connect(t);
+  const actual = [];
+  const request = held(proxy.fetch("/api/sources", { actualTraceWire: id => actual.push(id) }));
+  await flush();
+  const { id } = control.lastRequest;
+  control.answer(id);
+  assert.equal(await (await request).text(), "ok");
+  assert.deepEqual(actual, [id], "the actual trace observes the exact CloudEvents request identity");
+});

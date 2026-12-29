@@ -92,7 +92,8 @@ function pageOver(env) {
     PREBUFFER_NUDGE_AFTER_MS: 60_000, bufferedAheadSeconds: () => 0, bufferedEndSeconds: () => 0, pauseWithoutIntent() {}, reportNow() {},
     lastProxyRefusal: () => "", createWebRtcHlsLoader: () => {}, onProxyOutcome: () => () => {},
     location: { search: `?t=${START_SECONDS}` }, readUrlState: () => ({ currentTime: START_SECONDS, fileIndex: OPENING }),
-    waitTrace: { current: null, event() {}, open: () => () => {}, run: (_name, action) => action() },
+    waitTrace: { current: null, event() {}, open: () => () => {}, run: (_name, action) => action(),
+      actual: { finishInput() {}, finish() {} } },
     document: { dispatchEvent: event => { if (event.type === "failed") env.failures.push(event.detail); } },
     // The clock is the test's: a wait goes on when the test fires its timer.
     setTimeout: resolve => { env.timers.push(resolve); return env.timers.length; } };

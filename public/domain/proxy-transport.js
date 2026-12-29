@@ -151,7 +151,7 @@ export class ProxyTransport {
    * @returns {Promise<Response>}
    */
   fetch(path, options = {}) {
-    const { waitProcess = null, ...fetchOptions } = options;
+    const { waitProcess = null, actualTraceScope = undefined, ...fetchOptions } = options;
     const method = options.method ?? "GET";
     // The log sender's request is in the ledger (it takes the control link) but writes no
     // line: the client logger copies the line into this request, which would log itself.
@@ -165,7 +165,7 @@ export class ProxyTransport {
     };
     let request;
     try {
-      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess);
+      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess, actualTraceScope);
     } catch (error) {
       close("failed");
       throw error;
@@ -179,20 +179,23 @@ export class ProxyTransport {
     });
   }
 
-  #fetchWithTrace(path, fetchOptions, options, waitProcess) {
-    if (!waitTrace.current || path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
-    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess);
+  #fetchWithTrace(path, fetchOptions, options, waitProcess, actualTraceScope) {
+    if (!waitTrace.enabled || path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
+    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess, actualTraceScope);
     const headers = Object.fromEntries(new Headers(fetchOptions.headers ?? {}).entries());
     Object.assign(headers, trace.headers);
     try {
-      return this.#fetchFn(path, { ...fetchOptions, headers }).then(response => {
+      return this.#fetchFn(path, { ...fetchOptions, headers, ...(trace.actual && !this.isHttp ? { actualTraceWire: trace.actual.wire } : {}) }).then(response => {
         trace.end({ outcome: "response", status: response.status, bodyComplete: !this.isHttp });
+        trace.actual?.end("success", response);
         return response;
       }, error => {
+        trace.actual?.end(error?.name === "AbortError" || error?.name === "TransportReplacedError" ? "cancelled" : "failed");
         trace.end({ outcome: error?.name === "AbortError" ? "cancelled" : "error", error: String(error?.message ?? error) });
         throw error;
       });
     } catch (error) {
+      trace.actual?.end("failed");
       trace.end({ outcome: "error", error: String(error?.message ?? error) });
       throw error;
     }
