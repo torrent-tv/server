@@ -615,9 +615,9 @@ async function startServer(t, extraEnv = {}) {
     async stillWorks() {
       assert.equal((await ask("/healthz")).status, 200, output());
       assert.equal((await ask("/api/proxy-clients/health")).status, 200, output());
-      const choice = await ask("/api/proxy-clients/choose", { infoHash: FILM });
+      const choice = await ask("/api/proxy-clients/choose", { infoHash: FILM, current: "another" });
       assert.equal(choice.status, 200, JSON.stringify(choice.body));
-      assert.deepEqual([choice.body.chosen.id, choice.body.chosen.holdsThisFilm], ["proxy-good", true]);
+      assert.deepEqual([choice.body.chosen.id, choice.body.move], ["proxy-good", true]);
       page.say({ type: "offer", sdp: "good-offer", proxyId: "proxy-good" });
       const asked = await proxy.next((message) => message.signal?.sdp === "good-offer");
       assert.equal(asked?.sessionId, page.sessionId, output());

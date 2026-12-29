@@ -3,8 +3,10 @@
  *
  * Decided on the server, from the table of proxies it keeps: each proxy sends
  * its state when it changes, so a choice reads what is already known instead
- * of asking every proxy and waiting. The films a proxy holds never leave this
- * server: the page names the film it is about to open, and is told one proxy.
+ * of asking every proxy and waiting. The page names the film it is about to
+ * open, and is told one proxy and how to reach it. What a proxy measured or
+ * holds is not stated to it, though `move` and the order of the pool, which the
+ * page is given, follow from it.
  *
  * Pure, so the rule can be exercised without a network: the route assembles
  * the candidates, this file chooses among them.
@@ -112,11 +114,12 @@ export function choosePool(candidates) {
  * they could sustain this file after another refused it. `current` is the
  * proxy the viewer is connected to already: it is kept whenever it is among
  * the best — holding the film when any proxy with room does — so a page does
- * not reconnect for a difference in load.
+ * not reconnect for a difference in load. `move` says the page should leave
+ * `current`: another proxy is chosen and it holds the film.
  *
  * @param {Candidate[]} candidates
  * @param {{ tried?: string[], onlyIds?: string[] | null, current?: string | null }} [options]
- * @returns {{ chosen: Candidate | null, pool: Candidate[], narrowedBy: string }}
+ * @returns {{ chosen: Candidate | null, move: boolean, pool: Candidate[], narrowedBy: string }}
  */
 export function chooseProxy(candidates, { tried = [], onlyIds = null, current = null } = {}) {
   const left = (Array.isArray(candidates) ? candidates : [])
@@ -124,5 +127,7 @@ export function chooseProxy(candidates, { tried = [], onlyIds = null, current = 
     .filter((one) => !Array.isArray(onlyIds) || onlyIds.length === 0 || onlyIds.includes(one.id));
   const { pool, narrowedBy } = choosePool(left);
   const kept = current ? pool.find((one) => one.id === current) : undefined;
-  return { chosen: kept ?? pool[0] ?? null, pool, narrowedBy };
+  const chosen = kept ?? pool[0] ?? null;
+  const move = chosen !== null && Boolean(current) && chosen.id !== current && chosen.holdsThisFilm === true;
+  return { chosen, move, pool, narrowedBy };
 }

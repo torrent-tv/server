@@ -256,7 +256,7 @@ test("the server offers a proxy by what its newer tunnel said, not by what still
   first.resume();
   assert.equal((await closed)[0], 1000);
 
-  const holds = async (infoHash) => (await post("/api/proxy-clients/choose", { infoHash })).chosen.holdsThisFilm;
+  const holds = async (infoHash) => (await post("/api/proxy-clients/choose", { infoHash, current: "another" })).move;
   assert.deepEqual({ earlier: await holds(earlierFilm), newer: await holds(newerFilm) }, { earlier: false, newer: true });
 });
 
@@ -296,7 +296,7 @@ test("the server gives on the answers to an offer and a question that came on th
   while (!given.some(({ type }) => type === "proxy-offline")) await once(page, "message");
   const { clients } = await question;
   assert.deepEqual(
-    { page: given.filter(({ type }) => type === "answer"), clients: clients.map(({ id, offer }) => ({ id, offer })) },
-    { page: [{ type: "answer", sdp: "answer" }], clients: [{ id: "proxy-1", offer: { copy: [720], transcode: [] } }] }
+    { page: given.filter(({ type }) => type === "answer"), clients },
+    { page: [{ type: "answer", sdp: "answer" }], clients: [{ id: "proxy-1" }] }
   );
 });

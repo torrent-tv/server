@@ -6,19 +6,22 @@
  *
  * Answered from the table every proxy keeps current over its tunnel, so nothing
  * is asked of a proxy and nothing is waited for. The page names the film it is
- * about to open by its infohash and is told ONE proxy; which films any proxy
- * holds stays on this server. When the page cannot connect to the proxy it was
- * given, it asks again with that proxy and the error in `tried` and is given
- * the next. `tried` applies to that request only: one page reporting failures
- * does not take a proxy out of the pool for anybody else.
+ * about to open by its infohash and is told ONE proxy. When the page cannot
+ * connect to the proxy it was given, it asks again with that proxy and the
+ * error in `tried` and is given the next. `tried` applies to that request only:
+ * one page reporting failures does not take a proxy out of the pool for anybody
+ * else.
  *
- * Answers `{ chosen, candidates }`: `chosen` is the proxy (`null` when no proxy
- * is left), `candidates` the pool it was chosen from, for the page's own debug
- * view — each with whether it holds THIS film, never the list of what it holds.
+ * Answers `{ chosen, move, candidates }`: `chosen` is the proxy (`null` when no
+ * proxy is left), `move` whether the page should leave `current` for it,
+ * `candidates` the pool it was chosen from, best first, for the page's own debug
+ * view. Each proxy is its contact data only (`contactOf`): what it measured or
+ * holds is not stated, though `move` and the order of `candidates` follow from
+ * it. Why the pool was narrowed goes to the server's log.
  */
 
-import { chooseProxy, scoreProxy } from "../../../../services/proxy-choice.js";
-import { proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
+import { chooseProxy } from "../../../../services/proxy-choice.js";
+import { contactOf, proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
 import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
 
 const INFO_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
@@ -86,10 +89,13 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
       reply.raw.removeListener("close", onReplyClose);
     }
   }
-  const { chosen, pool, narrowedBy } = selection;
+  const { chosen, move, pool, narrowedBy } = selection;
+  if (chosen && narrowedBy) {
+    console.log(`[proxy-choice] chose ${JSON.stringify(chosen.id.slice(0, LOGGED_ID_LENGTH))} of ${pool.length}, narrowed by ${narrowedBy}`);
+  }
   return reply.send({
-    chosen,
-    narrowedBy,
-    candidates: pool.map((one) => ({ ...one, score: Number(scoreProxy(one).toFixed(4)) }))
+    chosen: chosen ? contactOf(chosen) : null,
+    move,
+    candidates: pool.map(contactOf)
   });
 }

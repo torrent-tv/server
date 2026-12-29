@@ -14,10 +14,11 @@ Two failure modes cost viewers real minutes today:
 
 ## What Changes
 
-- **Health API** (`/api/proxy-clients/health`) returns two new per-proxy
-  fields: `reachable` (dial-back probe result; null = not probed) and
-  `sameNetwork` (the requesting browser's public IP — `CF-Connecting-IP` —
-  equals the proxy's reported external IP).
+- **Proxy table**: the server keeps `reachable` (dial-back probe result;
+  null = not probed) for each proxy. **Health API**
+  (`/api/proxy-clients/health`) returns one new per-proxy field, `sameNetwork`
+  (the requesting browser's public IP — `CF-Connecting-IP` — equals the proxy's
+  reported external IP).
 - **Selector preference, not filter**: candidates with
   `reachable || sameNetwork` are preferred; when none qualify, ALL
   candidates stay eligible (WebRTC hole punching can succeed where the
@@ -43,7 +44,7 @@ Two failure modes cost viewers real minutes today:
 
 ## Impact
 
-- `routes/api/proxy-clients/health/get.js` — reachable/sameNetwork fields.
+- `routes/api/proxy-clients/health/get.js` — sameNetwork field.
 - `public/components/proxy-selector/proxy-selector.js` — preference logic.
 - `public/domain/webrtc-proxy.js` — onConnectionLost callback.
 - `public/components/loading/loading.js` — loss handler, resume snapshot,

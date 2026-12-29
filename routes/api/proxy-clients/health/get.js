@@ -1,14 +1,13 @@
 /**
- * The connected proxies and what each last said about its machine, and how
- * the tunnel of each proxy that has left closed.
+ * The connected proxies, each as its contact data, and how the tunnel of each
+ * proxy that has left closed.
  *
  * GET /api/proxy-clients/health
  *
  * Answered from the table each proxy keeps current over its tunnel
  * (torrent-tv/meta#36): nothing is asked of a proxy and nothing is waited for.
- * A proxy that has not said anything yet is listed with `metrics: null`. The
- * films a proxy holds are not listed: they stay on this server, and a page
- * asks `POST /api/proxy-clients/choose` with the film it is opening instead.
+ * What a proxy measured or holds is not listed: it stays on this server, and a
+ * page asks `POST /api/proxy-clients/choose` with the film it is opening.
  * `left` is `[{ id, code, ownStop }]`: the close code of that proxy's last
  * tunnel and whether it was a close a proxy sends for its own stop. It lists
  * only proxies the pool knows by record (the store forgets a proxy that stays
@@ -23,11 +22,11 @@
  * @returns {Promise<void>}
  */
 
-import { proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
+import { contactOf, proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
 
 export async function handleApiProxyClientsHealthGet(req, reply, { clientsStore, tunnelServer }) {
   const clients = proxyCandidates({ clientsStore, tunnelServer, requesterIp: requesterPublicIp(req) })
-    .map(({ holdsThisFilm: _holdsThisFilm, ...client }) => client);
+    .map(contactOf);
   // After `clients`: `proxyCandidates` prunes the store first.
   const left = tunnelServer.departed((id) => clientsStore.listClients().some((client) => client.id === id));
   return reply.send({ clients, left });

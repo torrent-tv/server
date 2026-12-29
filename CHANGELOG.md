@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.10
+
+### Patch Changes
+
+- The page is told only how to reach a proxy, not how busy it is.
+
 ## 0.70.9
 
 ### Patch Changes
