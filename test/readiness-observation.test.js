@@ -6,6 +6,10 @@ import { loadObservation, observationLine, observedLine, progressAnswer } from "
 // `public/domain/readiness-observation.js` adds the request in flight, the next ask of the gate and the measured time of
 // an answer. The module is pure: every moment here is said by the test, in milliseconds on one clock.
 
+/** The viewer's choice of an embedded track of the film, and what an answer that weighed it says of it. */
+const chosen = trackIndex => ({ state: "chosen", fileIndex: 0, trackIndex });
+const naming = (trackIndex, stated = { ready: true }) => ({ fileIndex: 0, trackIndex, ...stated });
+
 /** One gate run with every line it logs. */
 async function begin(gate) {
   const { observeReadiness } = await loadObservation();
@@ -289,8 +293,8 @@ for (const [name, readiness] of [
 
 test("an unmeasured cue service is named although the delay is known", async () => {
   const { observation } = await measured("seek", { readyAt: 2000,
-    readiness: { subtitles: { ready: false, unknown: "subtitle-cue-service-unmeasured" } } });
-  observation.subtitleReport({ state: "reported", reportedAt: 0 });
+    readiness: { subtitles: naming(1, { ready: false, unknown: "subtitle-cue-service-unmeasured" }) } });
+  observation.subtitleReport(chosen(1));
   observation.scheduled({ at: 1560, by: "cadence" });
 
   assertUnknown(observation.forecast(100), "subtitle-cue-service-unmeasured");
@@ -307,23 +311,22 @@ for (const [name, subtitles] of [["none is required", null], ["it has been read"
 }
 
 // Every missing fact at once, then one fewer each time: the first that holds is named.
-const EVERYTHING_MISSING = { report: { state: "reporting" }, ahead: true, age: null,
+const EVERYTHING_MISSING = { report: chosen(1), ahead: true, age: null,
   readiness: { stored: { ageMs: 10 }, delaySeconds: null, reason: "link-rate-unavailable",
-    subtitles: { ready: false, unknown: "subtitle-cue-service-unmeasured" } } };
+    subtitles: naming(1, { ready: false, unknown: "subtitle-cue-service-unmeasured" }) } };
 const without = (facts, readiness = {}) => ({ ...EVERYTHING_MISSING, ...facts,
   readiness: { ...EVERYTHING_MISSING.readiness, ...readiness } });
-const settled = { report: { state: "reported", reportedAt: 0 } };
-const sent = { ...settled, ahead: false };
-for (const [expected, facts] of [
-  ["subtitle-report-in-flight", without({})],
-  ["subtitle-choice-not-weighed", without({ report: { state: "reported", reportedAt: 10 } }, { delaySeconds: 2 })],
-  ["progress-read-ahead", without(settled)],
-  ["subtitle-cue-service-unmeasured", without(sent)],
-  ["link-rate-unavailable", without(sent, { subtitles: null })],
-  ["answer-age-unknown", without(sent, { subtitles: null, delaySeconds: 2 })],
-  ["forecast-run-unmeasured", without({ ...sent, age: undefined }, { subtitles: null, delaySeconds: 2 })]
+const sent = { ahead: false };
+const noTrack = { ...sent, report: { state: "none" } };
+for (const [expected, facts, options] of [
+  ["subtitle-choice-not-weighed", without({ report: chosen(2) })],
+  ["progress-read-ahead", without({}), {}],
+  ["subtitle-cue-service-unmeasured", without(sent), {}],
+  ["link-rate-unavailable", without(noTrack, { subtitles: null }), {}],
+  ["answer-age-unknown", without(noTrack, { subtitles: null, delaySeconds: 2 }), {}],
+  ["forecast-run-unmeasured", without({ ...noTrack, age: undefined }, { subtitles: null, delaySeconds: 2 }), {}]
 ]) {
-  test(`the first missing fact is named: ${expected}`, async () => {
+  test(`the first missing fact is named: ${expected}`, options, async () => {
     const { observation } = await begin("seek");
     const progress = progressAnswer({ requestedAt: 0, receivedAt: 60, proxyMs: 60, readiness: facts.readiness });
     if (facts.age === null) progress.readinessTiming.statedAgeRangeMs = null;
@@ -346,7 +349,7 @@ test("a null answer clears the ready moment", async () => {
   observation.scheduled({ at: 2560, by: "cadence" });
 
   assertUnknown(observation.forecast(1100), "readiness-not-stated");
-  observation.subtitleReport({ state: "reporting" });
+  observation.subtitleReport(chosen(1));
   assertUnknown(observation.forecast(1110), "readiness-not-stated");
 });
 
@@ -459,45 +462,47 @@ for (const [name, end] of [["released", observation => observation.released(100)
 
 // --- the subtitle choice -----------------------------------------------------------------------------------------
 
-// Ready at 2000 by the answer asked for at 0 and received at 60; the next request is sent at 2100.
-async function inFlightBeside(report) {
-  const { observation } = await measured("seek", { readyAt: 2000, pageMs: 0 });
+// Ready at 2000 by the answer asked for at 0 and received at 60, which states `subtitles`; the next request is sent at 2100.
+async function inFlightBeside(choice, subtitles) {
+  const { observation } = await measured("seek", { readyAt: 2000, pageMs: 0, readiness: { subtitles } });
   observation.asking(2100);
   observation.sent(2100);
-  observation.subtitleReport(report);
+  observation.subtitleReport(choice);
   return observation.forecast(2120);
 }
 
-for (const [name, reportedAt] of [
-  ["while the next request is in flight", 2110],
-  ["before the next request was sent", 2050],
-  ["just after its answer was asked for", 1]
+for (const [name, subtitles] of [
+  ["another track", naming(1)],
+  ["the same track number of another file", { ...naming(2), fileIndex: 1 }],
+  ["no subtitle", null]
 ]) {
-  test(`a ready moment is not used for a subtitle choice whose report settled ${name}`, async () => {
-    assertUnknown(await inFlightBeside({ state: "reported", reportedAt }), "subtitle-choice-not-weighed");
+  test(`a ready moment is not used for a chosen track when its answer names ${name}`, async () => {
+    assertUnknown(await inFlightBeside(chosen(2), subtitles), "subtitle-choice-not-weighed");
   });
 }
 
-for (const [name, report] of [
-  ["that settled when the last answer was asked for", { state: "reported", reportedAt: 0 }],
-  ["that was refused", { state: "refused" }],
-  ["that was not made", { state: "none" }]
+for (const [name, choice, subtitles] of [
+  ["a chosen track its answer names as read or refused", chosen(1), naming(1)],
+  ["a chosen track its answer names as still being read", chosen(1), naming(1, { ready: false, finishSeconds: 2 })],
+  ["no chosen track", { state: "none" }, null]
 ]) {
-  test(`a request in flight sees readiness beside a subtitle report ${name}`, async () => {
-    assertForecast(await inFlightBeside(report), { path: "in-flight", earliestMs: 40 });
+  test(`a request in flight sees readiness beside ${name}`, async () => {
+    assertForecast(await inFlightBeside(choice, subtitles), { path: "in-flight", earliestMs: 40 });
   });
 }
 
-test("an answer asked for after the report of another track makes the observation numeric again with the measured parts kept",
+test("an answer that names the newly chosen track makes the observation numeric again with the measured parts kept",
   async () => {
     const { observation } = await begin("seek");
-    read(observation, { requestedAt: 1000, receivedAt: 1100, proxyMs: 100, evaluatedAt: 1100, readiness: { delaySeconds: 2 } });
+    read(observation, { requestedAt: 1000, receivedAt: 1100, proxyMs: 100, evaluatedAt: 1100,
+      readiness: { delaySeconds: 2, subtitles: naming(1) } });
     observation.scheduled({ at: 2600, by: "cadence" });
+    observation.subtitleReport(chosen(1));
     assert.equal(observation.forecast(1190).unknown ?? null, null, "numeric for the first choice");
-    observation.subtitleReport({ state: "reported", reportedAt: 1200 });
+    observation.subtitleReport(chosen(2));
     assertUnknown(observation.forecast(1210), "subtitle-choice-not-weighed");
     read(observation, { requestedAt: 1400, receivedAt: 1470, proxyMs: 20, evaluatedAt: 1480,
-      readiness: { delaySeconds: 2, stored: { ageMs: 1000 } } });
+      readiness: { delaySeconds: 2, subtitles: naming(2), stored: { ageMs: 1000 } } });
     observation.scheduled({ at: 3500, by: "stated-delay" });
 
     // 100 at the proxy from the first choice's fresh run, 50 in transit, 10 in the page.
@@ -507,7 +512,7 @@ test("an answer asked for after the report of another track makes the observatio
 test("an answer without a forecast does not make the held ready moment one of the new subtitle choice",
   async () => {
     const { observation } = await measured("seek", { readyAt: 2000 });
-    observation.subtitleReport({ state: "reported", reportedAt: 200 });
+    observation.subtitleReport(chosen(1));
     read(observation, { requestedAt: 1000, receivedAt: 1060, proxyMs: 60, evaluatedAt: 1060,
       readiness: { delaySeconds: null, reason: "forecast-running" } });
     observation.scheduled({ at: 2560, by: "cadence" });
@@ -515,10 +520,10 @@ test("an answer without a forecast does not make the held ready moment one of th
     assertUnknown(observation.forecast(1060), "subtitle-choice-not-weighed");
   });
 
-/** A run whose answer, ready at 1500, weighed the reported track with `subtitles`; the viewer then turns subtitles off. */
+/** A run whose answer, ready at 1500, weighed the chosen track with `subtitles`; the viewer then turns subtitles off. */
 async function turnedOffAfter(subtitles) {
   const { observation } = await begin("seek");
-  observation.subtitleReport({ state: "reported", reportedAt: 0 });
+  observation.subtitleReport(chosen(1));
   read(observation, { requestedAt: 0, receivedAt: 60, proxyMs: 60, evaluatedAt: 60, readiness: { delaySeconds: 1.5, subtitles } });
   observation.scheduled({ at: 1560, by: "cadence" });
   observation.subtitleReport({ state: "none" });
@@ -526,8 +531,8 @@ async function turnedOffAfter(subtitles) {
 }
 
 for (const [name, subtitles] of [
-  ["with a known finish", { ready: false, finishSeconds: 1.5 }],
-  ["of an unmeasured cue service", { ready: false, unknown: "subtitle-cue-service-unmeasured" }]
+  ["with a known finish", naming(1, { ready: false, finishSeconds: 1.5 })],
+  ["of an unmeasured cue service", naming(1, { ready: false, unknown: "subtitle-cue-service-unmeasured" })]
 ]) {
   test(`subtitles turned off after an answer with a pending subtitle ${name} wait for the next answer`,
     async () => {
@@ -540,7 +545,7 @@ for (const [name, subtitles] of [
     });
 }
 
-for (const [name, subtitles] of [["no subtitle", null], ["a subtitle that has been read", { ready: true }]]) {
+for (const [name, subtitles] of [["no subtitle", null], ["a subtitle that has been read", naming(1)]]) {
   test(`subtitles turned off after an answer with ${name} leave the observation its number`, async () => {
     const observation = await turnedOffAfter(subtitles);
 

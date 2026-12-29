@@ -16,8 +16,20 @@ function method(name) {
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
 
+const METHODS = ["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
+  "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
+  "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint"].map(method).join("\n");
+
+/** What the methods use of the page and `body` does not give. No part under test depends on it: it answers everything with nothing. */
+function otherParts(body) {
+  const given = new Set([...body.matchAll(/(?<![.\w])#\w+/g)].map(([name]) => name));
+  const used = new Set([...METHODS.matchAll(/this\.(#\w+)/g)].map(([, name]) => name));
+  return [...used].filter((name) => !given.has(name)).map((name) => `${name} = nothing;`).join(" ");
+}
+const nothing = new Proxy(() => {}, { get: () => undefined, apply: () => undefined });
+
 function loading(events, logged = []) {
-  const create = new Function("PlaybackTasks", "document", "CustomEvent", "LOADING_EVENTS", "PLAYER_EVENTS", "waitForMediaReady", "describeFailure", "lastProxyRefusal", "logged", "waitTrace", `return class {
+  const body = `
     #playbackEpoch = 0;
     #playbackTasks = new PlaybackTasks();
     #cancelRequested = false;
@@ -36,7 +48,7 @@ function loading(events, logged = []) {
     #session = { abortPendingRequests() {}, fetchActiveTranscodeProgress: async () =>
       ({ state: "failed", error: "source-input-exceeds-memory-capacity" }) };
     #hlsPlayer = { clear() {} };
-    #subtitlePlayback = { clear() {}, reset() {} };
+    #subtitlePlayback = { clear() {}, reset() {}, startSelection: () => ({ state: "none" }) };
     #logEvt(line) { logged.push(line); }
     #progressPollFailing = false;
     #anotherProxyMayServe = true;
@@ -44,9 +56,7 @@ function loading(events, logged = []) {
     #renderTranscodeProgress(progress) { this.#assertTranscodeProgress(progress); }
     async #fetchBufferingStats() { return null; }
     #lastDownloadStats = null;
-    ${["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
-      "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
-      "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint"].map(method).join("\n")}
+    ${METHODS}
     start(run) { return this.#runPlaybackTask(async () => { this.#resetSourceState(); await run(); }); }
     testPriorService() {
       this.#frameTailSamples = [{ durationMs: 40 }];
@@ -61,9 +71,13 @@ function loading(events, logged = []) {
       try { await waitForMediaReady(media, { signal: controller.signal }); }
       finally { stop(); }
     }); }
+`;
+  const create = new Function("PlaybackTasks", "document", "CustomEvent", "LOADING_EVENTS", "PLAYER_EVENTS", "waitForMediaReady", "describeFailure", "lastProxyRefusal", "logged", "waitTrace", "nothing", "SeekRefusedError", `return class {
+    ${otherParts(body)}
+    ${body}
   }`);
   return new (create(PlaybackTasks, { dispatchEvent: event => { events.push(event); } },
-    CustomEvent, { PLAYBACK_FAILED: "failed" }, {}, waitForMediaReady, describeFailure, () => "", logged, waitTrace))();
+    CustomEvent, { PLAYBACK_FAILED: "failed" }, {}, waitForMediaReady, describeFailure, () => "", logged, waitTrace, nothing, class extends Error {}))();
 }
 
 test("source initialization cannot discard the current opening failure as stale", async () => {

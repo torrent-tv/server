@@ -50,8 +50,8 @@ function fakeTransport(label) {
 
 /**
  * File 4 started with its picture copied, its soundtrack 2 copied, for a 1280x720 picture in `mp4` segments; the
- * viewer then switched in place to soundtrack 3, re-encoded. The session is started again over a second transport from
- * 132 s; the body of that start is returned.
+ * viewer then switched in place to soundtrack 3, re-encoded. The session is started again over a second transport; the
+ * body of that start is returned.
  */
 async function startedAgain(t) {
   for (const level of ["debug", "log", "info", "warn"]) t.mock.method(console, level, () => {});
@@ -59,12 +59,11 @@ async function startedAgain(t) {
   t.after(stopNetReporter);
   const session = new TorrentSession(() => {});
   await session.tryCreateTranscodeSession(fakeTransport("before"), "torrent:abc", 4, null, false, {
-    transcodeAudio: false, audioTrackIndex: 2, visiblePicture: { width: 1280, height: 720 }, segmentFormat: "mp4",
-    startPositionSeconds: 9
+    transcodeAudio: false, audioTrackIndex: 2, visiblePicture: { width: 1280, height: 720 }, segmentFormat: "mp4"
   });
   session.noteSoundtrackStated(3, true);
   const again = fakeTransport("again");
-  await session.startAgain(again, "torrent:abc", 132);
+  await session.startAgain(again, "torrent:abc");
   assert.equal(again.starts.length, 1, "one session start reached the proxy");
   return again.starts[0];
 }
@@ -87,11 +86,12 @@ test("a session started again states the soundtrack the page stated last", BOUND
   assert.deepEqual({ audioTrackIndex, transcodeAudio }, { audioTrackIndex: 3, transcodeAudio: true });
 });
 
-test("a session started again starts from the position it is given", BOUND, async t => {
-  assert.equal((await startedAgain(t)).startPositionSeconds, 132);
+test("a session started again states neither a place nor a number of the viewing", BOUND, async t => {
+  const start = await startedAgain(t);
+  assert.deepEqual(["startPositionSeconds", "generation"].filter(name => name in start), []);
 });
 
 test("a session started again with no session on screen is refused", BOUND, async () => {
   const session = new TorrentSession(() => {});
-  await assert.rejects(session.startAgain(fakeTransport("after"), "torrent:abc", 132), /No transcode session on screen/);
+  await assert.rejects(session.startAgain(fakeTransport("after"), "torrent:abc"), /No transcode session on screen/);
 });

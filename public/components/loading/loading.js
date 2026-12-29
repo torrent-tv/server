@@ -1,3 +1,4 @@
+import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame } from "../../domain/first-advancing-frame.js";
 import { waitForMediaReady } from "../../domain/media-ready.js";
 import { waitTrace } from "../../domain/wait-trace.js";
@@ -19,7 +20,7 @@ import {
   pauseWithoutIntent
 } from "../../domain/playback-intent.js";
 import { describeMediaFailure } from "../../domain/media-failure.js";
-import { getEarlyLinkEstimate, measureLink, reportNow } from "../../domain/net-report.js";
+import { measureLink, reportNow, ReportedPlace, stopNetReporter } from "../../domain/net-report.js";
 import { onProxyOutcome, outcomeBelongsTo } from "../../domain/proxy-outcome.js";
 import { describeFailure, viewerError } from "../../domain/viewer-failure.js";
 import { lastProxyRefusal } from "../../domain/proxy-refusal.js";
@@ -33,6 +34,8 @@ import { ProxyTransport } from "../../domain/proxy-transport.js";
 import { createTunnelWatch } from "../../domain/tunnel-watch.js";
 import { requestHeaders } from "../../shared/request-headers.js";
 import { createWebRtcHlsLoader } from "../../domain/webrtc-hls-loader.js";
+import { RECONNECT_BACKOFF_MS } from "../../domain/transport/delivery-deadline.js";
+import { createViewingStore, SeekRefusedError } from "../../domain/viewing-store.js";
 import { queryLocalNetworkPermission, probeLocalNetwork } from "../../domain/local-network-permission.js";
 import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, SESSION_EVENTS, signalApp } from "../../shared/events.js";
 import {
@@ -96,7 +99,6 @@ import { categoryOfTorrent } from "../../domain/torrent-category.js";
 const RECONNECT_SAME_PROXY_ATTEMPTS = 2;
 const RECONNECT_TOTAL_ATTEMPTS = 3;
 const RECONNECT_CONNECT_TIMEOUT_MS = 10_000;
-const RECONNECT_BACKOFF_MS = 2_000; // pause before attempt 2
 const RECONNECT_STABLE_RESET_MS = 30_000; // healthy playback resets the cycle count
 const RECONNECT_MAX_CYCLES = 3; // consecutive loss→recover cycles before giving up
 
@@ -185,6 +187,8 @@ export class Loading extends StateDerivedView {
     audioPreparing: "Preparing the soundtrack you chose…",
     connectionLost: "Connection to the video source was lost. Press Retry to continue from where you were.",
     reconnecting: "Reconnecting...",
+    // The connection is open and the proxy has not answered the present seek yet.
+    waitingForAnswer: "Waiting for the video source to answer...",
     waitingForNetwork: "Waiting for the network to come back…",
     switchingAudio: "Switching audio track...",
     // Says what was observed and nothing else. It used to name the local
@@ -269,6 +273,23 @@ export class Loading extends StateDerivedView {
    * @type {number | null}
    */
   #reconnectKeepsPlayerIn = null;
+  /** True while the reconnect ladder (`#autoReconnect`) runs. */
+  #isReconnecting = false;
+  /**
+   * While a reconnect keeps the player: the end of the time in which nothing may load, because the session is not known
+   * to be there yet. A seek answered meanwhile waits for it. `adopted` when the player loads on, `connection-lost` when
+   * it is rebuilt or the reconnect ends without a connection. Null outside such a reconnect.
+   *
+   * @type {{ promise: Promise<string>, resolve: (end: "adopted" | "connection-lost") => void } | null}
+   */
+  #keptPlayerReady = null;
+  /**
+   * The attempts (`#playbackEpoch`) before and after the last reconnect that kept the player: a seek made in the first
+   * goes on in the second.
+   *
+   * @type {{ from: number, to: number } | null}
+   */
+  #keptPlayer = null;
   #diagnosticsAttached = false;
   #directPlaybackUnsupportedCache = new Set();
   #directPlaybackHints = new Map();
@@ -400,9 +421,9 @@ export class Loading extends StateDerivedView {
   #stableTimer = null;
   /**
    * A second connection being raised beside one whose delivery has stopped,
-   * and the connection it is for. Null when none is.
+   * and the connection it is for. Null when none is. `cancelled` aborts its waits.
    *
-   * @type {{ from: import("../../domain/webrtc-proxy.js").WebRtcProxy, cancelled: boolean, startedAt: number } | null}
+   * @type {{ from: import("../../domain/webrtc-proxy.js").WebRtcProxy, cancelled: AbortSignal, cancel: () => void, startedAt: number } | null}
    */
   #rotation = null;
   /**
@@ -680,6 +701,7 @@ export class Loading extends StateDerivedView {
   #pendingCurrentTime = null;
   #openingFileIndex = null;
   #seekPosition = new SeekPosition();
+  /** Set while the `seeking` of an assignment the page makes itself is still to come. */
   #seekEventPosition = null;
   #seekGesture = null;
   #lastSeekGesture = null;
@@ -697,6 +719,18 @@ export class Loading extends StateDerivedView {
       if (this.#seekGesture === gesture) this.#seekGesture = null;
     });
   };
+  /** What the viewer wants, as the store every connected proxy reads: one for the page, holding the open file. */
+  #viewing = createViewingStore({
+    createWriter,
+    createReader,
+    log: (line) => console.debug(line),
+    now: () => Date.now(),
+    randomUUID: () => crypto.randomUUID(),
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) => { clearTimeout(timer); }
+  });
+  /** Where the reports say the viewer is, also while the element cannot. */
+  #reportedPlace = new ReportedPlace();
 
   #beginSeekWaitTrace(startedAt, targetSeconds, input) {
     if (!this.#playbackLive || this.#activeFileIndex < 0) return;
@@ -738,6 +772,69 @@ export class Loading extends StateDerivedView {
   };
 
   /**
+   * Write a seek into the viewer's store. The reports name its position until a picture is there.
+   *
+   * @param {number} positionSeconds
+   * @returns {{ id: string, ended: Promise<"adopted" | "superseded" | "connection-lost"> }} As the store's `seek`, but
+   *   inside a reconnect that keeps the player `adopted` comes only once the player may load again.
+   */
+  #writeSeek(positionSeconds) {
+    this.#reportedPlace.pin(positionSeconds);
+    const { id, ended } = this.#viewing.seek(positionSeconds);
+    if (this.#viewing.present?.state === "waiting") this.#proxy?.reopenControl();
+    // A connection has proved itself only once it has answered: the count begins again at this seek's answer.
+    if (!this.#isReconnecting && this.#reconnectCycles > 0) this.#armStabilityTimer();
+    return { id, ended: ended.then((end) => (end === "adopted" && this.#keptPlayerReady ? this.#keptPlayerReady.promise : end)) };
+  }
+
+  /** Report where the viewer is, and whether they have stopped the picture, as one change. */
+  #reportPlayback() {
+    reportNow({ paused: viewerHasStopped(this.#videoElement) });
+  }
+
+  /** @returns {number | null} The place for the reports, in seconds; while the element is empty, the one read last. */
+  #reportedPosition() {
+    return this.#reportedPlace.read(this.#videoElement,
+      this.#viewing.present?.state === "answered" && this.#pendingCurrentTime === null);
+  }
+
+  /** What the reporter reads of the player, with a session or without one. */
+  #viewerReadings() {
+    return {
+      getPositionSeconds: () => this.#reportedPosition(),
+      getVisiblePicture: () => this.#visiblePictureNow(),
+      // Which rung is playing, so the proxy does not have to infer it from
+      // which segments are requested.
+      getPlayingHeight: () => this.#playingHeight,
+      getBufferLimitSeconds: () => this.#browserBufferLimitSeconds,
+      getBufferedRanges: () => this.#hlsPlayer.getBufferedRanges(this.#videoElement),
+      getRequestStreams: (now) =>
+        this.#hlsPlayer.requestStreams(now, this.#seekPosition.restating ? "seek-restatement" : null)
+    };
+  }
+
+  /**
+   * Open the file in the viewer's store with its first seek, and begin to report where the viewer is. A file whose
+   * store is still open, after a lost connection or an error, keeps it and its seek.
+   *
+   * @param {import("../../domain/proxy-transport.js").ProxyTransport} transport
+   * @param {string} sourceKey
+   * @param {number} fileIndex
+   */
+  #openViewing(transport, sourceKey, fileIndex) {
+    const positionSeconds = this.#resumePositionFor(fileIndex).position ?? 0;
+    this.#reportedPlace.pin(positionSeconds);
+    this.#viewing.openFile({ sourceKey, fileIndex, positionSeconds, paused: viewerHasStopped(this.#videoElement) });
+    this.#session.reportViewer(transport, this.#viewerReadings());
+  }
+
+  /** The viewer has left the file: end its store, the wait of its seek and its reports. */
+  #closeViewing() {
+    this.#viewing.closeFile();
+    stopNetReporter();
+  }
+
+  /**
    * @param {number} position
    * @param {string} input - Which input made the seek, for the `seek intent` line:
    *   `player-seek-request <element>` or `native-seeking-event`.
@@ -755,7 +852,8 @@ export class Loading extends StateDerivedView {
       this.#seekReportTimer = null;
       waitTrace.run("S1.1.record-seek-target", () => {
         this.#pendingCurrentTime = this.#isProcessing && !this.#hlsPlayer.isActive() ? position : null;
-        this.#seekEventPosition = position;
+        // The control assigns the element after its request; a native seek has moved it already.
+        if (input.startsWith("player-seek-request")) this.#seekEventPosition = position;
       }, { process: "S1.1", targetSeconds: position });
       waitTrace.run("S1.2.write-seek-position-to-history", () =>
         this.#writeHistory("replace", { ...readUrlState(location.search), currentTime: position }),
@@ -763,7 +861,7 @@ export class Loading extends StateDerivedView {
       waitTrace.run("S1.3.reset-wait-state", () => this.#waitingModel.reset(),
         { process: "S1.3", targetSeconds: position });
       this.#logEvt(`seek intent → ${position.toFixed(1)}s (${input})`);
-      const epoch = this.#playbackEpoch;
+      let epoch = this.#playbackEpoch;
       const frameAction = this.#frameAction;
       if (frameAction?.kind === "seek" && !this.#frameComplete) {
         // A native prepared seek's report was scheduled as background work.
@@ -787,41 +885,27 @@ export class Loading extends StateDerivedView {
       }
       try {
         let reportedAt = Number.POSITIVE_INFINITY;
-        // The generation the announcement stated; null when the report with it failed.
-        let announcedGeneration = null;
         await this.#seekPosition.move(position, {
           stopLoad: () => waitTrace.run("S1.5.stop-hls-loading", () => this.#hlsPlayer.stopLoad(),
             { process: "S1.5", targetSeconds: position }),
-          reportSeek: async (target) => {
-            const reporting = waitTrace.run("B4.position-restatement", () => this.#session.reportSeek(target),
-              { process: "B4" });
-            const generation = this.#session.viewGeneration;
-            const submission = this.#beginFrameReport(frameAction, epoch, target, generation);
-            const answer = await reporting;
-            reportedAt = performance.now();
-            this.#settleFrameReport(submission, answer?.told > 0);
-            // Said at the answer: only then is it known how many proxies the `/seek` reached.
-            // Only a proxy that took the `/seek` holds the generation.
-            const { told = 0, addressed = 0 } = answer ?? {};
-            if (announcedGeneration !== null) {
-              this.#logEvt(told > 0
-                ? `/seek sent to ${told} proxy session(s), generation ${announcedGeneration}`
-                : addressed > 0
-                  ? `/seek reached none of ${addressed} proxy session(s); generation ${announcedGeneration} not yet held by the proxy`
-                  : `no proxy session to tell; generation ${announcedGeneration} is stated at the next session start`);
-            }
-            return answer;
+          reportSeek: (target) => {
+            const { id, ended } = waitTrace.run("B4.position-restatement", () => this.#writeSeek(target), { process: "B4" });
+            const submission = this.#beginFrameReport(frameAction, epoch, target, id);
+            return { id, ended: ended.then((end) => {
+              if (end === "adopted") reportedAt = performance.now();
+              if (this.#keptPlayer?.from === epoch) epoch = this.#keptPlayer.to;
+              this.#settleFrameReport(submission, end === "adopted");
+              return end;
+            }) };
           },
-          // In the step that sends the `/seek`, so the proxy reads the demand of the new
-          // generation before any request of it.
-          announced: (target) => {
+          // In the step that writes the seek, so the proxy reads the demand of
+          // the new place before any request of it.
+          announced: () => {
             try {
               reportNow();
             } catch (error) {
               console.warn(`[torrent-tv][seek] report with the seek failed: ${error instanceof Error ? error.message : String(error)}`);
-              return;
             }
-            announcedGeneration = this.#session.viewGeneration;
           },
           restated: () => {
             try {
@@ -830,9 +914,11 @@ export class Loading extends StateDerivedView {
               console.warn(`[torrent-tv][seek] report at the seek answer failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           },
-          startLoad: (target) => waitTrace.run("S1.6.restart-hls-at-target",
-            () => this.#hlsPlayer.seekTo(target, this.#videoElement),
-            { process: "S1.6", targetSeconds: target })
+          startLoad: (target) => {
+            waitTrace.run("S1.6.restart-hls-at-target", () => this.#hlsPlayer.seekTo(target, this.#videoElement),
+              { process: "S1.6", targetSeconds: target });
+            this.#reportedPlace.loadingStarted();
+          }
         });
         if (hold !== null) {
           if (epoch === this.#playbackEpoch && Number.isFinite(reportedAt)) {
@@ -850,9 +936,8 @@ export class Loading extends StateDerivedView {
         const description = error instanceof Error ? error.message : String(error);
         waitTrace.finish("seek-error", { targetSeconds: position, error: description });
         this.#logEvt(`seek failed: ${description}`);
-        const canRetry = this.#activeFileIndex >= 0;
+        const canRetry = this.#armRetryOfOpenFile();
         this.#logEvt(`seek to ${position}s failed (retry ${canRetry ? "offered" : "impossible"}): ${description}`);
-        if (canRetry) this.#armRetryableStall(this.#activeFileIndex);
         this.#failWith(epoch, error, { canRetry });
       }
     } finally {
@@ -1017,11 +1102,11 @@ export class Loading extends StateDerivedView {
     this.#beginFrameAction(action.kind, action.startedAt, action.targetSeconds, this.#frameFile, true, report);
   }
 
-  #beginFrameReport(action, epoch, position, generation = null) {
+  #beginFrameReport(action, epoch, position, seekId) {
     if (!sameFrameScope(this.#frameAction, action) || this.#frameComplete ||
         this.#frameAttemptSuspended || epoch !== this.#playbackEpoch ||
         action.kind !== "seek" || !Number.isFinite(position)) return null;
-    const submission = { action, epoch, position, generation };
+    const submission = { action, position, seekId };
     this.#frameReportSubmission = submission;
     return submission;
   }
@@ -1030,30 +1115,17 @@ export class Loading extends StateDerivedView {
     const current = this.#frameAction;
     // The reply follows the position actually sent, not the viewer action's
     // original target. Only that issued report can settle this obligation.
-    // A media/track-only revision may keep the submission; a different target
-    // discards it, and a different connection epoch invalidates it.
+    // A media/track-only revision may keep the submission, and so does a
+    // reconnect, over which the seek is the same; a different target discards it.
     if (!accepted || !submission || submission !== this.#frameReportSubmission || !current ||
-        this.#frameComplete || this.#frameAttemptSuspended || submission.epoch !== this.#playbackEpoch ||
+        this.#frameComplete || this.#frameAttemptSuspended ||
         submission.action.id !== current.id || current.kind !== "seek" ||
-        (submission.generation !== null && submission.generation !== this.#session.viewGeneration) ||
+        submission.seekId !== this.#viewing.present?.id ||
         submission.action.targetSeconds !== current.targetSeconds) return;
     this.#frameReportState = "settled";
     this.#frameReportDueAt = null;
     this.#frameReportSubmission = null;
     this.#refreshFrameEndpoint();
-  }
-
-  /** Resume observation on the same HLS player, and restate an interrupted
-   * required seek through the existing seek owner on the replacement connection.
-   * A prepared seek does not acquire a hold merely because of reconnect.
-   */
-  async #resumeFrameUnderKeptPlayer() {
-    this.#renewFrameAttempt();
-    const action = this.#frameAction;
-    if (action?.kind === "seek" && !this.#frameComplete && this.#frameReportRequired &&
-        this.#frameReportState !== "settled") {
-      await this.#moveToPosition(action.targetSeconds, "reconnect-seek-restatement");
-    }
   }
 
   #frameAudioRequirement() {
@@ -1236,12 +1308,11 @@ export class Loading extends StateDerivedView {
     const stageFields = stages ? ` coldStartTotalMs=${stages.totalMs.toFixed(3)} transportMs=${stages.transportMs.toFixed(3)}` +
       ` planMs=${stages.planMs.toFixed(3)} prepareMs=${stages.prepareMs.toFixed(3)} prebufferMs=${stages.prebufferMs.toFixed(3)}` +
       ` presentationMs=${Math.max(0, elapsedMs - stages.totalMs).toFixed(3)}` : "";
-    const generation = this.#session?.viewGeneration;
-    const waitId = this.#activeSourceKey && this.#activeFileIndex >= 0
-      ? `${this.#activeSourceKey}:${this.#activeFileIndex}:${generation}` : "";
+    const seekId = this.#viewing.present?.id;
     const consumer = this.#session?.consumerId;
-    if (consumer && waitId && Number.isSafeInteger(generation) && generation >= 0) {
-      console.debug(`[first-frame-observation] consumer=${consumer} generation=${generation} waitId=${waitId} wait=${this.#frameSequence} audioReady=true elapsedMs=${elapsedMs.toFixed(3)}${stageFields}`);
+    if (consumer && seekId && this.#activeSourceKey && this.#activeFileIndex >= 0) {
+      const waitId = `${this.#activeSourceKey}:${this.#activeFileIndex}:${seekId}`;
+      console.debug(`[first-frame-observation] consumer=${consumer} seek=${seekId} waitId=${waitId} wait=${this.#frameSequence} audioReady=true elapsedMs=${elapsedMs.toFixed(3)}${stageFields}`);
     }
     this.#logEvt(`[frame-endpoint] action=${action.id} revision=${action.revision} frameAt=${frameAt} confirmedAt=${confirmedAt} elapsedMs=${elapsedMs} mediaTime=${mediaTime} audioReady=true`);
     this.#publishFrameEndpoint("observed", null, result);
@@ -1348,11 +1419,11 @@ export class Loading extends StateDerivedView {
         const seq = this.#holds.beginSeek();
         this.#playAwaitsForecast = null;
         this.#logEvt(`play after a paused seek: picture held until the forecast at ${videoElement.currentTime.toFixed(1)}s`);
-        reportNow();
+        this.#reportPlayback();
         void this.#holdSeekUntilReady(seq, this.#playbackEpoch, performance.now());
         return;
       }
-      if (signal === APP_EVENT.PAUSED_BY_VIEWER || signal === APP_EVENT.RESUMED) reportNow();
+      if (signal === APP_EVENT.PAUSED_BY_VIEWER || signal === APP_EVENT.RESUMED) this.#reportPlayback();
     });
     // While playing, the position moves continuously and the address bar has to
     // follow it, or a bookmark taken mid-film reopens at the last discrete
@@ -1461,7 +1532,7 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Tell the proxy where the viewer seeked, so it can move the encoder there.
+   * Take a move of the element for a seek of the viewer, unless the page made it.
    *
    * Debounced on `seeking`: a scrub emits a continuous stream of `seeking`
    * events (one per pointer move — a single drag produced dozens, measured),
@@ -1702,6 +1773,12 @@ export class Loading extends StateDerivedView {
     }, 250);
   }
 
+  /** @returns {string | null} What the wait for the answer to the present seek is for; null when it has one. */
+  #seekWaitText() {
+    if (this.#viewing.present?.state !== "waiting") return null;
+    return this.#proxy?.isOpen ? Loading.MESSAGES.waitingForAnswer : Loading.MESSAGES.reconnecting;
+  }
+
   /**
    * Show the spinner immediately, then add the live peer count below it so a
    * stalled viewer sees the torrent is still downloading (few peers) rather
@@ -1730,7 +1807,17 @@ export class Loading extends StateDerivedView {
     // A move is being made, or was made: the later ticks of the poll start none.
     let moving = false;
     let moved = false;
+    let shownSeekWait = "";
     const poll = async () => {
+      // Without the answer to the present seek there is no progress to ask for:
+      // the notice says what the page waits for instead.
+      const seekWait = this.#seekWaitText() ?? "";
+      if (seekWait !== shownSeekWait) {
+        shownSeekWait = seekWait;
+        this.#dispatchBuffering(true, seekWait);
+        this.setStatus(seekWait);
+      }
+      if (seekWait !== "") return;
       // While a seek hold loop runs it is the one reader of the progress (it
       // applies the rule for answers asked before the seek was reported, and
       // it asks again when the forecast says); the poll reads nothing.
@@ -1979,17 +2066,16 @@ export class Loading extends StateDerivedView {
    * wait (`no-capacity`) moves the viewer to another one at this position
    * (`#moveToAnotherProxy`); with none to move to the hold asks again.
    *
-   * While the report of the viewer's current choice of an embedded subtitle is
-   * unanswered, and for an answer asked before it was answered, the hold goes
-   * on, as the start does (`subtitleStartHold`, torrent-tv/meta#261). A ready
-   * answer refused only for that releases the hold as soon as the viewer turns
-   * subtitles off or chooses a file. An answer refused for subtitles, by the
-   * page or by the proxy, is asked for again as soon as the report of the
-   * current choice has settled.
+   * While the answer does not name the embedded subtitle the viewer has chosen,
+   * the hold goes on, as the start does (`subtitleStartHold`,
+   * torrent-tv/meta#261). A ready answer refused only for that releases the hold
+   * as soon as the viewer turns subtitles off or chooses a file. An answer
+   * refused for subtitles, by the page or by the proxy, is asked for again as
+   * soon as the choice is another than when it was asked for.
    *
    * @param {number} seq - The seek, from `#holds.beginSeek()`.
    * @param {number} epoch - The playback this seek belongs to.
-   * @param {number} reportedAt - When the proxy was told of the seek (`performance.now()`).
+   * @param {number} reportedAt - When the proxy had adopted the seek (`performance.now()`).
    * @returns {Promise<void>}
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt, frameAction = this.#frameAction) {
@@ -2034,7 +2120,7 @@ export class Loading extends StateDerivedView {
         try {
           ({ progress, requestedAt, superseded } = judgedAgain ?? await waitTrace.run("S2.1.read-proxy-readiness", () =>
             this.#readProgressInTurn("seek hold", current, sentAt => {
-              observation.sent(sentAt);
+              observation.sent(sentAt, this.#subtitlePlayback.startSelection());
               forecastObservation();
             }), { process: "S2.1" }));
           if (superseded) break;
@@ -2076,7 +2162,7 @@ export class Loading extends StateDerivedView {
         const readiness = progress?.playbackReadiness;
         const { verdict, reason } = waitTrace.run("S2.2.evaluate-readiness", () =>
           readinessVerdict({ readiness, requestedAt, reportedAt,
-            subtitleHold: subtitleStartHold(this.#subtitlePlayback.startSelection(), readiness, requestedAt) }),
+            subtitleHold: subtitleStartHold(this.#subtitlePlayback.startSelection(), readiness) }),
         { process: "S2.2" });
         if (verdict === "stale") continue;
         if (!judgedAgain) observation.answered({ at: answeredAt, progress, evaluatedAt: performance.now() });
@@ -2137,13 +2223,13 @@ export class Loading extends StateDerivedView {
         // 22.01 and the hold asked again only at 23.52 (torrent-tv/meta#178).
         // Refused for subtitles, the wait also ends, or does not begin, when
         // the page itself learns that it is over: the choice is now off or a
-        // file, which releases a ready answer that only the page refused, or
-        // the report of the current choice settled since this answer was asked
-        // for, so that the next one can differ.
+        // file, which releases a ready answer that only the page refused, or it
+        // is another one than when this answer was asked for, so that the next
+        // one can differ.
         const subtitleWaitEndedBy = () => {
-          const { state, settledAt } = this.#subtitlePlayback.startSelection();
-          if (heldByPage && state === "none") return "no-track-chosen";
-          return settledAt > requestedAt ? "subtitle-report-settled" : null;
+          const choice = this.#subtitlePlayback.startSelection();
+          if (heldByPage && choice.state === "none") return "no-track-chosen";
+          return observation.choiceWrittenSinceAsk(choice) ? "subtitle-choice-written" : null;
         };
         const waitsForSubtitles = reason === "subtitles-pending";
         let endedBy = waitsForSubtitles ? subtitleWaitEndedBy() : null;
@@ -2179,9 +2265,9 @@ export class Loading extends StateDerivedView {
    * subtitles is over, whichever comes first.
    *
    * @param {number} ms
-   * @param {(() => "no-track-chosen" | "subtitle-report-settled" | null) | null} subtitleWaitEndedBy - What
+   * @param {(() => "no-track-chosen" | "subtitle-choice-written" | null) | null} subtitleWaitEndedBy - What
    *   ended the wait for subtitles, null while it goes on; null itself when nothing waits for them.
-   * @returns {Promise<"media-arrived" | "no-track-chosen" | "subtitle-report-settled" | "timer">} What ended the wait.
+   * @returns {Promise<"media-arrived" | "no-track-chosen" | "subtitle-choice-written" | "timer">} What ended the wait.
    */
   #untilMediaArrivesOr(ms, subtitleWaitEndedBy) {
     const video = this.#videoElement;
@@ -2431,6 +2517,7 @@ export class Loading extends StateDerivedView {
       if (epoch !== this.#playbackEpoch) return;
       if (Number.isFinite(video.duration) && video.duration > 0) {
         try {
+          if (video.readyState > 0) this.#seekEventPosition = currentTime;
           video.currentTime = Math.min(currentTime, video.duration - 1);
           this.#logEvt(`resume seek to ${currentTime}s`);
         } catch (error) {
@@ -2531,11 +2618,19 @@ export class Loading extends StateDerivedView {
     return this.#sourceFlowRunning && this.#openingFileIndex === null;
   }
 
-  #runPlaybackTask(run, { preservePlayer = false, keepRefusedProxies = false } = {}) {
+  /**
+   * Replace the playback task that runs with this one, as a new attempt.
+   *
+   * @param {() => Promise<void>} run
+   * @param {{ preservePlayer?: boolean, keepRefusedProxies?: boolean, keepSeek?: boolean }} [options] - `preservePlayer`
+   *   leaves the player and its buffer on screen; the other two are those of `#beginPlaybackAttempt`.
+   * @returns {Promise<void>}
+   */
+  #runPlaybackTask(run, { preservePlayer = false, keepRefusedProxies = false, keepSeek = false } = {}) {
     const traceId = waitTrace.current?.wait;
     let epoch = this.#playbackEpoch;
     return this.#playbackTasks.replace(async () => {
-      epoch = this.#beginPlaybackAttempt({ keepRefusedProxies });
+      epoch = this.#beginPlaybackAttempt({ keepRefusedProxies, keepSeek });
       this.#cancelRequested = false;
       await run();
     }, () => {
@@ -2556,6 +2651,7 @@ export class Loading extends StateDerivedView {
       if (this.#isAbortError(error)) return;
       const message = error instanceof Error ? error.message : String(error);
       console.error("[torrent-tv] playback failed:", message, error);
+      if (epoch === this.#playbackEpoch && error instanceof SeekRefusedError) this.#armRetryOfOpenFile();
       this.#failWith(epoch, error);
     });
   }
@@ -2569,10 +2665,12 @@ export class Loading extends StateDerivedView {
   };
 
   #onPageHide = () => {
+    this.#closeViewing();
     this.#stopPlayback({ preferBeacon: true, reason: "pagehide" });
   };
 
   #onBeforeUnload = () => {
+    this.#closeViewing();
     this.#stopPlayback({ preferBeacon: true, reason: "beforeunload" });
   };
 
@@ -2653,8 +2751,7 @@ export class Loading extends StateDerivedView {
 
   #onAppReset = () => {
     // The file and any output session are over, but keeping the already-open
-    // proxy connection lets the next selection use the early estimate without
-    // paying for another ICE exchange first.
+    // proxy connection saves the next selection another ICE exchange.
     this.#stopPlayback({ keepTransport: true });
     this.#resetSourceState();
     this.setStatus("");
@@ -2665,6 +2762,7 @@ export class Loading extends StateDerivedView {
   #resetSourceState() {
     this.#retryFrame = null;
     this.#pendingChoiceStartedAt = null;
+    this.#closeViewing();
     this.#cancelFrameAction();
     this.#frameAudioSwitchPending = false;
     this.#actualQualityPending = null;
@@ -2698,6 +2796,7 @@ export class Loading extends StateDerivedView {
     this.#seekIntentTraceEnd = null;
     this.#qualityPreparation?.abort();
     this.#audioPreparation?.abort();
+    this.#rotation?.cancel();
     this.#playbackTasks.invalidate();
     this.#chapters.clear();
     this.#cancelRequested = true;
@@ -2719,6 +2818,7 @@ export class Loading extends StateDerivedView {
       reason: typeof options?.reason === "string" ? options.reason : "",
       keepSource: options?.keepSource === true
     });
+    this.#reportedPosition(); // kept for the reports: the element is emptied next
     this.#hlsPlayer.clear();
     this.#subtitlePlayback.clear();
     // Before the proxy is torn down, so a connect that finishes a moment later
@@ -2751,8 +2851,9 @@ export class Loading extends StateDerivedView {
       throw new Error(Loading.MESSAGES.missingDomNodes);
     }
 
-    this.#session = new TorrentSession((line) => this.#logEvt(line), () => this.#currentFrameScope(), this.#frameEvidenceForRead());
-    waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, generation: this.#session.viewGeneration }));
+    this.#viewing.onConnectionFailed = (connection, reason) => { connection.lose(reason); };
+    this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
+    waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null }));
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
@@ -2764,9 +2865,14 @@ export class Loading extends StateDerivedView {
       getAbortSignal: () => this.#session.abortController.signal,
       getConsumerId: () => this.#session.consumerId,
       logEvent: (message) => this.#logEvt(message),
+      viewing: this.#viewing,
       subtitleWaitMayEnd: () => { for (const look of [...this.#subtitleWaits]) look(); }
     });
-    this.#proxySelector = new ProxySelector();
+    this.#proxySelector = new ProxySelector({
+      viewing: this.#viewing,
+      // Its control connection is then not built again: the attempt fails, and the next one follows.
+      insideAttempt: (proxy) => this.#isReconnecting || this.#proxy !== proxy
+    });
     this.#hlsPlayer = createHlsPlayer((message) => {
       console.debug("[torrent-tv][hls]", message);
       this.setStatus(message);
@@ -2858,15 +2964,16 @@ export class Loading extends StateDerivedView {
    * passes this epoch to #failPlayback so a failure that arrives after the
    * attempt was superseded/cancelled is ignored.
    *
-   * @param {{ keepRefusedProxies?: boolean }} [options] - A move to another
+   * @param {{ keepRefusedProxies?: boolean, keepSeek?: boolean }} [options] - A move to another
    *   proxy keeps the proxies that refused, or two of them would send the viewer
    *   to each other, and the restriction to those that can serve the file; any
-   *   other attempt starts a new viewing, with neither.
+   *   other attempt starts a new viewing, with neither. A reconnect that keeps the player keeps its open seek
+   *   (`keepSeek`), which has still to start the loading.
    * @returns {number}
    */
-  #beginPlaybackAttempt({ keepRefusedProxies = false } = {}) {
+  #beginPlaybackAttempt({ keepRefusedProxies = false, keepSeek = false } = {}) {
     this.#suspendFrameAttempt();
-    if (this.#frameAction?.kind === "seek" && !this.#frameComplete && this.#frameReportRequired &&
+    if (!keepSeek && this.#frameAction?.kind === "seek" && !this.#frameComplete && this.#frameReportRequired &&
         this.#frameReportState !== "settled") {
       this.#seekPosition.reset(this.#frameAction.targetSeconds);
     }
@@ -3448,19 +3555,11 @@ export class Loading extends StateDerivedView {
   async #askWhatIsInTheTorrent(transport, sourceKey, whileWaiting) {
     for (;;) {
       this.#throwIfCancelled();
-      const query = new URLSearchParams({
-        consumerId: this.#session.consumerId,
-        generation: String(this.#session.viewGeneration)
-      });
-      const link = getEarlyLinkEstimate();
-      if (link) {
-        query.set("linkMbps", String(link.linkMbps));
-        query.set("linkSampleAgeMs", String(link.linkSampleAgeMs));
-      }
-      const generation = this.#session.viewGeneration;
+      const query = new URLSearchParams({ consumerId: this.#session.consumerId });
+      const seekId = this.#viewing.present?.id ?? null;
       const epoch = this.#playbackEpoch;
-      const request = this.#frameEvidenceForRead().begin(query, { phase: "file", generation, sourceKey,
-        current: () => this.#session.viewGeneration === generation && this.#playbackEpoch === epoch });
+      const request = this.#frameEvidenceForRead().begin(query, { phase: "file", seekId, sourceKey,
+        current: () => (this.#viewing.present?.id ?? null) === seekId && this.#playbackEpoch === epoch });
       const requestStartedAt = performance.now();
       const response = await transport.fetch(
         `/api/sources/${encodeURIComponent(sourceKey)}/files?${query}`,
@@ -3470,8 +3569,11 @@ export class Loading extends StateDerivedView {
       if (response.ok) {
         const body = await response.json();
         this.#throwIfCancelled(epoch);
-        if (request && this.#frameForecastEvidence.current(request)) {
+        if (request) {
           const timing = body?.sourceSnapshotTransport;
+          const selected = body?.files?.find(file => file?.index === request.fileIndex);
+          waitTrace.actual.clock(response, timing, request, selected?.frameForecast,
+            { current: this.#frameForecastEvidence.current(request) });
           const responseReceivedAt = performance.now();
           const age = hasCaptureClock(timing?.clockEpoch, timing?.snapshotClockEpoch)
             ? requestSnapshotAgeRange({ requestStartedAt, responseReceivedAt,
@@ -3480,8 +3582,6 @@ export class Loading extends StateDerivedView {
               snapshotCompletedAtProxy: timing?.snapshotCompletedAtProxyMs,
               responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
               requestClockEpoch: timing.clockEpoch, snapshotClockEpoch: timing.snapshotClockEpoch }) : null;
-          const selected = body?.files?.find(file => file?.index === request.fileIndex);
-          waitTrace.actual.clock(response, timing, request, selected?.frameForecast);
           this.#frameForecastEvidence.receive(request, selected?.frameForecast, age,
             age ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
               completedAt: timing.snapshotCompletedAtProxyMs } : null);
@@ -4188,7 +4288,7 @@ export class Loading extends StateDerivedView {
 
   /**
    * Build a retryable loading-stage error and arm a resume so the error
-   * screen offers a Retry that restarts this file from the beginning. Used
+   * screen offers a Retry that resumes this file at the viewer's place. Used
    * for failure modes that are not permanent — data starvation (few peers)
    * and a mid-loading transport loss (see #isTransportClosedError) — so
    * neither dead-ends the viewer.
@@ -4216,6 +4316,17 @@ export class Loading extends StateDerivedView {
     return viewerError(message, { canRetry: true });
   }
 
+  /**
+   * Arm Retry for the file being opened or, with none, for the one on screen.
+   *
+   * @returns {boolean} False when there is no such file.
+   */
+  #armRetryOfOpenFile() {
+    const fileIndex = this.#openingFileIndex ?? this.#activeFileIndex;
+    if (fileIndex < 0) return false;
+    this.#armRetryableStall(fileIndex);
+    return true;
+  }
 
   /**
    * @param {number} fileIndex
@@ -4239,6 +4350,7 @@ export class Loading extends StateDerivedView {
       // from the address, from Retry or from Back sets one before getting here,
       // and that is exactly the case this must not overwrite.
       if (!(this.#pendingCurrentTime > 0) && this.#videoElement.currentTime > 0) {
+        if (this.#videoElement.readyState > 0) this.#seekEventPosition = 0;
         this.#videoElement.currentTime = 0;
       }
       // Release the previous file's transcode session so the proxy stops its
@@ -4317,6 +4429,8 @@ export class Loading extends StateDerivedView {
     }
 
     if (hasWebseed) {
+      // Played without a proxy, so nobody is told of the viewer.
+      this.#closeViewing();
       this.setStatus(Loading.MESSAGES.startingDirectPlayback);
       await this.#session.streamFileToVideo(fileIndex, this.#videoElement);
       try {
@@ -4327,6 +4441,14 @@ export class Loading extends StateDerivedView {
           throw error;
         }
         this.setStatus(Loading.MESSAGES.fallingBackToTranscode);
+        const transport = await this.#acquireTransport();
+        this.#throwIfCancelled();
+        if (transport) {
+          // The webseed cannot be played, so the proxy is told of the viewer only now.
+          const sourceKey = await this.#session.registerSourceOnProxy(transport);
+          this.#throwIfCancelled();
+          this.#openViewing(transport, sourceKey, fileIndex);
+        }
         try {
           this.#activeSourceKey = proxySourceKey;
           waitTrace.actual.source(proxySourceKey);
@@ -4377,6 +4499,8 @@ export class Loading extends StateDerivedView {
       ({ transport, sourceKey: earlySourceKey } = await waitTrace.run("A10.register",
         () => this.#registerTorrent({ onConnecting })));
       this.#activeSourceKey = earlySourceKey;
+      // Before the plan, so the proxy knows where the viewer is when it is asked for one.
+      this.#openViewing(transport, earlySourceKey, fileIndex);
       // Said again: a refused registration may have connected to another proxy.
       this.setStatus(Loading.MESSAGES.fetchingMetadata);
       waitTrace.actual.source(earlySourceKey);
@@ -4407,10 +4531,7 @@ export class Loading extends StateDerivedView {
     try {
       this.#throwIfCancelled();
       try {
-        prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport, {
-          positionSeconds: this.#resumePositionFor(fileIndex).position ?? 0,
-          wantsToPlay: !viewerHasStopped(this.#videoElement)
-        }));
+        prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport));
       } catch (planError) {
         if (this.#isTransportClosedError(planError)) {
           this.#logEvt("transport closed while preparing source declarations");
@@ -4475,7 +4596,7 @@ export class Loading extends StateDerivedView {
       sidecarSubtitles: Array.isArray(prepared.sidecarSubtitles) ? prepared.sidecarSubtitles : [],
     });
     // Subtitles start with the plan, not after playback. The track the file
-    // opens with is reported to the proxy now, so its cues are read while the
+    // opens with is written for the proxy now, so its cues are read while the
     // cushion fills, and the start of playback waits for them
     // (`#waitForPrebuffer`). Started after playback, as this was, the opening
     // played without the subtitles the file says to show (torrent-tv/meta#8).
@@ -5097,11 +5218,6 @@ export class Loading extends StateDerivedView {
       onUnreachable
     };
     record.promise = this.#connectTransport(record).then((transport) => {
-      // Say who is watching, over the connection itself. The proxy can then
-      // treat that connection closing as this PERSON leaving — every output
-      // they were watching at once — instead of waiting out a silence that a
-      // paused viewer produces just as well as a closed tab.
-      transport?.identifyViewer?.(this.#session?.consumerId);
       // From here the page's own log goes to the PROXY, which keeps it beside
       // its own on a durable disk. Until now it went to the registry server's
       // standard output, which every release of it destroys — and explaining a
@@ -5739,9 +5855,7 @@ export class Loading extends StateDerivedView {
     // encoder producing a few segments the player already holds, which is
     // affordable exactly when the rung runs faster than realtime — which is
     // what roadmap item 1 now establishes before the rung is offered at all.
-    const position = this.#videoElement instanceof HTMLVideoElement
-      ? Math.max(0, this.#videoElement.currentTime)
-      : 0;
+    const position = await this.#preparationPlace(`quality: ${height}p`, preparation.signal);
     this.#logEvt(
       `quality: preparing ${height}p at the playhead ${Math.round(position)}s ` +
       `(buffered to ${Math.round(this.#videoElement instanceof HTMLVideoElement ? bufferedEndSeconds(this.#videoElement) : 0)}s) ` +
@@ -5786,6 +5900,45 @@ export class Loading extends StateDerivedView {
     } finally {
       if (this.#qualityPreparation === preparation) this.#qualityPreparation = null;
     }
+  }
+
+  /**
+   * The place a preparation of a soundtrack or a quality names. It names one,
+   * so while the proxy has not answered the present seek the preparation waits
+   * for that answer, over any later seek; aborting `signal` ends the wait.
+   *
+   * @param {string} what - What is prepared, for the log.
+   * @param {AbortSignal} signal
+   * @returns {Promise<number>} Seconds: the playhead, or after a wait the viewer's place.
+   */
+  async #preparationPlace(what, signal) {
+    const video = this.#videoElement instanceof HTMLVideoElement ? this.#videoElement : null;
+    const seek = this.#viewing.present;
+    if (seek && seek.state !== "answered") {
+      this.#logEvt(`${what}: waits for the proxy's answer to the seek before it is prepared`);
+      await this.#viewing.untilAnswered(signal);
+      signal.throwIfAborted();
+      const place = this.#viewing.place(this.#activeFileIndex);
+      if (place !== null) return place;
+    }
+    return video && Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+  }
+
+  /**
+   * The place a restated soundtrack is asked for. The question names a place, as a media request does, so it waits for
+   * the answer to the seek that is then the present one, on the connection it goes over.
+   *
+   * @param {number} otherwise - Where the viewer was when `seekId` was the present seek; asked for while it still is.
+   * @param {string | null} seekId
+   * @param {AbortSignal} signal
+   * @param {import("../../domain/viewing-store.js").ViewingConnection} [connection] - A second connection, not yet in use.
+   * @returns {Promise<number>}
+   */
+  async #restatementPlace(otherwise, seekId, signal, connection) {
+    await this.#viewing.whenAnswered(signal, { connection,
+      onWait: () => this.#logEvt("soundtrack: waits for the proxy's answer to the seek before it is stated again") });
+    if ((this.#viewing.present?.id ?? null) === seekId) return otherwise;
+    return this.#viewing.place(this.#activeFileIndex) ?? otherwise;
   }
 
   /**
@@ -5922,8 +6075,6 @@ export class Loading extends StateDerivedView {
         // cannot show a frame until the new track covers the playhead (measured
         // 2026-08-15, a track switched to before it was ready cost 48 s of
         // spinner).
-        const video = this.#videoElement instanceof HTMLVideoElement ? this.#videoElement : null;
-        const playhead = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
         this.#holdForAudio(pick);
         // What this browser needs for the track it is moving TO. The proxy
         // decides from it how the track is produced, by the rule it uses when a
@@ -5931,12 +6082,13 @@ export class Loading extends StateDerivedView {
         // a track it can play is copied unless nothing states its rate.
         const needsTranscode = await this.#trackNeedsTranscode(trackIndex);
         statedNeed = needsTranscode;
+        const place = await this.#preparationPlace(`audio track ${trackIndex}`, preparation.signal);
         const readyAt = Date.now();
-        const answer = await this.#session.prepareAudioTrack(trackIndex, playhead, needsTranscode, preparation.signal);
+        const answer = await this.#session.prepareAudioTrack(trackIndex, place, needsTranscode, preparation.signal);
         if (this.#audioPickSeq !== pick) return;
         prepared = answer !== false;
         this.#logEvt(
-          `audio track ${trackIndex} ${answer} after ${Date.now() - readyAt}ms at ${playhead.toFixed(1)}s`
+          `audio track ${trackIndex} ${answer} after ${Date.now() - readyAt}ms at ${place.toFixed(1)}s`
         );
       }
       // Nothing was prepared: there was no live session to prepare the track
@@ -6041,9 +6193,7 @@ export class Loading extends StateDerivedView {
     this.#logEvt("transport lost (data channel closed/failed)");
     // A second connection being raised beside this one is the ladder's to
     // replace now.
-    if (this.#rotation) {
-      this.#rotation.cancelled = true;
-    }
+    this.#rotation?.cancel();
     const current = this.#session.current;
     // A file being opened: `#activeFileIndex` is still the previous file (-1 on a
     // cold start) and the video element stands at 0, so neither says what to resume.
@@ -6084,20 +6234,28 @@ export class Loading extends StateDerivedView {
     const resume = {
       fileIndex,
       positionSeconds: position,
+      seekId: this.#viewing?.present?.id ?? null,
       sessionCurrent: current,
       opening
     };
     this.#resumeState = resume;
+    const lostIn = this.#playbackEpoch;
     void this.#runPlaybackTask(async () => {
       this.#isProcessing = true;
+      this.#isReconnecting = true;
       const epoch = this.#playbackEpoch;
       this.#reconnectKeepsPlayerIn = opening ? null : epoch;
+      const ready = opening ? null : Promise.withResolvers();
+      this.#keptPlayerReady = ready;
+      ready?.promise.then((end) => { if (end === "adopted") this.#keptPlayer = { from: lostIn, to: epoch }; });
       try { await this.#autoReconnect(resume); }
       finally {
         this.#isProcessing = false;
+        this.#isReconnecting = false;
         if (this.#reconnectKeepsPlayerIn === epoch) this.#reconnectKeepsPlayerIn = null;
+        this.#releasePlayerNotKept();
       }
-    }, { preservePlayer: true });
+    }, { preservePlayer: true, keepSeek: !opening });
   }
 
   /**
@@ -6105,9 +6263,8 @@ export class Loading extends StateDerivedView {
    * is open. In a loading flow, an opening or a source flow with no file chosen,
    * the plan or file list request that waited on it was rejected and cannot be
    * replayed, so it is recovered as a loss. Otherwise playback goes on over the
-   * media association (the connection rebuilds the control one alone); a
-   * playback reconnect's own request fails with `CONTROL_ENDED` and that attempt
-   * with it.
+   * media association, and the connection builds the control one again by itself.
+   * Not said inside a reconnect: there the connection is lost as a whole.
    *
    * @param {import("../../domain/webrtc-proxy.js").WebRtcProxy} proxy
    * @returns {void}
@@ -6167,8 +6324,12 @@ export class Loading extends StateDerivedView {
    * - Level 3 (manual): the error screen with Retry, only after all attempts
    *   fail. #resumeState stays set so manual Retry still works.
    *
-   * Never throws (called from an event callback); cancellation ends it
-   * silently. Every attempt is logged on the [torrent-tv] channel.
+   * Each attempt waits once for the answer to the present seek, before it asks
+   * for progress or a session. A loss of its connection fails the attempt.
+   *
+   * Throws what another attempt cannot mend, a refused seek among it;
+   * cancellation ends it silently. Every attempt is logged on the [torrent-tv]
+   * channel.
    *
    * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean }} resume
    *   `opening` is set when the transport was lost while the file was being opened.
@@ -6265,11 +6426,12 @@ export class Loading extends StateDerivedView {
             this.#throwIfCancelled();
           }
           this.#adoptProxy(proxy); // swaps the inner proxy under the live player
+          await this.#viewing.whenAnswered(this.#session.abortController.signal);
           // Liveness + session-exists probe over the NEW channel (routes
           // through the swapped transport). Non-null → the warm transcode
           // session is still there; resume fetching seamlessly.
           // A refusal is an answer: the session is there, and the next wait meets it.
-          const progress = await this.#session.fetchActiveTranscodeProgress()
+          const progress = await this.#session.fetchActiveTranscodeProgress({ isProbe: true })
             .catch((error) => (error?.outcome === "no-capacity" ? error : Promise.reject(error)));
           this.#throwIfCancelled();
           if (progress) {
@@ -6278,17 +6440,18 @@ export class Loading extends StateDerivedView {
             // the sound as it is. Said again before the player asks for a single
             // segment; a choice that was not kept is a failed attempt, because
             // resuming would load a different soundtrack under the same address.
-            const sound = await this.#session.restateSoundtrack(resume.positionSeconds, this.#transport);
+            const place = await this.#restatementPlace(resume.positionSeconds, resume.seekId,
+              this.#session.abortController.signal);
+            this.#throwIfCancelled();
+            const sound = await this.#session.restateSoundtrack(place, this.#transport);
             if (sound === "failed") {
               throw new Error("the soundtrack could not be restated on the new connection");
             }
             this.#logEvt(`reconnect: soundtrack ${sound}`);
-            this.#hlsPlayer.startLoad();
+            this.#loadUnderKeptPlayer();
             // The old channel took the subtitle subscription with it when it
             // closed, and nothing on this path would ever ask again.
             this.#subtitlePlayback.onTransportReconnected();
-            void this.#restateFileAndSubtitles(resume);
-            await this.#resumeFrameUnderKeptPlayer();
             console.debug("[torrent-tv] reconnect: seamless resume");
             this.#armStabilityTimer();
             return;
@@ -6321,6 +6484,7 @@ export class Loading extends StateDerivedView {
           this.#transport = null;
         }
         await this.#acquireTransport();
+        await this.#viewing.whenAnswered(this.#session.abortController.signal);
         if (!playerKept || !(await this.#recreateSessionUnderPlayer(resume))) {
           showOverlay();
           await this.#resumePlayback(resume);
@@ -6345,11 +6509,34 @@ export class Loading extends StateDerivedView {
         }
         const message = error instanceof Error ? error.message : String(error);
         console.debug(`[torrent-tv] reconnect attempt ${attempt} failed: ${message}`);
-        if (error?.canRetry === false) throw error;
+        if (error?.canRetry === false || error instanceof SeekRefusedError) throw error;
       }
     }
 
     this.#dispatchConnectionLost();
+  }
+
+  /**
+   * Let the player a reconnect kept load again, once. A seek that is still open
+   * starts the loading itself, at its place: now if it was answered during the
+   * attempt, otherwise at its answer.
+   *
+   * @returns {void}
+   */
+  #loadUnderKeptPlayer() {
+    this.#renewFrameAttempt();
+    if (!this.#seekPosition.restating) this.#hlsPlayer.startLoad();
+    this.#keptPlayerReady?.resolve("adopted");
+  }
+
+  /**
+   * The player is not kept, or no longer: a seek answered meanwhile starts nothing on it.
+   *
+   * @returns {void}
+   */
+  #releasePlayerNotKept() {
+    this.#keptPlayerReady?.resolve("connection-lost");
+    this.#keptPlayerReady = null;
   }
 
   /**
@@ -6409,8 +6596,8 @@ export class Loading extends StateDerivedView {
    * @returns {void}
    */
   #onDeliveryResumed(proxy) {
-    if (this.#rotation?.from === proxy && !this.#rotation.cancelled) {
-      this.#rotation.cancelled = true;
+    if (this.#rotation?.from === proxy && !this.#rotation.cancelled.aborted) {
+      this.#rotation.cancel();
       this.#logEvt(
         `delivery resumed on the old connection after ${Math.round(performance.now() - this.#rotation.startedAt)}ms — ` +
           "the second connection is not adopted"
@@ -6426,11 +6613,11 @@ export class Loading extends StateDerivedView {
    * playback — any of which replaces or clears `#proxy` — and when another
    * attempt took its place.
    *
-   * @param {{ from: object, cancelled: boolean }} rotation
+   * @param {{ from: object, cancelled: AbortSignal }} rotation
    * @returns {boolean}
    */
   #rotationLive(rotation) {
-    return this.#rotation === rotation && !rotation.cancelled && this.#proxy === rotation.from && !this.#cancelRequested;
+    return this.#rotation === rotation && !rotation.cancelled.aborted && this.#proxy === rotation.from && !this.#cancelRequested;
   }
 
   /**
@@ -6438,7 +6625,7 @@ export class Loading extends StateDerivedView {
    * and only then move to it.
    *
    * Proof, in order, all of it over the NEW connection before the player is
-   * given it: this viewer is named on it; the session on screen answers its
+   * given it: it answers the present seek; the session on screen answers its
    * progress there; the soundtrack this page stated is recorded again. Without
    * the last, the first segment of sound asked for there is answered for a
    * viewer the proxy does not know — as a copy — and on 2026-09-28 that ended
@@ -6453,7 +6640,8 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<void>}
    */
   async #rotateTransport(from) {
-    const rotation = { from, cancelled: false, startedAt: performance.now() };
+    const cancellation = new AbortController();
+    const rotation = { from, cancelled: cancellation.signal, cancel: () => { cancellation.abort(); }, startedAt: performance.now() };
     this.#rotation = rotation;
     this.#logEvt("delivery stalled — raising a second connection beside the first");
     try {
@@ -6468,16 +6656,17 @@ export class Loading extends StateDerivedView {
         let trial = null;
         try {
           trial = await this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
-            connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS
+            connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
+            beside: true
           });
           if (!this.#rotationLive(rotation)) {
             break;
           }
-          // The proxy pushes its advice once the viewer is named, before this
+          // The proxy pushes its advice once it has the viewer's store, before this
           // connection is adopted (`#adoptProxy` assigns the same callbacks).
           trial.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
           trial.onSessionGone = (message) => this.#onSessionGone(message);
-          trial.identifyViewer(this.#session.consumerId);
+          await this.#viewing.whenAnswered(rotation.cancelled, { connection: trial.viewingConnection });
           const via = ProxyTransport.fromWebRtc(trial);
           // A refusal is an answer: the session is there, and the next wait meets it.
           const progress = await this.#session.fetchActiveTranscodeProgressVia(via)
@@ -6489,24 +6678,30 @@ export class Loading extends StateDerivedView {
             this.#videoElement instanceof HTMLVideoElement && Number.isFinite(this.#videoElement.currentTime)
               ? this.#videoElement.currentTime
               : 0;
-          const sound = await this.#session.restateSoundtrack(position, via);
+          const place = await this.#restatementPlace(position, this.#viewing.present?.id ?? null,
+            rotation.cancelled, trial.viewingConnection);
+          const sound = await this.#session.restateSoundtrack(place, via);
           if (sound === "failed") {
             throw new Error("the soundtrack could not be restated on the second connection");
           }
           if (!this.#rotationLive(rotation)) {
             break;
           }
+          // Before the old connection goes, or the seek would be without an answer in between.
+          this.#viewing.adopted(trial.viewingConnection);
           this.#adoptProxy(trial);
           trial = null;
           // The old connection took the subtitle subscription with it.
           this.#subtitlePlayback.onTransportReconnected();
-          void this.#restateFileAndSubtitles({ positionSeconds: position });
           this.#logEvt(
             `moved to a second connection ${Math.round(performance.now() - rotation.startedAt)}ms after delivery stopped ` +
               `(attempt ${attempt}, soundtrack ${sound})`
           );
           return;
         } catch (error) {
+          if (rotation.cancelled.aborted) {
+            break;
+          }
           if (this.#isAbortError(error)) {
             return;
           }
@@ -6520,7 +6715,7 @@ export class Loading extends StateDerivedView {
         }
       }
       this.#logEvt(
-        rotation.cancelled
+        rotation.cancelled.aborted
           ? "second connection not needed any more"
           : "second connection abandoned: playback moved on"
       );
@@ -6562,18 +6757,19 @@ export class Loading extends StateDerivedView {
     // The player is rebuilt from here: the element describes the media being
     // torn down, so the address keeps its value until the new start.
     this.#reconnectKeepsPlayerIn = null;
+    this.#releasePlayerNotKept();
     await this.#switchToVideoFile(resume.fileIndex);
   }
 
   /**
    * Where the viewer is now. The media element owns the position, and the
    * player a reconnect keeps plays on from its buffer while the ladder runs
-   * (AC-36 run 1: lost at 9 s, at 43 s when the rebuild began), so the
-   * position captured at the loss is only the fallback for an element that
-   * holds no media any more. An opening resumes from its start position: the
-   * element still shows the previous file or nothing.
+   * (AC-36 run 1: lost at 9 s, at 43 s when the rebuild began). For an element
+   * that holds no media any more, and for an opening, whose element still shows
+   * the previous file or nothing, it is the place the viewer's store has; the
+   * position captured at the loss is only for a file without a store.
    *
-   * @param {{ positionSeconds: number, opening?: boolean }} resume
+   * @param {{ fileIndex: number, positionSeconds: number, opening?: boolean }} resume
    * @returns {{ seconds: number, live: boolean }} `live` when read from the element.
    */
   #livePlayhead(resume) {
@@ -6586,26 +6782,7 @@ export class Loading extends StateDerivedView {
     ) {
       return { seconds: video.currentTime, live: true };
     }
-    return { seconds: resume.positionSeconds, live: false };
-  }
-
-  /**
-   * Name the viewer's file and position on the new connection, then the
-   * subtitle choice: the proxy forgets both with the viewer's last connection,
-   * and without the choice a later seek starts before the chosen subtitles are
-   * read (torrent-tv/meta#261). The reconnect does not wait for the answers and
-   * stands whatever they are; the line says what became of both.
-   *
-   * @param {{ positionSeconds: number }} resume - The position used when the element holds no media.
-   * @returns {Promise<void>}
-   */
-  async #restateFileAndSubtitles(resume) {
-    // A file being opened is named by its own playback plan; the one on screen
-    // until then must not be named after it.
-    if (this.#openingFileIndex !== null) return;
-    const file = this.#session.restateFile(this.#activeFileIndex, () => this.#livePlayhead(resume).seconds, this.#transport);
-    const outcome = await this.#subtitlePlayback.restateChoice(file);
-    if (outcome) this.#logEvt(`reconnect: file ${outcome.file}, subtitle choice ${outcome.choice}`);
+    return { seconds: this.#viewing.place(resume.fileIndex) ?? resume.positionSeconds, live: false };
   }
 
   /**
@@ -6615,17 +6792,17 @@ export class Loading extends StateDerivedView {
    * a session by a hash of its output's key (proxy `OutputSpec.js`), so the
    * same output comes back under the same id, with the same playlist and
    * segment addresses: the player resumes loading after what it holds and the
-   * viewer sees no break. The start is made at the live playhead: the proxy
-   * moves a viewer back to the playhead on its first net report and plans its
-   * encoder from there (proxy `net-report/post.js`, `EncodePlan.js`), so a
-   * start at the buffered edge would not be kept (review round 1 of server#76).
+   * viewer sees no break. The proxy plans its encoder from the place the viewer's
+   * store names, which is that of the kept player.
    * Another id is another encode, whose segments do not join the player's;
    * that session is released and the caller rebuilds from the live playhead.
    *
-   * @param {{ positionSeconds: number, opening?: boolean }} resume
+   * @param {{ fileIndex: number, positionSeconds: number, opening?: boolean }} resume
    * @returns {Promise<boolean>} Whether the player was kept. False when there
    *   is no playing element and session to keep, the id differs, or the start
-   *   failed; rejects only with an abort.
+   *   failed on an open connection. Rejects with an abort, with the refusal of
+   *   the seek, and with `code` `TRANSPORT_LOST` when the connection was lost:
+   *   a rebuild over it could not succeed.
    */
   async #recreateSessionUnderPlayer(resume) {
     const video = this.#videoElement;
@@ -6639,12 +6816,11 @@ export class Loading extends StateDerivedView {
     ) {
       return false;
     }
-    const from = this.#livePlayhead(resume).seconds;
     // The ids are the proxy's answer, untrusted: escaped for a log line.
     const shown = JSON.stringify(playerSession);
     try {
       const sourceKey = await this.#session.registerSourceOnProxy(this.#transport);
-      const { sessionId } = await this.#session.startAgain(this.#transport, sourceKey, from);
+      const { sessionId } = await this.#session.startAgain(this.#transport, sourceKey);
       this.#throwIfCancelled();
       if (sessionId !== playerSession) {
         this.#session.releaseActiveTranscodeSessions({ reason: "reconnect-other-output" });
@@ -6656,26 +6832,33 @@ export class Loading extends StateDerivedView {
       }
       // The start stated the soundtrack; said again as on every reconnect,
       // before the player asks for a single segment.
-      const sound = await this.#session.restateSoundtrack(video.currentTime, this.#transport);
+      const place = await this.#restatementPlace(video.currentTime, this.#viewing.present?.id ?? null,
+        this.#session.abortController.signal);
       this.#throwIfCancelled();
+      const sound = await this.#session.restateSoundtrack(place, this.#transport);
+      this.#throwIfCancelled();
+      if (sound === "failed" && this.#transport?.isOpen === false) {
+        throw new Error("the connection was lost before the soundtrack was restated");
+      }
       if (sound === "failed") {
         this.#logEvt(`reconnect: session ${shown} recreated, its soundtrack could not be restated; rebuilding`);
         return false;
       }
       this.#logEvt(`reconnect: soundtrack ${sound}`);
-      this.#hlsPlayer.startLoad();
+      this.#loadUnderKeptPlayer();
       // The old channel took the subtitle subscription with it.
       this.#subtitlePlayback.onTransportReconnected();
-      void this.#restateFileAndSubtitles(resume);
-      await this.#resumeFrameUnderKeptPlayer();
       this.#logEvt(
-        `reconnect: session ${shown} recreated under the kept player from ${from.toFixed(1)}s, ` +
+        `reconnect: session ${shown} recreated under the kept player at ${video.currentTime.toFixed(1)}s, ` +
           `${bufferedAheadSeconds(video).toFixed(1)}s still buffered`
       );
       return true;
     } catch (error) {
-      if (this.#isAbortError(error) || this.#cancelRequested) {
+      if (this.#isAbortError(error) || this.#cancelRequested || error instanceof SeekRefusedError || error?.code === "TRANSPORT_LOST") {
         throw error;
+      }
+      if (this.#transport?.isOpen === false) {
+        throw Object.assign(new Error("Proxy connection lost.", { cause: error }), { code: "TRANSPORT_LOST" });
       }
       this.#logEvt(
         `reconnect: the session could not be started again under the kept player: ` +
@@ -6687,11 +6870,13 @@ export class Loading extends StateDerivedView {
 
   /**
    * Show the recoverable connection-lost error screen (Level 3 fallback).
-   * #resumeState is left intact so the manual Retry can still resume.
+   * #resumeState and the viewer's store are left intact so the manual Retry
+   * can still resume.
    *
    * @returns {void}
    */
   #dispatchConnectionLost() {
+    this.#viewing.giveUp();
     document.dispatchEvent(
       new CustomEvent(LOADING_EVENTS.PLAYBACK_FAILED, {
         detail: { description: Loading.MESSAGES.connectionLost, canRetry: true }
@@ -6701,19 +6886,24 @@ export class Loading extends StateDerivedView {
 
   /**
    * Arm the "playback has stabilised" timer: once playback survives
-   * {@link RECONNECT_STABLE_RESET_MS}, reset the consecutive-cycle counter so a
-   * later, unrelated loss gets the full set of attempts again.
+   * {@link RECONNECT_STABLE_RESET_MS} from the answer to the present seek, reset
+   * the consecutive-cycle counter so a later, unrelated loss gets the full set
+   * of attempts again.
    *
    * @returns {void}
    */
   #armStabilityTimer() {
-    if (this.#stableTimer !== null) {
+    clearTimeout(this.#stableTimer);
+    this.#stableTimer = null;
+    this.#viewing.whenAnswered().then(() => {
       clearTimeout(this.#stableTimer);
-    }
-    this.#stableTimer = setTimeout(() => {
-      this.#reconnectCycles = 0;
-      this.#stableTimer = null;
-    }, RECONNECT_STABLE_RESET_MS);
+      this.#stableTimer = setTimeout(() => {
+        this.#reconnectCycles = 0;
+        this.#stableTimer = null;
+      }, RECONNECT_STABLE_RESET_MS);
+    }, () => {
+      // silent-ok: without the answer nothing is stable, and what ended the wait is told by its own reconnect or failure.
+    });
   }
 
   /**
@@ -6837,7 +7027,7 @@ export class Loading extends StateDerivedView {
     // reconnect (transport.replaceWebRtcProxy) redirects segment loads with no
     // player rebuild.
     const hlsLoader = !transport.isHttp
-      ? createWebRtcHlsLoader(transport, this.#session.consumerId, () => this.#session.viewGeneration)
+      ? createWebRtcHlsLoader(transport, this.#session.consumerId, this.#viewing)
       : undefined;
     // What the proxy answers about THIS viewer's output other than bytes. One
     // listener per player: the previous one goes with the player it served.
@@ -6907,7 +7097,8 @@ export class Loading extends StateDerivedView {
     const allocationPosition = this.#seekPosition.value;
     const allocationSubmission = allocationPosition === frameAction?.targetSeconds &&
       this.#frameReportRequired && this.#frameReportState !== "settled"
-      ? this.#beginFrameReport(frameAction, playerEpoch, allocationPosition) : null;
+      ? this.#beginFrameReport(frameAction, playerEpoch, allocationPosition, this.#viewing.present?.id) : null;
+    const openingSeekId = this.#viewing.present?.id;
     try {
       await waitTrace.run("B1-B5.output-and-manifest", () => this.#session.streamFileToVideoWithAudioTranscode(fileIndex, this.#videoElement, {
         transport,
@@ -6919,22 +7110,11 @@ export class Loading extends StateDerivedView {
         startPositionSeconds:
           typeof resumeStartPosition === "number" && resumeStartPosition > 0 ? resumeStartPosition : 0,
         getStartPositionSeconds: () => this.#seekPosition.value,
-        // Metadata can exist while the element still stands at zero. During
-        // opening the viewer's selected destination remains authoritative.
-        getPositionSeconds: () => this.#isProcessing
-          ? this.#seekPosition.value : this.#videoElement.currentTime,
         // The picture as the viewer sees it, which bounds the height of a
         // re-encoded output (roadmap item 98). Sent with the request that opens
-        // the output, and restated in every report the moment it changes.
+        // the output; a change is written with the next report.
         visiblePicture: options.transcodeVideo === true ? this.#visiblePictureNow() : null,
-        getVisiblePicture: () => this.#visiblePictureNow(),
-        // Which rung is playing, so the proxy does not have to infer it from
-        // which segments are requested.
-        getPlayingHeight: () => this.#playingHeight,
-        getBufferLimitSeconds: () => this.#browserBufferLimitSeconds,
-        getBufferedRanges: () => this.#hlsPlayer.getBufferedRanges(this.#videoElement),
-        getRequestStreams: (now) =>
-          this.#hlsPlayer.requestStreams(now, this.#seekPosition.restating ? "seek-restatement" : null),
+        ...this.#viewerReadings(),
         playHls: (videoElement, manifestUrl, playOptions = {}) =>
           this.#hlsPlayer.play(videoElement, manifestUrl, {
             ...(hlsLoader ? { loader: hlsLoader } : {}),
@@ -6966,9 +7146,10 @@ export class Loading extends StateDerivedView {
         onTranscodeProgress: (progress) =>
           this.#showWaitProgress(progress, fileIndex, () => playerEpoch !== this.#playbackEpoch)
       }));
-      // The session owner reconciles the start position and generation before
-      // any manifest is loaded. A successful current allocation at the seek
-      // target is the new connection's evidence, not the old report reply.
+      // The loading has started, unless a later seek has stopped it and starts it itself.
+      if (this.#viewing.present?.id === openingSeekId) this.#reportedPlace.loadingStarted();
+      // The session was started after the answer to the present seek, so an
+      // allocation at the seek's target is the evidence that it was adopted.
       this.#settleFrameReport(allocationSubmission,
         this.#seekPosition.value === allocationPosition);
     } catch (error) {
@@ -7064,10 +7245,10 @@ export class Loading extends StateDerivedView {
    * @param {number} [epoch]
    * @param {number} fileIndex - The file being opened; its supply line is read
    *   during the wait.
-   * @param {{ read: Promise<object|null>, requestedAt: number }|null} [handedOver] - The
+   * @param {{ read: Promise<object|null>, requestedAt: number, choice: object }|null} [handedOver] - The
    *   progress read the first-segment poll had in flight when it stopped, with
-   *   the time (`performance.now()`) it was asked; the wait's first read, so
-   *   that read is not asked twice and keeps its ask time.
+   *   the time (`performance.now()`) it was asked and the subtitle choice of
+   *   that moment; the wait's first read, so that read is not asked twice.
    * @returns {Promise<void>}
    */
   async #waitForPrebuffer(videoElement, epoch = this.#playbackEpoch, fileIndex, handedOver = null) {
@@ -7098,9 +7279,6 @@ export class Loading extends StateDerivedView {
     let lastProgressFetchAt = 0;
     // What the page held ahead when the proxy was last asked.
     let aheadAtFetch = -1;
-    // When the request behind `cachedProgress` was SENT — what decides whether
-    // that forecast could have weighed the subtitle reported since.
-    let cachedProgressRequestedAt = -Infinity;
     let saidProxyUnaware = false;
     // Whether the last ask was answered and refused with `subtitles-pending`, by
     // the page or by the proxy.
@@ -7149,20 +7327,20 @@ export class Loading extends StateDerivedView {
       const aheadNow = this.#lastBufferedAhead ?? bufferedAheadSeconds(videoElement);
       const grown = aheadAtFetch >= 0 && aheadNow > aheadAtFetch + 0.01;
       const due = now - lastProgressFetchAt >= observation.askEveryMs;
-      const { state: choiceState, settledAt } = this.#subtitlePlayback.startSelection();
+      const choice = this.#subtitlePlayback.startSelection();
       // The page alone refused a ready answer, and the choice is now off or a
       // file: that answer releases below, and nothing is asked.
-      const answerReleases = subtitlesPending && cachedProgress.playbackReadiness.ready === true && choiceState === "none";
-      // Asked again as well once the report of the current choice has settled
-      // since an answer refused for subtitles was asked for.
-      const reportSettled = subtitlesPending && settledAt > cachedProgressRequestedAt;
+      const answerReleases = subtitlesPending && cachedProgress.playbackReadiness.ready === true && choice.state === "none";
+      // Asked again as well once the choice is another than when an answer
+      // refused for subtitles was asked for.
+      const choiceWritten = subtitlesPending && observation.choiceWrittenSinceAsk(choice);
       // When the answer read in this pass was received, and what sets the next ask; null while the pass has read none.
       let receivedAt = null;
       let nextAskBy = null;
-      if (!answerReleases && (due || grown || reportSettled)) {
+      if (!answerReleases && (due || grown || choiceWritten)) {
         if (grown) reportNow();
         if (!due) {
-          observation.woken({ at: performance.now(), by: grown ? "buffer-grown" : "subtitle-report-settled" });
+          observation.woken({ at: performance.now(), by: grown ? "buffer-grown" : "subtitle-choice-written" });
           forecastObservation();
         }
         subtitlesPending = false;
@@ -7174,14 +7352,13 @@ export class Loading extends StateDerivedView {
           handed = null;
           const requestedAt = taken?.requestedAt ?? performance.now();
           observation.asking();
-          observation.sent(requestedAt);
+          observation.sent(requestedAt, taken?.choice ?? choice);
           forecastObservation();
           nextAskBy = "read-retry";
           cachedProgress = await waitTrace.run("C1.1.read-proxy-readiness", () =>
             taken?.read ?? this.#session.fetchActiveTranscodeProgress(), { process: "C1.1" });
           receivedAt = performance.now();
           nextAskBy = "cadence";
-          cachedProgressRequestedAt = requestedAt;
           // The supply row is read at the same cadence, from the same call
           // the buffering wait uses. Taken once while the file opened, it
           // stood for the whole wait: "1.7 MB/s • 0 B of 2 B needed" for
@@ -7235,7 +7412,7 @@ export class Loading extends StateDerivedView {
         }
         const startSubtitle = this.#subtitlePlayback.startSelection();
         const subtitleHold = first.verdict === "release"
-          ? subtitleStartHold(startSubtitle, proxyReadiness, cachedProgressRequestedAt)
+          ? subtitleStartHold(startSubtitle, proxyReadiness)
           : null;
         if (subtitleHold === "proxy-unaware" && !saidProxyUnaware) {
           saidProxyUnaware = true;
@@ -7398,10 +7575,11 @@ export class Loading extends StateDerivedView {
    * @param {(error: Error) => void} onFailure
    * @param {number} fileIndex - The file being opened; its supply line is read
    *   with each progress answer.
-   * @returns {() => ({ read: Promise<object|null>, requestedAt: number }|null)} Stop
+   * @returns {() => ({ read: Promise<object|null>, requestedAt: number, choice: object }|null)} Stop
    *   function; it returns the progress read still in flight with the time it
-   *   was asked (`performance.now()`), or null, so the next wait can take that
-   *   read as its own instead of asking again.
+   *   was asked (`performance.now()`) and the subtitle choice of that moment,
+   *   or null, so the next wait can take that read as its own instead of asking
+   *   again.
    */
   #startTranscodeProgressPoll(onFailure, fileIndex) {
     let stopped = false;
@@ -7411,7 +7589,7 @@ export class Loading extends StateDerivedView {
         try {
           let progress;
           try {
-            reading = { requestedAt: performance.now(), read: null };
+            reading = { requestedAt: performance.now(), choice: this.#subtitlePlayback.startSelection(), read: null };
             reading.read = this.#session.fetchActiveTranscodeProgress();
             progress = await reading.read;
           } finally {
@@ -7677,18 +7855,12 @@ export class Loading extends StateDerivedView {
         try {
           const query = new URLSearchParams({
             fileIndex: String(fileIndex),
-            consumer: this.#session.consumerId,
-            generation: String(this.#session.viewGeneration)
+            consumer: this.#session.consumerId
           });
-          const link = getEarlyLinkEstimate();
-          if (link) {
-            query.set("linkMbps", String(link.linkMbps));
-            query.set("linkSampleAgeMs", String(link.linkSampleAgeMs));
-          }
-          const generation = this.#session.viewGeneration;
+          const seekId = this.#viewing.present?.id ?? null;
           const epoch = this.#playbackEpoch;
-          request = this.#frameEvidenceForRead().begin(query, { phase: "source", generation, sourceKey, fileIndex,
-            current: () => !stopped && epoch === this.#playbackEpoch && generation === this.#session.viewGeneration });
+          const isCurrent = () => !stopped && epoch === this.#playbackEpoch && (this.#viewing.present?.id ?? null) === seekId;
+          request = this.#frameEvidenceForRead().begin(query, { phase: "source", seekId, sourceKey, fileIndex, current: isCurrent });
           const requestStartedAt = performance.now();
           const sourceWaitContext = waitTrace.current ? { ...waitTrace.current } : null;
           const resp = await transport.fetch(
@@ -7711,7 +7883,7 @@ export class Loading extends StateDerivedView {
               waitTrace.event("A5.source-snapshot-age", { process: "A5", phase: "event",
                 fileIndex, minimumAgeMs: ageRange.minimumAgeMs, maximumAgeMs: ageRange.maximumAgeMs }, sourceWaitContext);
             }
-            const current = !stopped && epoch === this.#playbackEpoch && generation === this.#session.viewGeneration;
+            const current = isCurrent();
             waitTrace.actual.clock(resp, timing, request, stats.frameForecast,
               { current: current && (!request || this.#frameForecastEvidence.current(request)) });
             if (current && (!request || this.#frameForecastEvidence.current(request))) {
@@ -7931,12 +8103,12 @@ export class Loading extends StateDerivedView {
   /**
    * The output the page is playing and the viewing it is in now.
    *
-   * @returns {{ sessionId: string | null, generation: number }}
+   * @returns {{ sessionId: string | null, seekId: string | null }}
    */
   #currentViewing() {
     return {
       sessionId: this.#session?.currentTranscodeSession?.sessionId ?? null,
-      generation: this.#session?.viewGeneration ?? 0
+      seekId: this.#viewing.present?.id ?? null
     };
   }
 
@@ -7944,11 +8116,10 @@ export class Loading extends StateDerivedView {
    * A part of the film this viewer was already given came from an output that
    * has gone, and nothing proven to match its header can stand in.
    *
-   * WHAT IS DONE: a new viewing, where the picture is. The page raises its
-   * generation (a seek to where it stands), so every request from now on is
-   * decided afresh; and the player is made to fetch its headers again, because
-   * the one it holds belongs to the output that has gone. Nothing is repeated
-   * against the old viewing — the proxy would answer it the same way for ever.
+   * WHAT IS DONE: a new viewing, where the picture is. The page writes a seek
+   * to where it stands, so every request from its answer on is decided afresh;
+   * and the player is made to fetch its headers again, because the one it holds
+   * belongs to the output that has gone. Nothing is repeated against the old viewing — the proxy would answer it the same way for ever.
    *
    * One recovery at a time: a burst of refusals for neighbouring parts is one
    * event.
@@ -7961,6 +8132,7 @@ export class Loading extends StateDerivedView {
       return;
     }
     this.#recoveringAssignment = true;
+    const epoch = this.#playbackEpoch;
     try {
       const at = this.#videoElement instanceof HTMLVideoElement
         ? Math.max(0, this.#videoElement.currentTime)
@@ -7969,17 +8141,29 @@ export class Loading extends StateDerivedView {
         `playback: ${outcome.path} can no longer be given as it was (${outcome.reason}); ` +
         `starting a new viewing at ${at.toFixed(1)}s`
       );
-      const viewing = this.#currentViewing();
-      await this.#session.reportSeek(at);
-      // The seek report is awaited, and the viewer can change the file meanwhile.
+      const { sessionId } = this.#currentViewing();
+      const { ended } = this.#writeSeek(at);
+      reportNow();
+      if (await ended !== "adopted") {
+        this.#logEvt("playback: the seek of the new viewing ended without an answer; not reloading");
+        return;
+      }
+      // The answer is awaited, and the viewer can change the file meanwhile.
       // The reload is for the output that lost the part, and for no other.
-      if (this.#session?.currentTranscodeSession?.sessionId !== viewing.sessionId) {
-        this.#logEvt("playback: the output changed while the new viewing was being reported; not reloading");
+      if (this.#session?.currentTranscodeSession?.sessionId !== sessionId) {
+        this.#logEvt("playback: the output changed while the new viewing was being answered; not reloading");
         return;
       }
       if (!this.#hlsPlayer.reloadAt(at)) {
         this.#logEvt("playback: no player to reload for the new viewing");
       }
+      this.#reportedPlace.loadingStarted();
+    } catch (error) {
+      const description = error instanceof Error ? error.message : String(error);
+      this.#logEvt(`playback: the seek of the new viewing failed: ${description}`);
+      if (epoch !== this.#playbackEpoch) return;
+      this.#armRetryOfOpenFile();
+      this.#failWith(epoch, error);
     } finally {
       this.#recoveringAssignment = false;
     }
@@ -8081,11 +8265,9 @@ export class Loading extends StateDerivedView {
    * stopped it — which is why that end carries the viewer's decision and not
    * `!video.paused`.
    *
-   * The position it is rebuilt at becomes where the viewer is: while the new
-   * source has no media the element reads zero, and the reports that say
-   * where the viewer is fall back to the position last chosen, which by then
-   * can be a seek made minutes earlier. Recorded, not reported as a seek —
-   * nobody moved.
+   * The position it is rebuilt at becomes where the viewer is, and the reports
+   * name it until a picture is there: while the new source has no media the
+   * element reads zero. Recorded, not reported as a seek — nobody moved.
    *
    * @param {number} epoch - The attempt the player belongs to.
    * @param {number} position - Seconds the player is rebuilt at.
@@ -8097,9 +8279,12 @@ export class Loading extends StateDerivedView {
     if (!this.#playbackLive) return;
     if (Number.isFinite(position) && position > 0) {
       this.#seekPosition.reset(position);
+      this.#reportedPlace.pin(position);
     }
     this.#logEvt(`player rebuilding its media source at ${Number(position).toFixed(1)}s`);
     void this.#showBuffering();
+    // The player empties the element and starts the loading in this same step, after this call.
+    this.#reportedPlace.loadingStarted();
   }
 
   /**

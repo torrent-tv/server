@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 
@@ -9,7 +10,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 // The same promise, whose rejection a failed assertion before its await does not leave unhandled.
 const held = promise => { promise.catch(() => {}); return promise; };
 
-function setup(t) {
+function setup(t, options) {
   const debugLines = [];
   t.mock.method(console, "debug", (...values) => debugLines.push(values.join(" ")));
   const peers = [];
@@ -86,7 +87,7 @@ function setup(t) {
     previousGlobals[key] = globalThis[key];
     globalThis[key] = value;
   }
-  const proxy = new WebRtcProxy("fake-proxy");
+  const proxy = new WebRtcProxy("fake-proxy", null, true, options);
   t.after(() => {
     proxy.close();
     for (const [key, value] of Object.entries(previousGlobals)) globalThis[key] = value;
@@ -94,8 +95,9 @@ function setup(t) {
   return { proxy, peers, sockets, debugLines };
 }
 
-async function connect(t) {
-  const state = setup(t);
+/** `controlFirst` runs with the control channel open and the media channel not yet. */
+async function connect(t, { controlFirst = null, beforeControlOpens = null, ...options } = {}) {
+  const state = setup(t, options);
   const ready = state.proxy.connect();
   state.sockets[0].receive({ type: "session", sessionId: "session" });
   await flush();
@@ -105,7 +107,7 @@ async function connect(t) {
   await flush();
   state.peers[0].connected();
   const media = state.peers[0].channels.find(channel => channel.label === "proxy");
-  media.open();
+  if (!controlFirst) media.open();
   const control = state.peers[1].channels[0];
   const connectionId = state.sockets[1].sent.find(message => message.type === "offer" && message.connectionId).connectionId;
   state.sockets[1].receive({ type: "candidate", connectionId, candidate: "candidate:test 1 udp 1 203.0.113.1 1000 typ host", mid: "0" });
@@ -116,7 +118,12 @@ async function connect(t) {
   assert.equal(state.peers[1].remote.sdp, "control-answer");
   assert.equal(state.peers[1].candidates.length, 1);
   assert.deepEqual(state.peers[0].candidates, [], "control candidates never reach the media peer");
+  await beforeControlOpens?.(media);
   control.open();
+  if (controlFirst) {
+    controlFirst(control);
+    media.open();
+  }
   await ready;
   return { ...state, media, control };
 }
@@ -128,9 +135,6 @@ test("control answers arrive while media is outstanding, using the same proxy an
   assert.ok(offers.every(offer => offer.proxyId === "fake-proxy" && !offer.sdp.includes("sctp-init")));
   assert.equal(offers[0].connectionId, undefined);
   assert.ok(offers[1].connectionId);
-  proxy.identifyViewer("viewer");
-  assert.ok(media.sent.some(message => message.type === "viewer" && message.consumerId === "viewer"));
-  assert.ok(control.sent.some(message => message.type === "viewer" && message.consumerId === "viewer"));
   const film = held(proxy.fetch("/transcode/output/seg0.m4s"));
   const forecast = held(proxy.fetch("/api/viewers/viewer/forecast"));
   await flush();
@@ -141,6 +145,7 @@ test("control answers arrive while media is outstanding, using the same proxy an
   media.answer(media.lastRequest.id);
   assert.equal(await (await film).text(), "ok");
   assert.ok(debugLines.some(line => line.includes(`[dc-load] /transcode/output/seg0.m4s requestId=${media.lastRequest.id}`)));
+  assert.equal(media.lastRequest.source, control.lastRequest.source, "both name one viewer");
   const progress = held(proxy.fetch("/api/transcode-sessions/session-1/progress"));
   await flush();
   const progressRequest = [...media.requests, ...control.requests].find(request =>
@@ -158,8 +163,8 @@ test("control loss rejects its requests, preserves media and reconnects without 
   proxy.onControlEnded = error => calls.push(["control ended", error.message]);
   proxy.onConnectionLost = () => calls.push(["lost"]);
   const film = proxy.fetch("/stream").then(() => "answered", error => error);
-  const seek = proxy.fetch("/api/viewers/viewer/seek", { method: "POST" });
-  const refused = assert.rejects(seek, { code: "CONTROL_ENDED", message: /Control data channel closed/ });
+  const plan = proxy.fetch("/api/playback-plan", { method: "POST" });
+  const refused = assert.rejects(plan, { code: "CONTROL_ENDED", message: /Control data channel closed/ });
   await flush();
   const oldId = sockets[1].sent.find(message => message.connectionId)?.connectionId;
   control.close();
@@ -183,6 +188,85 @@ test("control loss rejects its requests, preserves media and reconnects without 
   await next;
   media.answer(media.lastRequest.id);
   assert.equal(await film, "answered");
+});
+
+test("a request that waits for a control connection fails as a loss when the media connection ends", async t => {
+  const { proxy, media, control } = await connect(t);
+  t.mock.method(console, "warn", () => {});
+  control.close();
+  await flush();
+  const refused = assert.rejects(proxy.fetch("/healthz"), { code: "TRANSPORT_LOST" });
+  media.close();
+  await refused;
+});
+
+test("a control request after a rebuilt association closed at once starts the next one, whose end is no loss", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  t.mock.method(console, "warn", () => {});
+  const pass = async ms => { now += ms; t.mock.timers.tick(ms); await flush(); };
+  const { proxy, peers, control } = await connect(t);
+  let losses = 0;
+  proxy.onConnectionLost = () => { losses++; };
+  await pass(10_000);
+  control.close();
+  const opensAndCloses = () => { const [channel] = peers.at(-1).channels; channel.open(); channel.close(); };
+  opensAndCloses();
+  await pass(500);
+  assert.equal(peers.length, 3, "nothing is built before 2 s are over");
+  const refused = held(assert.rejects(proxy.fetch("/healthz"), Error));
+  await flush();
+  assert.equal(peers.length, 4, "the request starts the next one");
+  opensAndCloses();
+  await refused;
+  await pass(1_999);
+  assert.equal(peers.length, 4, "the 2 s count from the attempt of the request");
+  await pass(1);
+  assert.equal(peers.length, 5);
+  assert.equal(losses, 0);
+});
+
+/** The viewer's store as the connection uses it, which notes what it is told. */
+function notingViewing() {
+  const told = [];
+  return { told, present: null,
+    connected: connection => { told.push(["connected", connection]); },
+    disconnected: (connection, { whole }) => { told.push(["disconnected", connection, whole]); },
+    receive: (connection, event) => { told.push(["received", connection, event.id]); } };
+}
+
+test("what the proxy says of its store before the media channel is open is given to the viewer's store behind the connection", async t => {
+  const viewing = notingViewing();
+  const event = eventFrom(PROXY, "viewing.sync", [null, 2, ""], { subject: randomUUID() });
+  const { proxy } = await connect(t, { viewing, controlFirst: control => {
+    control.receive(event);
+    assert.deepEqual(viewing.told, [], "the store has no connection yet");
+  } });
+  assert.deepEqual(viewing.told, [["connected", proxy.viewingConnection], ["received", proxy.viewingConnection, event.id]]);
+});
+
+test("a message of the store that cannot be sent ends the control channel, and another one is built", async t => {
+  t.mock.method(console, "warn", () => {});
+  const viewing = notingViewing();
+  const { proxy, peers, control } = await connect(t, { viewing });
+  const { viewingConnection } = proxy;
+  control.send = () => { throw new Error("send refused"); };
+  assert.doesNotThrow(() => { viewingConnection.send({ type: "viewer.sync", subject: randomUUID(), data: [null, 2, ""] }); });
+  await flush();
+  assert.equal(control.readyState, "closed");
+  assert.deepEqual(viewing.told.at(-1), ["disconnected", viewingConnection, false]);
+  assert.equal(peers.length, 3);
+});
+
+test("a link sample measured without a control channel is no failure to send", async t => {
+  const { proxy, media, control, debugLines } = await connect(t);
+  t.mock.method(console, "warn", () => {});
+  control.close();
+  const before = [media.sent.length, control.sent.length];
+  proxy.sendLinkSample({ clockEpoch: 0, startedAt: 0, completedAt: 100, mbps: 8, medianMbps: 8 });
+  assert.deepEqual([media.sent.length, control.sent.length], before);
+  assert.deepEqual(debugLines.filter(line => line.includes("link sample")), []);
 });
 
 test("large request bodies and their cancellation stay on the media association", async t => {
@@ -380,7 +464,7 @@ test("a source stats request writes a data channel load line with its path and r
 
 test("a source stats request with the metadata-wait query writes a line with the full path", async t => {
   const { proxy, media, control, debugLines } = await connect(t);
-  const path = "/api/sources/torrent%3Aabc/stats?fileIndex=0&consumer=viewer&generation=1";
+  const path = "/api/sources/torrent%3Aabc/stats?fileIndex=0&consumer=viewer";
   await answerRequest(proxy, media, control, path);
   const lines = loadLines(debugLines).filter(line => line.includes("/stats"));
   assert.equal(lines.length, 1, debugLines.join("\n"));
@@ -412,4 +496,124 @@ test("progress and media requests still write their data channel load lines", as
   const lines = loadLines(debugLines);
   assert.ok(lines.some(line => line.startsWith(`[dc-load] /api/transcode-sessions/session-1/progress requestId=${progress.id}`)), lines.join("\n"));
   assert.ok(lines.some(line => line.startsWith(`[dc-load] /transcode/output/seg0.m4s requestId=${segment.id}`)), lines.join("\n"));
+});
+
+/** Mocked clock and timers; `pass` moves both. */
+function clocked(t) {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  t.mock.method(console, "warn", () => {});
+  return { pass: async ms => { now += ms; t.mock.timers.tick(ms); await flush(); } };
+}
+
+/** A rebuilt association that opened while no seek waited, and ended 500 ms later with one waiting: the next is held. */
+async function holding(t) {
+  const { pass } = clocked(t);
+  const viewing = notingViewing();
+  const state = await connect(t, { viewing });
+  const losses = [];
+  state.proxy.onConnectionLost = () => { losses.push("lost"); };
+  await pass(10_000);
+  state.control.close();
+  await flush();
+  state.peers.at(-1).channels[0].open();
+  viewing.present = { id: "seek-1", state: "waiting" };
+  await pass(500);
+  state.peers.at(-1).channels[0].close();
+  await flush();
+  assert.equal(state.peers.length, 3, "the next attempt is held for the rest of the 2 s");
+  return { ...state, pass, losses };
+}
+
+test("a control request made while a seek waits and an attempt is held starts none, and is sent when it starts", async t => {
+  const { proxy, peers, pass, losses } = await holding(t);
+  const answered = held(proxy.fetch("/healthz"));
+  await flush();
+  assert.equal(peers.length, 3, "no attempt starts before its time");
+  await pass(1_500);
+  assert.equal(peers.length, 4);
+  const [channel] = peers.at(-1).channels;
+  channel.open();
+  await flush();
+  channel.answer(channel.lastRequest.id);
+  assert.equal(await (await answered).text(), "ok");
+  assert.deepEqual(losses, []);
+});
+
+test("a control request held for the next attempt fails at once when the connection is lost", async t => {
+  const { proxy, media } = await holding(t);
+  let code = null;
+  proxy.fetch("/healthz").catch(error => { code = error.code; });
+  await flush();
+  media.close();
+  await flush();
+  assert.equal(code, "TRANSPORT_LOST");
+});
+
+test("an association built again while a seek waited is built again once the seek is answered", async t => {
+  const { pass } = clocked(t);
+  const viewing = notingViewing();
+  viewing.present = { id: "seek-1", state: "waiting" };
+  const { proxy, peers, control } = await connect(t, { viewing });
+  let losses = 0;
+  proxy.onConnectionLost = () => { losses++; };
+  await pass(10_000);
+  control.close();
+  await flush();
+  peers.at(-1).channels[0].open();
+  viewing.present.state = "answered";
+  await pass(10_000);
+  peers.at(-1).channels[0].close();
+  await flush();
+  assert.equal(losses, 0);
+  assert.equal(peers.length, 4);
+});
+
+test("the first control association is not the one rebuild of a seek that waits while it opens", async t => {
+  const viewing = notingViewing();
+  viewing.present = { id: "seek-1", state: "waiting" };
+  t.mock.method(console, "warn", () => {});
+  const { proxy, peers, control } = await connect(t, { viewing, controlFirst: () => {} });
+  let losses = 0;
+  proxy.onConnectionLost = () => { losses++; };
+  control.close();
+  await flush();
+  assert.equal(losses, 0);
+  assert.equal(peers.length, 3);
+});
+
+test("after a request's own attempt fails to open the next one is 2 s after it, not after the one before", async t => {
+  const { pass } = clocked(t);
+  const { proxy, peers, control } = await connect(t);
+  await pass(10_000);
+  control.close();
+  const failsToOpen = () => { peers.at(-1).channels[0].close(); };
+  await flush();
+  failsToOpen();
+  await pass(500);
+  const refused = held(assert.rejects(proxy.fetch("/healthz"), Error));
+  await flush();
+  assert.equal(peers.length, 4);
+  failsToOpen();
+  await refused;
+  await pass(1_999);
+  assert.equal(peers.length, 4, "the attempt that was held before the request is dropped");
+  await pass(1);
+  assert.equal(peers.length, 5);
+});
+
+test("a control connection that opens late is judged from its opening", async t => {
+  const { pass } = clocked(t);
+  const { proxy, peers, media } = await connect(t, { beforeControlOpens: async channel => {
+    await pass(5_000);
+    channel.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 1 }));
+  } });
+  let losses = 0;
+  proxy.onConnectionLost = () => { losses++; };
+  await pass(40_000);
+  media.receive(eventFrom(PROXY, "link.probe", { sentAt: Date.now(), seq: 2 }));
+  await pass(17_000);
+  assert.equal(peers.length, 2, "62 s after it was built and 57 s after it opened");
+  assert.equal(losses, 0);
 });

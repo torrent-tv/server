@@ -2,14 +2,13 @@
 
 ## ADDED Requirements
 
-### Requirement: The net report carries the page's request demand
+### Requirement: The report carries the page's request demand
 
-Each net report SHALL carry `requestDemand`, taken at the same snapshot moment
-as `appendService` and `fragmentService`, with the reporter's epoch, the page's
+Each `report` of the viewer's store SHALL carry `requestDemand`, taken at the same snapshot moment
+as `appendService` and `fragmentService`, whose `appendEpoch` names its counters too, with the page's
 open requests, the requests closed in the last 30 s with their outcome, and
 the state of each hls.js stream with `Hls#maxBufferLength`, and what it left out
-for want of room (`cut`: how many `open` and `closed` entries, and whether an id
-could repeat). When the page has no hls.js instance it SHALL say
+for want of room (`cut`: how many `open` and `closed` entries). When the page has no hls.js instance it SHALL say
 `available: false` with reason `no-player`; on an HTTP transport, reason
 `http-transport`.
 
@@ -31,8 +30,7 @@ could repeat). When the page has no hls.js instance it SHALL say
 
 #### Scenario: A control request (S-AC-1)
 - **GIVEN** a progress request in flight
-- **THEN** it is `open` with `link: "control"`; the net report's own earlier
-  request, if still in flight, is listed the same way
+- **THEN** it is `open` with `link: "control"`
 
 #### Scenario: Stream states (S-AC-2)
 - **GIVEN** `inFlightFragments` of `{ main: { state: "PARSED", frag: { sn: 7,

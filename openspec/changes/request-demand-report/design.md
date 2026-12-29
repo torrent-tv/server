@@ -5,6 +5,10 @@ field semantics: proxy `design.md` §3 (wire) and §5 (how the proxy reads them)
 only the page's part is stated here. §7 records the amendment of 2026-12-19
 from the field check (`logs/meta-259-field-20261219T130022Z-visible/`).
 
+Amended for torrent-tv/meta#574: the page writes `requestDemand` in the `report` of its store (`public/domain/viewing-store.js`),
+not in the body of a request `net-report`. It has no `epoch` of its own, and a path has no `generation`. The sections below
+describe the form at the time of this change.
+
 ## 1. Facts
 
 1. Every request of the page passes `ProxyTransport.fetch(path, options)`

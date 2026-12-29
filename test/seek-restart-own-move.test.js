@@ -1,24 +1,16 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { createHlsPlayer } from "../public/domain/hls-player.js";
-import { coversFrame, sameFrameScope } from "../public/domain/first-advancing-frame.js";
-import { PictureHolds } from "../public/domain/picture-holds.js";
-import * as playbackIntent from "../public/domain/playback-intent.js";
-import { SeekPosition } from "../public/domain/seek-position.js";
-import { seekFramePrerequisites } from "./fixtures/readiness-observation.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
-// One click on the time bar sends one `/seek` (torrent-tv/meta#239, AC-52). The production `createHlsPlayer` runs over a
-// fake hls.js and a fake video element; the page's `#moveToPosition` and `#reportSeekIntent` are cut out of
-// `public/components/loading/loading.js` over a fake session and the production `SeekPosition`, as
-// test/loading-wait-wiring.test.js cuts the seek method. Nothing starts a browser, a transport or a torrent.
+// One click on the time bar writes one seek (torrent-tv/meta#239, AC-52). The production `createHlsPlayer` runs over a
+// fake hls.js and a fake video element, and at the end within the whole page. Nothing starts a browser, a transport or a
+// torrent.
 class HTMLVideoElement {}
 const previousGlobals = { HTMLVideoElement: globalThis.HTMLVideoElement, Hls: globalThis.Hls, document: globalThis.document,
   window: globalThis.window };
 globalThis.HTMLVideoElement = HTMLVideoElement;
-// The seek asks whether a seek of a picture the viewer stopped is done (torrent-tv/meta#247, item 9): the export, read
-// at run time, or a stand-in that answers false while the module has none.
-const pausedSeekDone = playbackIntent.pausedSeekDone ?? (() => false);
 after(() => {
   for (const [name, value] of Object.entries(previousGlobals)) {
     if (value === undefined) delete globalThis[name];
@@ -28,6 +20,8 @@ after(() => {
 
 const TARGET = 3104.4592893;
 const TARGET_AS_ELEMENT_HOLDS_IT = 3104.459289;
+/** How long the page waits after a native `seeking` before it takes it for a seek (public/components/loading/loading.js). */
+const SEEK_REPORT_DEBOUNCE_MS = 300;
 // A backstop for a regression that never ends a wait; no test waits for it.
 const BOUND = 10_000;
 
@@ -107,16 +101,12 @@ function fakeHls() {
     startLoad(position) { calls.push(["startLoad", position]); },
     recoverMediaError() { calls.push(["recoverMediaError"]); fields.onRecover?.(); }
   };
-  class FakeHls {
-    static Events = new Proxy({}, { get: (_target, name) => String(name) });
-    static ErrorTypes = new Proxy({}, { get: (_target, name) => String(name) });
-    static ErrorDetails = new Proxy({}, { get: (_target, name) => String(name) });
-    static DefaultConfig = { errorController: class {} };
-    static isSupported() { return true; }
-    constructor() {
-      return new Proxy(fields, { get: (target, name) => (name in target ? target[name] : noop) });
-    }
+  const names = () => new Proxy({}, { get: (_target, name) => String(name) });
+  function FakeHls() {
+    return new Proxy(fields, { get: (target, name) => (name in target ? target[name] : noop) });
   }
+  Object.assign(FakeHls, { Events: names(), ErrorTypes: names(), ErrorDetails: names(), DefaultConfig: { errorController: class {} },
+    isSupported: () => true });
   return { FakeHls, calls, fields, fire: (event, ...args) => { for (const handler of handlers.get(event) ?? []) handler(...args); } };
 }
 
@@ -201,6 +191,21 @@ test("a restart that waits for `loadedmetadata` records when it assigns, not bef
   assert.deepEqual(answers, ["restarted loading at the seek target 3104.5s"]);
 });
 
+test("a restart on an element without media excuses both its assignment and the step to a later first fragment", { timeout: BOUND }, async t => {
+  const video = new FakeVideo(0);
+  video.readyState = 0;
+  const { player } = await startedPlayer(t, video);
+  player.seekTo(TARGET, video);
+  video.readyState = 1;
+  video.dispatch("loadedmetadata");
+  const reason = "restarted loading at the seek target 3104.5s";
+  assert.equal(player.wasOwnMove(TARGET), reason);
+  assert.equal(player.wasOwnMove(TARGET + 0.25), reason);
+  assert.equal(player.wasOwnMove(TARGET + 0.27), null, "farther than the start tolerance is somebody's decision");
+  video.dispatch("playing");
+  assert.equal(player.wasOwnMove(TARGET), null);
+});
+
 test("the record excuses one `seeking`: a second one at the same position is not the player's", { timeout: BOUND }, async t => {
   const video = new FakeVideo(12.25);
   const { player } = await startedPlayer(t, video);
@@ -250,122 +255,48 @@ test("the rebuild path keeps its line and its own record", { timeout: BOUND }, a
   assert.equal(player.wasOwnMove(1189.2 + 0.25), reason, "the range goes up to the start tolerance");
 });
 
-// The page's seek methods over the production player, a fake session and a fake clock.
-const source = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+// The page over the same player: the whole of it, over the fakes of test/fixtures/viewing-page.js.
 
-function cut(declaration) {
-  const start = source.indexOf(declaration);
-  assert.ok(start >= 0, `public/components/loading/loading.js has no ${declaration.trim()}`);
-  return source.slice(start, source.indexOf("\n  }\n", start) + 4);
+/** One click on the time bar at `TARGET`, answered by the proxy, with the restart it causes and the debounce after it. */
+async function clickOnTheTimeBar(t) {
+  const proxy = new ProxyProcess();
+  const page = await ViewingPage.load(t, proxy);
+  await page.play({ currentTime: 100 });
+  proxy.viewing.answers = false;
+  page.lines.length = 0;
+  proxy.viewing.seeks.length = 0;
+  const request = new CustomEvent("mediaseekrequest", { detail: TARGET });
+  request.composedPath = () => [document.getElementById("player__controller")];
+  document.dispatchEvent(request);
+  // The time bar's own assignment, as an element that keeps whole microseconds holds it: its `seeking` is the control's.
+  page.video.currentTime = TARGET_AS_ELEMENT_HOLDS_IT;
+  await page.pass(0);
+  proxy.viewing.answer();
+  await page.pass(SEEK_REPORT_DEBOUNCE_MS + 100);
+  return { page, targets: () => proxy.viewing.seeks.map(({ positionSeconds }) => positionSeconds) };
 }
 
-const debounce = /^const SEEK_REPORT_DEBOUNCE_MS = (\d+);$/m.exec(source);
-assert.ok(debounce, "public/components/loading/loading.js has SEEK_REPORT_DEBOUNCE_MS");
-const SEEK_REPORT_DEBOUNCE_MS = Number(debounce[1]);
-
-const Page = new Function("pausedSeekDone", "SeekPosition", "waitTrace", "readUrlState", "location", "window", "clearTimeout", "SEEK_REPORT_DEBOUNCE_MS",
-  "bufferedAheadSeconds", "seekFramePrerequisites", "PictureHolds", "env", "coversFrame", "sameFrameScope", `return class {
-    #seekPosition = new SeekPosition();
-    #seekReportTimer = null; #seekIntentTraceEnd = null; #pendingCurrentTime = null; #seekEventPosition = null;
-    #isProcessing = false; #playbackLive = false; #playbackEpoch = 0; #playAwaitsForecast = null; #activeFileIndex = -1;
-    #videoElement = env.video; #holds = new PictureHolds({ held() {}, released() {} });
-    #waitingModel = { reset() {} };
-    #frameAction = null; #frameObserver = null; #frameGate = null; #frameReportDueAt = null; #frameComplete = false;
-    #frameReportState = "not-scheduled"; #frameReportRequired = false; #frameReportSubmission = null; #frameAudioSwitchPending = false; #frameAttemptSuspended = false;
-    #audioInventoryKnown = true; #audioInventoryPending = false; #audioRequired = false; #audioTracks = [];
-    #hlsPlayer = env.player;
-    #session = env.session;
-    #writeHistory() {}
-    #holdSeekUntilReady() {}
-    #beginSeekWaitTrace() {}
-    // This fixture isolates reporting and HLS restart, not a frame-action subscription.
-    #refreshFrameEndpoint() {}
-    ${cut("  #frameRanges(")}
-    ${cut("  #frameAudioRequirement(")}
-    ${cut("  #beginFrameReport(")}
-    ${cut("  #settleFrameReport(")}
-    #logEvt(line) { env.logged.push(line); }
-    #failWith(_epoch, error) { env.failures.push(error.message); }
-    #armRetryableStall() {}
-    ${cut("  async #moveToPosition(")}
-    ${cut("  #reportSeekIntent(")}
-    onControlRequest(position) { return this.#moveToPosition(position); }
-    onSeeking(video) { this.#reportSeekIntent("seeking", video); }
-  }`);
-
-/** A clock the test advances: the timers of the page's debounce fire only when it says. */
-function fakeClock() {
-  let now = 0;
-  let next = 1;
-  const pending = new Map();
-  return {
-    setTimeout: (callback, ms) => { const id = next++; pending.set(id, { at: now + ms, callback }); return id; },
-    clearTimeout: id => { pending.delete(id); },
-    advance(ms) {
-      const until = now + ms;
-      for (;;) {
-        const due = [...pending].filter(([, timer]) => timer.at <= until).sort(([, a], [, b]) => a.at - b.at)[0];
-        if (due === undefined) break;
-        pending.delete(due[0]);
-        now = due[1].at;
-        due[1].callback();
-      }
-      now = until;
-    }
-  };
-}
-
-async function pageOverPlayer(t, startAt) {
-  const lines = consoleLines(t);
-  const video = new FakeVideo(startAt);
-  const { player } = await startedPlayer(t, video);
-  const clock = fakeClock();
-  const answers = [];
-  const env = { video, player, logged: [], failures: [], session: {
-    reportSeeks: [],
-    reportSeek(target) { this.reportSeeks.push(target); return new Promise(resolve => { answers.push(resolve); }); }
-  } };
-  const page = new (Page(pausedSeekDone, SeekPosition, { enabled: false, open: () => () => {}, run: (_name, action) => action(), finish() {} },
-    () => ({}), { search: "" }, { setTimeout: clock.setTimeout }, clock.clearTimeout, SEEK_REPORT_DEBOUNCE_MS,
-    () => 0, seekFramePrerequisites, PictureHolds, env, coversFrame, sameFrameScope))();
-  video.addEventListener("seeking", () => page.onSeeking(video));
-  return { page, video, player, env, clock, answers, lines };
-}
-
-test("one control request at an unrounded position sends one `/seek`: the restart's own `seeking` is not reported as a viewer's seek",
-  { timeout: BOUND }, async t => {
-    const { page, video, env, clock, answers, lines } = await pageOverPlayer(t, 12.25);
-
-    const request = page.onControlRequest(TARGET);
-    video.currentTime = TARGET; // the time bar's own assignment: its `seeking` is the control's
-    answers[0](1);
-    await request;
-    clock.advance(SEEK_REPORT_DEBOUNCE_MS + 100);
-
-    assert.deepEqual(video.assignments, [TARGET, TARGET], "the control's assignment and the restart's");
-    assert.deepEqual(env.session.reportSeeks, [TARGET], "one `/seek` for one click");
-    assert.equal(env.logged.filter(line => line.includes("seek intent")).length, 1);
-    assert.ok(env.logged.find(line => line.includes("seek intent")).includes("3104.5s"));
-    assert.deepEqual(env.logged.filter(line => line.includes("not reported as a seek")),
-      ["restarted loading at the seek target 3104.5s (3104.5s) — not reported as a seek"]);
-    assert.deepEqual(lines.filter(line => line.includes("seek restart") || line.includes("after recovery")),
+test("one control request at an unrounded position writes one seek: the restart's own `seeking` is not reported as a viewer's seek",
+  { timeout: BOUND }, async (t) => {
+    const { page, targets } = await clickOnTheTimeBar(t);
+    assert.deepEqual(targets(), [TARGET], "one seek for one click");
+    assert.equal(page.linesOf(/seek intent/).length, 1);
+    assert.match(page.linesOf(/seek intent/)[0], /3104\.5s/);
+    const own = page.linesOf(/not reported as a seek/);
+    assert.equal(own.length, 1);
+    assert.ok(own[0].endsWith("restarted loading at the seek target 3104.5s (3104.5s) \u2014 not reported as a seek"), own[0]);
+    assert.deepEqual(page.linesOf(/seek restart|after recovery/),
       [`[torrent-tv][hls] seek restart: position set to ${TARGET}s, the element was at ${TARGET_AS_ELEMENT_HOLDS_IT}s`]);
   });
 
-test("a viewer's second seek to the same place after the restart is still reported once its debounce has passed",
-  { timeout: BOUND }, async t => {
-    const { page, video, env, clock, answers } = await pageOverPlayer(t, 12.25);
-    const request = page.onControlRequest(TARGET);
-    video.currentTime = TARGET;
-    answers[0](1);
-    await request;
-    clock.advance(SEEK_REPORT_DEBOUNCE_MS + 100);
-    assert.deepEqual(env.session.reportSeeks, [TARGET]);
-
-    video.currentTime = TARGET; // a person drags the time bar back to the same hundredth of a second
-    clock.advance(SEEK_REPORT_DEBOUNCE_MS - 1);
-    assert.equal(env.session.reportSeeks.length, 1, "not before the debounce");
-    clock.advance(1);
-
-    assert.equal(env.session.reportSeeks.length, 2, "the record excused one `seeking` only");
+test("a viewer's second seek to the same place after the restart is still written once its debounce has passed",
+  { timeout: BOUND }, async (t) => {
+    const { page, targets } = await clickOnTheTimeBar(t);
+    assert.deepEqual(targets(), [TARGET]);
+    page.video.pause();
+    page.video.currentTime = TARGET; // a person drags the time bar back to the same hundredth of a second
+    await page.pass(SEEK_REPORT_DEBOUNCE_MS - 1);
+    assert.equal(targets().length, 1, "not before the debounce");
+    await page.pass(1);
+    assert.deepEqual(targets(), [TARGET, TARGET], "the record excused one `seeking` only");
   });

@@ -16,6 +16,7 @@ import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { NoCapacityError } from "../public/domain/proxy-outcome.js";
 import { mediaInfoHintFromFilename } from "../public/domain/release-hints.js";
 import { describeFailure, viewerError } from "../public/domain/viewer-failure.js";
+import { SeekRefusedError } from "../public/domain/viewing-store.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { contactOf } from "../services/proxy-candidates.js";
@@ -52,7 +53,8 @@ const PROXIES = `
   #anotherProxyMayServe = true; #mediaInfoForOffer = null; #resumeState = null;
   #sourceFlow = null; #sourceFlowRunning = false; #openingFileIndex = null;
   #session = env.session; #proxySelector = env.selector;
-  #seekPosition = { reset() {} }; #holds = { end() {}, clear() {}, reset() {} }; #debug() {} #logEvt(line) { env.logged.push(line); }
+  #seekPosition = { reset() {} };
+  #viewing = env.viewing; #reportedPlace = { pin() {} }; #holds = { end() {}, clear() {}, reset() {} }; #debug() {} #logEvt(line) { env.logged.push(line); }
   async #ensureLocalNetworkPermission() {}
   setStatus(status) { env.statuses.push(status); }
   #adoptProxy({ proxyId }) {
@@ -167,8 +169,9 @@ async function canServe(env, body) {
 function pageOver(members, { pool, refusing = [], fails = null, failing = [], unreachable = [], noTransport = false,
   holders = [], sameNetwork = [], takes = {}, torrent = null, cannot = [], namedFor = [], describedFor = [] }) {
   const env = { pool, holders, sameNetwork, takes, torrent, held: new Set(), logged: [], cannot, namedFor, describedFor, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
-    failures: [], video: new HTMLVideoElement(), statuses: [], statusAtPlan: null, connects: 0, unreachable, noTransport,
+    failures: [], opened: [], reportedTo: [], video: new HTMLVideoElement(), statuses: [], statusAtPlan: null, connects: 0, unreachable, noTransport,
     unreached: new Error("ICE failed") };
+  env.viewing = { openFile: (file) => env.opened.push(file), closeFile() {} };
   env.session = {
     current: { sourceType: "torrent", infoHashHex: FILM, files: [{ index: CHOSEN_FILE, isVideo: true }] },
     async registerSourceOnProxy({ id }) {
@@ -181,6 +184,7 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
       hold(env, id);
       return `key-${id}`;
     },
+    reportViewer({ id }) { env.reportedTo.push(id); },
     releaseActiveTranscodeSessions() {}, abortPendingRequests() {}, clear() {}, torrentSize: () => env.torrent,
     openParsedTorrentDetails: () => { env.whileParsing?.(); return { name: "Film", files: [{ index: 0 }, { index: 1 }] }; },
     openMagnetDetails: () => ({}),
@@ -194,11 +198,11 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
   env.selector = new ProxySelector();
   fakeNetwork(env);
   const scope = {
-    env, HTMLVideoElement, PlaybackTasks, NoCapacityError, viewerError, describeFailure, lastProxyRefusal: () => "",
+    env, HTMLVideoElement, PlaybackTasks, NoCapacityError, SeekRefusedError, viewerError, describeFailure, lastProxyRefusal: () => "",
     Loading: { MESSAGES }, categoryOfTorrent: () => "", getDebugState: () => ({}), window: {}, measureLink: () => {},
     LOADING_EVENTS: { PLAYBACK_FAILED: "failed", FILE_CHOSEN: "chosen", SHOW: "show" }, PLAYER_EVENTS: {},
     location: { search: "" }, readUrlState: () => ({ currentTime: POSITION, magnet: "" }),
-    fileOpenState: () => ({}), viewerHasStopped: () => false, mediaInfoHintFromFilename, openingAudioTrack,
+    fileOpenState: () => ({}), viewerHasStopped: () => false, stopNetReporter: () => {}, mediaInfoHintFromFilename, openingAudioTrack,
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
     document: { dispatchEvent: (event) => { if (event.type === "failed") env.failures.push(event.detail); } },
     waitTrace: {
@@ -587,6 +591,15 @@ test("a chosen file refused by a proxy is registered and planned on the next one
   await page.play();
   await settled();
   assert.deepEqual([env.registered, env.plansOf, env.failures], [["a", "b"], ["b"], []]);
+});
+
+test("a chosen file refused by a proxy opens the viewing store once, on the proxy that took it, with a seek to the place asked for", { ...BOUND }, async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { page, env } = playing({ pool: ["a", "b"], refusing: ["a"] });
+  await page.play();
+  await settled();
+  assert.deepEqual(env.opened, [{ sourceKey: "key-b", fileIndex: CHOSEN_FILE, positionSeconds: POSITION, paused: false }]);
+  assert.deepEqual(env.reportedTo, ["b"]);
 });
 
 test("a chosen file refused by every proxy offers Retry of that file at its position", { ...BOUND }, async (t) => {

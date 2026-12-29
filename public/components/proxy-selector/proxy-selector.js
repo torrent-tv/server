@@ -36,6 +36,14 @@ const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
  * error, and is given the next.
  */
 export class ProxySelector {
+  /** What every connection made here is given of the page; see `WebRtcProxy`. */
+  #page;
+
+  /** @param {{ viewing?: object | null, insideAttempt?: (proxy: WebRtcProxy) => boolean }} [page] */
+  constructor({ viewing = null, insideAttempt = () => false } = {}) {
+    this.#page = { viewing, insideAttempt };
+  }
+
   /**
    * Ask the server which proxy to connect to.
    *
@@ -206,7 +214,7 @@ export class ProxySelector {
       onConnecting(chosen.id);
     }
 
-    const proxy = new WebRtcProxy(chosen.id, proxyLocalPort, allowPrivateCandidates);
+    const proxy = new WebRtcProxy(chosen.id, proxyLocalPort, allowPrivateCandidates, this.#page);
     try {
       await proxy.connect(effectiveConnectTimeoutMs);
     } catch (error) {
@@ -251,11 +259,12 @@ export class ProxySelector {
    * that just dropped and dial it again.
    *
    * @param {{ proxyId: string, proxyLocalPort: number | null, allowPrivateCandidates: boolean }} descriptor
-   * @param {{ connectTimeoutMs?: number, signal?: AbortSignal }} [options]
+   * @param {{ connectTimeoutMs?: number, signal?: AbortSignal, beside?: boolean }} [options]
+   *   `beside`: the connection in use stays, and this one is tried beside it.
    * @returns {Promise<WebRtcProxy>} An open, ready-to-use `WebRtcProxy`.
    */
-  async reconnectTo({ proxyId, proxyLocalPort, allowPrivateCandidates }, { connectTimeoutMs, signal } = {}) {
-    const proxy = new WebRtcProxy(proxyId, proxyLocalPort ?? null, allowPrivateCandidates !== false);
+  async reconnectTo({ proxyId, proxyLocalPort, allowPrivateCandidates }, { connectTimeoutMs, signal, beside = false } = {}) {
+    const proxy = new WebRtcProxy(proxyId, proxyLocalPort ?? null, allowPrivateCandidates !== false, { ...this.#page, beside });
     try {
       await proxy.connect(connectTimeoutMs, { signal });
     } catch (error) {

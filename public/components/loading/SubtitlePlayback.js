@@ -55,10 +55,9 @@ export class SubtitlePlayback {
   #getAbortSignal;
   #getConsumerId;
   #logEvent;
-  /**
-   * Called when a wait for the current choice may be over: the choice is now off
-   * or a file, or its report, whatever the choice, settled: accepted or refused.
-   */
+  /** The viewer's store of the page (`viewing-store.js`), or null when nobody is to be told the choice. */
+  #viewing;
+  /** Called after another choice has been written: a wait for the one before it may be over. */
   #subtitleWaitMayEnd;
   #subtitleFiles = [];
   #planTracks = { subtitles: [], sidecarSubtitles: [] };
@@ -157,7 +156,6 @@ export class SubtitlePlayback {
    * @type {{ transport: object, sourceKey: string, fileIndex: number } | null}
    */
   #subtitleContext = null;
-  #subtitleSelectionPending = Promise.resolve();
   /**
    * The same for subtitles, with one more state: `{ off: true }`, the viewer
    * having turned them off. Off has to be remembered as a choice of its own,
@@ -244,33 +242,21 @@ export class SubtitlePlayback {
    */
   #subtitleCoverageTimer = null;
   /**
-   * Where the report of the current choice stands while it is an EMBEDDED
-   * track: the one this file opens with, then whatever the viewer chooses.
-   * `none` for a subtitle file and for subtitles turned off. `settledAt` is
-   * when the report settled, whatever the choice; absent until then. Neither the start
-   * nor a seek is released on a forecast that could not have weighed the
-   * choice (`subtitleStartHold`, torrent-tv/meta#8, torrent-tv/meta#261).
+   * The current choice while it is an EMBEDDED track: the one this file opens
+   * with, then whatever the viewer chooses. `none` for a subtitle file and for
+   * subtitles turned off. Neither the start nor a seek is released on a forecast
+   * that does not name the track (`subtitleStartHold`, torrent-tv/meta#8,
+   * torrent-tv/meta#261).
    *
-   * @type {{ state: "none" | "reporting" | "reported" | "refused", epoch?: number,
-   *   fileIndex?: number, trackIndex?: number, reportedAt?: number, settledAt?: number }}
+   * @type {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }}
    */
   #start = { state: "none" };
   /**
-   * The choice last reported to the proxy, in the words it was told, with the
-   * subtitle context it was told for; null before the first. `refused` once
-   * the proxy did not take it.
+   * The choice last written in this file; null before the first.
    *
-   * @type {{ context: object, fileIndex: number, trackIndex: number | null, off: boolean, refused: boolean } | null}
+   * @type {{ off: true } | { fileIndex: number, trackIndex: number | null } | null}
    */
-  #lastReport = null;
-  /**
-   * The last reconnect's restatement (`restateChoice`), null once another file
-   * is opened. `fileNamed` settles with the proxy's answer to the file, and
-   * rejects when it was not taken; null once it is answered.
-   *
-   * @type {{ fileNamed: Promise<void> | null } | null}
-   */
-  #restatement = null;
+  #written = null;
   #providers;
   #providerEntries = new Map();
   #providerStatuses = [];
@@ -278,7 +264,7 @@ export class SubtitlePlayback {
   #providerSelection = 0;
   #providerLoadingKey = null;
   constructor({ getVideoElement, getTransport, getFiles, registerSourceOnProxy, getAbortSignal, getConsumerId, logEvent,
-    subtitleWaitMayEnd = () => {} }) {
+    viewing = null, subtitleWaitMayEnd = () => {} }) {
     this.#getVideoElement = getVideoElement;
     this.#getTransport = getTransport;
     this.#getFiles = getFiles;
@@ -286,6 +272,7 @@ export class SubtitlePlayback {
     this.#getAbortSignal = getAbortSignal;
     this.#getConsumerId = getConsumerId;
     this.#logEvent = logEvent;
+    this.#viewing = viewing;
     this.#subtitleWaitMayEnd = subtitleWaitMayEnd;
     this.#providers = new ProviderSubtitles((items, statuses) => this.#offerProviders(items, statuses));
   }
@@ -327,9 +314,7 @@ export class SubtitlePlayback {
     // current file from `#subtitleContext` rather than from a closure.
     this.#subtitleEpoch += 1;
     this.#start = { state: "none" };
-    // The next file's choice does not wait for what was said of this one.
-    this.#restatement = null;
-    this.#subtitleSelectionPending = Promise.resolve();
+    this.#written = null;
     this.#menuEntries.clear();
     this.#lastChosenKey = null;
     this.#openedWithKey = null;
@@ -398,7 +383,7 @@ export class SubtitlePlayback {
       }
     }
     this.#logEvent(chosen ? `subtitles: the viewer chose ${chosen}` : "subtitles: the viewer turned them off");
-    this.#reportSubtitleSelection(chosen ? this.#menuEntries.get(chosen) : null);
+    this.#writeSubtitleChoice(chosen ? this.#menuEntries.get(chosen) : null);
     this.#publishMenu();
     this.#reportSubtitleCoverage("menu choice");
   }
@@ -447,128 +432,33 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Tell the proxy the current choice, and keep where that report stands
-   * (`#start`). The proxy's answer settles it unless the choice or the file
-   * has changed since.
+   * Write the current choice into the viewer's store, from which every proxy
+   * the page connects to has it, and keep it for the waits (`#start`).
    *
-   * A choice equal to the last one told is not sent again, unless the proxy
-   * refused it or the subtitle context is another one; after a reconnect
-   * `restateChoice` sends it again.
-   *
-   * A downloaded file is no subtitle of the torrent. It is told as `off`, so
+   * A downloaded file is no subtitle of the torrent. It is written as `off`, so
    * that the proxy drops the embedded track chosen before it.
    *
-   * @param {{ planIndex: number | null, fileIndex?: number } | null} entry
+   * @param {{ planIndex: number | null, fileIndex?: number } | null} entry - null for off.
    */
-  #reportSubtitleSelection(entry) {
-    const context = this.#subtitleContext;
+  #writeSubtitleChoice(entry) {
     const trackIndex = entry?.planIndex ?? null;
-    const fileIndex = entry?.fileIndex ?? context?.fileIndex;
+    const fileIndex = entry?.fileIndex ?? this.#subtitleContext?.fileIndex;
     // Off, or a downloaded file: its entry has no track and the video's own file index.
-    const off = trackIndex === null && fileIndex === context?.fileIndex;
-    const last = this.#lastReport;
-    if (context && last?.context === context && !last.refused && last.fileIndex === fileIndex &&
-        last.trackIndex === trackIndex && last.off === off) return;
-    void this.#sendSelection(context, { fileIndex, trackIndex, off });
+    const off = trackIndex === null && fileIndex === this.#subtitleContext?.fileIndex;
+    const choice = off ? { off: true } : { fileIndex, trackIndex };
+    const last = this.#written;
+    if (last !== null && last.off === choice.off && last.fileIndex === choice.fileIndex && last.trackIndex === choice.trackIndex) return;
+    this.#written = choice;
+    this.#start = trackIndex === null ? { state: "none" } : { state: "chosen", fileIndex, trackIndex };
+    this.#viewing?.set("subtitles", choice);
+    this.#subtitleWaitMayEnd();
   }
 
   /**
-   * Send one choice to the proxy, after the reports made before it and after
-   * the file named again by a reconnect, if that is still unanswered: the
-   * proxy refuses a choice of a viewer or for a file it does not know (409).
+   * The embedded track the start of playback and a seek's hold wait for
+   * (torrent-tv/meta#8, torrent-tv/meta#261).
    *
-   * @param {object | null} context - The subtitle context the choice belongs to.
-   * @param {{ fileIndex: number, trackIndex: number | null, off: boolean }} choice
-   * @returns {Promise<"recorded" | "refused" | "replaced" | "aborted">} What
-   *   became of it; `replaced` when another choice was made before its answer.
-   */
-  #sendSelection(context, { fileIndex, trackIndex, off }) {
-    const epoch = this.#subtitleEpoch;
-    const start = trackIndex === null ? { state: "none" } : { state: "reporting", epoch, fileIndex, trackIndex };
-    this.#start = start;
-    if (!context) {
-      this.#settleStart(start, false);
-      return Promise.resolve("refused");
-    }
-    const report = { context, fileIndex, trackIndex, off, refused: false };
-    this.#lastReport = report;
-    const fileNamed = this.#restatement?.fileNamed;
-    const sent = this.#subtitleSelectionPending.then(async () => {
-      if (fileNamed) await fileNamed;
-      // Only the current choice is told: one replaced while it waited would be
-      // recorded for as long as the next one takes.
-      if (epoch !== this.#subtitleEpoch || context !== this.#subtitleContext || report !== this.#lastReport) return "replaced";
-      const response = await context.transport.fetch("/api/subtitles", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ consumerId: this.#getConsumerId(), sourceKey: context.sourceKey,
-          fileIndex, trackIndex, off }),
-        signal: this.#subtitleSignal(), timeoutMs: 0
-      });
-      if (response?.ok === false) throw new Error(`Subtitle selection was refused (${response.status}).`);
-      if (epoch === this.#subtitleEpoch) this.#settleStart(start, true);
-      return report === this.#lastReport ? "recorded" : "replaced";
-    }).catch(error => {
-      report.refused = true;
-      if (epoch === this.#subtitleEpoch) this.#settleStart(start, false);
-      if (isAbortError(error)) return "aborted";
-      console.warn("[torrent-tv][subtitles] selection report failed:", error);
-      return report === this.#lastReport ? "refused" : "replaced";
-    });
-    this.#subtitleSelectionPending = sent;
-    if (start.state === "none") this.#subtitleWaitMayEnd();
-    return sent;
-  }
-
-  /**
-   * Tell the proxy the choice last told in this file again, once it has
-   * answered the file the page named on a new connection.
-   *
-   * The proxy forgets a viewer's choice with the viewer's last connection, so
-   * the choice is sent although it equals the last one told, and that of an
-   * embedded track counts as unanswered from here on (torrent-tv/meta#261).
-   * Off, as which a downloaded file is told too, is sent as well: the page
-   * cannot tell what the proxy holds. On the move to a second connection the
-   * viewer was never forgotten, and an off lost with the first one would leave
-   * the embedded track chosen, for which later seeks wait.
-   *
-   * @param {Promise<"restated" | "refused">} fileStated - Rejects only with an abort.
-   * @returns {Promise<{ file: "restated" | "refused", choice: "recorded" | "refused" | "replaced" | "none" } | null>}
-   *   `none` when no choice was told in this file. Null when a statement was aborted, or another file or a further
-   *   reconnect took its place.
-   */
-  async restateChoice(fileStated) {
-    const fileNamed = fileStated.then(file => {
-      if (file !== "restated") throw new Error("The proxy did not take the file the choice is for.");
-    });
-    const restatement = { fileNamed };
-    this.#restatement = restatement;
-    // A choice made after the file is answered has nothing to wait for.
-    const answered = () => { restatement.fileNamed = null; };
-    fileNamed.then(answered, answered);
-    // What was sent over the connection before this one is not waited for.
-    this.#subtitleSelectionPending = Promise.resolve();
-
-    const context = this.#subtitleContext;
-    const last = this.#lastReport;
-    const sent = context && last?.context === context ? this.#sendSelection(context, last) : null;
-    try {
-      const file = await fileStated;
-      const choice = sent === null ? "none" : await sent;
-      return choice === "aborted" || this.#restatement !== restatement ? null : { file, choice };
-    } catch (error) {
-      if (isAbortError(error)) return null;
-      throw error;
-    }
-  }
-
-  /**
-   * Where the report of the current choice stands — read by the start of
-   * playback and by a seek's hold, which wait for the report of an embedded
-   * track (torrent-tv/meta#8, torrent-tv/meta#261). `settledAt` is when the
-   * report settled, accepted or refused, that of a file or of off included.
-   *
-   * @returns {{ state: "none" | "reporting" | "reported" | "refused", fileIndex?: number,
-   *   trackIndex?: number, reportedAt?: number, settledAt?: number }}
+   * @returns {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }}
    */
   startSelection() {
     return { ...this.#start };
@@ -652,14 +542,14 @@ export class SubtitlePlayback {
     }
     // Known from the plan alone, so it is stated BEFORE anything is awaited:
     // the start of playback must not read "nothing to wait for" in the moment
-    // between this call and the track's own report.
+    // between this call and the track's load.
     const startIndex = embeddedStartTrackIndex({
       tracks: this.#planTracks?.subtitles,
       sidecars: this.#planTracks?.sidecarSubtitles,
       remembered: this.#rememberedSubtitle
     });
     if (startIndex !== null) {
-      this.#start = { state: "reporting", epoch, fileIndex, trackIndex: startIndex };
+      this.#writeSubtitleChoice({ planIndex: startIndex, fileIndex });
       this.#logEvent(`subtitles: the file opens with embedded track ${startIndex}; the start waits for it`);
     }
 
@@ -667,7 +557,8 @@ export class SubtitlePlayback {
     try {
       sourceKey = await this.#registerSourceOnProxy(transport);
     } catch (e) {
-      if (epoch === this.#subtitleEpoch) this.#start = { state: "none" };
+      // The track will not be shown, so nothing may wait for it.
+      if (epoch === this.#subtitleEpoch && this.#start.state === "chosen") this.#writeSubtitleChoice(null);
       console.warn("[torrent-tv][subtitles] could not obtain sourceKey:", e);
       return;
     }
@@ -791,7 +682,7 @@ export class SubtitlePlayback {
       // taken for a choice of the viewer and end the next load of the offer.
       if (this.#chosenHere === element.track) {
         this.#recordChoice(null);
-        this.#reportSubtitleSelection(null);
+        this.#writeSubtitleChoice(null);
       }
     };
     this.#publishMenu();
@@ -997,7 +888,7 @@ export class SubtitlePlayback {
         // mode reading is registered here too, because a video with only
         // external files never reaches the embedded loader at all.
         this.#watchSubtitleModes();
-        this.#applySubtitleMode(track.track, { planIndex: null, fileIndex: sub.fileIndex }, epoch);
+        this.#applySubtitleMode(track.track, { planIndex: null, fileIndex: sub.fileIndex });
         added = true;
         console.debug(
           `[torrent-tv][subtitles] loaded "${label}" (${info.code}) from`,
@@ -1129,7 +1020,7 @@ export class SubtitlePlayback {
     this.#subtitleArmed.add(track.index);
     // Only now: `#applySubtitleMode` may put this track at `showing`, and until
     // the load has settled that is the very thing that empties it.
-    this.#applySubtitleMode(el.track, { planIndex: track.index, fileIndex }, epoch);
+    this.#applySubtitleMode(el.track, { planIndex: track.index, fileIndex });
     this.#flushPendingCues(track.index, el.track);
     await this.#seedEmbeddedTrack({ track, el, fileIndex, transport, sourceKey, epoch });
   }
@@ -1626,7 +1517,7 @@ export class SubtitlePlayback {
    *    menu said off, and neither log could say which tracks the browser
    *    thought were showing.
    * 2. It publishes the menu, which checks the tracks that are showing.
-   * 3. It records and reports a choice the viewer made in the browser's own
+   * 3. It records and writes a choice the viewer made in the browser's own
    *    controls, which ends the load of another offer
    *    (`#rememberSubtitleChoice`).
    * 4. It reads what the tracks showing can draw at this position
@@ -1677,23 +1568,21 @@ export class SubtitlePlayback {
    * @param {TextTrack} textTrack - The track that has just been appended.
    * @param {{ planIndex: number | null, fileIndex: number }} source - Where it
    *   comes from; see `#showTest`.
-   * @param {number} epoch - The set of tracks this one belongs to, the current
-   *   one: the callers leave a track of a previous file alone.
    * @returns {void}
    */
-  #applySubtitleMode(textTrack, source, epoch) {
+  #applySubtitleMode(textTrack, source) {
     const shown = this.#showTest()(textTrack, source);
     if (shown) {
       this.#subtitleShowingWeApplied = textTrack;
-      // A choice made in this file was reported when it was made.
+      // A choice made in this file was written when it was made.
       if (this.#chosenHere === undefined) {
         this.#openedWithKey = this.#menuKeyWhere((entry) => entry.textTrack === textTrack);
-        this.#reportSubtitleSelection(this.#menuEntryOf(textTrack));
+        this.#writeSubtitleChoice(this.#menuEntryOf(textTrack));
       }
-    } else if (this.#start.state === "reporting" && this.#start.epoch === epoch && source.planIndex === this.#start.trackIndex) {
+    } else if (this.#start.state === "chosen" && source.planIndex === this.#start.trackIndex) {
       // The plan said the file opens with this track, and by now it is not the
-      // one to show. Nothing will report it, so nothing may wait for it.
-      this.#settleStart(this.#start, false);
+      // one to show, so nothing may wait for it.
+      this.#writeSubtitleChoice(null);
     }
     textTrack.mode = shown ? "showing" : "disabled";
   }
@@ -1744,33 +1633,6 @@ export class SubtitlePlayback {
   }
 
   /**
-   * The report of a choice was answered, or will not be made. It changes
-   * nothing once another choice has taken its place; otherwise the owner is
-   * told (`subtitleWaitMayEnd`), whatever the choice.
-   *
-   * @param {object} start - The state the report was made under.
-   * @param {boolean} accepted
-   * @returns {void}
-   */
-  #settleStart(start, accepted) {
-    if (this.#start !== start) {
-      return;
-    }
-    const settledAt = performance.now();
-    if (start.state === "none") {
-      this.#start = { state: "none", settledAt };
-    } else {
-      this.#start = accepted
-        ? { ...start, state: "reported", reportedAt: settledAt, settledAt }
-        : { ...start, state: "refused", settledAt };
-      this.#logEvent(accepted
-        ? `subtitles: the proxy recorded the choice of embedded track ${start.trackIndex}`
-        : `subtitles: the proxy did not record the choice of embedded track ${start.trackIndex}; playback does not wait for it`);
-    }
-    this.#subtitleWaitMayEnd();
-  }
-
-  /**
    * @param {TextTrack | null} textTrack
    * @returns {{ planIndex: number | null, fileIndex?: number } | null} Its menu entry, or null when it has none.
    */
@@ -1812,7 +1674,7 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Record and report a choice the viewer made in the browser's own controls.
+   * Record and write a choice the viewer made in the browser's own controls.
    *
    * Called from the text-track change listener, which cannot tell WHO made the
    * change — so our own last write is compared against, and only a difference
@@ -1842,7 +1704,7 @@ export class SubtitlePlayback {
     if (loading && loading.element.track !== showing) {
       this.#endProviderLoad();
     }
-    this.#reportSubtitleSelection(this.#menuEntryOf(showing));
+    this.#writeSubtitleChoice(this.#menuEntryOf(showing));
   }
 
   #watchSubtitleModes() {

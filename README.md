@@ -198,7 +198,8 @@ Pure ES Modules — no build step, no bundler.
 | `bencode.js` | Bencode encoder / decoder |
 | `torrent-parser.js` | Parses `.torrent` binary into structured metadata |
 | `webseed.js` | Builds playback URLs from webseed entries |
-| `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, seek-to-position handler |
+| `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, starts a session once the proxy has answered the present seek |
+| `viewing-store.js` | What the viewer wants of the open file, in one store the proxy reads, and the wait for its answer to a seek |
 | `proxy-transport.js` | Unified `fetch(path)` abstraction over HTTP or WebRTC data channel |
 | `webrtc-proxy.js` | WebRTC peer connection + data channel to proxy (signalling, ping, fetch) |
 | `webrtc-hls-loader.js` | Custom HLS.js loader class that routes all requests through the data channel; it gives hls.js no playlist or fragment that the two checks below refuse |
@@ -244,8 +245,35 @@ Text messages are CloudEvents in JSON, `type` with the prefix `courses.webauth.`
 | Proxy → Browser | `link.probe` | `sentAt`, `seq` |
 | Browser → Proxy | `link.report` | `seen`, `seenAt`, `sentAt`, `report` |
 | Browser → Proxy | `link.tunnel-unseen` | |
+| Browser → Proxy | `link.sample` | `mbps`, `medianMbps`, `startedAt`, `completedAt`, `clockEpoch` |
+| both | `viewer.sync` | a message of the store of the viewer's facts, which the page writes |
+| both | `viewing.sync` | a message of the store of the proxy's answers, which the proxy writes |
 
-`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. `viewer` (to the proxy) and `viewing-advice`, `session-gone`, `subtitle-cues` and `chapters-changed` (from it) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
+`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. `viewing-advice`, `session-gone`, `subtitle-cues` and `chapters-changed` (from the proxy) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
+
+### The viewer's intents
+
+The page writes what the viewer wants of the open file into one store (`public/domain/viewing-store.js`): `file`, `seek` with an id of its own, `paused`, `picture`, `subtitles` and `report` (where the viewer is and what the page holds). The store is synchronized with the proxy as `viewer.sync` on every control channel, so a proxy that connects later, or starts anew, reads all of it from there. The proxy answers a seek in its own store, `viewing.sync`: `seekAnswer` with the id of the seek. Nothing of the new place is asked for before that answer.
+
+```mermaid
+sequenceDiagram
+  participant V as Viewer
+  participant L as Page
+  participant PR as Proxy process
+
+  V->>L: seek
+  L->>L: stop loading
+  L->>PR: viewer.sync: seek { id, positionSeconds }, report
+  Note over L: requests of the new place wait
+  PR-->>L: viewing.sync: seekAnswer { id, adopted: true }
+  L->>PR: viewer.sync: report
+  L->>PR: http.request for the segments of the new place
+  Note over L,PR: the connection is lost and made again
+  L->>PR: viewer.sync: the whole store, with the same seek
+  PR-->>L: viewing.sync: seekAnswer { id, adopted: true }
+```
+
+If the proxy refuses the seek (`adopted: false`), the page offers Retry, which writes a new one.
 
 ### Component Layer (`public/components/`)
 
@@ -319,12 +347,15 @@ When the proxy is reached via WebRTC, a custom `WebRtcHlsLoader` is created and 
 sequenceDiagram
   participant HLS as HLS.js
   participant L as WebRtcHlsLoader
+  participant VS as viewing store
   participant P as WebRtcProxy
   participant DC as Data Channel
   participant PR as Proxy process
 
   HLS->>L: load(context, config, callbacks)
   Note over L: extract path from fake URL
+  L->>VS: untilAnswered(signal)
+  VS-->>L: the present seek is answered
   L->>P: proxy.fetch(path)
   P->>DC: send http.request { method, path, query, headers, bodyBytes }
   DC->>PR: JSON message
@@ -367,7 +398,7 @@ docker run -p 8080:8080 torrent-tv-server
 - **In-memory proxy registry** — proxy clients are ephemeral; after a server restart each is stored again when its tunnel reconnects (a `k1-` id only after its proof). No database needed.
 - **WebRTC instead of server-side relay** — once the P2P data channel is established, media data travels directly between the browser and the proxy. The server carries no streaming load.
 - **Metadata prefetch before codec probe** — the proxy pre-fetches the first 256 KB and last 2 MB of the file (MOOV atom location for MP4) before running ffprobe. This ensures codec detection succeeds without waiting for the full download. The browser polls `/api/sources/:key/stats` to show peer count, speed, and progress during this wait.
-- **Seek-to-position HLS** — when the user scrubs beyond the already-transcoded portion, the client creates a new transcode session from the seek position (`startPositionSeconds`) with shifted output timestamps (`-output_ts_offset`), so `video.currentTime` stays consistent with the original timeline.
+- **A seek is an intent, not a request** — when the viewer seeks, the page writes the position and a new random id into the store it shares with the proxy, and loads from that position once the proxy has answered that id. The session stays the same, and `video.currentTime` stays the time of the film.
 - **Alpine Docker base** — keeps the image small (~40 MB) and reduces the attack surface.
 
 ## License

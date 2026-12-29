@@ -11,6 +11,7 @@
 
 import { nextSeekHoldAsk } from "./picture-holds.js";
 import { carriesForecast } from "./readiness-gate.js";
+import { isSameChoice, namesChoice } from "./subtitle-start.js";
 
 /** How often a gate asks the proxy when nothing brings an ask forward. */
 const ASK_EVERY_MS = 1500;
@@ -33,7 +34,9 @@ export function observeReadiness({ gate, log, trace }) {
   /** The ask in hand: the request in flight, the scheduled one, or the one already answered (`answered`). */
   let ask = null;
   let waitsForTurn = false;
-  let report = { state: "none" };
+  let choice = { state: "none" };
+  /** The choice when the last request left. */
+  let askedChoice = choice;
   /** What the last forecast stated; null once an answer had none, undefined before the first. */
   let stated;
   /** The last measured parts of an answer, null until measured. `proxyMs` is that of a fresh forecast run. */
@@ -52,19 +55,14 @@ export function observeReadiness({ gate, log, trace }) {
     return from + Math.max(1, Math.ceil((dueAt - from) / CHECK_EVERY_MS)) * CHECK_EVERY_MS;
   }
 
-  /**
-   * Whether what the last forecast stated is that of another subtitle choice: it was asked for before the proxy answered
-   * the report of the current one, or it waits for a subtitle and the current choice needs none read.
-   */
+  /** Whether the last forecast was made with another subtitle choice, or waits for a subtitle no longer chosen. */
   function statedForAnotherChoice() {
-    return report.state === "reported" && stated.requestedAt < report.reportedAt ||
-      report.state === "none" && stated.subtitlePending;
+    return choice.state === "chosen" ? !namesChoice(choice, stated.subtitles) : isPending(stated.subtitles);
   }
 
   /** @returns {string | null} The first missing fact. */
   function missingFact() {
     if (stated === null) return "readiness-not-stated";
-    if (report.state === "reporting") return "subtitle-report-in-flight";
     if (stated && statedForAnotherChoice()) return "subtitle-choice-not-weighed";
     if (waitsForTurn) return "progress-read-ahead";
     if (stated?.unknown) return stated.unknown;
@@ -124,9 +122,16 @@ export function observeReadiness({ gate, log, trace }) {
       waitsForTurn = true;
     },
 
-    /** The request left. @param {number} at */
-    sent(at) {
+    /**
+     * The request left.
+     *
+     * @param {number} at
+     * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} [choiceThen] - The subtitle
+     *   choice at that moment, for a request made before this gate.
+     */
+    sent(at, choiceThen = choice) {
       waitsForTurn = false;
+      askedChoice = choiceThen;
       ask = { at, by: "in-flight", answered: false };
       forecastBeforeRequest = lastForecast;
     },
@@ -153,8 +158,7 @@ export function observeReadiness({ gate, log, trace }) {
       if (!carriesForecast(readiness)) return;
       // The answer that sees readiness is never a kept one, so only a fresh run's time at the proxy describes it.
       if (!readiness.stored && ownProxyMs !== null) proxyMs = ownProxyMs;
-      stated = { ...statedReadiness(readiness, timing?.statedAgeRangeMs), requestedAt: timing?.requestedAtMs,
-        subtitlePending: isPending(readiness.subtitles) };
+      stated = { ...statedReadiness(readiness, timing?.statedAgeRangeMs), subtitles: readiness.subtitles };
     },
 
     /** The next ask. @param {{ at: number, by: "cadence" | "stated-delay" | "read-retry" }} next */
@@ -162,22 +166,30 @@ export function observeReadiness({ gate, log, trace }) {
       ask = { at, by, answered: false };
     },
 
-    /** An event brought the ask forward. @param {{ at: number, by: "media-arrived" | "buffer-grown" | "subtitle-report-settled" }} event */
+    /** An event brought the ask forward. @param {{ at: number, by: "media-arrived" | "buffer-grown" | "subtitle-choice-written" }} event */
     woken({ at, by }) {
       ask = { at, by: "event", answered: false };
       if (!over) trace.event(TRACE_EVENTS[gate], { wokenBy: by });
     },
 
     /**
-     * Where the report of the current subtitle choice stands (`SubtitlePlayback.startSelection`).
+     * The current subtitle choice (`SubtitlePlayback.startSelection`).
      *
-     * @param {{ state: "none" | "reporting" | "reported" | "refused", reportedAt?: number }} next
-     * @returns {boolean} Whether it stands elsewhere than when last said.
+     * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} next
+     * @returns {boolean} Whether it is another than when last said.
      */
     subtitleReport(next) {
-      const changed = next.state !== report.state || next.reportedAt !== report.reportedAt;
-      report = { state: next.state, reportedAt: next.reportedAt };
+      const changed = !isSameChoice(next, choice);
+      choice = next;
       return changed;
+    },
+
+    /**
+     * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} next - The current choice.
+     * @returns {boolean} Whether it is another than when the last request left, so that the next answer can differ.
+     */
+    choiceWrittenSinceAsk(next) {
+      return !isSameChoice(next, askedChoice);
     },
 
     /** @param {number} now @returns {Observation} */

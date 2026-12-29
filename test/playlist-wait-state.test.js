@@ -126,3 +126,34 @@ test("a session whose playlist is still warming up is asked for again after wait
     assert.deepEqual(asked.slice(1).map((at, index) => at - asked[index]),
       [750, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3000]);
   });
+
+test("a lost connection ends the wait for the playlist", async () => {
+  const lost = Object.assign(new Error("Proxy connection lost."), { code: "TRANSPORT_LOST" });
+  const cancellation = new AbortController();
+  let requests = 0;
+  await assert.rejects(waitForHlsPlaylist("/playlist", { signal: cancellation.signal, fetchFn: async () => {
+    requests += 1;
+    // A wait that goes on is ended here, so that it fails below.
+    setImmediate(() => { cancellation.abort(); });
+    throw lost;
+  } }), lost);
+  assert.equal(requests, 1);
+});
+
+test("a request that fails over an open connection is asked again", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let requests = 0;
+  let isDone = false;
+  const waiting = waitForHlsPlaylist("/playlist", { fetchFn: async () => {
+    requests += 1;
+    if (requests === 1) throw new Error("the request was reset");
+    return new Response("#EXTM3U\n#EXTINF:4,\nsegment.m4s", { status: 200 });
+  } }).then(() => { isDone = true; });
+  for (let step = 0; step < 20 && !isDone; step += 1) {
+    t.mock.timers.tick(500);
+    await new Promise((resolve) => { setImmediate(resolve); });
+  }
+  assert.equal(isDone, true, "the wait goes on to the playlist");
+  await waiting;
+  assert.equal(requests, 2);
+});

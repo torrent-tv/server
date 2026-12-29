@@ -20,7 +20,7 @@ body size, with the path as it was requested (query included). Other paths SHALL
 
 #### Scenario: A stats request with the metadata-wait query writes a line (AC-13)
 - **GIVEN** the same setup
-- **WHEN** the page fetches `/api/sources/torrent%3Aabc/stats?fileIndex=0&consumer=viewer&generation=1` and it is
+- **WHEN** the page fetches `/api/sources/torrent%3Aabc/stats?fileIndex=0&consumer=viewer` and it is
   answered
 - **THEN** one debug line begins with that full path
 

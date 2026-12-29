@@ -24,7 +24,7 @@ const noStreams = () => ({ forwardLimitSeconds: null, streams: { video: null, au
 
 /**
  * The request path as the ledger and the proxy name it: without `consumer`
- * (it differs per viewer, not per request), with `generation`, capped.
+ * (it differs per viewer, not per request), capped.
  *
  * @param {string} path
  * @returns {string}

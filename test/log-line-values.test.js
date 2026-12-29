@@ -314,23 +314,32 @@ test("legacy wait trace lines remain readable at the fallback server route", BOU
 });
 
 const validClockTrace = { version: 2, producer: "browser", incarnation: TRACE_OWNER, sequence: 3, at: 200,
-  event: "clock", page: TRACE_OWNER, action: "frame-1", revision: 0, generation: 7, request: "request-1", epoch: "7", owner: "proxy",
+  event: "clock", page: TRACE_OWNER, action: "frame-1", revision: 0, seekId: "seek-a", request: "request-1", epoch: "7", owner: "proxy",
   receivedAt: 1000, captureStart: 1010, captureEnd: 1020, preparedAt: 1030, sentAt: 100, receiptAt: 200,
   ageMinMs: 10, ageMaxMs: 90 };
 
-test("actual evidence forwards a valid complete captured clock record without altering its brackets", BOUND, async t => {
+test("actual evidence forwards a valid complete captured clock record without altering its brackets",
+  { ...BOUND }, async t => {
   const msg = asTraceLine(validClockTrace);
   assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
 });
+
+test("actual evidence forwards a clock record of before the first seek, whose seek is null",
+  { ...BOUND }, async t => {
+    const msg = asTraceLine({ ...validClockTrace, seekId: null });
+    assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
+  });
 
 for (const [description, changes] of [
   ["negative monotonic capture", { receivedAt: -1000, captureStart: -990, captureEnd: -980, preparedAt: -970 }],
   ["forged numeric age", { ageMinMs: 11 }],
   ["unknown clock with numeric age", { epoch: "unknown" }],
   ["numeric age beside an unavailable reason", { reason: "clock-epoch" }],
-  ["missing complete clock scope", { revision: undefined, generation: undefined }],
+  ["missing complete clock scope", { revision: undefined, seekId: undefined }],
   ["missing frame revision", { revision: undefined }],
-  ["missing viewer generation", { generation: undefined }]
+  ["missing viewer seek", { seekId: undefined }],
+  ["a number as the viewer seek", { seekId: 7 }],
+  ["a viewing number beside the viewer seek", { generation: 7 }]
 ]) {
   test(`actual evidence rejects ${description} at the registry fallback instead of accepting a false clock record`,
     BOUND, async t => {
@@ -341,7 +350,8 @@ for (const [description, changes] of [
     });
 }
 
-test("actual evidence preserves a valid fractional monotonic epoch at the registry fallback", BOUND, async t => {
+test("actual evidence preserves a valid fractional monotonic epoch at the registry fallback",
+  { ...BOUND }, async t => {
   const msg = asTraceLine({ ...validClockTrace, epoch: "7.125" });
   assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
 });

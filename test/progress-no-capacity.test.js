@@ -14,7 +14,7 @@ import { observeReadiness } from "./fixtures/readiness-observation.js";
 // `outcome: "no-capacity"` on the progress request (torrent-tv/meta#539). The
 // page raises it as the opening's own refusal, and the start wait, the seek
 // hold and the stall wait move the viewer to another proxy. Every other `409`
-// still means a superseded generation.
+// is dropped.
 
 const REFUSAL_BODY = { outcome: "no-capacity", reason: "start-needs-more-room", figures: null };
 const refusal = () => new NoCapacityError(REFUSAL_BODY);
@@ -32,7 +32,7 @@ function sessionAnswering(response) {
   const asked = [];
   const session = new TorrentSession(() => {});
   session.activeProgressPoll = {
-    progressUrl: "https://proxy.invalid/api/transcode-sessions/session/progress?consumer=viewer&generation=0",
+    progressUrl: "https://proxy.invalid/api/transcode-sessions/session/progress?consumer=viewer",
     fetchFn: url => { asked.push(url); return Promise.resolve(response); }
   };
   return { session, asked };
@@ -45,6 +45,16 @@ test("a 409 progress answer that says no-capacity is raised as the opening's NoC
   assert.equal(asked.length, 1, "the refusal is read from the one answer, with no further request");
 });
 
+test("a no-capacity answer to a request for a session since replaced is dropped", async () => {
+  const { session } = sessionAnswering(null);
+  let answer;
+  session.activeProgressPoll.fetchFn = () => new Promise(resolve => { answer = resolve; });
+  const read = session.fetchActiveTranscodeProgress().then(progress => ({ progress }), error => ({ error: error.name }));
+  session.activeProgressPoll = { ...session.activeProgressPoll };
+  answer(answered(409, REFUSAL_BODY));
+  assert.deepEqual(await read, { progress: null });
+});
+
 test("a 409 progress answer on a second connection that says no-capacity is raised the same way", async () => {
   const { session } = sessionAnswering(null);
   const requested = [];
@@ -53,7 +63,7 @@ test("a 409 progress answer on a second connection that says no-capacity is rais
   assert.equal(requested.length, 1);
 });
 
-test("every other 409 progress answer is still dropped as a superseded generation", async () => {
+test("every other 409 progress answer is dropped and raises nothing", async () => {
   for (const body of [undefined, {}, { outcome: "output-unavailable" }, { outcome: "no-capacity-yet" }, null, "no-capacity"]) {
     const { session } = sessionAnswering(answered(409, body));
     assert.equal(await session.fetchActiveTranscodeProgress(), null, `409 with body ${JSON.stringify(body)}`);
@@ -311,9 +321,12 @@ test("with no proxy left that has not refused, the move restricts nothing", asyn
   assert.deepEqual(calledNames(harness, "#restrictProxiesToPool"), []);
 });
 
+/** A connection of the page: `own` is what the test looks at, and whatever else the page asks of it does nothing. */
+const connectionWith = (own) => new Proxy(own, { get: (fake, name) => (name === "then" ? undefined : fake[name] ?? (() => {})) });
+
 async function rotateRead(error) {
   const harness = newHarness({ error });
-  const trial = { identifyViewer() {}, close() { harness.closed = (harness.closed ?? 0) + 1; } };
+  const trial = connectionWith({ close() { harness.closed = (harness.closed ?? 0) + 1; } });
   const from = {};
   const Page = pageClass(["#rotationLive", "#rotateTransport"], {
     names: ["#rotation", "#proxy", "#cancelRequested", "#session", "#proxySelector", "#lastProxyDescriptor", "#videoElement", "#sleep",
@@ -349,7 +362,7 @@ test("any other failed probe on a second connection does not adopt it", async ()
   assert.equal(harness.adopted ?? 0, 0);
 });
 
-// --- the second connection hears the proxy's pushes from the moment it is named ---
+// --- the second connection hears the proxy's pushes from the moment it is open ---
 
 const adviceMessage = { type: "viewing-advice", sessionId: "session-1", requestedHeight: 720, requestedUrgent: false,
   minimumBufferSeconds: 0, servingVerdict: { verdict: "carrying" } };
@@ -358,7 +371,7 @@ const goneMessage = { type: "session-gone", sessionId: "session-1" };
 /** A second connection whose proxy pushes a message to it while the page proves it, before it is adopted. */
 async function rotateWithPush() {
   const harness = newHarness();
-  const trial = { identifyViewer() {}, close() {} };
+  const trial = connectionWith({});
   const from = {};
   const Page = pageClass(["#rotationLive", "#rotateTransport"], {
     names: ["#rotation", "#proxy", "#cancelRequested", "#session", "#proxySelector", "#lastProxyDescriptor", "#videoElement", "#sleep",
@@ -382,12 +395,12 @@ async function rotateWithPush() {
   return harness;
 }
 
-test("advice the proxy sends to a second connection after naming the viewer reaches the page before the connection is adopted", async () => {
+test("advice the proxy sends to a second connection reaches the page before the connection is adopted", async () => {
   const harness = await rotateWithPush();
   assert.deepEqual(calledNames(harness, "#onViewingAdvice").map(call => call.args[0]), [adviceMessage]);
 });
 
-test("a session-gone the proxy sends to a second connection after naming the viewer reaches the page before the connection is adopted", async () => {
+test("a session-gone the proxy sends to a second connection reaches the page before the connection is adopted", async () => {
   const harness = await rotateWithPush();
   assert.deepEqual(calledNames(harness, "#onSessionGone").map(call => call.args[0]), [goneMessage]);
 });

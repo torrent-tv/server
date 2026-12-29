@@ -1,0 +1,109 @@
+/**
+ * @file The proxy's side of the viewer's two stores, for the tests of the page (torrent-tv/meta#574, stage 3): a replica of
+ * `viewer.sync` and a store of `viewing.sync`, both made by the contract's own `createReader` and `createWriter`. One object
+ * is one process: a restarted proxy is a new object. It keeps no torrent and opens no connection of its own.
+ */
+
+import assert from "node:assert/strict";
+import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
+import { eventFrom, proxySource } from "./contract-events.js";
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+export class ViewingProcess {
+  /** Every seek that reached this process, in the order of arrival. */
+  seeks = [];
+  /** Every report that reached it, with the seek and the pause of that moment. */
+  reports = [];
+  /** What the first synchronization held, or null before it. */
+  first = null;
+  /** Whether a new seek is adopted as soon as it arrives. */
+  answers;
+  /** Whether its next facts are written in a form the contract refuses. */
+  spoils = false;
+  #writer;
+  #reader;
+  #onChange;
+
+  /**
+   * @param {{ id?: string, answers?: boolean, now?: () => number, onChange?: (facts: string[]) => void }} [options]
+   */
+  constructor({ id = "fake-proxy", answers = true, now = Date.now, onChange = () => {} } = {}) {
+    this.source = proxySource(id);
+    this.answers = answers;
+    this.#onChange = onChange;
+    this.#writer = createWriter({ type: "viewing.sync", log: () => {}, now });
+    this.#reader = createReader({
+      type: "viewer.sync", log: () => {}, now,
+      onChange: (facts) => { this.#changed(facts); },
+      onSynchronized: () => { this.first ??= this.facts; }
+    });
+  }
+
+  /** The viewer's facts as this process has them. */
+  get facts() { return clone(this.#reader.replica?.getValues() ?? {}); }
+
+  /** The seek it has, which a test needs before it can say anything about it. */
+  get seek() {
+    const { seek } = this.facts;
+    assert.ok(seek, "the viewer's seek is in no store this process has");
+    return seek;
+  }
+
+  /** The id of the viewer's store it reads. */
+  get viewing() { return this.#reader.subject; }
+
+  /** @param {{ send: (event: object) => void, close: () => void }} connection - The proxy's end of one control channel. */
+  connected(connection) {
+    const end = {
+      send: ({ type, subject, data }) => { connection.send(this.#spoiled(eventFrom(this.source, type, data, { subject }))); },
+      close: () => { connection.close(); }
+    };
+    this.#ends.set(connection, end);
+    this.#reader.connected(end);
+    this.#writer.attach(end);
+  }
+
+  disconnected(connection) {
+    const end = this.#ends.get(connection);
+    if (!end) return;
+    this.#ends.delete(connection);
+    this.#reader.disconnected(end);
+    this.#writer.detach(end);
+  }
+
+  receive(connection, event) {
+    const end = this.#ends.get(connection);
+    if (!end) return;
+    if (event.type.endsWith("viewer.sync")) this.#reader.receive(end, event);
+    else if (event.type.endsWith("viewing.sync")) this.#writer.receive(end, event);
+  }
+
+  /** Answers a seek, the present one unless `id` names another. */
+  answer({ id = this.seek.id, adopted = true, viewing = this.viewing } = {}) {
+    this.#writer.together(() => {
+      this.#writer.set("viewing", viewing);
+      this.#writer.set("seekAnswer", { id, adopted, ...(!adopted && { reason: "failed" }) });
+    });
+  }
+
+  close() {
+    for (const connection of [...this.#ends.keys()]) this.disconnected(connection);
+  }
+
+  #ends = new Map();
+
+  #changed(facts) {
+    const { seek, report, paused } = this.facts;
+    if (facts.includes("report")) this.reports.push({ ...report, seek, paused });
+    if (facts.includes("seek")) {
+      this.seeks.push(seek);
+      if (this.answers) this.answer();
+    }
+    this.#onChange(facts);
+  }
+
+  #spoiled(event) {
+    return this.spoils ? JSON.parse(JSON.stringify(event).replaceAll(String.raw`\"adopted\":true`, String.raw`\"adopted\":\"yes\"`)) : event;
+  }
+}

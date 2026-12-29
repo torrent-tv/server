@@ -20,14 +20,15 @@ import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { embeddedSubtitleIdentity, subtitleStartChoice } from "../public/domain/subtitle-start.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
 import { seeded } from "./fixtures/seeded-input.js";
-import { announceFilm, answer, fail, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
+import { announceFilm, answer, fail, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 /** One embedded text track, as the proxy's plan states it; no container default. */
 const PLAN = { subtitleTracks: [{ index: 0, textBased: true, language: "eng" }] };
 
-function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider discovery must not run in this check") } = {}) {
+function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider discovery must not run in this check"),
+  registerSourceOnProxy = async () => "source-key" } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const restore = installSubtitlePage({
     // Read through at call time, so the mocked timers are the ones used.
@@ -43,16 +44,21 @@ function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider dis
 
   const video = new FakeVideo();
   const transport = fakeTransport({ honoursAbort });
+  const viewing = fakeViewing();
   const pageSignal = new AbortController().signal;
   const logged = [];
+  /** What the choice was each time a wait for the one before it was told to look again. */
+  const waitEnds = [];
   const playback = new SubtitlePlayback({
     getVideoElement: () => video,
     getTransport: () => transport,
     getFiles: () => [{ name: "e1.mkv" }, { name: "e2.mkv" }],
-    registerSourceOnProxy: async () => "source-key",
+    registerSourceOnProxy,
     getAbortSignal: () => pageSignal,
     getConsumerId: () => "viewer-1",
-    logEvent: line => { logged.push(line); }
+    logEvent: line => { logged.push(line); },
+    viewing,
+    subtitleWaitMayEnd: () => { waitEnds.push(viewing.choice); }
   });
   playback.setPlan(PLAN);
   // One hook, in this order: the component is cleared while the fakes it
@@ -70,26 +76,23 @@ function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider dis
     await settle();
   }
   const currentTrack = () => video.textTracks[0];
-  return { video, transport, playback, logged, open, currentTrack };
+  return { video, transport, viewing, playback, logged, waitEnds, open, currentTrack };
 }
 
-test("one change listener serves every episode, and it reports the episode open now", async (t) => {
-  const { video, transport, open, currentTrack } = setUp(t);
+test("one change listener serves every episode, and it writes the choice for the episode open now", async (t) => {
+  const { video, viewing, open, currentTrack } = setUp(t);
   await open(0);
   await open(1);
   await open(0);
   await open(1);
   assert.equal(video.textTracks.changeListeners, 1, "a listener per file accumulates and answers for the file it was made for");
 
-  // The viewer switches the track on: the choice is reported for the file that
+  // The viewer switches the track on: the choice is written for the file that
   // is open, never for the one the listener was created under.
   currentTrack().mode = "showing";
   video.textTracks.fireChange();
   await settle();
-  const reported = transport.selections().at(-1);
-  assert.equal(reported.fileIndex, 1);
-  assert.equal(reported.trackIndex, 0);
-  assert.equal(reported.off, false);
+  assert.deepEqual(viewing.changes, [{ fileIndex: 1, trackIndex: 0 }]);
 });
 
 test("a seed answered after its file was left writes neither cues nor its read position into the next file", async (t) => {
@@ -213,7 +216,7 @@ test("leaving a file cancels its seed request, and the cancellation is not repor
   assert.deepEqual(warnings.filter((line) => line.includes("seed")), []);
 });
 
-// --- where the report of the viewer's current choice stands (torrent-tv/meta#261) ---------------------------------
+// --- the viewer's current choice, and the fact it is written as (torrent-tv/meta#261, torrent-tv/meta#574) ----------
 
 /** Two embedded tracks, the first the container's default, and the subtitle files beside the video. */
 const choicesWith = files => ({
@@ -222,11 +225,11 @@ const choicesWith = files => ({
 });
 
 /**
- * A file open with its default track recorded by the proxy, and the menu key of each other choice. `post(n)` is the n-th
- * report of a choice sent to the proxy; `files` are the subtitle files beside the video.
+ * A file open with its default track, and the menu key of each other choice. `chosen()` is what was written after the
+ * opening track; `files` are the subtitle files beside the video.
  */
 async function openWithChoices(t, { files = [5], ...options } = {}) {
-  const { video, transport, playback, logged } = setUp(t, options);
+  const { video, transport, viewing, playback, logged, waitEnds } = setUp(t, options);
   let keys = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { keys = event.detail.items.map(item => item.key); });
   playback.setPlan(choicesWith(files));
@@ -239,10 +242,6 @@ async function openWithChoices(t, { files = [5], ...options } = {}) {
   await loaded;
   video.loadTracks();
   await settle();
-  const post = at => transport.requests.filter(request => request.options.method === "POST")[at];
-  answer(post(0));
-  await settle();
-  assert.equal(playback.startSelection().state, "reported", "the opening track is recorded");
   const keyOf = suffix => keys.find(key => key.endsWith(suffix));
   /** The viewer's choice in the menu, then the `change` event the browser raises for the modes it set. */
   const choose = async (key) => {
@@ -251,79 +250,63 @@ async function openWithChoices(t, { files = [5], ...options } = {}) {
     video.textTracks.fireChange();
     await settle();
   };
-  return { video, transport, playback, post, logged, keyOf, choose, embedded: keyOf(":embedded:1"), opening: keyOf(":embedded:0"),
-    file: keyOf(":sidecar:5") };
+  return { video, transport, viewing, playback, logged, waitEnds, keyOf, choose, chosen: () => viewing.changes.slice(1),
+    embedded: keyOf(":embedded:1"), opening: keyOf(":embedded:0"), file: keyOf(":sidecar:5") };
 }
 
-test("the choice of another embedded track is being reported until the proxy answers it", async (t) => {
-  const { playback, embedded } = await openWithChoices(t);
-  playback.select(embedded);
-  await settle();
+test("the track a file opens with is written as the choice, and the start waits for it", async (t) => {
+  const { viewing, playback } = await openWithChoices(t);
 
-  const { state, fileIndex, trackIndex } = playback.startSelection();
-  assert.deepEqual({ state, fileIndex, trackIndex }, { state: "reporting", fileIndex: 0, trackIndex: 1 });
+  assert.deepEqual(viewing.changes, [{ fileIndex: 0, trackIndex: 0 }]);
+  assert.deepEqual(playback.startSelection(), { state: "chosen", fileIndex: 0, trackIndex: 0 });
 });
 
-test("the proxy's answer settles the choice of another embedded track with its moment", async (t) => {
-  const { playback, post, logged, embedded } = await openWithChoices(t);
-  playback.select(embedded);
-  await settle();
-  const askedAt = performance.now();
-  answer(post(1));
-  await settle();
-
-  const { state, trackIndex, reportedAt } = playback.startSelection();
-  assert.deepEqual({ state, trackIndex }, { state: "reported", trackIndex: 1 });
-  assert.ok(reportedAt >= askedAt, "the moment of this answer, not of the opening track's");
-  assert.match(logged.at(-1), /the proxy recorded the choice of embedded track 1/);
-});
-
-test("a refused report of another embedded track is refused, not awaited", async (t) => {
-  const { playback, post, logged, embedded } = await openWithChoices(t);
+test("the start waits for no track of a file whose source could not be registered", async (t) => {
   t.mock.method(console, "warn", () => {});
-  playback.select(embedded);
-  await settle();
-  answer(post(1), { status: 500 });
-  await settle();
+  const { viewing, playback } = setUp(t, { registerSourceOnProxy: async () => { throw new Error("no source"); } });
+  playback.setPlan(choicesWith([]));
+  await playback.loadForVideo(0);
 
-  const { state, trackIndex } = playback.startSelection();
-  assert.deepEqual({ state, trackIndex }, { state: "refused", trackIndex: 1 });
-  assert.match(logged.at(-1), /the proxy did not record the choice of embedded track 1; playback does not wait for it/);
+  assert.deepEqual(viewing.changes, [{ fileIndex: 0, trackIndex: 0 }, { off: true }]);
+  assert.deepEqual(playback.startSelection(), { state: "none" });
 });
 
-test("the answer for a choice the viewer has replaced does not settle the current one", async (t) => {
-  const { playback, post, embedded, opening } = await openWithChoices(t);
-  playback.select(embedded);
-  await settle();
-  playback.select(opening);
-  answer(post(1));
-  await settle();
+test("a wait for the choice is told to look again once for each change of it", async (t) => {
+  const { viewing, waitEnds, choose, embedded } = await openWithChoices(t);
+  await choose(embedded);
+  await choose(embedded);
 
-  const { state, trackIndex } = playback.startSelection();
-  assert.deepEqual({ state, trackIndex }, { state: "reporting", trackIndex: 0 });
+  assert.deepEqual(waitEnds, viewing.changes);
+});
+
+test("another embedded track is written as the choice at once, and the start waits for it", async (t) => {
+  const { playback, chosen, embedded } = await openWithChoices(t);
+  playback.select(embedded);
+
+  assert.deepEqual(chosen(), [{ fileIndex: 0, trackIndex: 1 }]);
+  assert.deepEqual(playback.startSelection(), { state: "chosen", fileIndex: 0, trackIndex: 1 });
 });
 
 for (const [name, key] of [["turning subtitles off", () => ""], ["choosing a subtitle file", choices => choices.file]]) {
-  test(`${name} leaves no report to wait for`, async (t) => {
+  test(`${name} leaves no track to wait for`, async (t) => {
     const choices = await openWithChoices(t);
     choices.playback.select(choices.embedded);
     await settle();
-    assert.equal(choices.playback.startSelection().state, "reporting");
+    assert.equal(choices.playback.startSelection().state, "chosen");
     choices.playback.select(key(choices));
     await settle();
-    assert.equal(choices.playback.startSelection().state, "none");
-    answer(choices.post(1));
-    await settle();
-    answer(choices.post(2));
-    await settle();
 
-    assert.equal(choices.playback.startSelection().state, "none", "nor does the proxy's answer make one");
+    assert.deepEqual(choices.playback.startSelection(), { state: "none" });
   });
 }
 
-// --- what the proxy is told of a choice (torrent-tv/meta#261) -----------------------------------------------------
+test("no choice is sent to the proxy as a request", async (t) => {
+  const { transport, choose, chosen, embedded, file } = await openWithChoices(t);
+  for (const key of [embedded, file, ""]) await choose(key);
 
-const told = ({ fileIndex, trackIndex, off }) => ({ fileIndex, trackIndex, off });
+  assert.equal(chosen().length, 3, "every choice is written");
+  assert.deepEqual(transport.selections(), []);
+});
 
 /** Announces the film, so that the file is offered, chooses it and lets it load. */
 async function chooseDownloaded({ video, playback, keyOf }, provider) {
@@ -336,13 +319,12 @@ async function chooseDownloaded({ video, playback, keyOf }, provider) {
 }
 
 for (const provider of ["opensubtitles", "jimaku"]) {
-  test(`a file downloaded from ${provider} after an embedded track is told as no subtitle of the torrent`, async (t) => {
+  test(`a file downloaded from ${provider} after an embedded track is written as no subtitle of the torrent`, async (t) => {
     const choices = await openWithChoices(t, { fetch: offering(provider) });
     await chooseDownloaded(choices, provider);
 
-    assert.ok(choices.post(1), "the choice of the downloaded file is told");
-    assert.deepEqual(told(choices.transport.selections()[1]), { fileIndex: 0, trackIndex: null, off: true });
-    assert.equal(choices.playback.startSelection().state, "none", "and no gate waits for it");
+    assert.deepEqual(choices.chosen(), [{ off: true }]);
+    assert.deepEqual(choices.playback.startSelection(), { state: "none" }, "and no gate waits for it");
   });
 }
 
@@ -360,23 +342,7 @@ test("after a file downloaded from a provider the next file opens with its defau
   assert.deepEqual([...video.textTracks].map(track => track.mode), ["disabled", "showing"]);
 });
 
-test("a subtitle file beside the video is told as that file of the torrent", async (t) => {
-  const { transport, playback, file } = await openWithChoices(t);
-  playback.select(file);
-  await settle();
-
-  assert.deepEqual(told(transport.selections()[1]), { fileIndex: 5, trackIndex: null, off: false });
-});
-
-test("subtitles turned off are told as no subtitle, with the video's own file", async (t) => {
-  const { transport, playback } = await openWithChoices(t);
-  playback.select("");
-  await settle();
-
-  assert.deepEqual(told(transport.selections()[1]), { fileIndex: 0, trackIndex: null, off: true });
-});
-
-test("turning subtitles off before any file is open tells the proxy nothing and leaves no report to wait for", async (t) => {
+test("turning subtitles off before any file is open asks the proxy nothing and leaves no track to wait for", async (t) => {
   const { transport, playback } = setUp(t);
   playback.select("");
   await settle();
@@ -385,67 +351,25 @@ test("turning subtitles off before any file is open tells the proxy nothing and 
   assert.equal(playback.startSelection().state, "none");
 });
 
-test("another subtitle file beside the video is told after the first", async (t) => {
-  const { transport, playback, keyOf } = await openWithChoices(t, { files: [5, 6] });
+test("another subtitle file beside the video is written after the first", async (t) => {
+  const { playback, chosen, keyOf } = await openWithChoices(t, { files: [5, 6] });
   for (const key of [keyOf(":sidecar:5"), keyOf(":sidecar:6")]) {
     playback.select(key);
     await settle();
   }
-  answer(transport.requests.findLast(request => request.options.method === "POST"));
-  await settle();
 
-  assert.deepEqual(transport.selections().slice(1).map(({ fileIndex }) => fileIndex), [5, 6]);
+  assert.deepEqual(chosen(), [{ fileIndex: 5, trackIndex: null }, { fileIndex: 6, trackIndex: null }]);
 });
 
-for (const [name, key] of [["an embedded track", choices => choices.embedded], ["a subtitle file", choices => choices.file],
-  ["no subtitles", () => ""]]) {
-  test(`the choice of ${name} in the menu is told once, with the track event it raises`, async (t) => {
+for (const [name, key, choice] of [["an embedded track", choices => choices.embedded, { fileIndex: 0, trackIndex: 1 }],
+  ["a subtitle file", choices => choices.file, { fileIndex: 5, trackIndex: null }], ["no subtitles", () => "", { off: true }]]) {
+  test(`the choice of ${name} in the menu is one change, with the track event it raises`, async (t) => {
     const choices = await openWithChoices(t);
     await choices.choose(key(choices));
-    answer(choices.post(1));
-    await settle();
 
-    assert.equal(choices.transport.selections().length, 2, "the opening track and this choice");
+    assert.deepEqual(choices.chosen(), [choice]);
   });
 }
-
-test("a track event after the proxy recorded the choice does not start its report again", async (t) => {
-  const { video, playback, post, embedded } = await openWithChoices(t);
-  playback.select(embedded);
-  await settle();
-  answer(post(1));
-  await settle();
-  video.textTracks.fireChange();
-  await settle();
-
-  assert.equal(playback.startSelection().state, "reported");
-});
-
-test("a choice the proxy refused is told again when the viewer makes it again", async (t) => {
-  const { transport, playback, post, embedded } = await openWithChoices(t);
-  t.mock.method(console, "warn", () => {});
-  playback.select(embedded);
-  await settle();
-  answer(post(1), { status: 500 });
-  await settle();
-  playback.select(embedded);
-  await settle();
-
-  assert.deepEqual(transport.selections().map(({ trackIndex }) => trackIndex), [0, 1, 1]);
-});
-
-test("the track event of a choice the proxy has already refused does not tell it again", async (t) => {
-  const { video, transport, playback, post, embedded } = await openWithChoices(t);
-  t.mock.method(console, "warn", () => {});
-  playback.select(embedded);
-  await settle();
-  answer(post(1), { status: 500 });
-  await settle();
-  video.textTracks.fireChange();
-  await settle();
-
-  assert.equal(transport.selections().length, 2, "the opening track and this choice");
-});
 
 for (const [name, key, line] of [
   ["a track", choices => choices.embedded, /^subtitles \{"code":"\w+","releaser":null\} remembered for the next episode$/],
@@ -459,42 +383,20 @@ for (const [name, key, line] of [
   });
 }
 
-for (const [last, keyOf, choice] of [
-  ["an embedded track", choices => choices.opening, { fileIndex: 0, trackIndex: 0, off: false }],
-  ["off", () => "", { fileIndex: 0, trackIndex: null, off: true }]
-]) {
-  test(`of two choices made while an earlier report is unanswered only the last, ${last}, is told`, async (t) => {
-    const choices = await openWithChoices(t);
-    const { transport, playback, post, embedded, file } = choices;
-    for (const key of [embedded, file, keyOf(choices)]) {
-      playback.select(key);
-      await settle();
-    }
-    assert.equal(transport.selections().length, 2, "the report of the first choice is unanswered");
-    answer(post(1));
-    await settle();
-    answer(post(2));
-    await settle();
-
-    assert.deepEqual(transport.selections().slice(1).map(told), [{ fileIndex: 0, trackIndex: 1, off: false }, choice]);
-  });
-}
-
-test("a choice made again after another one is told again", async (t) => {
-  const { transport, playback, post, embedded, opening } = await openWithChoices(t);
-  for (const [at, key] of [[1, embedded], [2, opening]]) {
+test("a choice made again after another one is written again", async (t) => {
+  const { viewing, playback, embedded, opening } = await openWithChoices(t);
+  for (const key of [embedded, opening]) {
     playback.select(key);
-    await settle();
-    answer(post(at));
     await settle();
   }
 
-  assert.deepEqual(transport.selections().map(({ trackIndex }) => trackIndex), [0, 1, 0]);
+  assert.deepEqual(viewing.changes.map(({ trackIndex }) => trackIndex), [0, 1, 0]);
 });
 
 for (const [name, opened] of [["the next file", 1], ["the same file opened again", 0]]) {
-  test(`the same choice in ${name} is told for that file`, async (t) => {
-    const { video, transport, playback, post } = await openWithChoices(t);
+  test(`the same choice in ${name} is written into the store of that file`, async (t) => {
+    const { video, transport, viewing, playback, chosen } = await openWithChoices(t);
+    viewing.openFile();
     const loaded = playback.loadForVideo(opened);
     await settle();
     answer(transport.requests.findLast(request => /&fileIndex=5$/.test(request.url)), { body: vtt("from a file") });
@@ -502,8 +404,7 @@ for (const [name, opened] of [["the next file", 1], ["the same file opened again
     video.loadTracks();
     await settle();
 
-    assert.ok(post(1), "the opened file's choice is told");
-    assert.deepEqual(told(transport.selections()[1]), { fileIndex: opened, trackIndex: 0, off: false });
+    assert.deepEqual(chosen(), [{ fileIndex: opened, trackIndex: 0 }]);
   });
 }
 
@@ -511,7 +412,7 @@ for (const [name, opened] of [["the next file", 1], ["the same file opened again
 
 /** A file whose tracks are in the menu and have not loaded, over `plan`; the subtitle files beside it are `files`. */
 async function openUnloaded(t, plan, files = []) {
-  const { video, transport, playback } = setUp(t);
+  const { video, transport, viewing, playback } = setUp(t);
   let keys = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { keys = event.detail.items.map(item => item.key); });
   playback.setPlan(plan);
@@ -523,7 +424,7 @@ async function openUnloaded(t, plan, files = []) {
   }
   await loaded;
   const modes = () => [...video.textTracks].map(track => track.mode);
-  return { video, transport, playback, modes, select: suffix => playback.select(keys.find(key => key.endsWith(suffix))) };
+  return { video, transport, viewing, playback, modes, select: suffix => playback.select(keys.find(key => key.endsWith(suffix))) };
 }
 
 /** Two embedded tracks, none of them the container's default. */
@@ -539,44 +440,26 @@ test("the subtitles key pressed before any track has loaded turns on the one the
   assert.deepEqual(modes(), ["disabled", "showing"]);
 });
 
-test("a track chosen before it has loaded is shown once it has, and its report is still awaited",
-  async (t) => {
-    const { video, transport, playback, modes, select } = await openUnloaded(t, NO_DEFAULT);
-    select(":embedded:1");
-    video.loadTracks();
-    await settle();
-    assert.deepEqual(modes(), ["disabled", "showing"]);
-    assert.equal(playback.startSelection().state, "reporting");
-    video.textTracks.fireChange();
-    await settle();
-    answer(transport.requests.find(request => request.options.method === "POST"));
-    await settle();
-
-    const { state, trackIndex } = playback.startSelection();
-    assert.deepEqual({ state, trackIndex }, { state: "reported", trackIndex: 1 });
-    assert.equal(transport.selections().length, 1);
-  });
-
-test("a track whose report was refused before it has loaded is shown and not told again when it loads", async (t) => {
-  t.mock.method(console, "warn", () => {});
-  const { video, transport, playback, modes, select } = await openUnloaded(t, NO_DEFAULT);
+test("a track chosen before it has loaded is shown once it has, and the choice stays the one written", async (t) => {
+  const { video, viewing, playback, modes, select } = await openUnloaded(t, NO_DEFAULT);
   select(":embedded:1");
-  await settle();
-  answer(transport.requests.find(request => request.options.method === "POST"), { status: 500 });
-  await settle();
+  const chosen = { fileIndex: 0, trackIndex: 1 };
+  assert.deepEqual(viewing.changes, [chosen], "written before the track has loaded");
   video.loadTracks();
   await settle();
-
   assert.deepEqual(modes(), ["disabled", "showing"]);
-  assert.equal(transport.selections().length, 1);
-  assert.equal(playback.startSelection().state, "refused");
+  video.textTracks.fireChange();
+  await settle();
+
+  assert.deepEqual(viewing.changes, [chosen]);
+  assert.deepEqual(playback.startSelection(), { state: "chosen", ...chosen });
 });
 
-for (const [name, chosen, shown, state] of [
-  ["another embedded track", ":embedded:1", ["disabled", "showing", "disabled"], "reporting"],
-  ["a subtitle file", ":sidecar:5", ["disabled", "disabled", "showing"], "none"]
+for (const [name, chosen, shown, state, options] of [
+  ["another embedded track", ":embedded:1", ["disabled", "showing", "disabled"], "chosen"],
+  ["a subtitle file", ":sidecar:5", ["disabled", "disabled", "showing"], "none", {}]
 ]) {
-  test(`the container's default track that finishes loading after the viewer chose ${name} stays off`,
+  test(`the container's default track that finishes loading after the viewer chose ${name} stays off`, options,
     async (t) => {
       const { video, playback, modes, select } = await openUnloaded(t, choicesWith([5]), [5]);
       select(chosen);
@@ -618,22 +501,14 @@ test("a track turned on in the browser's own controls right after both had loade
   assert.deepEqual(modes(), ["disabled", "showing"]);
 });
 
-/** Gives the proxy's answer to every report of a choice; each is sent once the one before it has been answered. */
-async function answerReports(transport) {
-  for (let at = 0; at < transport.selections().length; at += 1) {
-    answer(transport.requests.filter(request => request.options.method === "POST")[at]);
-    await settle();
-  }
-}
-
 /** Two embedded tracks that differ in their number only: of one language without a title, or without a language. */
 const alike = language => ({ subtitleTracks: [0, 1].map(index => ({ index, textBased: true, language })) });
 
 for (const [tracks, language] of [["of one language without a title", "eng"], ["without a language", undefined]]) {
   for (const [before, chosen] of [[0, 1], [1, 0]]) {
-    test(`of two tracks ${tracks} only track ${chosen}, chosen last before they have loaded, is shown and reported`,
+    test(`of two tracks ${tracks} only track ${chosen}, chosen last before they have loaded, is shown and written last`,
       async (t) => {
-        const { video, transport, playback, modes, select } = await openUnloaded(t, alike(language));
+        const { video, viewing, playback, modes, select } = await openUnloaded(t, alike(language));
         select(`:embedded:${before}`);
         select(`:embedded:${chosen}`);
         video.loadTracks();
@@ -641,28 +516,26 @@ for (const [tracks, language] of [["of one language without a title", "eng"], ["
         mock.timers.tick(0);
         const shown = [0, 1].map(index => index === chosen ? "showing" : "disabled");
         assert.deepEqual(modes(), shown);
-        const awaited = playback.startSelection();
-        assert.deepEqual([awaited.state, awaited.trackIndex], ["reporting", chosen]);
-        await answerReports(transport);
+        video.textTracks.fireChange();
+        await settle();
 
-        const recorded = playback.startSelection();
-        assert.deepEqual([recorded.state, recorded.trackIndex], ["reported", chosen]);
         assert.deepEqual(modes(), shown);
+        assert.deepEqual(viewing.changes, [before, chosen].map(trackIndex => ({ fileIndex: 0, trackIndex })));
+        assert.deepEqual(playback.startSelection(), { state: "chosen", fileIndex: 0, trackIndex: chosen });
       });
   }
 }
 
-test("a track without a language chosen again after it has loaded is told once", async (t) => {
-  const { video, transport, playback, modes, select } = await openUnloaded(t, alike(undefined));
+test("a track without a language chosen again after it has loaded is one change", async (t) => {
+  const { video, viewing, modes, select } = await openUnloaded(t, alike(undefined));
   select(":embedded:0");
   video.loadTracks();
   await settle();
   assert.deepEqual(modes(), ["showing", "disabled"]);
   select(":embedded:0");
-  await answerReports(transport);
+  await settle();
 
-  assert.equal(transport.selections().length, 1);
-  assert.equal(playback.startSelection().state, "reported");
+  assert.deepEqual(viewing.changes, [{ fileIndex: 0, trackIndex: 0 }]);
 });
 
 // --- a choice made in the browser's own controls: a mode and its `change`, no menu ---
@@ -750,18 +623,19 @@ async function load(element) {
 /**
  * The next file with the same tracks, opened after the viewer chose `chosen` in the file before; none of its tracks has
  * loaded. `answerFile` gives the proxy's answer for a subtitle file, by default the file itself, and `failFile` ends its
- * request without one; `toldHere` is what the proxy was told of this file.
+ * request without one; `writtenHere` is what was written as the choice in this file.
  */
 async function openNextAlike(t, plan, chosen, files = []) {
   const opened = await openUnloaded(t, plan, files);
-  const { video, transport, playback, select } = opened;
+  const { video, transport, viewing, playback, select } = opened;
   video.loadTracks();
   await settle();
   mock.timers.tick(0);
   select(chosen);
   video.textTracks.fireChange();
-  await answerReports(transport);
-  const toldBefore = transport.selections().length;
+  await settle();
+  const writtenBefore = viewing.changes.length;
+  viewing.openFile();
   void playback.loadForVideo(1);
   await settle();
   const requestOf = file => transport.requests.findLast(request => request.url.endsWith(`&fileIndex=${file}`));
@@ -773,39 +647,34 @@ async function openNextAlike(t, plan, chosen, files = []) {
     fail(requestOf(file));
     await settle();
   };
-  return { ...opened, answerFile, failFile, toldHere: () => transport.selections().slice(toldBefore).map(told) };
+  return { ...opened, answerFile, failFile, writtenHere: () => viewing.changes.slice(writtenBefore) };
 }
 
-const FIRST_TOLD = [{ fileIndex: 1, trackIndex: 0, off: false }];
+const FIRST_WRITTEN = [{ fileIndex: 1, trackIndex: 0 }];
 
 for (const chosen of [0, 1]) {
   for (const order of [[0, 1], [1, 0]]) {
-    test(`track ${chosen} of two alike chosen, the next file shows and tells the first only: loaded ${order.join(", ")}`, async (t) => {
-      const { video, transport, modes, toldHere } = await openNextAlike(t, alike("eng"), `:embedded:${chosen}`);
+    test(`track ${chosen} of two alike chosen, the next file shows and writes the first only: loaded ${order.join(", ")}`, async (t) => {
+      const { video, modes, writtenHere } = await openNextAlike(t, alike("eng"), `:embedded:${chosen}`);
       const elements = [...video.elements];
       for (const index of order) await load(elements[index]);
       video.textTracks.fireChange();
-      await answerReports(transport);
+      await settle();
 
       assert.deepEqual(modes(), ["showing", "disabled"]);
-      assert.deepEqual(toldHere(), FIRST_TOLD);
+      assert.deepEqual(writtenHere(), FIRST_WRITTEN);
     });
   }
 }
 
 test("the start waits for the first of two tracks alike, and for no other once both have loaded", async (t) => {
-  const { video, transport, playback } = await openNextAlike(t, alike("eng"), ":embedded:1");
-  const awaited = () => {
-    const { state, trackIndex } = playback.startSelection();
-    return [state, trackIndex];
-  };
-  assert.deepEqual(awaited(), ["reporting", 0], "before any track has loaded");
+  const { video, playback } = await openNextAlike(t, alike("eng"), ":embedded:1");
+  const first = { state: "chosen", fileIndex: 1, trackIndex: 0 };
+  assert.deepEqual(playback.startSelection(), first, "before any track has loaded");
   video.loadTracks();
   await settle();
-  assert.deepEqual(awaited(), ["reporting", 0]);
-  await answerReports(transport);
 
-  assert.deepEqual(awaited(), ["reported", 0]);
+  assert.deepEqual(playback.startSelection(), first);
 });
 
 /** An embedded track, not the container's default, and the subtitle files beside the video. */
@@ -822,7 +691,7 @@ for (const [name, chosen, declared, headers] of [
   for (const fileFirst of [true, false]) {
     test(`of an embedded track and a subtitle file alike only the track is shown ${name}, the file loaded ${fileFirst ? "first" : "last"}`,
       async (t) => {
-        const { video, transport, modes, answerFile, toldHere } =
+        const { video, modes, answerFile, writtenHere } =
           await openNextAlike(t, beside("eng", [[5, declared]]), chosen, [5]);
         const [embedded] = video.elements;
         if (!fileFirst) await load(embedded);
@@ -830,27 +699,27 @@ for (const [name, chosen, declared, headers] of [
         if (fileFirst) await load(embedded);
         mock.timers.tick(0);
         video.textTracks.fireChange();
-        await answerReports(transport);
+        await settle();
 
         assert.deepEqual(modes(), ["showing", "disabled"]);
-        assert.deepEqual(toldHere(), FIRST_TOLD);
+        assert.deepEqual(writtenHere(), FIRST_WRITTEN);
       });
   }
 }
 
 for (const chosen of [5, 6]) {
-  test(`file ${chosen} of two subtitle files alike chosen, the next file shows and tells the first only`, async (t) => {
-    const { video, transport, playback, modes, answerFile, toldHere } =
+  test(`file ${chosen} of two subtitle files alike chosen, the next file shows and writes the first only`, async (t) => {
+    const { video, playback, modes, answerFile, writtenHere } =
       await openNextAlike(t, beside("ger", [[5, "en"], [6, "en"]], { isDefault: true }), `:sidecar:${chosen}`, [5, 6]);
     await load(video.elements[0]);
     await answerFile(5);
     await answerFile(6);
     mock.timers.tick(0);
     video.textTracks.fireChange();
-    await answerReports(transport);
+    await settle();
 
     assert.deepEqual(modes(), ["disabled", "showing", "disabled"]);
-    assert.deepEqual(toldHere(), [{ fileIndex: 5, trackIndex: null, off: false }]);
+    assert.deepEqual(writtenHere(), [{ fileIndex: 5, trackIndex: null }]);
     assert.equal(playback.startSelection().state, "none", "the start waits for no embedded track");
   });
 }
@@ -858,7 +727,7 @@ for (const chosen of [5, 6]) {
 // --- a subtitle file of the remembered language and title that cannot be shown (torrent-tv/meta#261) ---
 
 const refuse = file => ({ answerFile }) => answerFile(file, { status: 422, body: "" });
-const FILE_6_TOLD = { fileIndex: 6, trackIndex: null, off: false };
+const FILE_6_WRITTEN = { fileIndex: 6, trackIndex: null };
 
 /**
  * The next file with an embedded track of another language, the container's default, which has loaded, and four subtitle
@@ -878,9 +747,9 @@ for (const [what, end] of [
   ["whose fetch fails", ({ failFile }) => failFile(5)],
   ["that is no WebVTT", ({ answerFile }) => answerFile(5, { body: "<html></html>" })]
 ]) {
-  test(`after a subtitle file ${what} the next one alike is shown and told, and none after it`, async (t) => {
+  test(`after a subtitle file ${what} the next one alike is shown and written, and none after it`, async (t) => {
     const opened = await openNextWithFiles(t);
-    const { video, transport, modes, answerFile, toldHere } = opened;
+    const { video, modes, answerFile, writtenHere } = opened;
     await end(opened);
     await answerFile(6);
     video.textTracks.fireChange();
@@ -890,10 +759,10 @@ for (const [what, end] of [
     assert.deepEqual(modes(), shown);
     mock.timers.tick(0);
     video.textTracks.fireChange();
-    await answerReports(transport);
+    await settle();
 
     assert.deepEqual(modes(), shown);
-    assert.deepEqual(toldHere(), [FILE_6_TOLD]);
+    assert.deepEqual(writtenHere(), [FILE_6_WRITTEN]);
   });
 }
 
@@ -905,10 +774,10 @@ test("the last subtitle file alike is shown when every one before it is refused"
   mock.timers.tick(0);
 
   assert.deepEqual(opened.modes(), ["disabled", "disabled", "showing"]);
-  assert.deepEqual(opened.toldHere(), [{ fileIndex: 7, trackIndex: null, off: false }]);
+  assert.deepEqual(opened.writtenHere(), [{ fileIndex: 7, trackIndex: null }]);
 });
 
-test("nothing is shown, told or waited for when every subtitle file alike is refused", async (t) => {
+test("nothing is shown, written or waited for when every subtitle file alike is refused", async (t) => {
   const opened = await openNextWithFiles(t);
   for (const file of [5, 6, 7]) await refuse(file)(opened);
   mock.timers.tick(0);
@@ -916,13 +785,13 @@ test("nothing is shown, told or waited for when every subtitle file alike is ref
   await settle();
 
   assert.deepEqual(opened.modes(), ["disabled", "disabled"]);
-  assert.deepEqual(opened.toldHere(), []);
+  assert.deepEqual(opened.writtenHere(), []);
   assert.equal(opened.playback.startSelection().state, "none");
 });
 
 for (const [name, choose, embeddedMode, choice] of [
-  ["chose the embedded track", ({ select }) => select(":embedded:0"), "showing", { fileIndex: 1, trackIndex: 0, off: false }],
-  ["turned subtitles off", ({ playback }) => playback.select(""), "disabled", { fileIndex: 1, trackIndex: null, off: true }]
+  ["chose the embedded track", ({ select }) => select(":embedded:0"), "showing", { fileIndex: 1, trackIndex: 0 }],
+  ["turned subtitles off", ({ playback }) => playback.select(""), "disabled", { off: true }]
 ]) {
   test(`a viewer who ${name} before a subtitle file alike has loaded keeps that choice`, async (t) => {
     const opened = await openNextWithFiles(t);
@@ -932,10 +801,10 @@ for (const [name, choose, embeddedMode, choice] of [
     await opened.answerFile(6);
     await opened.answerFile(7);
     mock.timers.tick(0);
-    await answerReports(opened.transport);
+    await settle();
 
     assert.deepEqual(opened.modes(), [embeddedMode, "disabled", "disabled", "disabled"]);
-    assert.deepEqual(opened.toldHere(), [choice]);
+    assert.deepEqual(opened.writtenHere(), [choice]);
   });
 
   test(`a viewer who ${name} right after a subtitle file alike was shown keeps that choice`, async (t) => {
@@ -947,10 +816,10 @@ for (const [name, choose, embeddedMode, choice] of [
     opened.video.textTracks.fireChange();
     await opened.answerFile(7);
     mock.timers.tick(0);
-    await answerReports(opened.transport);
+    await settle();
 
     assert.deepEqual(opened.modes(), [embeddedMode, "disabled", "disabled", "disabled"]);
-    assert.deepEqual(opened.toldHere(), [FILE_6_TOLD, choice]);
+    assert.deepEqual(opened.writtenHere(), [FILE_6_WRITTEN, choice]);
   });
 }
 
@@ -1065,10 +934,10 @@ test("no subtitle file is shown beside an embedded track alike, whichever of the
   await opened.answerFile(7);
   mock.timers.tick(0);
   opened.video.textTracks.fireChange();
-  await answerReports(opened.transport);
+  await settle();
 
   assert.deepEqual(opened.modes(), ["showing", "disabled", "disabled"]);
-  assert.deepEqual(opened.toldHere(), FIRST_TOLD);
+  assert.deepEqual(opened.writtenHere(), FIRST_WRITTEN);
 });
 
 // --- the work on many embedded tracks stays in proportion to their number (torrent-tv/meta#584) ---
@@ -1139,7 +1008,8 @@ function manyPages(t) {
       registerSourceOnProxy: async () => "source-key",
       getAbortSignal: () => new AbortController().signal,
       getConsumerId: () => "viewer-1",
-      logEvent: () => {}
+      logEvent: () => {},
+      viewing: fakeViewing()
     });
     let fileIndex = 0;
     /** Opens the next file on the same page. */

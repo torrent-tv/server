@@ -312,8 +312,6 @@ function processForRequest(path) {
   if (/\/api\/sources\/[^/]+\/stats(?:\?|$)/.test(path)) return "A5";
   if (path === "/api/playback-plan") return "A12";
   if (/\/api\/transcode-sessions(?:\?|$)/.test(path)) return "B1";
-  if (/\/api\/transcode-sessions\/[^/]+\/net-report(?:\?|$)/.test(path)) return "B2";
-  if (/\/api\/transcode-sessions\/[^/]+\/seek(?:\?|$)/.test(path)) return "B4";
   // Each line from its first "/transcode/", which reaches every ending a later one reaches. A line keeps its
   // terminator, so `$` still means the end of the path.
   const transcodeLines = path.match(/\/transcode\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]?/g) ?? [];

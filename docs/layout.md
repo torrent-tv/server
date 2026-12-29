@@ -11,8 +11,24 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 - `components/loading/loading.js` — the playback flow: transport orchestration,
   per-stream codec decisions, and the local-network permission steps.
 - `domain/actual-action-trace.js` — the opt-in bridge from existing input, frame, overlay and request owners to the shared versioned [actual evidence](actual-action-evidence.md). It does not decide readiness or playback.
+- `domain/viewing-store.js` — what the viewer wants of the open file (`file`, `seek`,
+  `paused`, `picture`, `subtitles`, `report`), in one store the proxy reads
+  (`viewer.sync`), and the proxy's answer to the present seek (`viewing.sync`). It
+  is the one owner of the present seek and of its state: waiting, answered or
+  refused. `whenAnswered` is for the start of a session and an attempt of a
+  reconnect, `untilAnswered` for the hls.js loader. `loading.js` opens it with the
+  file and closes it when the viewer leaves the file; an error screen, a lost
+  connection and Retry keep it, so the next proxy reads the same facts from it.
+  Log lines: `[seek] waits`, `[seek] wait … ended=`, `[seek] unanswered`.
+- `domain/seek-position.js` — the order of a seek: stop the loading, write the seek
+  and a report, wait for the answer, report again, load at the new place.
+- `domain/net-report.js` — writes `report` and `picture` into the store, and sends
+  each measured transfer as `link.sample`. While the element has no picture of an
+  opening, a seek or a rebuilt media source, the report gives that place
+  (`ReportedPlace`).
 - `domain/torrent-session.js` — proxy registration, playback plan, HLS start.
-  Seeking is server-side: the page does not restart its session to seek.
+  Seeking is server-side: the page does not restart its session to seek. A session
+  is started once the present seek is answered.
 - `domain/hls-player.js` — the hls.js wrapper.
 - `domain/webrtc-hls-loader.js` — the loader hls.js gets every playlist and
   fragment through. It asks `domain/proxy-playlist.js` or
@@ -54,9 +70,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   even when another predecessor is unknown; a prepared hold-free seek does not
   charge its background report. A reconnect keeps the original pending action
   and renews its observation after the retained player resumes or the source
-  is rebuilt. An interrupted necessary seek report is restated on the new
-  connection, or settled by a successful new output at its target; a late
-  reply from the old attempt cannot settle it. C6 encloses a seek and C6a measures
+  is rebuilt. A seek is the same one over a reconnect: its answer settles it on
+  whichever connection it comes, or a successful new output at its target does; the
+  answer to another seek cannot. C6 encloses a seek and C6a measures
   only the applicable post-playing tail, never additional work. When the
   remaining service is observed independently after all current prerequisites
   are met, matching uninterrupted playing-to-frame observations in the
@@ -67,7 +83,7 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   track, quality, transport or decoder discontinuity invalidates the pending
   service; unknown work still prevents an end-to-end point.
 - `domain/frame-forecast-evidence.js` scopes file, source and progress answers
-  to one action, attempt, transport and monotonic request order. The loading
+  to one action, attempt, transport, seek and monotonic request order. The loading
   owner and `domain/torrent-session.js` share this reader, accepting an
   unavailable answer only for the current attempt and never revising an
   active endpoint from an earlier source phase. Capture identity and the
@@ -99,21 +115,22 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   asks `POST /api/proxy-clients/seen` about the proxy in hand and, when the server
   does not see it, sends it `link.tunnel-unseen` (`WebRtcProxy.reportTunnelUnseen`).
 - `domain/request-demand.js` — the page's request ledger: `ProxyTransport.fetch`
-  opens and closes each request (id, attempt, link, bytes, outcome), and
+  opens and closes each request (id, attempt, link, bytes, outcome), one that
+  is aborted in the step that aborts it, and
   `inFlightStreamsOf` reads the hls.js stream states, the audio stream's waits
   `WAITING_INIT_PTS` and `WAITING_TRACK` among them (a stopped stream carries
   `stoppedFor` while `SeekPosition.restating` holds, during a seek's
   restatement); the net report sends both as `requestDemand` at the append
-  snapshot moment. A seek also sends a net report in the step that sends the
-  `/seek`, before the page waits for the answer (`SeekPosition.move`'s
-  `announced`), so the proxy reads the raised generation's demand before any
-  request of it, and another at the proxy's `/seek` answer, before `startLoad`
-  (`restated`).
+  snapshot moment. A seek also writes a report in the step that writes the seek,
+  before the page waits for the answer (`SeekPosition.move`'s `announced`), so the
+  proxy reads the demand of the new place before any request of it, and another
+  once the proxy has adopted the seek, before `startLoad` (`restated`).
 - `components/loading/loading.js` moves the viewer to another proxy when the
   proxy answers a progress request `409` with `outcome: "no-capacity"` during
   the start wait, a seek hold or a stall (`#moveToAnotherProxy`): the file is
   opened again at the position it stands at, with every proxy that refused
-  left out. With no other proxy that can serve it, or while the file cannot be
+  left out. A refusal of a progress request made before the present seek is
+  dropped. With no other proxy that can serve it, or while the file cannot be
   opened again (a rebuild or a playback task is running), the wait goes on
   asking. A proxy that answers the registration of the torrent
   (`POST /api/sources`) with the same `409` is left too (`#registerTorrent`):
@@ -134,14 +151,12 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 
 - `components/loading/SubtitlePlayback.js` — subtitle track elements, sidecar
   loading, embedded cue delivery, reconnect subscription, the remembered
-  subtitle choice, the report of the current choice (while it is an embedded
-  track, the start of playback and a seek's hold wait for it,
-  `domain/subtitle-start.js`; it tells `loading.js` when the choice becomes off
-  or a file, which releases a ready answer that only the page refused, and when
-  the report of the current choice settles, after which a gate refused for
-  subtitles asks again), the choice last told in the file, off included, told
-  again after a reconnect that keeps the player, once the proxy has answered the file (`TorrentSession.restateFile`),
-  and the single subtitle menu. Within a file the choice
+  subtitle choice, the current choice written into the viewer's store, off
+  included (while it is an embedded track, the start of playback and a seek's
+  hold wait for an answer that names it, `domain/subtitle-start.js`; it tells
+  `loading.js` when the choice changes: off or a file releases a ready answer
+  that only the page refused, another track makes a gate refused for subtitles
+  ask again), and the single subtitle menu. Within a file the choice
   is the track itself; its language and title only open the next file, with the
   first embedded track that has both, else the first such subtitle file that
   loads (`subtitleStartChoice`). It is the only

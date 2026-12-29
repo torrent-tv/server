@@ -195,6 +195,20 @@ async function waitingRequests({ proxy, media, control }) {
 }
 
 const probe = (seq, source = PROXY) => eventFrom(source, "link.probe", { sentAt: 1, seq });
+/** A connection with two such probes on both channels, 500 ms apart, a request that waits on each, and what the page made of it. */
+async function probed(t, wait, seqOf) {
+  const scene = Object.assign(await connect(t), { verdicts: [] });
+  scene.proxy.onDeliveryStalled = () => { scene.verdicts.push("stalled"); };
+  scene.proxy.onConnectionLost = () => { scene.verdicts.push("lost"); };
+  const waiting = await waitingRequests(scene);
+  for (const seq of [1, 2]) {
+    scene.media.receive(seqOf(seq));
+    scene.control.receive(seqOf(seq));
+    await wait(500);
+  }
+  return { scene, waiting, seenOf: (channel) => lastReport(channel)?.seen };
+}
+
 const lastReport = (channel) => eventsOf(channel.sent, "link.report").at(-1)?.data;
 
 // Each message would end, fill or fail the waiting request `id`, or count as a probe, if it were used.
@@ -352,24 +366,27 @@ for (const [name, seqOf, seen] of [
   ["with one seq, which count once,", () => probe(1), 1],
   ["whose second is older than the first", (seq) => probe(3 - seq), 2]
 ]) {
-  // Two probes give a connection its rhythm, and a silence longer than the rhythm is judged. Without a rhythm nothing is.
-  test(`probes ${name} start no silence watch of either connection`, BOUND, async (t) => {
+  // Two probes give a connection its rhythm, and a delivery later than the rhythm is stalled. Without a rhythm no delivery is
+  // late, and only the 60 s in which nothing arrives end the connection.
+  test(`probes ${name} make no delivery late, and nothing is lost within 55 s`, BOUND, async (t) => {
     const wait = fakeClock(t);
-    const scene = await connect(t);
-    let stalled = 0;
-    scene.proxy.onDeliveryStalled = () => { stalled += 1; };
-    const waiting = await waitingRequests(scene);
-    for (const seq of [1, 2]) {
-      scene.media.receive(seqOf(seq));
-      scene.control.receive(seqOf(seq));
-      await wait(500);
-    }
-    for (let step = 0; step < 130; step += 1) await wait(500);
-    assert.equal(stalled, 0);
+    const { scene, waiting, seenOf } = await probed(t, wait, seqOf);
+    for (let step = 0; step < 110; step += 1) await wait(500);
+    assert.deepEqual(scene.verdicts, []);
     assert.deepEqual([waiting.media.outcome.ended, waiting.control.outcome.ended], [null, null]);
-    assert.deepEqual(lastReport(scene.media)?.seen, seen ? { proxy: seen } : {});
-    assert.deepEqual(lastReport(scene.control)?.seen, seen ? { "proxy-control": seen } : {});
+    assert.deepEqual(seenOf(scene.media), seen ? { proxy: seen } : {});
+    assert.deepEqual(seenOf(scene.control), seen ? { "proxy-control": seen } : {});
   });
+
+  test(`a connection with probes ${name} is lost once nothing has arrived for 60 s, without a late delivery before`,
+    BOUND, async (t) => {
+      const wait = fakeClock(t);
+      const { scene, waiting } = await probed(t, wait, seqOf);
+      for (let step = 0; step < 130; step += 1) await wait(500);
+      assert.deepEqual(scene.verdicts, ["lost"]);
+      assert.ok(waiting.media.outcome.ended instanceof Error, "the request on the media channel has ended");
+      assert.ok(waiting.control.outcome.ended instanceof Error, "the request on the control channel has ended");
+    });
 }
 
 test("a link.probe without a seq is an event of the contract and leaves no line", BOUND, async (t) => {
@@ -530,7 +547,7 @@ test("a body of 10 bytes is one last frame right behind its http.request on the 
     send.call(this, raw);
   };
   control.bufferedAmount = 16 * 1024 * 1024;
-  proxy.fetch("/api/viewers/viewer/seek", { method: "POST", body: "ééééé" }).catch(() => {});
+  proxy.fetch("/api/playback-plan", { method: "POST", body: "ééééé" }).catch(() => {});
   await flush();
   const { id, data } = control.lastRequest;
   assert.equal(data.bodyBytes, 10);
@@ -570,9 +587,9 @@ for (const [name, controlOf] of [
   }]
 ]) {
   test(`a body longer than a frame waits for the buffer of ${name}, down to the mark the media channel has`, BOUND, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
     const scene = await connect(t);
     const control = await controlOf(scene);
-    t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
     control.bufferedAmount = 2 * 1024 * 1024;
     held(scene.proxy.fetch("/api/sources", { method: "POST", body: "x".repeat(FRAME_BYTES + 1) }));
     await flush();
@@ -680,9 +697,9 @@ for (const [name, status, endBy] of [
 ]) {
   for (const [on, bytes] of [["media", 200_000], ["control", 100_000]]) {
     test(`${name} while the body is being sent on the ${on} channel ends the request, and nothing more of it is sent`, BOUND, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
       const scene = await connect(t);
       const channel = scene[on];
-      t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
       const send = channel.send;
       channel.send = function (raw) {
         send.call(this, raw);
