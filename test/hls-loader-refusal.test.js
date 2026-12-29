@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Hls from "hls.js";
 import { fixedOutputErrorController } from "../public/domain/hls-load-control.js";
-import { getLatestLinkReading } from "../public/domain/net-report.js";
 import { lastProxyRefusal } from "../public/domain/proxy-refusal.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
@@ -37,14 +36,16 @@ async function load(t, body, path = "/transcode/a/v/360/segment-00000.mp4") {
   const lines = recordLog(t);
   const calls = [];
   const context = { url: `http://webrtc-proxy${path}`, responseType: typeof body === "string" ? "text" : "arraybuffer" };
-  const Loader = createWebRtcHlsLoader({ fetch: async () => answerWith(body) }, "viewer", () => 2);
+  const linkSamples = [];
+  const transport = { fetch: async () => answerWith(body), sendLinkSample: sample => { linkSamples.push(sample); } };
+  const Loader = createWebRtcHlsLoader(transport, "viewer", { present: { id: "seek-2" }, untilAnswered: async () => {} });
   new Loader().load(context, {}, {
     onSuccess: (response, ...rest) => calls.push({ kind: "success", response, rest }),
     onError: (error, given, details) => calls.push({ kind: "error", error, context: given, details }),
     onTimeout: () => calls.push({ kind: "timeout" })
   });
   await settled();
-  return { calls, context, refusedLines: lines.filter(line => line.includes("refused")) };
+  return { calls, context, linkSamples, refusedLines: lines.filter(line => line.includes("refused")) };
 }
 
 const REFUSED = [
@@ -78,11 +79,8 @@ for (const [name, body, path, said] of REFUSED) {
 }
 
 test("a refused fragment is no measurement of the link, and an accepted one is", async t => {
-  const before = getLatestLinkReading()?.revision ?? 0;
-  await load(t, bufferOf(LISTS_ONE));
-  assert.equal(getLatestLinkReading()?.revision ?? 0, before);
-  await load(t, bufferOf(listedFragment(4, 16)));
-  assert.equal(getLatestLinkReading().revision, before + 1);
+  assert.equal((await load(t, bufferOf(LISTS_ONE))).linkSamples.length, 0);
+  assert.equal((await load(t, bufferOf(listedFragment(4, 16)))).linkSamples.length, 1);
 });
 
 test("the wait trace of a refused body ends as refused", async t => {

@@ -76,15 +76,12 @@ import { waitTrace } from "./wait-trace.js";
  *   session serves everyone watching a copied picture, so without it their
  *   positions collapse into one and a seek by the viewer in front releases the
  *   requests being held for the viewer behind.
- * @param {() => number} [generationOf] - Which VIEWING this load belongs to,
- *   read at the moment the request is built rather than captured when the
- *   loader was made. A loader outlives every seek of a session, so a captured
- *   number would stamp the whole viewing with the generation it opened in; and
- *   the proxy cannot supply one, because a request made just before a seek
- *   arrives after it and would be read as current.
+ * @param {ReturnType<typeof import("./viewing-store.js").createViewingStore> | null} [viewing] - The
+ *   viewer's store. A load is sent once the proxy has answered the present seek,
+ *   whatever started it; without a store there is nothing to wait for.
  * @returns {HlsLoaderClass}
  */
-export function createWebRtcHlsLoader(transport, consumerId = "", generationOf = null) {
+export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null) {
   return class WebRtcHlsLoader {
     constructor() {
       this._aborted = false;
@@ -113,26 +110,34 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
      * @param {object} _config  - HLS.js loader config (unused).
      * @param {{ onSuccess: Function, onError: Function, onTimeout: Function }} callbacks
      */
-    load(context, _config, callbacks, actualTraceScope = waitTrace.actual.capture()) {
+    async load(context, _config, callbacks, actualTraceScope) {
       this._traceEnd?.({ outcome: "cancelled", reason: "replaced" });
       this._abortController?.abort();
       const controller = new AbortController();
       this._abortController = controller;
       const cancelled = () => controller.signal.aborted || this._abortController !== controller;
       this._aborted = false;
-      const startedAt = performance.now();
       this.stats.aborted = false;
+      if (viewing) {
+        try {
+          await viewing.untilAnswered(controller.signal);
+        } catch (error) {
+          if (cancelled()) return; // silent-ok: the player dropped the load and waits for no answer.
+          throw error;
+        }
+        if (cancelled()) return;
+      }
+      // An answer is about the place this load was sent for, however long it is under way.
+      const seekId = viewing?.present?.id ?? null;
+      // Taken after the wait, as the seek is. Null is a scope too, so only a missing one is taken.
+      if (actualTraceScope === undefined) actualTraceScope = waitTrace.actual.capture();
+      // The wait for the seek is not the link's time.
+      const startedAt = performance.now();
       this.stats.loading.start = startedAt;
       this.stats.loading.first = startedAt;
       const parsed = new URL(context.url);
       if (consumerId) {
         parsed.searchParams.set("consumer", consumerId);
-      }
-      if (generationOf) {
-        const generation = generationOf();
-        if (Number.isInteger(generation) && generation >= 0) {
-          parsed.searchParams.set("generation", String(generation));
-        }
       }
       const path = parsed.pathname + parsed.search;
       this._traceEnd = waitTrace.open(hlsRequestName(context, path), {
@@ -194,7 +199,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
               const parsed = JSON.parse(body);
               refusal = parsed;
               said = typeof parsed?.reason === "string" ? parsed.reason : "";
-              outcome = outcomeOf(parsed, path);
+              outcome = outcomeOf(parsed, path, seekId);
             } catch {
               // silent-ok: a body that is not our own JSON says nothing, and
               // the status alone still reaches the player.
@@ -281,7 +286,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
           // Feed the viewer net reporter (adaptive bitrate): media segments
           // only — playlists are tiny and would skew the link estimate.
           if (context.responseType === "arraybuffer") {
-            recordNetSample(byteLength, transferMs ?? ms);
+            recordNetSample(byteLength, transferMs ?? ms, transport);
           }
 
           // Update the public stats so ABR controller sees accurate timings.
@@ -328,7 +333,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
             this._traceEnd?.({ outcome: "cancelled", reason: "transport-replaced" });
             this._traceEnd = null;
             console.debug(`[torrent-tv][hls-loader] ${path} asked again on the replacement connection`);
-            this.load(context, _config, callbacks, actualTraceScope);
+            void this.load(context, _config, callbacks, actualTraceScope);
             return;
           }
           this._traceEnd?.({ outcome: error?.name === "AbortError" ? "cancelled" : "error",

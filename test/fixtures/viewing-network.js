@@ -1,0 +1,350 @@
+/**
+ * @file Peers, channels and signalling for the tests that let the page connect by itself (torrent-tv/meta#574, stage 3): what a
+ * browser gives the page, joined to one fake proxy process in memory. No socket is opened and nothing reaches a torrent.
+ */
+
+import { bodyFrame, eventFrom, proxySource, readFrame } from "./contract-events.js";
+import { ViewingProcess } from "./viewing-proxy.js";
+
+export const PROXY_ID = "fake-proxy";
+const PROBE_EVERY_MS = 500;
+
+/** One data channel of the page. What arrives while the page sleeps is counted as received and is handled when it wakes. */
+class Channel extends EventTarget {
+  readyState = "connecting";
+  bufferedAmount = 0;
+  sent = [];
+  received = 0;
+  #held = [];
+  constructor(label, network) { super(); Object.assign(this, { label, network }); }
+  send(raw) {
+    if (this.readyState !== "open") throw new Error("Fake channel is closed");
+    this.sent.push(raw);
+    const { process } = this;
+    setImmediate(() => { if (this.readyState === "open") process.receive(this, raw); });
+  }
+  open(process) {
+    if (this.readyState !== "connecting") return;
+    this.process = process;
+    this.readyState = "open";
+    this.dispatchEvent(new Event("open"));
+    process.channelOpened(this);
+  }
+  deliver(data) {
+    setImmediate(() => {
+      if (this.readyState !== "open" || this.isSilent) return;
+      this.received += 1;
+      if (this.network.isAsleep) this.#held.push(data);
+      else this.#handle(data);
+    });
+  }
+  handleHeld() { for (const data of this.#held.splice(0)) this.#handle(data); }
+  #handle(data) { this.dispatchEvent(new MessageEvent("message", { data })); }
+  /** The end of the channel. */
+  close() {
+    if (this.readyState === "closed") return;
+    this.readyState = "closed";
+    this.process?.channelClosed(this);
+    this.dispatchEvent(new Event("close"));
+  }
+}
+
+function peerClass(network) {
+  return class Peer extends EventTarget {
+    channels = [];
+    connectionState = "new";
+    iceConnectionState = "new";
+    iceGatheringState = "complete";
+    localDescription = null;
+    closed = 0;
+    constructor() {
+      super();
+      network.peers.push(this);
+      this.offer = `a=peer:${network.peers.length}\r\n`;
+    }
+    createDataChannel(label) {
+      const channel = new Channel(label, network);
+      this.channels.push(channel);
+      return channel;
+    }
+    async createOffer() { return { type: "offer", sdp: this.offer }; }
+    async setLocalDescription(description) { this.localDescription = description; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    async getStats() {
+      return new Map(this.channels.map((channel, at) => [`${at}`,
+        { type: "data-channel", label: channel.label, messagesReceived: channel.received }]));
+    }
+    establish(process) {
+      if (this.closed) return;
+      this.connectionState = "connected";
+      this.iceConnectionState = "connected";
+      this.dispatchEvent(new Event("connectionstatechange"));
+      for (const channel of this.channels) channel.open(process);
+    }
+    close() {
+      if (this.closed) return;
+      this.closed += 1;
+      this.connectionState = "closed";
+      for (const channel of this.channels) channel.close();
+    }
+  };
+}
+
+function socketClass(network) {
+  return class Socket extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() {
+      super();
+      network.sockets += 1;
+      const sessionId = `signal-${network.sockets}`;
+      setImmediate(() => { this.#receive({ type: "session", sessionId }); });
+    }
+    send(raw) {
+      const { type, sdp, connectionId } = JSON.parse(raw);
+      if (type !== "offer") return;
+      const isControl = connectionId !== undefined;
+      if (isControl) network.controlAttempts.push(Date.now());
+      if (isControl && !network.opensControl) {
+        setImmediate(() => { this.close(); });
+        return;
+      }
+      const answer = (process) => {
+        setImmediate(async () => {
+          this.#receive({ type: "answer", sdp: "answer", separateControl: 2, ...(isControl && { connectionId }) });
+          await new Promise((resolve) => { setImmediate(resolve); });
+          network.peers.find((peer) => peer.offer === sdp)?.establish(process);
+        });
+      };
+      if (network.process) answer(network.process);
+      else network.waiting.push(answer);
+    }
+    #receive(message) {
+      if (this.readyState === 1) this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.dispatchEvent(new Event("close"));
+    }
+  };
+}
+
+/** What lies between the page and the proxies. */
+export class Network {
+  peers = [];
+  sockets = 0;
+  /** The process that answers an offer; null while no proxy can be reached. */
+  process = null;
+  /** Whether a control connection asked for now opens; one that does not fails at once. */
+  opensControl = true;
+  /** When each control connection was asked for. */
+  controlAttempts = [];
+  /** The offers no process has answered yet. */
+  waiting = [];
+  isAsleep = false;
+  RTCPeerConnection = peerClass(this);
+  WebSocket = socketClass(this);
+
+  /** A process comes to the network and answers the offers that wait for one. */
+  arrive(process) {
+    this.process = process;
+    for (const answer of this.waiting.splice(0)) answer(process);
+  }
+
+  /** The open channels, media or control ones, the newest last. */
+  open(kind) {
+    const label = kind === "control" ? "proxy-control" : "proxy";
+    return this.peers.flatMap(({ channels }) => channels).filter((channel) => channel.label === label && channel.readyState === "open");
+  }
+  /** Ends the newest control channel, and leaves the media one. */
+  loseControl() { this.open("control").at(-1).close(); }
+  /** Ends every connection. */
+  lose() { for (const channel of [...this.open("media"), ...this.open("control")]) channel.close(); }
+  wake() {
+    this.isAsleep = false;
+    for (const { channels } of this.peers) for (const channel of channels) channel.handleHeld();
+  }
+}
+
+/** The answers a proxy with one prepared film gives; a test replaces or holds single ones. */
+function filmAnswers(process) {
+  const json = (body, status = 200) => ({ status, body: JSON.stringify(body) });
+  return [
+    [/^POST \/api\/sources$/, () => json({ playbackMapVersion: 1, sourceKey: "torrent:abc" })],
+    [/^GET \/api\/sources\/[^/]+\/files$/, () => json({ name: "Film", infoHash: "a".repeat(40), files: process.film.files,
+      items: process.film.files.map(({ fileIndex }) => ({ fileIndex })) })],
+    [/^GET \/api\/sources\/[^/]+\/stats$/, () => json({})],
+    [/^POST \/api\/playback-plan$/, () => json({ mode: "hls", audioCodec: "aac", videoCodec: "h264", container: "matroska",
+      durationSeconds: process.film.durationSeconds, videoWidth: 1280, videoHeight: 720, audioTracks: process.film.audioTracks,
+      subtitleTracks: process.film.subtitleTracks, sidecarSubtitles: [] })],
+    [/^POST \/api\/transcode-sessions$/, ({ body }) => {
+      const { fileIndex } = JSON.parse(body);
+      process.sessions.add(process.sessionId);
+      const root = `/transcode/${process.sessionId}`;
+      return json({ sessionId: process.sessionId, playlistPath: `${root}/v/720/index.m3u8`, masterPath: `${root}/master.m3u8`,
+        variantHeight: 720, offeredHeights: [720], lookaheadSeconds: 30, fileIndex, tracks: { video: true, audio: true } });
+    }],
+    [/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ path }) => (process.sessions.has(path.split("/")[3])
+      ? json({ state: "running", playlistReady: true, ...process.progress, ...(process.namesSeek && { seekId: process.viewing.facts.seek?.id ?? null }) })
+      : json({ error: "no such session" }, 404))],
+    [/^GET \/api\/link-probe$/, () => ({ status: 200, body: "0".repeat(1_000) })],
+    [/^GET \/transcode\/.*\/warm$/, () => ({ status: 204, body: "" })],
+    [/^GET \/transcode\/.*\.m3u8$/, () => ({ status: 200, body: "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:4,\nsegment-0.m4s\n" })],
+    [/^GET \/transcode\//, () => ({ status: 200, body: "media" })],
+    [/^POST /, () => json({ ok: true })],
+    [/^GET /, () => json({ error: "nothing here" }, 404)]
+  ];
+}
+
+/** One proxy process on the network. A restarted proxy is a new one. */
+export class ProxyProcess {
+  /** Every request, in the order of arrival: `{ method, path, query, body, channel, at }`. */
+  requests = [];
+  /** Every request and every change of the viewer's facts, as their names in the order of arrival. */
+  journal = [];
+  /** The answers a test holds back, by `hold`. */
+  held = [];
+  /** The events that are neither a request nor part of a store. */
+  events = [];
+  sessions = new Set();
+  sessionId = "e79bbd3ac3a5bcba";
+  progress = { playbackReadiness: { version: 1, ready: true, reason: "trajectory-safe-now", delaySeconds: 0, reserveSeconds: 6,
+    preparedSegments: 10, subtitles: null } };
+  namesSeek = true;
+  /** Whether it sends probes. */
+  probes = true;
+  film = {
+    durationSeconds: 7_200,
+    files: [2, 3].map((fileIndex) => ({ fileIndex, name: `Film.E0${fileIndex}.mkv`, kind: "video", length: 1e9 })),
+    audioTracks: [{ index: 0, codec: "aac", language: "eng" }, { index: 1, codec: "aac", language: "rus" }],
+    subtitleTracks: []
+  };
+  #holds = [];
+  #overrides = [];
+  #answers = filmAnswers(this);
+  #probing = new Map();
+  #sequence = 0;
+
+  /** @param {{ answers?: boolean }} [options] - `answers`: whether it adopts each seek as it arrives. */
+  constructor({ answers = true } = {}) {
+    this.viewing = new ViewingProcess({ id: PROXY_ID, answers, onChange: (facts) => { this.journal.push(...facts); } });
+  }
+
+  /** Requests whose method and path, without the query, match. */
+  asked(pattern) { return this.requests.filter(({ method, path }) => pattern.test(`${method} ${path}`)); }
+  /** Requests that name a place of the film: playlists, segments and what prepares a soundtrack or a quality. */
+  get media() { return this.asked(/^GET \/(transcode|stream)/); }
+  /** What it was asked to prepare, as `{ output, position }`: the output's part of the path (`a/1`, `v/480`) and the seconds. */
+  get preparations() {
+    return this.asked(/^GET \/transcode\/.*\/warm$/).map(({ path, query }) => ({
+      output: path.split("/").slice(3, 5).join("/"), position: Number(new URLSearchParams(query).get("position"))
+    }));
+  }
+  /** The numbers of the segments it was asked for, in order. */
+  get segments() { return this.media.map(({ path }) => /segment-(\d+)\./.exec(path)?.[1]).filter(Boolean).map(Number); }
+  /** What only the page before the viewer's stores sent: a seek, a report, a viewer or a choice as a message of its own. */
+  get oldForms() {
+    return [...this.asked(/^POST .*\/(seek|net-report|viewer)$|^POST \/api\/subtitles$/).map(({ method, path }) => `${method} ${path}`),
+      ...this.events.filter(({ type }) => type === "viewer").map(({ type }) => type)];
+  }
+  get sessionStarts() { return this.asked(/^POST \/api\/transcode-sessions$/); }
+  get progressReads() { return this.asked(/^GET \/api\/transcode-sessions\/[^/]+\/progress$/); }
+
+  /** Holds the answers to requests like this back until `release`. */
+  hold(pattern) { this.#holds.push(pattern); }
+  release() {
+    this.#holds = [];
+    for (const answer of this.held.splice(0)) answer();
+  }
+  /** Gives requests like this another answer: `({ method, path, body }) => ({ status, body, takesMs })`. */
+  answerWith(pattern, answer) { this.#overrides.unshift([pattern, answer]); }
+
+  /** Answers each question for bytes to measure with a transfer of that many bytes in `takesMs`. */
+  measuresLinkIn(takesMs) {
+    this.answerWith(/^GET \/api\/link-probe$/, ({ query }) =>
+      ({ status: 200, body: "0".repeat(Number(new URLSearchParams(query).get("bytes"))), takesMs }));
+  }
+  /** What it was asked to send for a measurement, and the measurements the page then told it of. */
+  get linkProbes() { return this.asked(/^GET \/api\/link-probe$/); }
+  get linkSamples() { return this.events.filter(({ type }) => type === "link.sample").map(({ data }) => data); }
+
+  channelOpened(channel) {
+    if (channel.label === "proxy-control") {
+      const connection = { send: (event) => { channel.deliver(JSON.stringify(event)); }, close: () => {} };
+      channel.viewingEnd = connection;
+      this.viewing.connected(connection);
+    }
+    this.#probing.set(channel, setInterval(() => {
+      this.#sequence += 1;
+      if (this.probes) this.#send(channel, "link.probe", { seq: this.#sequence, sentAt: Date.now() });
+    }, PROBE_EVERY_MS));
+  }
+
+  /** Tells the page that a session has gone. */
+  dropSessions() {
+    this.sessions.clear();
+    this.#push({ type: "session-gone" });
+  }
+
+  /** Asks the page to move to another quality at once, as a proxy does by itself; 0 takes the question back. */
+  asksForHeight(requestedHeight) {
+    this.#push({ type: "viewing-advice", requestedHeight, requestedUrgent: true, minimumBufferSeconds: 0, servingVerdict: { verdict: "carrying" } });
+  }
+
+  #push(message) {
+    const channel = [...this.#probing.keys()].findLast(({ label }) => label === "proxy-control");
+    channel.deliver(JSON.stringify({ ...message, sessionId: this.sessionId }));
+  }
+
+  channelClosed(channel) {
+    clearInterval(this.#probing.get(channel));
+    this.#probing.delete(channel);
+    if (channel.viewingEnd) this.viewing.disconnected(channel.viewingEnd);
+  }
+
+  receive(channel, raw) {
+    if (typeof raw !== "string") {
+      const { flags, id, payload } = readFrame(raw.buffer ?? raw);
+      this.#bodies.set(id, (this.#bodies.get(id) ?? "") + new TextDecoder().decode(payload));
+      if (flags & 1) this.#bodyEnded.get(id)?.();
+      return;
+    }
+    const event = JSON.parse(raw);
+    const type = String(event.type).replace("courses.webauth.", "");
+    if (type === "http.request") void this.#request(channel, event);
+    else if (type === "viewer.sync" || type === "viewing.sync") this.viewing.receive(channel.viewingEnd, event);
+    else if (type === "link.ping") this.#send(channel, "link.echo", {}, { causationid: event.id });
+    else this.events.push({ type, data: event.data, channel });
+  }
+
+  #bodies = new Map();
+  #bodyEnded = new Map();
+
+  async #request(channel, { id, data }) {
+    if (data.bodyBytes > 0) await new Promise((resolve) => { this.#bodyEnded.set(id, resolve); });
+    const { path } = data;
+    const request = { method: data.method, path, query: data.query, body: this.#bodies.get(id) ?? "", at: Date.now() };
+    // Not listed when a failed assertion prints the request: a channel knows the whole network.
+    Object.defineProperty(request, "channel", { value: channel });
+    this.requests.push(request);
+    const name = `${request.method} ${path}`;
+    this.journal.push(name);
+    const answer = () => {
+      const [, make] = [...this.#overrides, ...this.#answers].find(([pattern]) => pattern.test(name));
+      const { status, body, takesMs = 0 } = make(request);
+      this.#send(channel, "http.response", { status, headers: {} }, { causationid: id });
+      if (takesMs === 0) {
+        channel.deliver(bodyFrame(1, id, body));
+        return;
+      }
+      channel.deliver(bodyFrame(0, id, body.slice(1)));
+      setTimeout(() => { channel.deliver(bodyFrame(1, id, body.slice(0, 1))); }, takesMs);
+    };
+    if (this.#holds.some((pattern) => pattern.test(name))) this.held.push(answer);
+    else answer();
+  }
+
+  #send(channel, type, data, about) { channel.deliver(JSON.stringify(eventFrom(proxySource(PROXY_ID), type, data, about))); }
+}

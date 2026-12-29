@@ -1,94 +1,67 @@
 /**
- * @file The viewer's report: the quality is always the automatic choice, which
- * rung the player is playing, and the picture as the viewer sees it.
+ * @file The viewer's picture as the fact `picture`: the quality is always the automatic choice, which step the player is
+ * playing, and the picture as the viewer sees it.
  *
- * The page has no manual quality (roadmap item 98), and a proxy treats a page
- * that says nothing about the mode as one that picked its size by hand — so
- * the mode is said on every report.
+ * The page has no manual quality (roadmap item 98), and the mode is a required part of the fact, so it is said each time.
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { reportNow, startNetReporter, stopNetReporter } from "../public/domain/net-report.js";
 
-function capture(extra) {
-  let body = null;
+/** What a reporter writes about a viewer at 123 s, from its start to its stop. */
+function written(options) {
+  const facts = { picture: [], report: [] };
   startNetReporter({
-    transport: {
-      fetch: (_path, options) => {
-        body = JSON.parse(options.body);
-        return Promise.resolve();
-      }
-    },
-    sessionId: "aaaaaaaabbbbcccc",
-    getBufferedAheadSec: () => 0,
-    ...extra
+    viewing: { present: { id: "seek-1" }, set: (fact, value) => { facts[fact]?.push(value); return true; } },
+    transport: { fetch: async () => {}, requestDemandSnapshot: () => ({ available: false, reason: "http-transport" }) },
+    getBufferedAheadSec: () => 8,
+    getPositionSeconds: () => 123,
+    ...options
   });
   reportNow();
   stopNetReporter();
-  return body;
+  reportNow();
+  return facts;
 }
 
-test("source reports use the selected file route and are cancelled when replaced", () => {
-  let request;
-  startNetReporter({ transport: { fetch: (path, options) => {
-    request = { path, options };
-    return Promise.resolve();
-  } }, reportPath: "/api/sources/source/files/7/viewer", consumerId: "person",
-  getBufferedAheadSec: () => 8, getPositionSeconds: () => 123,
-  getPlaying: () => false, getWaiting: () => false });
-  reportNow();
-  assert.equal(request.path, "/api/sources/source/files/7/viewer");
-  assert.equal(JSON.parse(request.options.body).positionSeconds, 123);
-  assert.equal(JSON.parse(request.options.body).waiting, false);
-  assert.equal(request.options.signal.aborted, false);
-  stopNetReporter();
-  assert.equal(request.options.signal.aborted, true);
-});
-
-test("every report says the quality is the automatic choice", () => {
-  assert.equal(capture({}).qualityMode, "auto");
-});
-
-test("the report carries the picture as the viewer sees it", () => {
-  assert.deepEqual(capture({ getVisiblePicture: () => ({ width: 1280, height: 720 }) }).visiblePicture, {
-    width: 1280,
-    height: 720
-  });
-});
-
-test("a picture that cannot be measured yet is left out", () => {
-  assert.equal("visiblePicture" in capture({ getVisiblePicture: () => null }), false);
-  assert.equal("visiblePicture" in capture({ getVisiblePicture: () => ({ width: 0, height: 720 }) }), false);
-  assert.equal("visiblePicture" in capture({}), false);
-});
-
-function capturePlaying(getPlayingHeight) {
-  let body = null;
-  startNetReporter({
-    transport: {
-      fetch: (_path, options) => {
-        body = JSON.parse(options.body);
-        return Promise.resolve();
-      }
-    },
-    sessionId: "aaaaaaaabbbbcccc",
-    getBufferedAheadSec: () => 0,
-    getPlayingHeight
-  });
-  reportNow();
-  stopNetReporter();
-  return body;
-}
-
-test("the report carries the height of the rung the player is playing", () => {
-  // The proxy used to infer the rung from which segments were requested, which
+test("the picture says the automatic choice, the step the player is playing and the size the viewer sees", () => {
+  // The proxy used to infer the step from which segments were requested, which
   // is the player fetching, not the picture having moved.
-  assert.equal(capturePlaying(() => 540).playingHeight, 540);
+  const { picture } = written({ getPlayingHeight: () => 540, getVisiblePicture: () => ({ width: 1280, height: 720 }) });
+  assert.deepEqual(picture.at(-1), { mode: "auto", height: 540, visible: { width: 1280, height: 720 } });
 });
 
-test("a page that does not know the rung yet leaves the height out", () => {
-  assert.equal("playingHeight" in capturePlaying(() => 0), false);
-  assert.equal("playingHeight" in capturePlaying(undefined), false);
-  assert.equal("playingHeight" in capturePlaying(() => Number.NaN), false);
+for (const { name, getVisiblePicture } of [
+  { name: "no size", getVisiblePicture: () => null },
+  { name: "a width of zero", getVisiblePicture: () => ({ width: 0, height: 720 }) },
+  { name: "nothing that measures it", getVisiblePicture: undefined }
+]) {
+  test(`a picture with ${name} is written without a visible size`, () => {
+    assert.deepEqual(written({ getPlayingHeight: () => 540, getVisiblePicture }).picture.at(-1), { mode: "auto", height: 540 });
+  });
+}
+
+for (const { name, getPlayingHeight } of [
+  { name: "is zero", getPlayingHeight: () => 0 },
+  { name: "is not a number", getPlayingHeight: () => Number.NaN },
+  { name: "has no source", getPlayingHeight: undefined }
+]) {
+  test(`a step on screen that ${name} is left out of the picture`, () => {
+    assert.deepEqual(written({ getPlayingHeight }).picture.at(-1), { mode: "auto" });
+  });
+}
+
+test("the report says nothing of the picture", () => {
+  const { report } = written({ getPlayingHeight: () => 540, getVisiblePicture: () => ({ width: 1280, height: 720 }) });
+  assert.ok(report.length > 0, "a report is written");
+  for (const name of ["qualityMode", "playingHeight", "visiblePicture"]) assert.equal(name in report.at(-1), false, name);
+});
+
+test("a file played without an output is reported without a session, and nothing is written after the stop", () => {
+  const { report } = written({ getPlaying: () => false, getWaiting: () => false });
+  assert.equal(report.length, 2, "one report at the start and one at the event");
+  const { seekId, positionSeconds, playing, waiting } = report.at(-1);
+  assert.deepEqual({ seekId, positionSeconds, playing, waiting }, { seekId: "seek-1", positionSeconds: 123, playing: false, waiting: false });
+  assert.equal("sessionId" in report.at(-1), false);
 });

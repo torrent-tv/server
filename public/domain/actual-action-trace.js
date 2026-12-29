@@ -20,7 +20,7 @@ export class ActualActionTrace {
   #sourceKey = null;
   #sourceAlias = null;
   #responses = new WeakMap();
-  #viewer = () => ({ consumer: VIEWER_ID, generation: 0 });
+  #viewer = () => ({ consumer: VIEWER_ID, seekId: null });
 
   constructor({ enabled, now, emit }) {
     this.#enabled = enabled;
@@ -154,12 +154,10 @@ export class ActualActionTrace {
       this.#stream.write("loss", { reason: "invalid-request", count: 1 });
       return null;
     }
-    const generation = params.get("generation");
     const context = {
       page: scope.page, action: scope.action, revision: scope.revision,
       consumer: params.get("consumer") ?? params.get("consumerId") ?? scope.consumer,
-      generation: generation === null ? scope.generation : /^\d+$/.test(generation) && Number.isSafeInteger(Number(generation))
-        ? Number(generation) : generation,
+      seekId: scope.seekId,
       request: `request-${++this.#requestSequence}`
     };
     if (!readActualContext(context)) {
@@ -205,7 +203,7 @@ export class ActualActionTrace {
     const matchedFrame = frameRequest && forecast && context.action === frameRequest.action.id &&
       context.revision === frameRequest.action.revision && forecast.action?.id === frameRequest.action.id &&
       forecast.action?.revision === frameRequest.action.revision;
-    const matchedGeneration = context.generation === frameRequest?.generation && context.generation === forecast?.generation;
+    const matchesSeek = context.seekId === frameRequest?.seekId && context.seekId === forecast?.seekId;
     const captureStart = timing?.snapshotStartedAtProxyMs ?? timing?.snapshotAtProxyMs;
     const captureEnd = timing?.snapshotCompletedAtProxyMs ?? timing?.snapshotAtProxyMs;
     const age = actualSnapshotAge({
@@ -222,9 +220,9 @@ export class ActualActionTrace {
     });
     const epoch = Number.isFinite(timing?.clockEpoch) ? String(timing.clockEpoch) : "unknown";
     const knownEpoch = /^\d{1,16}(?:\.\d{1,6})?$/.test(epoch);
-    const reason = !current ? "stale-revision" : !matchedGeneration ? "request-mismatch" : age.reason ?? (!knownEpoch ? "clock-epoch" : undefined);
+    const reason = !current ? "stale-revision" : !matchesSeek ? "request-mismatch" : age.reason ?? (!knownEpoch ? "clock-epoch" : undefined);
     this.#stream.write("clock", {
-      page: context.page, action: context.action, revision: context.revision, generation: context.generation, request: context.request,
+      page: context.page, action: context.action, revision: context.revision, seekId: context.seekId, request: context.request,
       epoch: knownEpoch ? epoch : "unknown",
       owner: "proxy",
       ...(Number.isFinite(sentAt) && sentAt >= 0 ? { sentAt } : {}),

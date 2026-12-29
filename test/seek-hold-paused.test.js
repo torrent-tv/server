@@ -13,6 +13,8 @@ import { APP_EVENTS, PLAYER_EVENTS, signalApp } from "../public/shared/events.js
 import { StateDerivedView } from "../public/shared/state-derived-view.js";
 import { viewerNotWaiting } from "./fixtures/forecast-stub.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
 // A seek while the viewer has paused (torrent-tv/meta#247, item 9). The proxy gives no forecast to a paused viewer, so a
 // seek hold that ends only on `ready: true` held the page in SWITCHING for ever. The page owns "a seek of a stopped
@@ -102,17 +104,29 @@ function undeclaredFields(text, declared) {
   return [...names].map(name => `${name};`).join(" ");
 }
 
+/**
+ * The fields the page fills when it is built, or with the viewer's store, except the `own` ones of this harness. No part under
+ * test depends on what they hold, so here each answers everything with nothing.
+ */
+function heldFields(own) {
+  const from = loadingSource.indexOf("\n  constructor(");
+  const built = loadingSource.slice(from, loadingSource.indexOf("\n  }\n", from));
+  const names = [...built.matchAll(/this\.(#\w+) = /g), ...loadingSource.matchAll(/^ {2}(#\w+) = createViewingStore\(/gm)].map(([, name]) => name);
+  return [...new Set(names)].filter((name) => !own.includes(name));
+}
+const nothing = new Proxy(() => {}, { get: () => undefined, apply: () => undefined });
+const PAGE_HELD = heldFields(["#session", "#subtitlePlayback"]);
+
 const PAGE_FAKED = new Set(["#dispatchBuffering", "#noteEffectiveQuality", "#logEvt", "#failWith", "#moveToAnotherProxy",
   "#rebuildAtPosition", "#writeHistory", "#armRetryableStall"]);
 const pageListeners = signalListeners(loadingSource);
 const pageMethods = methodsOf(loadingSource, "loading.js", ["#holdSeekUntilReady", "#untilMediaArrivesOr",
-  "#readProgressInTurn", "#moveToPosition", ...[...pageListeners.matchAll(/this\.(#\w+)/g)].map(([, name]) => name)
+  "#readProgressInTurn", ...[...pageListeners.matchAll(/this\.(#\w+)/g)].map(([, name]) => name)
     .filter(name => !PAGE_FAKED.has(name) && methodStart(loadingSource, name))], PAGE_FAKED);
 const PAGE_FIELDS = ["#playbackEpoch", "#playbackLive", "#holds", "#anotherProxyMayServe", "#progressPollFailing",
   "#videoElement", "#activeFileIndex", "#lastDownloadStats", "#bufferingEpoch", "#bufferingPoll", "#bufferingPollTimer",
   "#bufferingShown", "#stallStartedAt", "#bufferingResumeAnchorByteStart", "#statsUnreadable", "#seekHoldLoops",
-  "#waitProgressRead", "#waitingModel", "#transport", "#session", "#seekPosition", "#hlsPlayer", "#seekReportTimer",
-  "#seekIntentTraceEnd", "#isProcessing", "#subtitlePlayback"];
+  "#waitProgressRead", "#waitingModel", "#transport", "#session", "#subtitlePlayback", ...PAGE_HELD];
 const pageHolds = holdsField(loadingSource);
 const machineMethods = methodsOf(appSource, "torrent-tv.js", ["#onSignal", "#send"], new Set(["#logEvt"]));
 // The player's play request and how it applies a state to the element (`applyAppState`, `#applyMediaIntent`), with the
@@ -229,7 +243,7 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
     "nextSeekHoldAsk", "sourceFileIndexesForOperations", "pausedSeekDone", "viewerHasStopped", "PROXY_EVENTS", "APP_EVENT", "APP_EVENTS",
     "APP_STATE", "signalApp", "document", "CustomEvent", "waitTrace", "setTimeout", "clearTimeout", "performance",
     "reportNow", "readUrlState", "location", "PictureHolds", "env", "sameFrameScope", "forecastFirstAdvancingFrame",
-    "observeFirstAdvancingFrame", "coversFrame", "PLAYER_EVENTS", `
+    "observeFirstAdvancingFrame", "coversFrame", "PLAYER_EVENTS", "nothing", `
     return class {
       #playbackEpoch = 0; #playbackLive = true; #anotherProxyMayServe = true;
       ${pageHolds}
@@ -241,17 +255,8 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
       #waitProgressRead = Promise.resolve();
       #waitingModel = { update: () => ({}), reset() {} };
       #transport = { fetch: async () => ({ ok: true, json: async () => ({ numPeers: 4, downloadSpeed: 1_700_000 }) }) };
-      #session = { fetchActiveTranscodeProgress: () => env.readProgress(), registerSourceOnProxy: async () => "torrent:abc",
-        reportSeek: async () => ({}), viewGeneration: 1 };
-      // The seek's own steps up to the hold loop, as SeekPosition calls them: stop, report, restart at the target.
-      #seekPosition = { move: async (position, steps) => {
-        steps.stopLoad();
-        await steps.reportSeek(position);
-        steps.restated?.();
-        steps.startLoad(position);
-      } };
-      #hlsPlayer = { isActive: () => true, stopLoad() {}, seekTo() {} };
-      #seekReportTimer = null; #seekIntentTraceEnd = null; #isProcessing = false;
+      #session = { fetchActiveTranscodeProgress: () => env.readProgress(), registerSourceOnProxy: async () => "torrent:abc" };
+      ${PAGE_HELD.map(name => `${name} = nothing;`).join(" ")}
       #subtitlePlayback = { startSelection: () => ({ state: "none" }) };
       ${undeclaredFields(pageText, [...PAGE_FIELDS, ...PAGE_FAKED])}
       #dispatchBuffering() {}
@@ -263,13 +268,11 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
       #writeHistory() {}
       #armRetryableStall() {}
       ${pageMethods}
-      /** What #moveToPosition does for a seek of live playback, without the proxy's /seek. */
+      /** What the page does for a seek of live playback once the proxy has answered it. */
       seek() {
         const seq = this.#holds.beginSeek();
         return { seq, loop: this.#holdSeekUntilReady(seq, this.#playbackEpoch, performance.now()) };
       }
-      /** The page's seek as the player asks for it (#moveToPosition), with the proxy's /seek answered at once. */
-      move(position) { return this.#moveToPosition(position); }
       /** Playback is no longer live in the same playback (a new build is shown, or the player cannot continue). */
       notLive() { this.#playbackLive = false; }
       /** The page starts another playback (a rebuild, a new file) while the machine stays where it is. */
@@ -286,7 +289,7 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
     // ends (S2.6's poll cadence) stays waiting.
     (_callback, ms) => { env.timers.push(ms); return env.timers.length; }, () => {}, { now: () => env.clock.now },
     () => { env.reports += 1; }, () => ({}), { search: "" }, PictureHolds, env,
-    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PLAYER_EVENTS);
+    sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PLAYER_EVENTS, nothing);
   const page = new Page();
   env.holds = page.holds;
 
@@ -571,19 +574,26 @@ test("the frame that wakes the waits of a replaced seek and of the seek that rep
 
 test("a play during the hold of a later seek takes no second hold: the page's seek clears the mark (AC-25)",
   { timeout: BOUND }, async t => {
-    const env = environment(t, { viewerStopped: true });
-    await pausedSeekEndedOnFrame(env);
-    env.video.startSeek();
-    const moving = env.page.move(4200);
-    await settle();
-    await moving;
-    assert.equal(env.holds.held, true, "the later seek holds the picture");
-    const play = viewerPlays(env);
-    await settle();
+    // The whole page: the mark is cleared by the page's own seek, which waits for the proxy's answer.
+    const proxy = new ProxyProcess();
+    const whole = await ViewingPage.load(t, proxy);
+    const signals = [];
+    document.addEventListener(APP_EVENTS.SIGNAL, event => { signals.push(event.detail.event); });
+    await whole.play({ currentTime: 100 });
+    await whole.pauseByViewer();
+    proxy.progress = { playbackReadiness: viewerNotWaiting() };
+    await whole.seek(900);
+    await whole.until(() => whole.state === APP_STATE.PAUSED && whole.linesOf(/seek hold released: viewer paused/).length === 1,
+      "the seek of the stopped picture ends on its frame");
+    whole.video.holdsPicture = true;
+    await whole.seek(4_200);
+    assert.equal(whole.state, APP_STATE.SWITCHING, "the later seek holds the picture");
+    signals.length = 0;
+    await whole.resumeByViewer();
 
-    assert.equal(env.said(PLAY_HELD).length, 0);
-    assert.equal(play.signals().includes(APP_EVENT.SWITCH_REQUESTED), false, "no second hold is taken");
-    assert.equal(env.machine.state, APP_STATE.SWITCHING);
+    assert.deepEqual(whole.linesOf(/play after a paused seek/), []);
+    assert.equal(signals.includes(APP_EVENT.SWITCH_REQUESTED), false, "no second hold is taken");
+    assert.equal(whole.state, APP_STATE.SWITCHING);
   });
 
 test("a second play during the hold of a play after a paused seek takes no second hold (AC-25)",

@@ -52,7 +52,7 @@ proof together, and one peer connection of the page SHALL write at most 20 such 
 ### Requirement: A page is one sender
 
 Every event of one page load SHALL have the same `source`, `/viewers/<id>`, where `<id>` is the viewer's id that the page also
-gives in `viewer` and in its requests.
+gives in its requests. That `source` names the viewer to the proxy; the page SHALL send no message `viewer`.
 
 #### Scenario: A reconnect
 - **WHEN** the page makes a second `WebRtcProxy`, to the same proxy or another

@@ -5,6 +5,8 @@ import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS
 import { WaitingModel } from "../public/domain/waiting-model.js";
 import { forecastFirstAdvancingFrame } from "../public/domain/first-advancing-frame.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
 const endpointEvent = PLAYER_EVENTS.FRAME_ENDPOINT ?? "PLAYER:FRAME_ENDPOINT";
 const sampleEvent = PLAYER_EVENTS.FRAME_SAMPLE ?? "PLAYER:FRAME_SAMPLE";
@@ -23,8 +25,8 @@ class Node extends EventTarget {
   children = [];
   attributes = new Map();
   classes = new Set();
-  classList = { add: (...names) => names.forEach(name => this.classes.add(name)),
-    remove: (...names) => names.forEach(name => this.classes.delete(name)), contains: name => this.classes.has(name),
+  classList = { add: (...names) => { for (const name of names) this.classes.add(name); },
+    remove: (...names) => { for (const name of names) this.classes.delete(name); }, contains: name => this.classes.has(name),
     toggle: (name, value) => value ? this.classes.add(name) : this.classes.delete(name) };
   style = {};
   setAttribute(name, value) { this.attributes.set(name, value); }
@@ -104,13 +106,7 @@ async function page(t, enabled = false, waitingFirst = false) {
   if (waitingFirst) { new WaitingOverlay(); new Player(); }
   else { new Player(); new WaitingOverlay(); }
   const send = (type, detail) => document.dispatchEvent(new CustomEvent(type, { detail }));
-  return { video, node, clock, send, document, traces,
-    fireTimer(ms) {
-      const current = [...timers.entries()].find(([, timer]) => timer.ms === ms);
-      assert.ok(current, `a ${ms} ms timer was scheduled`);
-      timers.delete(current[0]);
-      current[1].callback();
-    } };
+  return { video, node, clock, send, document, traces };
 }
 
 for (const enabled of [false, true]) {
@@ -247,6 +243,13 @@ test("the production loading owner publishes endpoint facts and consumes player 
     "current endpoint is published");
 });
 
+/** The viewer's store as the page finds it when no seek waits: whoever asks for the answer has it. */
+const STORE_WITHOUT_A_WAIT = { present: null, place: () => null, set: () => true, openFile() {}, closeFile() {}, giveUp() {}, adopted() {},
+  whenAnswered: async () => {}, untilAnswered: async () => {} };
+
+/** The viewer's store whose present seek is the one `present` returns. */
+const storeWithSeek = present => ({ ...STORE_WITHOUT_A_WAIT, get present() { return present(); } });
+
 /** Start the production loading owner after a fake already-open playback.
  * As in seek-restart-own-move.test.js, the transport/media process edge is
  * replaced, not the seek method. The ordinary constructor starts network
@@ -254,6 +257,7 @@ test("the production loading owner publishes endpoint facts and consumes player 
  * event subscription, action/seek/completion method remains production code.
  */
 async function loadingOver(p, edge = {}) {
+  edge.inert = new Proxy(() => {}, { get: (_target, name) => STORE_WITHOUT_A_WAIT[name], apply: () => undefined });
   const url = new URL("../public/components/loading/loading.js", import.meta.url);
   const source = readFileSync(url, "utf8");
   const from = source.indexOf("  constructor() {");
@@ -264,9 +268,13 @@ async function loadingOver(p, edge = {}) {
   const timings = source.indexOf("    // The page's own long frames", afterSession);
   assert.ok(sessionInit > from && timings > afterSession && timings < to, "session owner constructor boundary");
   const ownerWiring = source.slice(afterSession, timings);
-  const constructor = `  constructor(video, ranges, edge) {
+  // What the page's own constructor gives a value and this one does not know answers every question with nothing.
+  const assigned = (text) => [...text.matchAll(/this\.(#\w+) = /g)].map(([, name]) => name);
+  const fixtureConstructor = `  constructor(video, ranges, edge) {
     super(() => false);
+    ${[...new Set(assigned(source.slice(from, to)))].map((name) => `this.${name} = edge.inert;`).join(" ")}
     this.#videoElement = video;
+    if (edge.viewing) this.#viewing = edge.viewing;
     this.#activeSourceKey = edge.sourceKey ?? "fixture";
     this.#activeFileIndex = 0;
     this.#playbackLive = true;
@@ -276,8 +284,8 @@ async function loadingOver(p, edge = {}) {
     this.#audioInventoryKnown = true;
     this.#transport = { isHttp: false, replaceWebRtcProxy() {} };
     this.#lastProxyDescriptor = { proxyId: "fixture" };
-    this.#proxy = { close() {}, retire() {} };
-    this.#proxySelector = { reconnectTo: async () => ({ close() {}, retire() {}, proxyId: "fixture" }) };
+    this.#proxy = { isOpen: true, close() {}, retire() {}, reopenControl() {} };
+    this.#proxySelector = { reconnectTo: async () => ({ isOpen: true, close() {}, retire() {}, proxyId: "fixture" }) };
     this.#tunnelWatch = { start() {} };
     this.#hlsPlayer = {
       getBufferedRanges: () => ranges,
@@ -290,26 +298,18 @@ async function loadingOver(p, edge = {}) {
       seekTo() {},
       play: async (_video, _url, options) => { edge.hlsOptions = options; }
     };
-    this.#session = { viewGeneration: 1, consumerId: "fixture", current: { files: [{ index: 0, isVideo: true }] },
-      prepareAudioTrack: () => edge.prepareAudio, noteSoundtrackStated() {},
-      abortController: new AbortController(), abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); }, releaseActiveTranscodeSessions() {},
+    // Whatever else the page asks of its session and its subtitles is answered with nothing.
+    const over = (own) => new Proxy(own, { get: (fake, name) => (name in fake ? fake[name] : async () => ({})) });
+    this.#session = over({ consumerId: "fixture", current: { files: [{ index: 0, isVideo: true }] },
+      prepareAudioTrack: () => edge.prepareAudio,
+      abortController: new AbortController(), abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); },
       fetchActiveTranscodeProgress: async () => edge.seekProgress ?? ({ state: "running" }),
       restateSoundtrack: async () => "restated",
-      restateFile: async (_file, position) => {
-        edge.restatedPosition = position();
-        return await (edge.restateFile ?? "restated");
-      },
-      reportSeek: async position => {
-        this.#session.viewGeneration += 1;
-        (edge.seekRequests ??= []).push(position);
-        return await (edge.seekRequests.length === 1 ? edge.firstSeekAnswer : edge.recoverySeekAnswer);
-      },
       streamFileToVideoWithAudioTranscode: async (_index, video, options) =>
         options.playHls(video, "/fixture.m3u8")
-    };
+    });
     ${edge.preserveSessionBinding ? ownerWiring : ""}
-    this.#subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {},
-      onTransportReconnected() {}, restateChoice: async file => ({ file: await file, choice: "none" }) };
+    this.#subtitlePlayback = over({ startSelection: () => ({ state: "none" }) });
     this.#setupEventHandlers();
     this.#attachPlaybackDiagnostics(video);
   }
@@ -320,15 +320,13 @@ async function loadingOver(p, edge = {}) {
   fixtureRebuild() { return this.#resumePlayback({ fileIndex: 0, positionSeconds: this.#videoElement.currentTime,
     sessionCurrent: this.#session.current, opening: false }); }
   fixtureStartHls() { return this.#playWithProxyTranscode(0); }
-  fixtureMove(position) { return this.#moveToPosition(position, "native-seeking-event"); }
   fixtureBeginOpen(startedAt) { this.#beginFrameAction("open", startedAt, null, 0); }
   fixtureFileList(transport) { return this.#askWhatIsInTheTorrent(transport, "fixture"); }
   fixtureStats(transport) { return this.#startTorrentStatsPoll(transport, "fixture", 0); }
-  fixtureSetColdStages(stages) { this.#coldStartStages = stages; }
   fixtureSelectAudio(index) { return this.#onSelectAudioTrack(new CustomEvent(PLAYER_EVENTS.SELECT_AUDIO_TRACK, {
     detail: { trackIndex: index } })); }
   `;
-  let body = source.slice(0, from) + constructor + source.slice(to);
+  let body = source.slice(0, from) + fixtureConstructor + source.slice(to);
   if (edge.recoveryFixture) {
     // Real recovery and rebuilt-player lifecycle are preserved; the fake
     // process edge provides the newly opened stream and no network wait.
@@ -359,7 +357,8 @@ async function loadingOver(p, edge = {}) {
       "  async #acquireTransport() { return this.#transport = { isHttp: false, replaceWebRtcProxy() {} }; }" +
       body.slice(endTransport);
   }
-  const wired = body.replace(/from "(\.\.?\/[^"]+)"/g, (_match, path) => `from "${new URL(path, url).href}"`);
+  // A module loaded from a data: URL has no folder: its own files and its packages are named by their whole address.
+  const wired = body.replace(/from "([^"]+)"/g, (_match, name) => `from "${name.startsWith(".") ? new URL(name, url).href : import.meta.resolve(name)}"`);
   const { Loading } = await import(`data:text/javascript;base64,${Buffer.from(wired).toString("base64")}`);
   const ranges = { media: [{ start: 0, end: 100 }], video: [{ start: 0, end: 100 }], audio: [{ start: 0, end: 100 }] };
   p.loading = new Loading(p.video, ranges, edge);
@@ -436,29 +435,6 @@ function startSeek(p) {
   p.video.dispatchEvent(new Event("seeking"));
   p.video.seeking = false;
 }
-
-test("canonical open observation still produces the proxy-consumed first-frame record with cold stage tail",
-  { timeout: 10000 }, async t => {
-    const p = await page(t);
-    await loadingOver(p);
-    const lines = [];
-    t.mock.method(console, "debug", line => lines.push(String(line)));
-    p.loading.fixtureBeginOpen(100);
-    p.loading.fixtureSetColdStages({ totalMs: 50, transportMs: 10, planMs: 10, prepareMs: 10, prebufferMs: 20 });
-    frameAt(p, 200, 20.04, 1);
-    frameAt(p, 240, 20.08, 2);
-    // Exact parser used in proxy routes/api/client-logs/post.js, not the
-    // human-readable diagnostic prefixed with [evt].
-    const legacy = /^\[first-frame-observation\] consumer=([^ ]+) generation=(\d+) waitId=([^ ]+) wait=(\d+) audioReady=(true|false) elapsedMs=([\d.]+)(?: coldStartTotalMs=([\d.]+) transportMs=([\d.]+) planMs=([\d.]+) prepareMs=([\d.]+) prebufferMs=([\d.]+) presentationMs=([\d.]+))?$/;
-    const matches = lines.map(line => legacy.exec(line)).filter(Boolean);
-    assert.equal(matches.length, 1, "one canonical proxy-facing first-frame observation must remain parseable");
-    assert.equal(matches[0][1], "fixture");
-    assert.equal(Number(matches[0][2]), 1);
-    assert.equal(matches[0][3], "fixture:0:1");
-    assert.equal(matches[0][5], "true");
-    assert.equal(Number(matches[0][6]), 100, "canonical elapsed, not later confirmation");
-    assert.deepEqual(matches[0].slice(7).map(Number), [50, 10, 10, 10, 20, 50]);
-  });
 
 test("starting a replacement playback attempt immediately invalidates obsolete callbacks and preserves the open origin",
   { timeout: 10000 }, async t => {
@@ -672,7 +648,7 @@ test("rebuilding the player after connection loss restores an unreported require
     const original = endpoints[0].action;
     assert.equal(endpoints.at(-1).report.required, true);
     p.clock.now = 140;
-    // The element moved before the required seek report was accepted. The
+    // The element moved before the required seek was answered. The
     // pending viewer-selected target, not this drift, owns recovery.
     p.video.currentTime = 20.25;
     p.loading.fixtureBeginAttempt();
@@ -740,120 +716,123 @@ test("a retained HLS player's actual newly applied track can complete the renewe
     assert.equal(frames[0].frameAt, 240);
   });
 
-test("a pending seek report across reconnect settles only on current recovery position evidence",
-  { timeout: 10000 }, async t => {
-    const p = await page(t);
-    let resolveOld, resolveCurrent, resolveRecoveryReport;
-    const edge = { recoveryFixture: true, firstSeekAnswer: new Promise(done => { resolveOld = done; }),
-      restateFile: new Promise(done => { resolveCurrent = done; }),
-      recoverySeekAnswer: new Promise(done => { resolveRecoveryReport = done; }) };
-    const ranges = await loadingOver(p, edge);
-    ranges.audio = [];
-    const endpoints = capture(p, endpointEvent);
-    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
-    startSeek(p);
-    const original = endpoints[0].action;
-    const moving = p.loading.fixtureMove(20);
-    await Promise.resolve();
-    assert.deepEqual(edge.seekRequests, [20], "the original report is in flight");
-    p.clock.now = 150;
-    p.loading.fixtureBeginAttempt();
-    const reconnect = p.loading.fixtureReconnect();
-    // Allow the fake connection and warm-session probe to resolve; no timers or network.
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    resolveOld({ told: 1, addressed: 1 });
-    await moving;
-    assert.equal(endpoints.filter(value => value.state === "pending").at(-1).report.required, true,
-      "the answer of a superseded request cannot settle the renewed action");
-    assert.deepEqual(frames, []);
-    assert.equal(edge.restatedPosition ?? edge.seekRequests.at(-1), 20);
-    resolveCurrent("restated");
-    resolveRecoveryReport({ told: 1, addressed: 1 });
-    await reconnect;
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    const settled = endpoints.filter(value => value.action.id === original.id && value.state === "pending").at(-1);
-    assert.ok(settled.action.revision > original.revision);
-    assert.deepEqual(settled.report, { state: "settled", required: false, remainingMs: 0 });
+// The seek an action belongs to is the viewer's fact and its answer the proxy's, so what follows runs over the whole page. The
+// element's frames are its samples here: a fake element presents none of its own.
+
+const bounded = { timeout: 10_000 };
+
+/** What the page says of the frame it waits for, and the frames a test shows it. */
+class Frames {
+  endpoints = [];
+  completed = [];
+  #page;
+  #presented = 0;
+  constructor(page) {
+    this.#page = page;
+    document.addEventListener(endpointEvent, ({ detail }) => { this.endpoints.push(detail); });
+    document.addEventListener(PLAYER_EVENTS.FIRST_FRAME, ({ detail }) => { this.completed.push(detail); });
+  }
+  /** The newest endpoint that is still waited for. */
+  get pending() {
+    const endpoint = this.endpoints.findLast(({ state }) => state === "pending" || state === "external");
+    assert.ok(endpoint, "the page waits for a frame");
+    return endpoint;
+  }
+  /** Shows the frame at `mediaTime`, with sound decoded up to it and both tracks buffered around it. */
+  show(mediaTime) {
+    this.#presented += 1;
+    const buffered = { length: 1, start: () => mediaTime - 1, end: () => mediaTime + 10 };
+    this.#page.players.at(-1).bufferController = { sourceBuffers: [["video", { buffered }], ["audio", { buffered }]] };
+    const { id, revision } = this.pending.action;
+    document.dispatchEvent(new CustomEvent(sampleEvent, { detail: { scope: { id, revision }, at: performance.now(), mediaTime,
+      presentedFrames: this.#presented, audioDecodedBytes: this.#presented * 10, paused: false, seeking: false } }));
+  }
+}
+
+/** The page with a film open at 100 s; from then on the proxy answers no seek by itself. */
+async function openFilm(t) {
+  const proxy = new ProxyProcess();
+  const whole = await ViewingPage.load(t, proxy);
+  whole.video.webkitAudioDecodedByteCount = 0;
+  const frames = new Frames(whole);
+  await whole.play({ currentTime: 100 });
+  proxy.viewing.answers = false;
+  return { whole, proxy, frames };
+}
+
+/** The viewer moves the playhead by the element's own controls. */
+async function nativeSeek(whole, seconds) {
+  whole.video.currentTime = seconds;
+  await whole.pass(0);
+}
+
+const settledReport = { state: "settled", required: false, remainingMs: 0 };
+
+test("the first frame of an opening is one line that names the viewer, the seek and the proxy's wait, with the stages of the start",
+  bounded, async t => {
+    const { whole, proxy, frames } = await openFilm(t);
+    const { action: opening } = frames.pending;
+    assert.equal(opening.kind, "open");
+    frames.show(100.5);
+    const frameAt = performance.now();
+    await whole.pass(250);
+    frames.show(100.75);
+    assert.equal(frames.completed.length, 1);
+    const line = /^\[first-frame-observation\] consumer=([^ ]+) seek=([^ ]+) waitId=([^ ]+) wait=(\d+) audioReady=true elapsedMs=([\d.]+) coldStartTotalMs=([\d.]+) transportMs=([\d.]+) planMs=([\d.]+) prepareMs=([\d.]+) prebufferMs=([\d.]+) presentationMs=([\d.]+)$/;
+    const said = whole.linesOf(/^\[first-frame-observation\]/);
+    assert.equal(said.length, 1);
+    assert.match(said[0], line);
+    const [, consumer, seek, waitId, , elapsedMs, totalMs, , , , , presentationMs] = line.exec(said[0]);
+    assert.match(consumer, /^[\da-f-]{36}$/);
+    assert.equal(seek, proxy.viewing.seek.id);
+    assert.equal(waitId, `torrent:abc:2:${seek}`);
+    assert.equal(Number(elapsedMs), frameAt - opening.startedAt, "up to the frame, not to its confirmation");
+    assert.equal(Number(presentationMs), Number(elapsedMs) - Number(totalMs));
   });
 
-test("a prepared seek report at the advanced playhead stays background and permits later canonical completion",
-  { timeout: 10000 }, async t => {
-    const p = await page(t);
-    let resolveReport;
-    const edge = { recoveryFixture: true, firstSeekAnswer: new Promise(done => { resolveReport = done; }) };
-    await loadingOver(p, edge);
-    const endpoints = capture(p, endpointEvent);
-    const frames = capture(p, PLAYER_EVENTS.FIRST_FRAME);
-    startSeek(p);
-    const original = endpoints[0].action;
-    assert.deepEqual(endpoints.at(-1).report, { state: "pending", required: false, remainingMs: 300 });
-
-    // The element is playing toward the target but has not proved current
-    // audio decoding yet. Its PTS advances without a canonical frame.
-    p.video.webkitAudioDecodedByteCount = 90;
-    frameAt(p, 200, 20.04, 1);
-    p.video.webkitAudioDecodedByteCount = 90;
-    frameAt(p, 300, 20.08, 2);
-    assert.deepEqual(frames, []);
-    p.clock.now = 400;
-    p.fireTimer(300);
-    await Promise.resolve();
-    assert.deepEqual(edge.seekRequests, [20.08], "the report uses the actual playhead when issued");
-    assert.equal(endpoints.at(-1).report.required, false, "background report must not become a required predecessor");
-    resolveReport({ told: 1, addressed: 1 });
-    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-    assert.deepEqual(endpoints.at(-1).report, { state: "settled", required: false, remainingMs: 0 });
-    frameAt(p, 440, 20.12, 3);
-    frameAt(p, 480, 20.16, 4);
-    assert.equal(frames.length, 1);
-    assert.deepEqual(frames[0].action, original);
-    assert.equal(frames[0].frameAt, 440);
-    assert.equal(frames[0].confirmedAt, 480);
+test("a seek inside the buffer is reported in the background from where the picture is by then, and completes without a new action",
+  bounded, async t => {
+    const { whole, proxy, frames } = await openFilm(t);
+    await whole.pass(1_000);
+    frames.show(103);
+    await nativeSeek(whole, 110);
+    const { action: seeking, report } = frames.pending;
+    assert.equal(seeking.kind, "seek");
+    assert.deepEqual(report, { state: "pending", required: false, remainingMs: 300 });
+    await whole.pass(300);
+    const written = proxy.viewing.seek.positionSeconds;
+    assert.ok(written > 110 && written < 111, `the seek is written where the picture is after 300 ms, not at ${written}`);
+    assert.equal(frames.pending.report.state, "pending");
+    assert.equal(frames.pending.report.required, false, "a background report does not become a prerequisite");
+    proxy.viewing.answer();
+    await whole.until(() => whole.state === "ADVANCING", "the picture is released");
+    assert.deepEqual(frames.pending.report, settledReport);
+    frames.show(111);
+    await whole.pass(250);
+    frames.show(111.25);
+    assert.deepEqual(frames.completed.map(({ action: { id } }) => id), [seeking.id]);
   });
 
-test("required report settlement follows the issued place and scope, not an earlier seek's accepted answer",
-  { timeout: 10000 }, async t => {
-    const p = await page(t);
-    let resolveOld, resolveCurrent;
-    const edge = { recoveryFixture: true, firstSeekAnswer: new Promise(done => { resolveOld = done; }),
-      recoverySeekAnswer: new Promise(done => { resolveCurrent = done; }) };
-    const ranges = await loadingOver(p, edge);
-    ranges.audio = [];
-    const endpoints = capture(p, endpointEvent);
-    startSeek(p);
-    const original = endpoints[0].action;
-    p.clock.now = 400;
-    p.fireTimer(300);
-    await Promise.resolve();
-    assert.deepEqual(edge.seekRequests, [20]);
-
-    p.clock.now = 450;
-    // The second native seek is a new target even while the first report is in
-    // flight. The fixture's HLS assignment does not synthesize the browser event.
-    // Deliver the native event that corresponds to that prior assignment first.
-    p.video.dispatchEvent(new Event("seeking"));
-    p.video.currentTime = 25;
-    startSeek(p);
-    const current = endpoints.filter(value => value.state === "pending").at(-1).action;
-    assert.equal(current.id, original.id);
-    assert.ok(current.revision > original.revision);
-    assert.equal(current.targetSeconds, 25);
-    p.video.currentTime = 25.04;
-    p.clock.now = 750;
-    p.fireTimer(300);
-    await Promise.resolve();
-    // SeekPosition intentionally serializes its restatements; the later
-    // request can be issued only when the older one returns.
-    resolveOld({ told: 1, addressed: 1 });
-    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-    assert.deepEqual(edge.seekRequests, [20, 25.04]);
-    assert.equal(endpoints.at(-1).report.required, true, "old successful response is not a current settlement");
-    resolveCurrent({ told: 1, addressed: 1 });
-    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-    assert.deepEqual(endpoints.at(-1).report, { state: "settled", required: false, remainingMs: 0 },
-      "actual accepted request at the issued position settles this revision");
-  });
-
+test("a required report is settled by the answer to its own seek and not by the answer to the seek before it", bounded, async t => {
+  const { whole, proxy, frames } = await openFilm(t);
+  await nativeSeek(whole, 900);
+  const first = frames.pending.action;
+  assert.equal(frames.pending.report.required, true);
+  await whole.pass(300);
+  const earlier = proxy.viewing.seek.id;
+  await whole.seek(1_500);
+  const second = frames.pending.action;
+  assert.equal(second.id, first.id);
+  assert.ok(second.revision > first.revision);
+  assert.equal(second.targetSeconds, 1_500);
+  assert.notEqual(proxy.viewing.seek.id, earlier);
+  proxy.viewing.answer({ id: earlier });
+  await whole.pass(250);
+  assert.equal(frames.pending.report.required, true, "the earlier seek's answer settles nothing");
+  proxy.viewing.answer();
+  await whole.pass(250);
+  assert.deepEqual(frames.pending.report, settledReport);
+});
 
 test("an opening's file and source reads carry one viewer action and ascending request revisions",
   { timeout: 10000 }, async t => {
@@ -952,7 +931,7 @@ test("source statistics parsed after the playback attempt changes cannot apply t
     const current = endpoints.at(-1).action;
     assert.ok(current.revision > original.revision);
     const forecast = { endpoint: "first-advancing-audio-ready-frame", action: { id: original.id, revision: original.revision },
-      requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+      requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: null,
       phase: "source", state: "available", reason: null, pointMs: null };
     finish({ frameForecast: forecast });
     await body;
@@ -1025,7 +1004,7 @@ test("source capture keeps asymmetric ages and rejects missing clock evidence",
         return { sourceSnapshotTransport: { clockEpoch, snapshotClockEpoch: 17, requestReceivedAtProxyMs: 4000,
           snapshotStartedAtProxyMs: 4015, snapshotCompletedAtProxyMs: 4025, responsePreparedAtProxyMs: 4035 },
         frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: current.id, revision: current.revision },
-          requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+          requestRevision: Number(url.searchParams.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: null,
           phase: "source", state: "available", reason: null, pointMs: null } };
       } }) });
       try { return await saw; }
@@ -1577,10 +1556,10 @@ test("actual evidence on and off leaves the canonical playback result and visibl
     assert.ok(actualActions(p, "begin").length, "opt-in stream records the action without changing the existing result");
   });
 
-test("actual evidence binds a real transport request to its current viewer action and generation",
+test("actual evidence binds a real transport request to its current viewer action and seek",
   { timeout: 10000 }, async t => {
     const p = await page(t, true);
-    await loadingOver(p);
+    await loadingOver(p, { preserveSessionBinding: true });
     const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
     const endpoints = capture(p, endpointEvent);
     const headers = [];
@@ -1602,6 +1581,7 @@ test("actual evidence binds a real transport request to its current viewer actio
     const contexts = headers.map(value => JSON.parse(value.get("x-ttv-actual-context") ?? "null"));
     assert.ok(contexts.every(Boolean), "each outgoing request carries its actual-action context");
     assert.ok(contexts.every(value => value.action === first.id && value.revision === first.revision));
+    assert.ok(contexts.every(value => Object.hasOwn(value, "seekId") && value.seekId === null), "no seek is written yet");
     assert.equal(contexts[0].page, contexts[1].page);
     assert.ok(typeof contexts[0].page === "string" && contexts[0].page);
     assert.notEqual(contexts[0].request, contexts[1].request);
@@ -1684,10 +1664,18 @@ function controllerSeekIntent(p, seconds) {
 test("actual evidence gives a new explicit same-target overlapping seek its own gesture origin",
   { timeout: 10000 }, async t => {
     const p = await page(t, true);
-    let oldAnswer, newAnswer;
+    // The viewer's store as far as a seek goes: a new one ends the one before as superseded, and its
+    // answer comes when the test gives it.
+    const written = [];
+    const viewing = Object.assign(storeWithSeek(() => written.at(-1) ?? null), { seek(positionSeconds) {
+      written.at(-1)?.end("superseded");
+      const seek = { id: `seek-${written.length + 1}`, positionSeconds, state: "waiting" };
+      const ended = new Promise(resolve => { seek.end = resolve; });
+      written.push(seek);
+      return { id: seek.id, ended };
+    } });
     const edge = {
-      firstSeekAnswer: new Promise(resolve => { oldAnswer = resolve; }),
-      recoverySeekAnswer: new Promise(resolve => { newAnswer = resolve; }),
+      viewing,
       seekProgress: { state: "running", playbackReadiness: {
         version: 1, ready: true, reason: "trajectory-safe-now", delaySeconds: 0, reserveSeconds: 6
       } }
@@ -1710,16 +1698,16 @@ test("actual evidence gives a new explicit same-target overlapping seek its own 
     // while the earlier viewer gesture and its required report remain pending.
     controllerSeekIntent(p, 20);
     stale?.(160, { mediaTime: 20.08, presentedFrames: 2 });
-    assert.deepEqual(edge.seekRequests, [20, 20], "both gestures send real seek reports at the process edge");
+    assert.deepEqual(written.map(seek => seek.positionSeconds), [20, 20], "each gesture writes its own seek");
     const starts = actualActions(p, "begin");
     p.clock.now = 170;
-    oldAnswer({ told: 1, addressed: 1 });
     for (let turn = 0; turn < 10; turn++) await Promise.resolve();
-    assert.equal(endpoints.at(-1).report.required, true, "the obsolete answer must not satisfy the new request");
+    assert.equal(endpoints.at(-1).report.required, true, "the end of the superseded seek must not satisfy the new request");
     assert.deepEqual(frames, [], "no callback may complete while the new report and continuity gate are pending");
     const earlySuccess = actualActions(p, "end").filter(row => row.action === starts[1]?.action && row.outcome === "success");
     p.clock.now = 180;
-    newAnswer({ told: 1, addressed: 1 });
+    written[1].state = "answered";
+    written[1].end("adopted");
     await released;
     assert.equal(endpoints.at(-1).report.required, false, "the current report and real readiness gate have released");
     frameAt(p, 200, 20.04, 3);
@@ -1826,12 +1814,14 @@ test("actual evidence distinguishes two native pointer gestures while coalescing
     assert.ok(starts.every(start => p.traces.some(row => row.version === 2 && row.event === "identity" && row.action === start.action && inputs.some(input => input.input === row.input))));
   });
 
-test("actual evidence binds the real loading owner and overlay sequence to the viewer scope",
+for (const presentId of [null, "seek-a"]) {
+test(`actual evidence binds the real loading owner and overlay sequence to the viewer scope ${presentId ? "under a seek" : "before a seek"}`,
   { timeout: 10000 }, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const p = await page(t, true);
     const rawSourceKey = "torrent:fixture-sensitive-source";
-    await loadingOver(p, { preserveSessionBinding: true, sourceKey: rawSourceKey });
+    await loadingOver(p, { preserveSessionBinding: true, sourceKey: rawSourceKey,
+      viewing: storeWithSeek(() => presentId === null ? null : { id: presentId, positionSeconds: 20, state: "answered" }) });
     const endpoints = capture(p, endpointEvent);
     p.loading.fixtureBeginOpen(100);
     const owner = endpoints.at(-1).action;
@@ -1852,7 +1842,8 @@ test("actual evidence binds the real loading owner and overlay sequence to the v
     await transport.fetch("/api/status");
     const context = JSON.parse(header ?? "null");
     assert.equal(context?.consumer, "fixture", "plain transport requests use the Loading session owner");
-    assert.equal(context.generation, 1);
+    assert.ok(Object.hasOwn(context, "seekId"), "the seek is a written key also when there is none");
+    assert.equal(context.seekId, presentId);
     p.clock.now = 200;
     p.loading.fixtureBeginAttempt();
     p.loading.fixtureBeginOpen(100);
@@ -1864,11 +1855,14 @@ test("actual evidence binds the real loading owner and overlay sequence to the v
     assert.ok(!p.traces.filter(row => row.version === 2).some(row => JSON.stringify(row).includes(rawSourceKey)),
       "no actual record discloses the raw source identity");
   });
+}
 
-test("actual evidence records the real file-list producer's response bracket instead of a guessed sample",
+for (const presentId of [null, "seek-a"]) {
+test(`actual evidence records the real file-list producer's response bracket instead of a guessed sample ${presentId ? "under a seek" : "before a seek"}`,
   { timeout: 10000 }, async t => {
     const p = await page(t, true);
-    await loadingOver(p);
+    await loadingOver(p, { preserveSessionBinding: true,
+      viewing: storeWithSeek(() => presentId === null ? null : { id: presentId, positionSeconds: 20, state: "answered" }) });
     const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
     const endpoints = capture(p, endpointEvent);
     p.loading.fixtureBeginOpen(100);
@@ -1878,7 +1872,7 @@ test("actual evidence records the real file-list producer's response bracket ins
       p.clock.now = 200;
       return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true,
         frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: action.id, revision: action.revision },
-          requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, generation: 1,
+          requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: presentId,
           phase: "file", state: "available", reason: null, pointMs: null } }], items: [{ fileIndex: 0 }],
         sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
           snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
@@ -1888,7 +1882,97 @@ test("actual evidence records the real file-list producer's response bracket ins
     const clock = p.traces.find(row => row.version === 2 && row.event === "clock" && row.action === action.id);
     assert.ok(clock, "the real file reader records the received sample in its own action");
     assert.deepEqual([clock.sentAt, clock.receiptAt, clock.ageMinMs, clock.ageMaxMs], [100, 200, 10, 90]);
-    assert.deepEqual([clock.revision, clock.generation], [action.revision, 1], "file-list producer records its exact viewer scope");
+    assert.deepEqual([clock.revision, clock.seekId], [action.revision, presentId], "file-list producer records its exact viewer scope");
+  });
+}
+
+test("actual evidence records the file list's answer to a request that was left with its reason and no age",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    let present = { id: "seek-a", positionSeconds: 20, state: "answered" };
+    await loadingOver(p, { preserveSessionBinding: true, viewing: storeWithSeek(() => present) });
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const action = endpoints.at(-1).action;
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+      const params = new URL(path, "https://proxy.invalid").searchParams;
+      p.clock.now = 200;
+      present = { id: "seek-b", positionSeconds: 40, state: "waiting" };
+      return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true,
+        frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: action.id, revision: action.revision },
+          requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: "seek-a",
+          phase: "file", state: "available", reason: null, pointMs: null } }], items: [{ fileIndex: 0 }],
+        sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+      }) };
+    } });
+    await p.loading.fixtureFileList(transport);
+    const clock = p.traces.find(row => row.version === 2 && row.event === "clock" && row.action === action.id);
+    assert.ok(clock, "the answer to a request that was left is recorded too");
+    assert.deepEqual([clock.seekId, clock.reason], ["seek-a", "stale-revision"]);
+    assert.ok(!("ageMinMs" in clock) && !("ageMaxMs" in clock), "it states no age");
+  });
+
+for (const left of [false, true]) {
+test(`actual evidence records the source statistics' answer ${left ? "to a request that was left with its reason and no age" : "with the response bracket of its seek"}`,
+  { timeout: 10000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const p = await page(t, true);
+    let present = { id: "seek-a", positionSeconds: 20, state: "answered" };
+    await loadingOver(p, { preserveSessionBinding: true, viewing: storeWithSeek(() => present) });
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const action = endpoints.at(-1).action;
+    let parsed;
+    const read = new Promise(resolve => { parsed = resolve; });
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+      const params = new URL(path, "https://proxy.invalid").searchParams;
+      p.clock.now = 200;
+      if (left) present = { id: "seek-b", positionSeconds: 40, state: "waiting" };
+      return { ok: true, status: 200, json: async () => { setImmediate(parsed); return {
+        frameForecast: { endpoint: "first-advancing-audio-ready-frame", action: { id: action.id, revision: action.revision },
+          requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: "seek-a",
+          phase: "source", state: "available", reason: null, pointMs: null },
+        sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+      }; } };
+    } });
+    const stop = p.loading.fixtureStats(transport);
+    await read;
+    stop();
+    const clock = p.traces.find(row => row.version === 2 && row.event === "clock" && row.action === action.id);
+    assert.ok(clock, "the source statistics reader records the answer in its own action");
+    assert.deepEqual([clock.seekId, clock.reason, clock.ageMinMs, clock.ageMaxMs],
+      left ? ["seek-a", "stale-revision", undefined, undefined] : ["seek-a", undefined, 10, 90]);
+  });
+}
+
+test("actual evidence states the present seek of the page in each request, also while it is not answered",
+  { timeout: 10000 }, async t => {
+    const p = await page(t, true);
+    let present = null;
+    await loadingOver(p, { preserveSessionBinding: true, viewing: storeWithSeek(() => present) });
+    const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+    const contexts = [];
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+      contexts.push(JSON.parse(new Headers(options.headers).get("x-ttv-actual-context") ?? "null"));
+      return { ok: true, status: 200 };
+    } });
+    waitTrace.begin("torrent-file", 100);
+    await transport.fetch("/api/status");
+    p.loading.fixtureBeginOpen(100);
+    for (const [id, state] of [["seek-a", "answered"], ["seek-b", "waiting"], ["seek-c", "refused"]]) {
+      present = { id, positionSeconds: 20, state };
+      await transport.fetch("/api/status?seekId=named-by-the-address&generation=9");
+    }
+    assert.ok(contexts.every(Boolean), "each request carries its context");
+    assert.ok(contexts.every(value => Object.hasOwn(value, "seekId")), "the seek is a written key also when there is none");
+    assert.deepEqual(contexts.map(value => value.seekId), [null, "seek-a", "seek-b", "seek-c"]);
+    const identities = p.traces.filter(row => row.version === 2 && row.event === "identity");
+    assert.deepEqual(contexts.map(value => identities.find(row => row.request === value.request)?.seekId),
+      [null, "seek-a", "seek-b", "seek-c"]);
   });
 
 test("actual evidence records a real ended element before any advancing frame as no-frame",
@@ -1971,3 +2055,21 @@ test("actual evidence marks the real media-file choice before asynchronous playb
     const action = actualActions(p, "begin").find(row => row.originAt === 300);
     assert.ok(action, "the resulting action starts at the selection rather than preparation");
   });
+test("a seek that waits across a reconnect is not made again, and its answer on the new connection settles its report", bounded, async t => {
+  const { whole, proxy, frames } = await openFilm(t);
+  await nativeSeek(whole, 900);
+  const before = frames.pending.action;
+  await whole.pass(300);
+  const { id } = proxy.viewing.seek;
+  const next = new ProxyProcess({ answers: false });
+  next.sessions.add(proxy.sessionId);
+  await whole.lose(next);
+  await whole.until(() => next.viewing.seeks.length > 0, "the new connection has the seek");
+  assert.equal(frames.pending.report.required, true, "the reconnect itself settles nothing");
+  next.viewing.answer();
+  await whole.pass(1_000);
+  assert.deepEqual(next.viewing.seeks.map((seek) => seek.id), [id], "the same seek and no other");
+  assert.equal(frames.pending.action.id, before.id);
+  assert.equal(frames.pending.action.targetSeconds, 900);
+  assert.deepEqual(frames.pending.report, settledReport);
+});

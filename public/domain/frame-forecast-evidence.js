@@ -17,6 +17,11 @@ function sameScope(left, right) {
     left.transport === right.transport && left.connection === right.connection;
 }
 
+/** The present seek's id, or null while no file is open. */
+function validSeekId(seekId) {
+  return seekId === null || (typeof seekId === "string" && seekId.length > 0);
+}
+
 /** One browser-owned request sequence and current evidence across the three read phases. */
 export class FrameForecastEvidence {
   #sequence = 0;
@@ -29,12 +34,12 @@ export class FrameForecastEvidence {
     this.#onChange = onChange;
   }
 
-  begin(query, { phase, generation, sourceKey, fileIndex, current = () => true }) {
+  begin(query, { phase, seekId, sourceKey, fileIndex, current = () => true }) {
     const scope = this.#getScope();
-    if (!validScope(scope) || !Number.isSafeInteger(generation) || generation < 0 ||
+    if (!validScope(scope) || !validSeekId(seekId) ||
         !phases.includes(phase) || !current() ||
         (sourceKey !== undefined && scope.sourceKey !== sourceKey) || (fileIndex !== undefined && scope.fileIndex !== fileIndex)) return null;
-    const request = { ...scope, action: { ...scope.action }, generation, phase,
+    const request = { ...scope, action: { ...scope.action }, seekId, phase,
       requestRevision: ++this.#sequence, current };
     query.set("frameAction", request.action.id);
     query.set("frameRevision", String(request.action.revision));
@@ -56,7 +61,7 @@ export class FrameForecastEvidence {
       answer.endpoint === "first-advancing-audio-ready-frame" &&
       answer.requestRevision === request.requestRevision &&
       answer.sourceKey === request.sourceKey && answer.fileIndex === request.fileIndex &&
-      answer.generation === request.generation && answer.phase === request.phase &&
+      answer.seekId === request.seekId && answer.phase === request.phase &&
       answer.pointMs === null && ["unknown", "available"].includes(answer.state);
     const available = matches && answer.state === "available" && age !== null;
     // A replay of an older measurement in a newly answered request is not a
@@ -71,7 +76,7 @@ export class FrameForecastEvidence {
     const evidence = { endpoint: "first-advancing-audio-ready-frame",
       action: { id: request.action.id, revision: request.action.revision },
       requestRevision: request.requestRevision, sourceKey: request.sourceKey, fileIndex: request.fileIndex,
-      generation: request.generation, phase: request.phase, state: available ? "available" : "unknown",
+      seekId: request.seekId, phase: request.phase, state: available ? "available" : "unknown",
       reason: available ? null : matches && answer.state === "unknown" && typeof answer.reason === "string"
         ? answer.reason : matches ? "proxy-capture-age-unavailable" : "proxy-frame-evidence-unavailable",
       pointMs: null };

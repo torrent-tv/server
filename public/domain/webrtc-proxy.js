@@ -30,6 +30,7 @@ import {
   deliveryDueWithinMs,
   emptyArrivalEstimate,
   noteProbeGap,
+  RECONNECT_BACKOFF_MS,
   silenceVerdict
 } from "./transport/delivery-deadline.js";
 
@@ -61,7 +62,7 @@ import {
 /** The page's own `source`, the same on every connection to every proxy. */
 const SOURCE = sourceOf("viewers", VIEWER_ID);
 /** The events a proxy sends to the page. */
-const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel"];
+const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel", "viewer.sync", "viewing.sync"];
 /** The kinds a proxy still sends in the form without `specversion`. */
 const LEGACY_KINDS = ["viewing-advice", "session-gone", "subtitle-cues", "chapters-changed"];
 
@@ -100,9 +101,9 @@ const REQUEST_CHUNK_BYTES = 64 * 1024;
 const REQUEST_CHUNK_THRESHOLD_BYTES = 128 * 1024; // a longer body goes on the media channel
 const REQUEST_BUFFERED_HIGH_BYTES = 1 * 1024 * 1024; // pause sending above this
 
-// The answers a held picture waits for: a seek's acknowledgement and the
-// start forecast. Each is logged on arrival with its request id.
-const HELD_ANSWER_PATH = /\/api\/transcode-sessions\/[^/?]+\/(?:progress|seek)(?:\?|$)/u;
+// The answer a held picture waits for, the start forecast, is logged on arrival
+// with its request id.
+const HELD_ANSWER_PATH = /\/api\/transcode-sessions\/[^/?]+\/progress(?:\?|$)/u;
 // A source's download statistics, logged too so a field check can count them
 // against the progress requests.
 const STATS_PATH = /\/api\/sources\/[^/?]+\/stats(?:\?|$)/u;
@@ -149,17 +150,24 @@ export class WebRtcProxy {
   #controlCounters = {};
   #controlTransportIn = null;
   /**
-   * Who is watching over this connection: the page's own consumer id.
-   *
-   * Held here so it can be re-announced whenever a control channel opens —
-   * which happens again on every rung of the reconnect ladder, since a
-   * reconnect builds a new peer connection under a player that never stopped.
-   * The name is the PAGE's and not this connection's, so one person stays one
-   * person across a transport swap.
-   *
-   * @type {string}
+   * The viewer's store of the page (`viewing-store.js`), or null when nothing
+   * is to be told to the proxy and no seek waits for it.
    */
-  #viewerName = "";
+  #viewing;
+  /** Whether a reconnect of the page is running on this connection; see the constructor. */
+  #insideAttempt;
+  /** Whether this connection is raised beside the one the page plays over. */
+  #beside;
+  /** The store's end of the present control channel, null while there is none. */
+  #viewingConnection = null;
+  /** The last one the store was given; the end of the whole connection is told by it, also after its channel has ended. */
+  #givenViewingConnection = null;
+  /** The pause before the next attempt at the control connection. */
+  #controlRetryTimer = null;
+  /** Resolved when the attempt that `#controlRetryTimer` holds back starts, or will never start. @type {PromiseWithResolvers<void> | null} */
+  #controlHeld = null;
+  /** The id of the seek for which the control association was built again while it waited. */
+  #controlRebuiltFor = null;
   /**
    * The last round trip measured to this proxy, in milliseconds, or null
    * before any ping has answered. What a held request's answer takes to come
@@ -242,8 +250,9 @@ export class WebRtcProxy {
   #arrivalEstimate = emptyArrivalEstimate();
   /** The newest probe number counted into the estimate, and when it arrived. @type {{ seq: number, at: number } | null} */
   #lastCountedProbe = null;
-  /** The one pending check of this connection's silence. */
+  /** The one pending check of this connection's silence, and when it is due. */
   #deliveryCheck = null;
+  #deliveryCheckDueAt = 0;
   /** True from a stall being called until the next message arrives. */
   #stalled = false;
   /** @type {SignallingSession | null} */
@@ -283,8 +292,10 @@ export class WebRtcProxy {
   /**
    * Called once when an ESTABLISHED connection is lost, and the loss was not
    * initiated by our own close(): its media association ended (channel closed,
-   * peer failed, delivery silence verdict) or its control association ended
-   * while the media association was closed. Not called for close(). Every
+   * peer failed, delivery silence verdict), its control association ended while
+   * the media association was closed or inside a reconnect, or could not be
+   * built again while a seek waits, or the viewer's store gave it up. Not called
+   * for close(). Every
    * channel and peer of the connection is closed when it runs. Assign a handler
    * to react to mid-playback proxy loss.
    *
@@ -294,9 +305,9 @@ export class WebRtcProxy {
 
   /**
    * Called once per control association that ended after it opened, on an
-   * established connection whose media association is open: the control
-   * association is rebuilt alone and the connection is kept. Not called for our
-   * own close() or after a loss. It runs before the requests that end rejects
+   * established connection whose media association is open and outside a
+   * reconnect: the control association is rebuilt alone and the connection is
+   * kept. Not called for our own close() or after a loss. It runs before the requests that end rejects
    * are handled; they reject with `code` `CONTROL_ENDED`. Its argument is the
    * error of the end.
    *
@@ -364,8 +375,7 @@ export class WebRtcProxy {
     }
     this.#lostFired = true;
     console.warn(`[dc] connection lost: ${reason}`);
-    const error = new Error("Proxy connection lost.");
-    error.code = "TRANSPORT_LOST";
+    const error = WebRtcProxy.#lostError();
     for (const entry of this.#pending.values()) {
       entry.reject(error);
     }
@@ -378,6 +388,11 @@ export class WebRtcProxy {
     }
   }
 
+  /** What a request on a lost connection rejects with. */
+  static #lostError() {
+    return Object.assign(new Error("Proxy connection lost."), { code: "TRANSPORT_LOST" });
+  }
+
   /**
    * @param {string} proxyId
    * @param {number | null} [proxyLocalPort] - HTTP port of the proxy's LAN
@@ -388,8 +403,18 @@ export class WebRtcProxy {
    *   permission. Same-LAN viewers then connect through the router's public
    *   address (hairpin) when it supports that; the caller retries with
    *   `true` (after obtaining the permission) when it does not.
+   * @param {{ viewing?: object | null, insideAttempt?: (proxy: WebRtcProxy) => boolean, beside?: boolean }} [page]
+   *   `viewing`: the viewer's store of the page, which each control channel of
+   *   this connection is given. `insideAttempt`: whether a reconnect of the page
+   *   is running on this connection, or the page has not moved to it yet; the
+   *   end of the control connection is then the loss of the whole. `beside`: the
+   *   connection is raised beside the one the page plays over.
    */
-  constructor(proxyId, proxyLocalPort = null, allowPrivateCandidates = true) {
+  constructor(proxyId, proxyLocalPort = null, allowPrivateCandidates = true,
+    { viewing = null, insideAttempt = () => false, beside = false } = {}) {
+    this.#viewing = viewing;
+    this.#insideAttempt = insideAttempt;
+    this.#beside = beside;
     this.#proxyId = proxyId;
     this.#proxyLocalPort = proxyLocalPort ?? null;
     this.#allowPrivateCandidates = allowPrivateCandidates !== false;
@@ -428,6 +453,15 @@ export class WebRtcProxy {
    */
   get signalSessionId() {
     return this.#signalSessionId;
+  }
+
+  /**
+   * The present control channel as the viewer's store knows it, or null.
+   *
+   * @returns {import("./viewing-store.js").ViewingConnection | null}
+   */
+  get viewingConnection() {
+    return this.#viewingConnection;
   }
 
   /**
@@ -713,7 +747,6 @@ export class WebRtcProxy {
       this.#traceMediaEnd = null;
       // A silence is counted from the moment there was something to deliver on.
       this.#lastArrivalAt = performance.now();
-      this.#announceViewer();
       this.#settleConnected(settle);
     });
 
@@ -781,8 +814,49 @@ export class WebRtcProxy {
       this.#traceJoinEnd = null;
       waitTrace.event("A2.both-open", { process: "A2.J", phase: "end", connection: this.#signalSessionId }, this.#traceContext);
     }
+    const isFirst = !this.#connected;
     this.#connected = true;
+    if (isFirst) {
+      this.#giveToViewing({ mediaReplaced: !this.#beside, beside: this.#beside });
+      this.#armDeliveryCheck();
+    }
     settle();
+  }
+
+  /**
+   * The present control channel as the viewer's store uses it. A send that
+   * fails ends the channel, as `replica.js` expects of a connection. Events that
+   * arrive before the store has it are kept in `early`.
+   *
+   * @param {RTCDataChannel} channel
+   */
+  #createViewingConnection(channel) {
+    return {
+      early: [],
+      send: ({ type, subject, data }) => {
+        if (channel.readyState !== "open") return;
+        try {
+          channel.send(write(type, SOURCE, data, { subject }).text);
+        } catch (error) {
+          console.warn(`[dc-control] could not send ${type}: ${error instanceof Error ? error.message : String(error)}`);
+          channel.close();
+        }
+      },
+      close: () => { channel.close(); },
+      messagesWaiting: () => this.#controlLink.messagesWaiting(channel),
+      lose: reason => { this.#fireConnectionLost(reason); }
+    };
+  }
+
+  /** Give the present control channel to the viewer's store, and then what arrived on it before. */
+  #giveToViewing(options) {
+    const connection = this.#viewingConnection;
+    if (!connection) return;
+    this.#givenViewingConnection = connection;
+    this.#viewing.connected(connection, options);
+    const { early } = connection;
+    connection.early = null;
+    for (const event of early) this.#viewing.receive(connection, event);
   }
 
   #openSeparateControl(settle) {
@@ -794,7 +868,6 @@ export class WebRtcProxy {
       proxyId: this.#proxyId,
       iceServers: ICE_SERVERS,
       silenceWindowMs: TRANSPORT_SILENCE_WINDOW_MS,
-      pending: channel => this.#pendingOn(channel),
       acceptCandidate: candidate => {
         console.debug(`[ice-control] remote ${WebRtcProxy.#describeCandidate(candidate.candidate)}`);
         const ip = WebRtcProxy.#extractCandidateIp(candidate.candidate);
@@ -809,9 +882,13 @@ export class WebRtcProxy {
         this.#controlDrops = this.#createDropLog();
         // A body of up to REQUEST_CHUNK_THRESHOLD_BYTES waits for this channel's buffer.
         channel.bufferedAmountLowThreshold = REQUEST_BUFFERED_LOW_BYTES;
-        this.#announceViewer();
+        this.#dropControlHold();
+        if (this.#connected && this.#viewing?.present?.state === "waiting") this.#controlRebuiltFor = this.#viewing.present.id;
+        this.#viewingConnection = this.#viewing ? this.#createViewingConnection(channel) : null;
+        if (this.#connected) this.#giveToViewing({ mediaReplaced: false });
         this.#settleConnected(settle);
       },
+      onOpenFailed: error => this.#onControlAttemptFailed(error),
       onClosed: (channel, error, opened) => {
         if (this.#controlChannel === channel) this.#controlChannel = null;
         this.#controlDrops?.close();
@@ -820,15 +897,29 @@ export class WebRtcProxy {
         this.#probeSeenAt.delete("proxy-control");
         this.#controlCounters = {};
         this.#controlTransportIn = null;
+        const viewingConnection = this.#viewingConnection;
+        this.#viewingConnection = null;
         if (!opened || !this.#connected || this.#closedByUser || this.#lostFired) {
           this.#rejectChannel(channel, error);
+          if (!opened) this.#onControlAttemptFailed(error);
           return;
         }
         if (!this.isOpen) {
           this.#fireConnectionLost(`control association ended: ${error.message}`);
           return;
         }
+        if (this.#insideAttempt(this)) {
+          this.#fireConnectionLost("control association ended inside a reconnect");
+          return;
+        }
+        // A waiting seek has one rebuild, however the association that rebuild made ends.
+        const seek = this.#viewing?.present;
+        if (seek?.state === "waiting" && seek.id === this.#controlRebuiltFor) {
+          this.#fireConnectionLost("control association ended while a seek waits");
+          return;
+        }
         console.warn(`[dc] control association ended: ${error.message}; rebuilding it beside the open media association`);
+        if (viewingConnection) this.#viewing.disconnected(viewingConnection, { whole: false });
         try {
           this.onControlEnded?.(error);
         } catch (handlerError) {
@@ -838,13 +929,83 @@ export class WebRtcProxy {
         ended.code = "CONTROL_ENDED";
         this.#rejectChannel(channel, ended);
         // Rebuild control independently. Requests already sent are rejected,
-        // never replayed; a later request can retry connection establishment.
-        void this.#controlLink.open().catch(err => {
-          if (!this.#closedByUser && !this.#lostFired) console.warn("[dc-control] reconnect failed:", err);
-        });
+        // never replayed.
+        this.#rebuildControl();
       }
     });
     void this.#controlLink.open().then(() => this.#settleConnected(settle), error => settle(error));
+  }
+
+  /**
+   * Start an attempt at the control connection now, unless one is open or under
+   * way. A seek does so: it is told to the proxy over that connection alone.
+   *
+   * @returns {void}
+   */
+  reopenControl() {
+    if (!this.#controlLink || !this.#connected || this.#closedByUser || this.#lostFired) return;
+    if (this.#controlRetryTimer !== null && !this.#controlLink.channel) {
+      console.debug("[dc-control] the seek ends the wait for the next attempt");
+    }
+    this.#startControlAttempt();
+  }
+
+  #startControlAttempt() {
+    this.#dropControlHold();
+    this.#controlLink.open().catch(() => {
+      // silent-ok: `#onControlAttemptFailed` hears of every attempt that fails, whoever started it.
+    });
+  }
+
+  /** Build the control connection again, at once or, if the last attempt to do so started less than 2 s ago, at the end of those 2 s. */
+  #rebuildControl() {
+    if (!this.#controlLink || !this.#connected || this.#closedByUser || this.#lostFired) return;
+    this.#dropControlHold();
+    const inMs = this.#controlLink.rebuildStartedAt + RECONNECT_BACKOFF_MS - performance.now();
+    if (inMs <= 0) {
+      this.#startControlAttempt();
+      return;
+    }
+    console.debug(`[dc-control] waiting ${Math.round(inMs)}ms for the next attempt: attempts start ${RECONNECT_BACKOFF_MS}ms apart`);
+    this.#controlHeld = Promise.withResolvers();
+    this.#controlRetryTimer = setTimeout(() => this.#startControlAttempt(), inMs);
+  }
+
+  /** No attempt is held back any more: one starts now, or none is to. */
+  #dropControlHold() {
+    clearTimeout(this.#controlRetryTimer);
+    this.#controlRetryTimer = null;
+    const held = this.#controlHeld;
+    this.#controlHeld = null;
+    held?.resolve();
+  }
+
+  /**
+   * The wait of a control request. With no seek waiting it starts the next
+   * attempt at once; while one waits it starts none before its time.
+   *
+   * @param {AbortSignal} [signal]
+   */
+  #waitForControl(signal) {
+    return this.#controlLink.wait(signal, this.#viewing?.present?.state === "waiting" ? this.#controlHeld?.promise : null);
+  }
+
+  /**
+   * An attempt to build the control connection again has failed. While a seek
+   * waits that is the loss of the whole connection, as the answer can only come
+   * over it; otherwise the next attempt follows after the pause, as long as the
+   * media association is open.
+   *
+   * @param {Error} error
+   */
+  #onControlAttemptFailed(error) {
+    if (!this.#connected || this.#closedByUser || this.#lostFired) return;
+    console.warn(`[dc-control] rebuild failed: ${error.message}`);
+    if (this.#viewing?.present?.state === "waiting") {
+      this.#fireConnectionLost("control association ended while a seek waits");
+      return;
+    }
+    this.#rebuildControl();
   }
 
   #pendingOn(channel) {
@@ -876,7 +1037,6 @@ export class WebRtcProxy {
    *
    * @param {string | ArrayBuffer} raw
    * @param {string} label - The channel it arrived on.
-   * @returns {object | null} The accepted event, if it is one.
    */
   #onChannelMessage(raw, label = "proxy") {
     // How long this side spends handling one message. A page that has stopped
@@ -884,7 +1044,8 @@ export class WebRtcProxy {
     // freeze, and the proxy cannot see it at all; this is the reading that can.
     const handlerStartedAt = performance.now();
     if (this.#controlLink && label === "proxy-control") {
-      return this.#dispatchChannelMessage(raw, label);
+      this.#dispatchChannelMessage(raw, label);
+      return;
     }
     // A delivery, whatever it carries: it ends any silence.
     this.#messagesHandled += 1;
@@ -899,7 +1060,7 @@ export class WebRtcProxy {
       }
     }
     try {
-      return this.#dispatchChannelMessage(raw, label);
+      this.#dispatchChannelMessage(raw, label);
     } finally {
       const elapsed = performance.now() - handlerStartedAt;
       if (elapsed > this.#handlerMaxMs) {
@@ -929,40 +1090,34 @@ export class WebRtcProxy {
   }
 
   /**
-   * Make sure one check of this connection's silence is pending, due when the
-   * next delivery is overdue — or, once a stall has been called, when the
-   * silence reaches the bound a request is given.
+   * Make sure one check of this connection's silence is pending: due when the
+   * next delivery is overdue while a request waits and the rhythm is known, and
+   * otherwise, a stall that was called included, when the silence reaches the
+   * bound a request is given.
    *
-   * Armed after every message and whenever a request starts waiting: a check
-   * armed only by arrivals would never run after the last one. A check that
-   * runs early, because something arrived after it was armed, only arms the
-   * next one.
+   * Armed at the opening, after every message and whenever a request starts
+   * waiting: a check armed only by arrivals would never run after the last one.
+   * A check that runs early, because something arrived after it was armed, only
+   * arms the next one; one that a new request needs earlier takes the place of
+   * the pending one.
    *
    * @returns {void}
    */
   #armDeliveryCheck() {
-    if (this.#deliveryCheck !== null || !this.#connected || this.#closedByUser) {
+    if (!this.#connected || this.#closedByUser || this.#lostFired) {
       return;
     }
-    if (this.#mediaPending() === 0 && !this.#stalled) {
-      return;
+    const rhythm = this.#mediaPending() > 0 && !this.#stalled ? deliveryDueWithinMs(this.#arrivalEstimate) : null;
+    const dueAt = this.#lastArrivalAt + (rhythm ?? TRANSPORT_SILENCE_WINDOW_MS);
+    if (this.#deliveryCheck !== null) {
+      if (this.#deliveryCheckDueAt <= dueAt) return;
+      clearTimeout(this.#deliveryCheck);
     }
-    const silentMs = performance.now() - this.#lastArrivalAt;
-    let waitMs;
-    if (this.#stalled) {
-      waitMs = TRANSPORT_SILENCE_WINDOW_MS - silentMs;
-    } else {
-      const due = deliveryDueWithinMs(this.#arrivalEstimate);
-      if (due === null) {
-        // No rhythm yet: the next probe arms this again.
-        return;
-      }
-      waitMs = due - silentMs;
-    }
+    this.#deliveryCheckDueAt = dueAt;
     this.#deliveryCheck = setTimeout(() => {
       this.#deliveryCheck = null;
       void this.#checkDelivery();
-    }, Math.max(0, waitMs) + 1);
+    }, Math.max(0, dueAt - performance.now()) + 1);
   }
 
   /**
@@ -992,12 +1147,13 @@ export class WebRtcProxy {
     }
     const silentMs = performance.now() - this.#lastArrivalAt;
     const due = deliveryDueWithinMs(this.#arrivalEstimate);
+    const messagesWaiting = received !== null && received > this.#messagesHandled;
     const verdict = silenceVerdict({
       silentMs,
       dueWithinMs: due,
       outstanding: this.#mediaPending(),
       channelOpen: this.isOpen,
-      messagesWaiting: received !== null && received > this.#messagesHandled,
+      messagesWaiting,
       stalledAlready: this.#stalled,
       requestTimeoutMs: TRANSPORT_SILENCE_WINDOW_MS
     });
@@ -1020,7 +1176,8 @@ export class WebRtcProxy {
         console.warn("[webrtc-proxy] onDeliveryStalled handler failed:", error);
       }
     }
-    this.#armDeliveryCheck();
+    // The next of the waiting messages arms the check as it is handled.
+    if (!messagesWaiting) this.#armDeliveryCheck();
   }
 
   /**
@@ -1052,25 +1209,23 @@ export class WebRtcProxy {
    *
    * @param {string | ArrayBuffer} raw
    * @param {string} label - The channel it arrived on.
-   * @returns {object | null} The accepted event; `null` for a frame, a kind in
-   *   its form without `specversion`, and a dropped message.
    */
   #dispatchChannelMessage(raw, label) {
     const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
     // Binary messages carry response body frames (see wire protocol).
     if (raw instanceof ArrayBuffer) {
       this.#onResponseBinaryChunk(new Uint8Array(raw), drops);
-      return null;
+      return;
     }
 
     const result = read(raw, { source: sourceOf("proxies", this.#proxyId), types: PROXY_EVENTS, legacy: LEGACY_KINDS });
     if (result.reason) {
       drops?.dropped(result);
-      return null;
+      return;
     }
     if (result.legacy) {
       this.#dispatchLegacyMessage(result.legacy);
-      return null;
+      return;
     }
 
     const { event } = result;
@@ -1092,14 +1247,21 @@ export class WebRtcProxy {
           this.#probeSeenAt.set(label, Date.now());
         }
       }
-      return event;
+      return;
+    }
+
+    if (event.type === "viewer.sync" || event.type === "viewing.sync") {
+      const connection = label === "proxy-control" ? this.#viewingConnection : null;
+      if (connection?.early) connection.early.push(event);
+      else if (connection) this.#viewing.receive(connection, event);
+      return;
     }
 
     // The others answer a message of the page. One that names nothing waiting,
     // or a ping where a request is meant or the reverse, is ignored.
     const id = event.causationid;
     const entry = this.#pending.get(id);
-    if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo")) return event;
+    if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo")) return;
     if (event.type === "link.echo") {
       this.#pending.delete(id);
       entry.resolve(null);
@@ -1110,7 +1272,6 @@ export class WebRtcProxy {
       this.#pending.delete(id);
       entry.reject(new Error(event.data.reason ?? "Proxy cancelled the response."));
     }
-    return event;
   }
 
   /**
@@ -1267,7 +1428,9 @@ export class WebRtcProxy {
     if (!this.isOpen) {
       return Promise.reject(new Error("Data channel is not open."));
     }
-    if (!isMedia && this.#controlLink) await this.#controlLink.wait(signal);
+    if (!isMedia && this.#controlLink) {
+      await this.#waitForControl(signal).catch(error => { throw this.#lostFired && !signal?.aborted ? WebRtcProxy.#lostError() : error; });
+    }
     if (!this.isOpen) throw new Error("Data channel is not open.");
     const channel = isMedia ? this.#channel : this.#controlChannelFor();
 
@@ -1343,7 +1506,6 @@ export class WebRtcProxy {
       if (payload.length > 0 && payload.length <= REQUEST_CHUNK_BYTES) {
         channel.send(WebRtcProxy.#buildBodyFrame(true, requestId, payload));
       }
-      if (channel === this.#controlChannel) this.#controlLink?.noteRequest();
     } catch (err) {
       // channel.send() can throw if the channel transitions to closing/closed
       // between the isOpen check and the send.  Remove the pending entry, cancel
@@ -1473,7 +1635,7 @@ export class WebRtcProxy {
       throw error;
     }
     try {
-      if (this.#controlLink) await this.#controlLink.wait();
+      if (this.#controlLink) await this.#waitForControl();
       if (!this.isOpen) throw new Error("Data channel is not open.");
       const channel = this.#controlChannelFor();
 
@@ -1504,7 +1666,6 @@ export class WebRtcProxy {
 
       try {
         channel.send(text);
-        if (channel === this.#controlChannel) this.#controlLink?.noteRequest();
       } catch (error) {
         const entry = this.#pending.get(id);
         this.#pending.delete(id);
@@ -1518,27 +1679,6 @@ export class WebRtcProxy {
         error: String(error?.message ?? error) });
       throw error;
     }
-  }
-
-  /**
-   * Name the person watching over this connection.
-   *
-   * Called once by whoever owns the page's consumer id, and remembered, so that
-   * every control channel opened afterwards — including the ones the reconnect
-   * ladder opens under a player that never stopped — says the same name again.
-   *
-   * @param {string} consumerId
-   * @returns {void}
-   */
-  identifyViewer(consumerId) {
-    if (typeof consumerId !== "string" || consumerId.length === 0) {
-      return;
-    }
-    if (this.#viewerName === consumerId) {
-      return;
-    }
-    this.#viewerName = consumerId;
-    this.#announceViewer();
   }
 
   /**
@@ -1561,25 +1701,19 @@ export class WebRtcProxy {
   }
 
   /**
-   * Send the name, if there is one and there is somewhere to send it.
+   * Tell the proxy of one measured transfer, once. Without an open control
+   * channel it is neither sent nor kept: the next transfer says more of the link.
    *
-   * Silent when the control channel is not open: the open handler sends it, so
-   * announcing before the channel exists is not a loss.
-   *
+   * @param {{ clockEpoch: number, startedAt: number, completedAt: number, mbps: number, medianMbps: number }} sample
    * @returns {void}
    */
-  #announceViewer() {
-    if (!this.#viewerName) return;
-    // The existing presence relation permits multiple live connections for one
-    // viewer. Name both associations; only losing the last releases the viewer.
-    const channels = this.#controlLink ? [this.#channel, this.#controlChannel] : [this.#controlChannel];
-    for (const channel of channels) {
-      if (channel?.readyState !== "open") continue;
-      try {
-        channel.send(JSON.stringify({ type: "viewer", consumerId: this.#viewerName }));
-      } catch (error) {
-        console.debug(`[dc] could not name the viewer: ${error instanceof Error ? error.message : String(error)}`);
-      }
+  sendLinkSample(sample) {
+    const channel = this.#controlChannelFor();
+    if (channel?.readyState !== "open") return;
+    try {
+      channel.send(write("link.sample", SOURCE, sample).text);
+    } catch (error) {
+      console.debug(`[dc] could not send a link sample: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -1887,6 +2021,7 @@ export class WebRtcProxy {
       clearTimeout(this.#deliveryCheck);
       this.#deliveryCheck = null;
     }
+    this.#dropControlHold();
     this.#signalling?.close();
     this.#controlLink?.close();
     this.#controlChannel?.close();
@@ -1901,5 +2036,8 @@ export class WebRtcProxy {
     this.#pc = null;
     this.#drops?.close();
     this.#drops = null;
+    const given = this.#givenViewingConnection;
+    this.#givenViewingConnection = null;
+    if (given) this.#viewing.disconnected(given, { whole: true });
   }
 }

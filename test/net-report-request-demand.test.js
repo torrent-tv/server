@@ -1,9 +1,16 @@
+/**
+ * @file The report of the viewer as the page writes it into the viewer's store: its fields, the demand of the player's requests,
+ * its smaller form when the store leaves it out, and when a seek writes it.
+ */
+
 import assert from "node:assert/strict";
 import test from "node:test";
+import { appendService } from "../public/domain/append-service.js";
+import { fragmentService } from "../public/domain/fragment-service.js";
+import { ReportedPlace, reportNow, startNetReporter, stopNetReporter } from "../public/domain/net-report.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { inFlightStreamsOf, requestDemand as ledger } from "../public/domain/request-demand.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
-import { inFlightStreamsOf } from "../public/domain/request-demand.js";
-import { reportNow, startNetReporter, stopNetReporter } from "../public/domain/net-report.js";
 
 const STREAMS = {
   forwardLimitSeconds: 30,
@@ -19,27 +26,153 @@ const LEDGER = {
   cut: { open: 0, closed: 0 }
 };
 
+/** The viewer's store as the reporter sees it; `takes` says which reports it does not leave out. */
+class FakeViewing {
+  present = { id: "seek-1" };
+  written = [];
+  takes = () => true;
+  /** The facts of each change made by `together`. */
+  changes = [];
+  together(write) {
+    const before = this.written.length;
+    write();
+    this.changes.push(this.written.slice(before).map(({ fact }) => fact));
+  }
+  set(fact, value) {
+    this.written.push({ fact, value });
+    return fact !== "report" || this.takes(value);
+  }
+  get reports() { return this.written.filter(({ fact }) => fact === "report").map(({ value }) => value); }
+  /** The newest report, and the failure that says there is none. */
+  get report() {
+    const report = this.reports.at(-1);
+    assert.ok(report, "a report is written into the viewer's store");
+    return report;
+  }
+}
+
+/** Starts the reports of a viewer at 60 s, at a moment that stands still. */
 function start(t, { transportExtra, ...options } = {}) {
   t.mock.method(performance, "now", () => 12_345);
   t.after(stopNetReporter);
-  const reports = [];
+  const viewing = new FakeViewing();
+  const posts = [];
   const snapshotMoments = [];
   startNetReporter({
+    viewing,
     transport: {
-      fetch: async (_path, request) => { reports.push(JSON.parse(request.body)); },
+      fetch: async (path) => { posts.push(path); },
       requestDemandSnapshot: (now) => { snapshotMoments.push(now); return LEDGER; },
       ...transportExtra
     },
     sessionId: "demand-session",
     getBufferedAheadSec: () => 0,
+    getPositionSeconds: () => 60,
     ...options
   });
-  return { reports, snapshotMoments };
+  return { viewing, posts, snapshotMoments };
 }
 
+test("a report names the present seek and says where the viewer is, what they hold and when it was read", (t) => {
+  const bufferedRanges = { video: [{ start: 0, end: 3 }, { start: 10, end: 19.187 }], audio: [{ start: 0, end: 29.356 }] };
+  const { viewing } = start(t, {
+    getPlaying: () => false, getWaiting: () => true, getBufferedAheadSec: () => 9.187, getBufferLimitSeconds: () => 40,
+    getBufferedRanges: () => bufferedRanges, getRequestStreams: () => STREAMS
+  });
+  const moment = performance.timeOrigin + 12_345;
+  const { appendEpoch, appendService: appended, fragmentService: fragments, requestDemand, ...rest } = viewing.report;
+  assert.deepEqual(rest, {
+    seekId: "seek-1", positionSeconds: 60, playing: false, waiting: true, sessionId: "demand-session", onScreen: true,
+    inPictureInPicture: false, bufferedAheadSec: 9.187, bufferLimitSeconds: 40, bufferedRanges,
+    captureClockEpoch: performance.timeOrigin, captureStartedAtBrowser: moment, captureCompletedAtBrowser: moment, appendSnapshotAt: moment
+  });
+  assert.equal(typeof appendEpoch, "string");
+  assert.deepEqual([appended, fragments], [appendService.snapshot(12_345), fragmentService.snapshot(12_345)]);
+  assert.equal(requestDemand.available, true);
+});
+
+test("a pause and its report are written as one change", (t) => {
+  const { viewing } = start(t);
+  viewing.written.length = 0;
+  reportNow({ paused: true });
+  assert.deepEqual(viewing.written[0], { fact: "paused", value: true });
+  assert.deepEqual(viewing.changes, [["paused", "report", "picture"]]);
+});
+
+/** The place read while the element is at 40 s after a move to 900 s, with one thing about the element or the seek changed. */
+function placeWith(t, { isLoading = true, isSeekAnswered = true, ...element } = {}) {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "HTMLMediaElement");
+  Object.defineProperty(globalThis, "HTMLMediaElement", { value: { HAVE_CURRENT_DATA: 2 }, configurable: true, writable: true });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "HTMLMediaElement", saved);
+    else delete globalThis.HTMLMediaElement;
+  });
+  const place = new ReportedPlace();
+  place.pin(900);
+  if (isLoading) place.loadingStarted();
+  return place.read({ currentTime: 40, readyState: 2, seeking: false, ...element }, isSeekAnswered);
+}
+
+for (const [name, state] of [["the seek has no answer", { isSeekAnswered: false }], ["the loading has not started", { isLoading: false }],
+  ["the element seeks", { seeking: true }], ["the element has no picture", { readyState: 1 }]]) {
+  test(`the place of a seek is reported while ${name}`, (t) => {
+    assert.equal(placeWith(t, state), 900);
+  });
+}
+
+test("the element's own place is reported once the seek is answered, its loading has started and a picture is there", (t) => {
+  assert.equal(placeWith(t), 40);
+});
+
+test("a report names the seek that is present when it is written", (t) => {
+  const { viewing } = start(t);
+  viewing.present = { id: "seek-2" };
+  reportNow();
+  assert.deepEqual(viewing.reports.map(({ seekId }) => seekId), ["seek-1", "seek-2"]);
+});
+
+test("a report is written into the store and sent by no request of its own", (t) => {
+  const { viewing, posts } = start(t);
+  reportNow();
+  assert.equal(viewing.reports.length, 2);
+  assert.deepEqual(posts, []);
+});
+
+test("a report the store leaves out is written again in the same step without its three largest parts", (t) => {
+  const { viewing } = start(t, { getPlaying: () => true, getBufferedAheadSec: () => 12, getRequestStreams: () => STREAMS });
+  viewing.takes = (report) => !("appendService" in report);
+  viewing.written.length = 0;
+  reportNow();
+  assert.equal(viewing.reports.length, 2, "the report and its smaller form");
+  const [whole, smaller] = viewing.reports;
+  for (const name of ["appendService", "fragmentService", "requestDemand"]) {
+    assert.equal(name in whole, true, `${name} is in the whole report`);
+    assert.equal(name in smaller, false, `${name} is not in the smaller one`);
+  }
+  for (const name of ["seekId", "positionSeconds", "playing", "waiting", "bufferedAheadSec", "sessionId"]) {
+    assert.deepEqual(smaller[name], whole[name], name);
+  }
+});
+
+test("each list of samples is cut to its newest 128", (t) => {
+  const { viewing } = start(t);
+  for (let sequence = 1; sequence <= 130; sequence += 1) {
+    const sample = { track: "video", kind: "media", bytes: 1_000, elapsedMs: 5, completedAt: 12_000, fragmentId: `f${sequence}`,
+      fragmentSequence: sequence };
+    appendService.record(sample);
+    fragmentService.record(sample);
+  }
+  reportNow();
+  for (const name of ["appendService", "fragmentService"]) {
+    const { samples, operations } = viewing.report[name].video.media;
+    assert.deepEqual([samples.length, samples[0].fragmentSequence, samples.at(-1).fragmentSequence], [128, 3, 130], name);
+    assert.equal(operations, 130, `the totals of ${name} count every one`);
+  }
+});
+
 test("the report carries the stream states, the forward limit and the transport's open and closed requests", (t) => {
-  const { reports } = start(t, { getRequestStreams: () => STREAMS });
-  const { requestDemand } = reports.at(-1);
+  const { viewing } = start(t, { getRequestStreams: () => STREAMS });
+  const { requestDemand } = viewing.report;
   assert.equal(requestDemand.available, true);
   assert.equal(requestDemand.forwardLimitSeconds, 30);
   assert.deepEqual(requestDemand.streams, STREAMS.streams);
@@ -49,84 +182,62 @@ test("the report carries the stream states, the forward limit and the transport'
   assert.equal("truncated" in requestDemand, false);
 });
 
-test("requestDemand has the epoch and the snapshot moment of the append service in the same report", (t) => {
-  const { reports } = start(t, { getRequestStreams: () => STREAMS });
-  const report = reports.at(-1);
-  assert.equal(typeof report.appendEpoch, "string");
-  assert.equal(report.requestDemand.epoch, report.appendEpoch);
-  assert.equal(report.requestDemand.snapshotAt, report.appendSnapshotAt);
+test("the demand has the snapshot moment of the append service in the same report, and no epoch of its own", (t) => {
+  const { viewing } = start(t, { getRequestStreams: () => STREAMS });
+  assert.equal(viewing.report.requestDemand.snapshotAt, viewing.report.appendSnapshotAt);
+  assert.equal("epoch" in viewing.report.requestDemand, false);
 });
 
 test("the transport's demand snapshot is taken at the moment of the append snapshot", (t) => {
-  const { reports, snapshotMoments } = start(t, { getRequestStreams: () => STREAMS });
-  assert.deepEqual(snapshotMoments, [reports.at(-1).appendSnapshotAt - performance.timeOrigin]);
+  const { viewing, snapshotMoments } = start(t, { getRequestStreams: () => STREAMS });
+  assert.deepEqual(snapshotMoments, [viewing.report.appendSnapshotAt - performance.timeOrigin]);
 });
 
-test("a page without getRequestStreams says no-player", (t) => {
-  const { reports } = start(t);
-  assert.deepEqual(reports.at(-1).requestDemand, { available: false, reason: "no-player" });
-});
-
-test("a player that returns no streams, as native HLS does, says no-player", (t) => {
-  const { reports } = start(t, { getRequestStreams: () => null });
-  assert.deepEqual(reports.at(-1).requestDemand, { available: false, reason: "no-player" });
-});
-
-test("an HTTP transport's unavailable demand is reported with its reason", (t) => {
-  const { reports } = start(t, {
-    getRequestStreams: () => STREAMS,
-    transportExtra: { requestDemandSnapshot: () => ({ available: false, reason: "http-transport" }) }
+for (const { name, getRequestStreams } of [
+  { name: "a page without getRequestStreams", getRequestStreams: undefined },
+  { name: "a player that returns no streams, as native HLS does,", getRequestStreams: () => null }
+]) {
+  test(`${name} says no-player`, (t) => {
+    const { viewing } = start(t, { getRequestStreams });
+    assert.deepEqual(viewing.report.requestDemand, { available: false, reason: "no-player" });
   });
-  assert.equal(reports.at(-1).requestDemand.available, false);
-  assert.equal(reports.at(-1).requestDemand.reason, "http-transport");
-});
+}
 
 test("each report takes a fresh snapshot, not the previous one", (t) => {
-  const { reports, snapshotMoments } = start(t, { getRequestStreams: () => STREAMS });
+  const { viewing, snapshotMoments } = start(t, { getRequestStreams: () => STREAMS });
   reportNow();
-  assert.equal(reports.length, 2);
+  assert.equal(viewing.reports.length, 2);
   assert.equal(snapshotMoments.length, 2);
 });
 
-test("a new reporter has a new epoch and clears the page's request ledger", async (t) => {
-  const { requestDemand } = await import("../public/domain/request-demand.js");
+test("a new reporter has a new epoch and clears the page's request ledger", (t) => {
   const first = start(t, { getRequestStreams: () => STREAMS });
-  requestDemand.open({ method: "GET", path: "/api/nr-leftover", now: 0 });
+  ledger.open({ method: "GET", path: "/api/nr-leftover", now: 0 });
   const second = start(t, { getRequestStreams: () => STREAMS });
-  assert.notEqual(second.reports.at(-1).requestDemand.epoch, first.reports.at(-1).requestDemand.epoch);
-  assert.deepEqual(requestDemand.snapshot(1), { open: [], closed: [], cut: { open: 0, closed: 0 } });
+  assert.notEqual(second.viewing.report.appendEpoch, first.viewing.report.appendEpoch);
+  assert.deepEqual(ledger.snapshot(1), { open: [], closed: [], cut: { open: 0, closed: 0 } });
 });
 
 test("an HTTP transport's requestDemand is exactly the unavailable marker", (t) => {
-  t.mock.method(performance, "now", () => 12_345);
-  t.mock.method(globalThis, "fetch", async () => ({ status: 200 }));
-  t.after(stopNetReporter);
-  const bodies = [];
   const http = ProxyTransport.fromHttp("http://127.0.0.1:9/");
-  const transport = { fetch: (path, options) => { bodies.push(JSON.parse(options.body)); return http.fetch(path, options); },
-    requestDemandSnapshot: now => http.requestDemandSnapshot(now) };
-  startNetReporter({ transport, sessionId: "http-session", getBufferedAheadSec: () => 0, getRequestStreams: () => STREAMS });
-  assert.deepEqual(bodies.at(-1).requestDemand, { available: false, reason: "http-transport" });
+  const { viewing } = start(t, { getRequestStreams: () => STREAMS,
+    transportExtra: { requestDemandSnapshot: (now) => http.requestDemandSnapshot(now) } });
+  assert.deepEqual(viewing.report.requestDemand, { available: false, reason: "http-transport" });
 });
 
-test("stream ages and request ages are both measured at snapshotAt", async (t) => {
+test("stream ages and request ages are both measured at snapshotAt", (t) => {
   let tick = 5_000;
-  t.mock.method(performance, "now", () => { tick += 10; return tick; });
-  t.after(stopNetReporter);
-  const bodies = [];
   const inner = new ProxyTransport({ baseUrl: "http://webrtc-proxy/", fetchFn: () => new Promise(() => {}) });
-  const transport = { fetch: (path, options) => { bodies.push(JSON.parse(options.body)); return Promise.resolve(); },
-    requestDemandSnapshot: now => inner.requestDemandSnapshot(now) };
-  const { requestDemand } = await import("../public/domain/request-demand.js");
   const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "FRAG_LOADING", frag: { sn: 1, stats: { loading: { start: 0 } } } } } };
-  startNetReporter({ transport, sessionId: "age-session", getBufferedAheadSec: () => 0,
-    getRequestStreams: (now) => inFlightStreamsOf(hls, now) });
+  const { viewing } = start(t, { getRequestStreams: (now) => inFlightStreamsOf(hls, now),
+    transportExtra: { requestDemandSnapshot: (now) => inner.requestDemandSnapshot(now) } });
+  t.mock.method(performance, "now", () => { tick += 10; return tick; });
   inner.fetch("/transcode/ages/seg0.m4s").catch(() => {});
-  const [entry] = requestDemand.snapshot(1_000_000).open;
+  const [entry] = ledger.snapshot(1_000_000).open;
   const openedAt = 1_000_000 - entry.releasedAgeMs;
   hls.inFlightFragments.main.frag.stats.loading.start = openedAt;
   reportNow();
-  const { requestDemand: reported, appendSnapshotAt } = bodies.at(-1);
+  const { requestDemand: reported, appendSnapshotAt } = viewing.report;
   const expected = appendSnapshotAt - performance.timeOrigin - openedAt;
   assert.equal(reported.open[0].releasedAgeMs, expected);
   assert.equal(reported.streams.video.releasedAgeMs, expected);
@@ -134,172 +245,91 @@ test("stream ages and request ages are both measured at snapshotAt", async (t) =
 
 test("the report carries why a stopped stream stopped, as the player states it", (t) => {
   const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "STOPPED", frag: null } } };
-  const { reports } = start(t, { getRequestStreams: now => inFlightStreamsOf(hls, now, "seek-restatement") });
-  assert.equal(reports.at(-1).requestDemand.streams.video.stoppedFor, "seek-restatement");
+  const { viewing } = start(t, { getRequestStreams: now => inFlightStreamsOf(hls, now, "seek-restatement") });
+  assert.equal(viewing.report.requestDemand.streams.video.stoppedFor, "seek-restatement");
 });
 
-// A seek on the real SeekPosition and the real reporter, with a fake transport and a fake hls. `calls` is the order of
-// what the page, the proxy's answer and the transport did; `bodies` are the net-report bodies sent after the reporter started.
+const STOPPED_FOR_THE_SEEK = {
+  video: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" },
+  audio: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" }
+};
+
+/**
+ * Seeks on the production SeekPosition and reporter, over a fake store and a fake hls.js. `calls` is the order of what the page
+ * and the proxy's answer did; a report is in it under the id of the seek it names.
+ */
 function seekRig(t) {
-  t.mock.method(performance, "now", () => 12_345);
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  t.after(stopNetReporter);
-  const calls = [];
-  const bodies = [];
-  let generation = 1;
-  const hls = { maxBufferLength: 30, inFlightFragments: { main: { state: "FRAG_LOADING", frag: { sn: 7 } },
-    audio: { state: "FRAG_LOADING", frag: { sn: 7 } } } };
+  const hls = { maxBufferLength: 30, inFlightFragments: {} };
+  const streams = (state) => { for (const name of ["main", "audio"]) hls.inFlightFragments[name] = { state, frag: null }; };
+  streams("FRAG_LOADING");
   const position = new SeekPosition();
-  startNetReporter({
-    transport: {
-      fetch: async (_path, request) => { calls.push("net-report"); bodies.push(JSON.parse(request.body)); },
-      requestDemandSnapshot: () => LEDGER
-    },
-    sessionId: "seek-session",
-    getBufferedAheadSec: () => 0,
-    getGeneration: () => generation,
-    getRequestStreams: now => inFlightStreamsOf(hls, now, position.restating ? "seek-restatement" : null)
-  });
-  calls.length = 0;
-  bodies.length = 0;
-  const stoppedStreams = state => {
-    hls.inFlightFragments.main = { state, frag: null };
-    hls.inFlightFragments.audio = { state, frag: null };
-  };
+  const { viewing } = start(t, { getRequestStreams: now => inFlightStreamsOf(hls, now, position.restating ? "seek-restatement" : null) });
+  viewing.written.length = 0;
+  const calls = [];
+  const seeks = [];
+  viewing.takes = ({ seekId }) => { calls.push(`report ${seekId}`); return true; };
   const actions = {
-    stopLoad: () => { calls.push("stopLoad"); stoppedStreams("STOPPED"); },
-    reportSeek: async () => { generation += 1; calls.push("reportSeek answered"); },
-    restated: () => reportNow(),
-    startLoad: target => { calls.push(["startLoad", target]); stoppedStreams("FRAG_LOADING"); }
-  };
-  return { position, actions, calls, bodies, raiseGeneration: () => { generation += 1; return generation; } };
-}
-
-test("a seek calls stopLoad, gets the proxy's answer, sends one net report and only then restarts loading", async (t) => {
-  const { position, actions, calls } = seekRig(t);
-  await position.move(300, actions);
-  assert.deepEqual(calls, ["stopLoad", "reportSeek answered", "net-report", ["startLoad", 300]]);
-});
-
-test("the report of a seek carries the raised generation and the seek's reason on every stopped stream", async (t) => {
-  const { position, actions, bodies } = seekRig(t);
-  await position.move(300, actions);
-  assert.equal(bodies.length, 1);
-  assert.equal(bodies[0].generation, 2);
-  assert.deepEqual(bodies[0].requestDemand.streams, {
-    video: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" },
-    audio: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" }
-  });
-});
-
-test("a seek whose report to the proxy failed sends no net report and restarts nothing", async (t) => {
-  const { position, actions, calls, bodies } = seekRig(t);
-  const failure = new Error("proxy refused");
-  await assert.rejects(position.move(300, { ...actions, reportSeek: async () => { throw failure; } }), failure);
-  assert.deepEqual(bodies, []);
-  assert.deepEqual(calls, ["stopLoad"]);
-});
-
-test("of two seeks whose answers arrive second first, one net report is sent, for the later seek", async (t) => {
-  const { position, actions, calls, bodies } = seekRig(t);
-  const replies = [];
-  const held = { ...actions, reportSeek: () => new Promise(resolve => replies.push(resolve)) };
-  const first = position.move(100, held);
-  const second = position.move(500, held);
-  replies[1]();
-  await second;
-  replies[0]();
-  await first;
-  assert.equal(bodies.length, 1);
-  assert.deepEqual(calls.filter(call => call !== "stopLoad"), ["net-report", ["startLoad", 500]]);
-});
-
-test("a seek that a reset replaced sends no net report and restarts nothing", async (t) => {
-  const { position, actions, calls, bodies } = seekRig(t);
-  let acknowledge;
-  const moved = position.move(300, { ...actions, reportSeek: () => new Promise(resolve => { acknowledge = resolve; }) });
-  position.reset(0);
-  acknowledge();
-  await moved;
-  assert.deepEqual(bodies, []);
-  assert.deepEqual(calls, ["stopLoad"]);
-});
-
-// The seek's own messages (torrent-tv/meta#239, AC-53): the `/seek` raises the generation and is handed to the transport
-// before its first `await`; `announced` then sends the report of the new viewing in the same step, so no request of that
-// viewing is ahead of it.
-function announcingSeek(t) {
-  const rig = seekRig(t);
-  let acknowledge;
-  const held = {
-    ...rig.actions,
+    stopLoad: () => { calls.push("stopLoad"); streams("STOPPED"); },
     reportSeek: () => {
-      rig.calls.push(`/seek(${rig.raiseGeneration()})`);
-      return new Promise(resolve => { acknowledge = resolve; });
+      const { promise: ended, resolve: end, reject: fail } = Promise.withResolvers();
+      const id = `seek-${seeks.length + 2}`;
+      seeks.push({ end, fail });
+      viewing.present = { id };
+      calls.push(id);
+      return { id, ended };
     },
-    announced: () => reportNow()
+    announced: () => reportNow(),
+    restated: () => reportNow(),
+    startLoad: (target) => { calls.push(`startLoad ${target}`); streams("FRAG_LOADING"); }
   };
-  return { ...rig, held, answer: () => acknowledge() };
+  return { viewing, calls, seeks, position, actions };
 }
 
-test("after a seek the transport is handed the `/seek`, the net report of the same generation, then the first request of it, then the report at the answer before the load restart",
+test("a seek stops the loading, is written, is reported in the same step, and is reported again at its answer before the loading starts",
   async (t) => {
-    const { position, held, calls, bodies, answer } = announcingSeek(t);
-    const moved = position.move(300, held);
+    const { viewing, calls, seeks, position, actions } = seekRig(t);
+    const moved = position.move(300, actions);
+    assert.deepEqual(calls, ["stopLoad", "seek-2", "report seek-2"], "before `move` returns its promise");
     await Promise.resolve();
-    calls.push("progress(2)");
-    answer();
+    calls.push("a request of the next microtask", "the answer");
+    seeks[0].end("adopted");
     await moved;
-
-    assert.deepEqual(calls, ["stopLoad", "/seek(2)", "net-report", "progress(2)", "net-report", ["startLoad", 300]]);
-    assert.equal(bodies.length, 2);
-    assert.deepEqual(bodies.map(body => body.generation), [2, 2]);
+    assert.deepEqual(calls.slice(3), ["a request of the next microtask", "the answer", "report seek-2", "startLoad 300"]);
+    assert.deepEqual(viewing.reports.map(({ requestDemand }) => requestDemand.streams), [STOPPED_FOR_THE_SEEK, STOPPED_FOR_THE_SEEK]);
   });
 
-test("the report sent with the `/seek` names every stopped stream as stopped for the seek's restatement",
-  async (t) => {
-    const { position, held, bodies, answer } = announcingSeek(t);
-    const moved = position.move(300, held);
+test("a refused seek writes no second report and starts nothing", async (t) => {
+  const { calls, seeks, position, actions } = seekRig(t);
+  const failure = new Error("the proxy refused the seek");
+  const { reportSeek } = actions;
+  actions.reportSeek = (target) => {
+    const seek = reportSeek(target);
+    seek.ended.catch(() => {}); // `move` tells of the refusal, so a page that drops the wait fails below and not by an unhandled rejection
+    return seek;
+  };
+  const moved = position.move(300, actions);
+  seeks[0].fail(failure);
+  await assert.rejects(moved, failure);
+  assert.deepEqual(calls, ["stopLoad", "seek-2", "report seek-2"]);
+  assert.equal(position.restating, false);
+});
 
-    assert.equal(bodies.length, 1, "sent before the answer");
-    assert.deepEqual(bodies[0].requestDemand.streams, {
-      video: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" },
-      audio: { state: "STOPPED", sn: null, releasedAgeMs: null, stoppedFor: "seek-restatement" }
-    });
-    answer();
-    await moved;
-  });
+test("of two seeks each has its own report, and only the later is reported at its answer and starts the loading", async (t) => {
+  const { calls, seeks, position, actions } = seekRig(t);
+  const first = position.move(100, actions);
+  const second = position.move(500, actions);
+  seeks[0].end("superseded");
+  await first;
+  seeks[1].end("adopted");
+  await second;
+  assert.deepEqual(calls, ["stopLoad", "seek-2", "report seek-2", "stopLoad", "seek-3", "report seek-3", "report seek-3", "startLoad 500"]);
+});
 
-test("of two seeks whose answers arrive second first, each has sent its report with its own generation, and only the later restarts loading",
-  async (t) => {
-    const { position, actions, calls, bodies, raiseGeneration } = seekRig(t);
-    const replies = [];
-    const held = {
-      ...actions,
-      reportSeek: () => { raiseGeneration(); return new Promise(resolve => replies.push(resolve)); },
-      announced: () => reportNow()
-    };
-    const first = position.move(100, held);
-    const second = position.move(500, held);
-    replies[1]();
-    await second;
-    replies[0]();
-    await first;
-
-    assert.deepEqual(bodies.map(body => body.generation), [2, 3, 3], "the two announcements, then the later seek's report at its answer");
-    assert.deepEqual(calls.filter(call => Array.isArray(call)), [["startLoad", 500]]);
-  });
-
-test("a seek whose report to the proxy failed has sent its announcement and restarts nothing",
-  async (t) => {
-    const { position, actions, calls, bodies } = seekRig(t);
-    const failure = new Error("proxy refused");
-    await assert.rejects(position.move(300, {
-      ...actions,
-      reportSeek: async () => { throw failure; },
-      announced: () => reportNow()
-    }), failure);
-
-    assert.equal(bodies.length, 1);
-    assert.deepEqual(calls, ["stopLoad", "net-report"]);
-  });
+test("a seek that a reset replaced writes no report at its answer and starts nothing", async (t) => {
+  const { calls, seeks, position, actions } = seekRig(t);
+  const moved = position.move(300, actions);
+  position.reset(0);
+  seeks[0].end("adopted");
+  await moved;
+  assert.deepEqual(calls, ["stopLoad", "seek-2", "report seek-2"]);
+});

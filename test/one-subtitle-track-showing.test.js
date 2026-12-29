@@ -8,7 +8,7 @@ import { resolveObjectURL } from "node:buffer";
 import { mock, test } from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
-import { announceFilm, answer, FakeVideo, fakeTransport, installSubtitlePage, vtt } from "./fixtures/subtitle-playback.js";
+import { announceFilm, answer, fakeViewing, FakeVideo, fakeTransport, installSubtitlePage, vtt } from "./fixtures/subtitle-playback.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -49,11 +49,13 @@ async function openFile(t, files = [], providerFetch = {}) {
     },
     fetch: provider.fetch
   });
+  const viewing = fakeViewing();
   const video = new FakeVideo({ ownTasks: true });
   let items = [];
   const log = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { items = event.detail.items; });
   const playback = new SubtitlePlayback({
+    viewing,
     getVideoElement: () => video,
     getTransport: () => transport,
     getFiles: () => [{ name: "e1.mkv" }],
@@ -122,20 +124,8 @@ async function openFile(t, files = [], providerFetch = {}) {
     },
     /** Whether the page has stopped the last download. */
     downloadStopped: () => downloads().at(-1).options.signal.aborted,
-    /** The proxy refuses the last report of a choice. */
-    async refuseReport() {
-      answer(transport.requests.findLast(request => request.options.method === "POST"), { status: 500 });
-      await settle();
-    },
-    /** What the proxy is told of the choices, each report answered in its turn. */
-    async told() {
-      const reports = () => transport.requests.filter(request => request.options.method === "POST");
-      for (let at = 0; at < reports().length; at += 1) {
-        answer(reports()[at]);
-        await settle();
-      }
-      return transport.selections().map(({ fileIndex, trackIndex, off }) => ({ fileIndex, trackIndex, off }));
-    },
+    /** The choices the page has written into the viewer's store, in order. */
+    told: () => viewing.changes,
     /** The viewer turns on, in the browser's own controls, the track with this label and every other one off; null for off. */
     async turnOn(label) {
       for (const track of video.textTracks) track.mode = track.label === label ? "showing" : "disabled";
@@ -144,6 +134,7 @@ async function openFile(t, files = [], providerFetch = {}) {
     close: () => playback.clear(),
     /** The next file, with the same embedded tracks, opens and they load. */
     async openNext() {
+      viewing.openFile();
       playback.loadForVideo(1).catch(() => {});
       await settle();
       await this.loadTracks();
@@ -499,19 +490,18 @@ for (const [name, end, expected] of [
   });
 }
 
-const OPENING_TOLD = { fileIndex: 0, trackIndex: 0, off: false };
+const OPENING_TOLD = { fileIndex: 0, trackIndex: 0 };
 /** What an offer is told as. */
-const OFF_TOLD = { fileIndex: 0, trackIndex: null, off: true };
-const GERMAN_TOLD = { fileIndex: 0, trackIndex: 1, off: false };
+const OFF_TOLD = { off: true };
+const GERMAN_TOLD = { fileIndex: 0, trackIndex: 1 };
 
-/** Offer 2 turned on in the browser's own controls while its text loads, and that told to the proxy. */
+/** Offer 2 turned on in the browser's own controls while its text loads. */
 async function openOwnTrackOn(t) {
   const page = await openShown(t);
   await page.offers(2, 4);
   page.select(offerKey(2));
   await page.download();
   await laterTask();
-  await page.told();
   await page.turnOn("Spanish (loading)");
   return page;
 }
@@ -519,14 +509,14 @@ async function openOwnTrackOn(t) {
 for (const [name, leave] of [["another file opens", () => {}], ["the file is closed and another opens", page => page.close()]]) {
   test(`when ${name} during the load of an offer turned on in the browser's own controls, that records no choice`, async (t) => {
     const page = await openOwnTrackOn(t);
-    assert.deepEqual(await page.told(), [OPENING_TOLD, OFF_TOLD]);
+    assert.deepEqual(page.told(), [OPENING_TOLD, OFF_TOLD]);
     leave(page);
     await laterTask();
     await page.openNext();
 
     assert.deepEqual(page.shown(), OPENING_ONLY, "the next file opens with its default track");
     assert.deepEqual(page.named(), ["English", "German"]);
-    assert.deepEqual(await page.told(), [OPENING_TOLD, OFF_TOLD, { ...OPENING_TOLD, fileIndex: 1 }]);
+    assert.deepEqual(page.told(), [OPENING_TOLD, OFF_TOLD, { ...OPENING_TOLD, fileIndex: 1 }]);
     assert.deepEqual(page.log.filter(line => line.includes("turned off")), []);
   });
 }
@@ -548,28 +538,26 @@ for (const [where, choose] of [
 ]) {
   test(`another track chosen ${where} after a loading offer was turned on is the only choice recorded then`, async (t) => {
     const page = await openOwnTrackOn(t);
-    await page.told();
     await choose(page);
     await laterTask();
     await page.loadTracks();
 
     assert.deepEqual(page.shown(), GERMAN_ONLY);
     assert.deepEqual(page.named(), ["English", "German"]);
-    assert.deepEqual(await page.told(), [OPENING_TOLD, OFF_TOLD, GERMAN_TOLD]);
+    assert.deepEqual(page.told(), [OPENING_TOLD, OFF_TOLD, GERMAN_TOLD]);
     assert.deepEqual(page.log.filter(line => line.includes("turned off")), []);
     await page.openNext();
     assert.deepEqual(page.shown(), GERMAN_ONLY);
   });
 }
 
-test("off is told after the load of an offer turned on in the browser's own controls fails, when the proxy refused the report before", async (t) => {
+test("the failed load of an offer turned on in the browser's own controls leaves subtitles off, which is told once", async (t) => {
   const page = await openOwnTrackOn(t);
-  await page.refuseReport();
   page.video.failTracks();
   await settle();
   await laterTask();
 
-  assert.deepEqual(await page.told(), [OPENING_TOLD, OFF_TOLD, OFF_TOLD]);
+  assert.deepEqual(page.told(), [OPENING_TOLD, OFF_TOLD]);
 });
 
 test("a failed load of an offer that was not turned on leaves the choice of the file as it was", async (t) => {
@@ -581,7 +569,7 @@ test("a failed load of an offer that was not turned on leaves the choice of the 
   await settle();
   await laterTask();
 
-  assert.deepEqual(await page.told(), [OPENING_TOLD]);
+  assert.deepEqual(page.told(), [OPENING_TOLD]);
   await page.openNext();
   assert.deepEqual(page.shown(), OPENING_ONLY);
 });
@@ -669,7 +657,7 @@ for (const [choice, label, expected, told] of [
     test(`${choice} in the browser's own controls ${moment} is the last choice the proxy is told`, async (t) => {
       const page = await openArrived(t);
 
-      assert.deepEqual(await page.told(), [OPENING_TOLD, told]);
+      assert.deepEqual(page.told(), [OPENING_TOLD, told]);
     });
 
     test(`${choice} in the browser's own controls ${moment} is what the next file opens with`, async (t) => {

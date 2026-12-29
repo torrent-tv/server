@@ -1,24 +1,23 @@
 /**
- * @file Viewer net reporter (client side of adaptive bitrate).
+ * @file Viewer net reporter: what the page says of the viewer and of the link.
  *
- * The HLS loader records how fast each media segment actually crossed the
- * data channel; this module keeps a short rolling window of those samples
- * and, while a transcode session is active, posts the newest raw transfer
- * measurement and its sample time alongside the existing link estimate and
- * the player's buffer state every 1.5 s
- * (`POST /api/transcode-sessions/:id/net-report`). The proxy's realtime
- * budget uses the report as its viewer-link downshift trigger.
- * The same report carries cumulative bytes and elapsed
+ * From the opening of a file to its closing, connected or not, the reporter
+ * writes the fact `report` into the viewer's store (`viewing-store.js`) every
+ * 1.5 s and at the events `reportNow` is called for: where the viewer is under
+ * which seek, whether the picture moves, what the buffer holds, and the demand
+ * of the player's requests. It carries cumulative bytes and elapsed
  * BUFFER_APPENDING-to-BUFFER_APPENDED acknowledgements, plus per-operation
  * samples from the latest 30 s, grouped by stream and init/media data. It also
  * carries media-fragment bytes, media start time, and load-to-parse elapsed samples.
  * HLS.js load, parse and buffering boundaries are reported as ages on the
- * browser monotonic clock so their overlap remains recoverable.
+ * browser monotonic clock so their overlap remains recoverable. The size of the
+ * picture is a fact of its own, `picture`.
  *
- * Best-effort telemetry: send failures are ignored, sending stops with the
- * session. The smoothed estimate remains for the quality budget; the playback
- * forecast uses the timestamped transfer samples. Module-level singleton —
- * one playback at a time.
+ * How fast the link carries is no part of a report: each measured transfer, a
+ * segment of the HLS loader or a probe, is told to the proxy once, when it ends
+ * (`ProxyTransport.sendLinkSample`).
+ *
+ * Module-level singleton — one playback at a time.
  */
 
 import { FIRST_PROBE_BYTES, nextProbeBytes } from "./transport/link-probe.js";
@@ -29,8 +28,9 @@ import { requestDemand } from "./request-demand.js";
 
 const SAMPLE_WINDOW_MS = 30_000;
 const REPORT_INTERVAL_MS = 1_500;
-// Keep the existing smoothed estimate for the quality budget. The playback
-// forecast receives every positive-duration transfer sample separately.
+// chosen: bounds the size of a report; the totals beside a list count every operation.
+const MAX_SERVICE_SAMPLES = 128;
+// A shorter transfer is told to the proxy and left out of the page's median.
 const MIN_SAMPLE_MS = 50;
 const MIN_SAMPLES = 2;
 const browserNow = () => performance.timeOrigin + performance.now();
@@ -39,18 +39,8 @@ const browserNow = () => performance.timeOrigin + performance.now();
 let samples = [];
 /** @type {{ timer: ReturnType<typeof setInterval>, send: () => void, abortController: AbortController } | null} */
 let active = null;
-/** Last smoothed estimate retained for the existing quality report. @type {number | null} */
-let lastLinkMbps = null;
-
-/**
- * Newest raw transfer sample. Repeated reports keep its timestamp so the proxy
- * can distinguish a repeated value from a new measurement.
- */
-/** @type {{ mbps: number, at: number, startedAt: number, completedAt: number,
- * clockEpoch: number, revision: number, actionId: string | null, generation: number | null } | null} Newest measured transfer. */
+/** The newest measured transfer. @type {{ mbps: number, at: number } | null} */
 let lastLinkReading = null;
-let linkSampleRevision = 0;
-let reportRevision = 0;
 
 /**
  * Record one completed segment transfer (called by the HLS loader).
@@ -61,27 +51,21 @@ let reportRevision = 0;
  *   nothing about the link. Passing the round trip made a 22 s wait for one
  *   segment read as a 0.11 Mbit/s link on 2026-08-14, minutes after the same
  *   link had carried 8 MB at 38 Mbit/s.
+ * @param {import("./proxy-transport.js").ProxyTransport} [transport] - The proxy the transfer came from, which is told of it.
  * @returns {void}
  */
-export function recordNetSample(bytes, ms) {
+export function recordNetSample(bytes, ms, transport) {
   if (!Number.isFinite(bytes) || bytes <= 0 || !Number.isFinite(ms) || ms <= 0) {
     return;
   }
   const now = browserNow();
-  const sample = {
-    mbps: (bytes * 8) / (ms / 1000) / 1e6,
-    at: now,
-    startedAt: now - ms,
-    completedAt: now,
-    clockEpoch: performance.timeOrigin,
-    revision: ++linkSampleRevision,
-    actionId: active?.sessionId ?? null,
-    generation: typeof active?.getGeneration === "function" ? active.getGeneration() : null
-  };
+  const sample = { mbps: (bytes * 8) / (ms / 1000) / 1e6, at: now };
   lastLinkReading = sample;
   if (ms >= MIN_SAMPLE_MS) {
     samples.push(sample);
   }
+  transport?.sendLinkSample?.({ clockEpoch: performance.timeOrigin, startedAt: now - ms, completedAt: now,
+    mbps: sample.mbps, medianMbps: medianLinkMbps() ?? sample.mbps });
   if (samples.length > 64) {
     prune(now);
   }
@@ -97,104 +81,101 @@ function prune(now) {
 }
 
 /**
- * Median link throughput (Mbit/s) over the sample window, or null when there
- * is not enough recent material to estimate. Public so callers other than the
- * reporter itself (e.g. the unified download/transcode/delivery ETA in
- * loading.js) can read the CLIENT's own observed delivery speed without a
- * round trip to the proxy — this is the exact figure already posted to it.
- *
- * @returns {number | null}
- */
-export function getEstimatedLinkMbps() {
-  return medianLinkMbps();
-}
-
-/**
- * Newest measured delivery sample, including its age source timestamp, for the
- * proxy's first playback forecast before session reporting can begin.
- *
- * @returns {{ mbps: number, at: number, startedAt: number, completedAt: number,
- * clockEpoch: number, revision: number, actionId: string | null, generation: number | null } | null}
- */
-export function getLatestLinkReading() {
-  return lastLinkReading ? { ...lastLinkReading } : null;
-}
-
-/**
- * The client link measurements needed before a transcode session exists.
- *
- * @returns {{ linkMbps: number, linkSampleAgeMs: number } | null}
- */
-export function getEarlyLinkEstimate() {
-  const latest = getLatestLinkReading();
-  const linkMbps = getEstimatedLinkMbps() ?? latest?.mbps ?? null;
-  if (!Number.isFinite(linkMbps) || linkMbps <= 0 || !Number.isFinite(latest?.at)) return null;
-  const now = performance.timeOrigin + performance.now();
-  return { linkMbps, linkSampleAgeMs: Math.max(0, now - latest.at) };
-}
-
-/**
  * Median link throughput over the sample window, or null when there is not
  * enough recent material to estimate.
  *
  * @returns {number | null}
  */
 function medianLinkMbps() {
-  return medianLinkReading()?.mbps ?? null;
-}
-
-/**
- * Current link estimate and the timestamp of its newest contributing sample.
- *
- * @returns {{ mbps: number, at: number } | null}
- */
-function medianLinkReading() {
   prune(browserNow());
   if (samples.length < MIN_SAMPLES) {
     return null;
   }
   const sorted = samples.map((sample) => sample.mbps).sort((a, b) => a - b);
-  return {
-    mbps: sorted[Math.floor(sorted.length / 2)],
-    at: Math.max(...samples.map((sample) => sample.at))
-  };
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/**
+ * The place a report gives. The element reads 0 s while it is empty, and the
+ * place before until a seek shows its picture; a report of either would put the
+ * viewer there when the next proxy takes them over. So the place of an opening,
+ * a seek or a rebuild of the media source is pinned until the picture is there.
+ */
+export class ReportedPlace {
+  #pinned = null;
+  #isLoading = false;
+  #last = null;
+
+  /** @param {number} positionSeconds */
+  pin(positionSeconds) {
+    this.#pinned = positionSeconds;
+    this.#last = positionSeconds;
+    this.#isLoading = false;
+  }
+
+  /** The loading at the pinned place has started; before that the element shows what it held. */
+  loadingStarted() {
+    this.#isLoading = true;
+  }
+
+  /**
+   * @param {HTMLVideoElement} video
+   * @param {boolean} isSeekAnswered - Also false while a position waits to be set on the element.
+   * @returns {number | null}
+   */
+  read(video, isSeekAnswered) {
+    if (this.#isLoading && isSeekAnswered && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      this.#pinned = null;
+    }
+    if (this.#pinned === null && video.readyState > 0 && Number.isFinite(video.currentTime)) this.#last = video.currentTime;
+    return this.#pinned ?? this.#last;
+  }
+}
+
+/** A service snapshot with each list of samples cut to its newest ones. */
+function newestSamples(tracks) {
+  return Object.fromEntries(Object.entries(tracks).map(([track, kinds]) => [track,
+    Object.fromEntries(Object.entries(kinds).map(([kind, values]) => [kind,
+      { ...values, samples: values.samples.slice(-MAX_SERVICE_SAMPLES) }]))]));
 }
 
 /**
  * The `requestDemand` of a report: unavailable as the transport or the player
- * says, otherwise the epoch, the moment, the streams and the ledger.
+ * says, otherwise the moment, the streams and the ledger.
  *
  * @param {object | null} requestStreams - `null` for native HLS.
  * @param {{ requestDemandSnapshot: (now: number) => object }} transport
- * @param {string} epoch
  * @param {number} snapshotNow
  * @returns {object}
  */
-function requestDemandOf(requestStreams, transport, epoch, snapshotNow) {
+function requestDemandOf(requestStreams, transport, snapshotNow) {
   if (requestStreams === null) return { available: false, reason: "no-player" };
   const ledger = transport.requestDemandSnapshot(snapshotNow);
   if (ledger.available === false) return ledger;
-  return { available: true, epoch, snapshotAt: performance.timeOrigin + snapshotNow, ...requestStreams, ...ledger };
+  return { available: true, snapshotAt: performance.timeOrigin + snapshotNow, ...requestStreams, ...ledger };
 }
 
 /**
- * Start reporting for a transcode session. Stops any previous reporter (one
- * playback at a time) and resets the sample window.
+ * Start reporting. Stops any previous reporter (one playback at a time) and
+ * resets the sample window: at the opening of a file, and again once its
+ * session exists, with the session's id and readings.
  *
- * @param {{ transport: { fetch: (path: string, options?: object) => Promise<unknown> }, sessionId: string, consumerId?: string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getRequestStreams?: (now: number) => object | null, getPositionSeconds?: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
+ * @param {{ viewing: object, transport: { fetch: (path: string, options?: object) => Promise<unknown>, requestDemandSnapshot: (now: number) => object }, sessionId?: string, getSessionId?: () => string, getBufferedAheadSec: () => number, getBufferLimitSeconds?: () => number | null, getBufferedRanges?: () => object, getRequestStreams?: (now: number) => object | null, getPositionSeconds: () => number | null, getPlaying?: () => boolean, getWaiting?: () => boolean, getPlayingHeight?: () => number, getVisiblePicture?: () => { width: number, height: number } | null }} params
+ *   `viewing`: the viewer's store (`viewing-store.js`). `transport`: for the
+ *   probe of the link and the ledger of requests. `getSessionId`: in place of
+ *   `sessionId`, for a session that ends before its reporter.
  * @returns {void}
  */
 export function startNetReporter({
+  viewing,
   transport,
-  sessionId,
-  reportPath,
-  consumerId = "",
+  sessionId = "",
+  getSessionId = () => sessionId,
   getBufferedAheadSec,
   getBufferLimitSeconds,
   getBufferedRanges,
   getRequestStreams,
   getPositionSeconds,
-  getGeneration,
   getPlaying,
   getWaiting,
   getPlayingHeight,
@@ -206,52 +187,24 @@ export function startNetReporter({
   fragmentService.reset();
   requestDemand.reset();
   const appendEpoch = crypto.randomUUID();
-  const appendEpochStartedAt = performance.timeOrigin + performance.now();
-  reportRevision = 0;
   const abortController = new AbortController();
   let probing = false;
   let lastProbeAt = 0;
-  const path = reportPath ?? `/api/transcode-sessions/${encodeURIComponent(sessionId)}/net-report`;
-  // Timed whole and in parts — the line it logs, its body, the synchronous part
-  // of the send — so a long frame of the page can be matched to them
+  // Timed whole and in parts — the line it logs, its body, the write into the
+  // store — so a long frame of the page can be matched to them
   // (`page-timings.js`, torrent-tv/meta#178).
   const send = () => timed("net-report:send", sendNow);
   const sendNow = () => {
     const captureStartedAtBrowser = browserNow();
-    // The last figure stands when nothing has been measured recently. A viewer
-    // who has stopped the picture measures nothing by construction, and their
-    // stopping is the fact this report exists to carry — skipping the report
-    // for want of a link reading would lose exactly the case that matters.
-    const measured = medianLinkMbps();
-    if (measured !== null) {
-      lastLinkMbps = measured;
-    }
-    const linkMbps = lastLinkMbps;
-    const linkSampleMbps = lastLinkReading?.mbps ?? null;
-    const linkSampleAt = lastLinkReading?.at ?? null;
-    // THE LINK FIGURE IS ONE FIELD OF THIS REPORT, NOT ITS TICKET. Everything
-    // else in it is a fact about the VIEWER — where they are, how much they
-    // hold, whether the picture is moving, whether they are blocked on us,
-    // whether the page is on screen — and none of it depends on anything having
-    // been measured. A page measures its link from completed transfers, so a
-    // page that has not yet been delivered a segment has no figure at all; at a
-    // cold open that is every page.
-    //
-    // Skipped for want of it, as it was until 2026-09-14, the page said nothing
-    // whatsoever in exactly the phase where its position matters most. Field
-    // that day: one transfer completed in the whole session, the median needs
-    // two, so every `reportNow()` — the pauses, the starvation, the tab going
-    // hidden — returned on this line. The proxy filled the silence by assuming
-    // the film was running and placed a viewer who had not seen a frame 146
-    // seconds into it.
+    const { present } = viewing;
+    if (!present) return;
     let bufferedAheadSec = 0;
     try {
       const value = getBufferedAheadSec();
       bufferedAheadSec = Number.isFinite(value) && value > 0 ? value : 0;
     } catch {
-      // silent-ok: the buffered figure is one field of a report whose point is
-      // the link speed beside it, and zero is a truthful reading of a buffer
-      // that cannot be read. The report still goes.
+      // silent-ok: the buffered figure is one field of the report, and zero is a
+      // truthful reading of a buffer that cannot be read. The report still goes.
     }
     let bufferLimitSeconds = null;
     try {
@@ -261,22 +214,18 @@ export function startNetReporter({
       // A capacity that cannot be read does not invalidate the other viewer
       // measurements, so the report still goes, without it.
       console.warn("[torrent-tv][net-report] buffer limit unreadable:", error);
-
     }
-    // Where the picture is. A session is shared by every viewer of a copied
-    // stream, and the proxy used to work this out by subtracting the buffer
-    // above from its own read head — which is the furthest request of ANY
-    // viewer, so with two of them the answer belonged to neither. Saying it
-    // outright costs one field.
+    // Where the viewer is. Said outright: a session is shared by every viewer
+    // of a copied stream, so the proxy cannot work it out from the requests.
     let positionSeconds = null;
     try {
-      const value = typeof getPositionSeconds === "function" ? getPositionSeconds() : NaN;
+      const value = getPositionSeconds();
       positionSeconds = Number.isFinite(value) && value >= 0 ? value : null;
     } catch {
-      // silent-ok: same reasoning as the buffer above — the report still goes,
-      // and the proxy falls back to the subtraction for a viewer who states
-      // nothing.
+      // silent-ok: an element that cannot be read has no place; handled below.
     }
+    // The place is what a report is for: without one the last report stands.
+    if (positionSeconds === null) return;
     // Whether the picture is moving. A stopped viewer consumes nothing, so
     // nothing in front of them ever falls due and the proxy gives the work to
     // whoever is watching. The page knows this exactly; working it out from a
@@ -312,10 +261,6 @@ export function startNetReporter({
     //
     // Picture-in-picture is the case that makes the distinction necessary rather
     // than merely tidy: the tab is hidden and the viewer is watching.
-    // THE QUALITY IS ALWAYS THE AUTOMATIC CHOICE (roadmap item 98): the page
-    // has no manual quality. Said on every report, because a proxy treats a page
-    // that says nothing as one that picked its size by hand.
-    const qualityMode = "auto";
     // WHICH RUNG THE PLAYER IS PLAYING, by its height. The proxy used to infer
     // it from the first segment requested of a rung, which is the player
     // FETCHING rather than the picture having moved; the page knows the moment
@@ -352,9 +297,10 @@ export function startNetReporter({
       // answer counts as on screen, which is what every page meant before it
       // could say otherwise.
     }
+    const linkMbps = medianLinkMbps() ?? lastLinkReading?.mbps ?? null;
     timed("net-report:log", () => console.debug(
       `[torrent-tv] net-report link=${linkMbps === null ? "?" : `${linkMbps.toFixed(2)}Mbps`} buffer=${bufferedAheadSec.toFixed(1)}s` +
-        (positionSeconds === null ? "" : ` at=${positionSeconds.toFixed(1)}s`) +
+        ` at=${positionSeconds.toFixed(1)}s` +
         (playing ? "" : waiting ? " waiting" : " paused") +
         (onScreen ? "" : " off-screen") +
         (inPictureInPicture ? " in-pip" : "")
@@ -364,8 +310,7 @@ export function startNetReporter({
     // old transfer indefinitely. One probe at a time, at the existing sample
     // window cadence, and stop it with this report's session.
     const now = browserNow();
-    const sampleAgeMs = Number.isFinite(linkSampleAt) && linkSampleAt <= now ? now - linkSampleAt : null;
-    if (waiting && !playing && sampleAgeMs >= SAMPLE_WINDOW_MS &&
+    if (waiting && !playing && lastLinkReading !== null && now - lastLinkReading.at >= SAMPLE_WINDOW_MS &&
       now - lastProbeAt >= SAMPLE_WINDOW_MS && !probing) {
       probing = true;
       lastProbeAt = now;
@@ -377,55 +322,40 @@ export function startNetReporter({
     const captureCompletedAtBrowser = browserNow();
     // Native HLS has no hls.js streams to report; the proxy then reads no demand, not an idle one.
     const requestStreams = getRequestStreams?.(appendSnapshotNow) ?? null;
-    const body = timed("net-report:body", () => JSON.stringify({
-      bufferedAheadSec,
-      ...(getBufferedRanges ? { bufferedRanges: getBufferedRanges() } : {}),
-      ...(bufferLimitSeconds === null ? {} : { bufferLimitSeconds }),
+    const report = {
+      seekId: present.id,
+      positionSeconds,
       playing,
       waiting,
+      ...(getSessionId() ? { sessionId: getSessionId() } : {}),
       onScreen,
       inPictureInPicture,
-      qualityMode,
-      ...(playingHeight > 0 ? { playingHeight } : {}),
-      ...(visiblePicture ? { visiblePicture } : {}),
-      ...(consumerId ? { consumerId } : {}),
-      ...(getGeneration ? { generation: getGeneration() } : {}),
+      bufferedAheadSec,
+      ...(bufferLimitSeconds === null ? {} : { bufferLimitSeconds }),
+      ...(getBufferedRanges ? { bufferedRanges: getBufferedRanges() } : {}),
       captureClockEpoch: performance.timeOrigin,
-      captureEpoch: appendEpoch,
-      captureEpochStartedAtBrowser: appendEpochStartedAt,
-      captureRevision: ++reportRevision,
       captureStartedAtBrowser,
       captureCompletedAtBrowser,
-      ...(linkMbps === null ? {} : { linkMbps }),
-      ...(linkSampleMbps === null ? {} : { linkSampleMbps }),
-      ...(linkSampleAt === null ? {} : { linkSampleAt }),
-      ...(linkSampleAt === null ? {} : { linkSampleAgeMs: sampleAgeMs }),
-      ...(lastLinkReading ? { linkSampleStartedAtBrowser: lastLinkReading.startedAt,
-        linkSampleCompletedAtBrowser: lastLinkReading.completedAt,
-        linkSampleActionId: lastLinkReading.actionId,
-        linkSampleGeneration: lastLinkReading.generation } : {}),
-      ...(lastLinkReading ? { linkSampleClockEpoch: lastLinkReading.clockEpoch,
-        linkSampleRevision: lastLinkReading.revision } : {}),
-      appendEpoch,
-      appendEpochStartedAt,
       appendSnapshotAt: performance.timeOrigin + appendSnapshotNow,
-      appendService: appendService.snapshot(appendSnapshotNow),
-      fragmentService: fragmentService.snapshot(appendSnapshotNow),
-      requestDemand: requestDemandOf(requestStreams, transport, appendEpoch, appendSnapshotNow),
-      ...(positionSeconds === null ? {} : { positionSeconds })
-
+      appendEpoch
+    };
+    const whole = timed("net-report:body", () => ({
+      ...report,
+      appendService: newestSamples(appendService.snapshot(appendSnapshotNow)),
+      fragmentService: newestSamples(fragmentService.snapshot(appendSnapshotNow)),
+      requestDemand: requestDemandOf(requestStreams, transport, appendSnapshotNow)
     }));
-    const sent = timed("net-report:fetch", () => transport.fetch(path, {
-      signal: abortController.signal,
-      method: "POST",
-      waitProcess: "B2",
-      headers: { "Content-Type": "application/json" },
-      body
-    }));
-    void Promise.resolve(sent).catch(() => undefined); // best-effort — next tick simply tries again
+    timed("net-report:write", () => {
+      // The store leaves out a fact above its bound. The place must not age for
+      // the sake of the lists beside it, so it is written again without them.
+      if (!viewing.set("report", whole)) viewing.set("report", report);
+      // The quality is always the automatic choice (roadmap item 98): the page has no manual one.
+      viewing.set("picture", { mode: "auto", ...(playingHeight > 0 ? { height: playingHeight } : {}),
+        ...(visiblePicture ? { visible: visiblePicture } : {}) });
+    });
   };
   const timer = setInterval(send, REPORT_INTERVAL_MS);
-  active = { timer, send, abortController, sessionId, getGeneration };
+  active = { timer, send, viewing, abortController };
   send();
 }
 
@@ -436,10 +366,21 @@ export function startNetReporter({
  * again. Waiting up to ten seconds to mention either would leave the proxy
  * working for somebody who is not watching, or not working for somebody who is.
  *
+ * @param {{ paused?: boolean }} [change] - `paused`: whether the viewer has stopped the picture, written with the report
+ *   as one change, so no reader sees one without the other.
  * @returns {void}
  */
-export function reportNow() {
-  active?.send?.();
+export function reportNow({ paused } = {}) {
+  if (!active) return;
+  const { send, viewing } = active;
+  if (paused === undefined) {
+    send();
+    return;
+  }
+  viewing.together(() => {
+    viewing.set("paused", paused);
+    send();
+  });
 }
 
 /**
@@ -465,7 +406,8 @@ export function stopNetReporter() {
  *
  * Best-effort throughout: a proxy one release behind has no such route and
  * answers 404, which is the same as not having measured — the estimate then
- * fills from segments as it always did.
+ * fills from segments as it always did. The newest reading outlives the sample
+ * window, so it stands until something newer is measured.
  *
  * It cannot get in a viewer's way for long even if they pick a film at once:
  * the size only grows on a link that has just proved it can carry it, so a thin
@@ -477,61 +419,48 @@ export function stopNetReporter() {
  * @returns {Promise<void>}
  */
 export async function measureLink(transport, { signal } = {}) {
-  try {
-    let bytes = FIRST_PROBE_BYTES;
-    let measurable = 0;
-    for (let ask = 0; ask < 8 && bytes !== null; ask += 1) {
-      const startedAt = performance.now();
-      let received = 0;
-      let ms = 0;
-      try {
-        if (signal?.aborted) {
-          return;
-        }
-        const response = await transport.fetch(`/api/link-probe?bytes=${bytes}`, { signal });
-        if (response?.ok === false) {
-          return; // a proxy one release behind has no such route
-        }
-        received = await asBytes(response);
-        // The TRANSFER, never the round trip. The other half is the proxy
-        // answering, and adding the two together measures this proxy rather than
-        // this link — the error that reported a link which had just carried 8 MB
-        // at 38 Mbit/s as 0.11 Mbit/s.
-        ms =
-          typeof (/** @type {{ transferMs?: number }} */ (response)?.transferMs) === "number"
-            ? /** @type {{ transferMs: number }} */ (response).transferMs
-            : performance.now() - startedAt;
-      } catch {
-        // silent-ok: a proxy one release behind has no such route and a channel
-        // that is not up cannot be measured. Both mean the same thing — no
-        // figure — and the estimate fills from segments as it always did.
+  let bytes = FIRST_PROBE_BYTES;
+  let measurable = 0;
+  for (let ask = 0; ask < 8 && bytes !== null; ask += 1) {
+    const startedAt = performance.now();
+    let received = 0;
+    let ms = 0;
+    try {
+      if (signal?.aborted) {
         return;
       }
-      if (received <= 0 || signal?.aborted) {
-        return;
+      const response = await transport.fetch(`/api/link-probe?bytes=${bytes}`, { signal });
+      if (response?.ok === false) {
+        return; // a proxy one release behind has no such route
       }
-      recordNetSample(received, ms);
-      if (ms >= MIN_SAMPLE_MS) {
-        measurable += 1;
-      }
-      bytes = nextProbeBytes({
-        lastBytes: bytes,
-        lastMs: ms,
-        measurableSoFar: measurable,
-        minSampleMs: MIN_SAMPLE_MS
-      });
+      received = await asBytes(response);
+      // The TRANSFER, never the round trip. The other half is the proxy
+      // answering, and adding the two together measures this proxy rather than
+      // this link — the error that reported a link which had just carried 8 MB
+      // at 38 Mbit/s as 0.11 Mbit/s.
+      ms =
+        typeof (/** @type {{ transferMs?: number }} */ (response)?.transferMs) === "number"
+          ? /** @type {{ transferMs: number }} */ (response).transferMs
+          : performance.now() - startedAt;
+    } catch {
+      // silent-ok: a proxy one release behind has no such route and a channel
+      // that is not up cannot be measured. Both mean the same thing — no
+      // figure — and the estimate fills from segments as it always did.
+      return;
     }
-  } finally {
-    // THE FIGURE IS KEPT, not only its samples. The reporter starts each
-    // session with an empty sample window, and the window drops anything older
-    // than thirty seconds — so a link measured while the person was still
-    // choosing a film was gone by the first report, which said `link=?` until
-    // segments arrived (field 2026-10-03). The last figure is what stands while
-    // nothing newer has been measured; this is where it is first measured.
-    const measured = medianLinkMbps();
-    if (measured !== null) {
-      lastLinkMbps = measured;
+    if (received <= 0 || signal?.aborted) {
+      return;
     }
+    recordNetSample(received, ms, transport);
+    if (ms >= MIN_SAMPLE_MS) {
+      measurable += 1;
+    }
+    bytes = nextProbeBytes({
+      lastBytes: bytes,
+      lastMs: ms,
+      measurableSoFar: measurable,
+      minSampleMs: MIN_SAMPLE_MS
+    });
   }
 }
 

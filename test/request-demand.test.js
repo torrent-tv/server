@@ -14,15 +14,15 @@ const reportedIds = list => list.map(entry => entry.id);
 
 test("a request opens with method, path without consumer, attempt 1 and its release age", async () => {
   const demand = await ledger();
-  const { id } = demand.open({ method: "GET", path: "/transcode/a/seg0.m4s?generation=3&consumer=viewer-1", now: 1_000 });
-  assert.equal(id, "GET /transcode/a/seg0.m4s?generation=3 #1");
+  const { id } = demand.open({ method: "GET", path: "/transcode/a/seg0.m4s?fileIndex=3&consumer=viewer-1", now: 1_000 });
+  assert.equal(id, "GET /transcode/a/seg0.m4s?fileIndex=3 #1");
   const { open, closed, cut } = demand.snapshot(2_200);
   assert.deepEqual(cut, NO_CUT);
   assert.deepEqual(closed, []);
   assert.equal(open.length, 1);
   assert.equal(open[0].id, id);
   assert.equal(open[0].method, "GET");
-  assert.equal(open[0].path, "/transcode/a/seg0.m4s?generation=3");
+  assert.equal(open[0].path, "/transcode/a/seg0.m4s?fileIndex=3");
   assert.equal(open[0].attempt, 1);
   assert.equal(open[0].releasedAgeMs, 1_200);
   assert.equal(open[0].receivedBytes, 0);
@@ -399,29 +399,29 @@ test("nothing is logged when nothing was ever cut", async (t) => {
 
 test("two requests of one method and path in flight together are separate records", async () => {
   const demand = await ledger();
-  const first = demand.open({ method: "GET", path: "/api/transcode-sessions/s/progress?generation=1", now: 100 });
-  const second = demand.open({ method: "GET", path: "/api/transcode-sessions/s/progress?generation=1", now: 700 });
+  const first = demand.open({ method: "GET", path: "/api/transcode-sessions/s/progress?fileIndex=1", now: 100 });
+  const second = demand.open({ method: "GET", path: "/api/transcode-sessions/s/progress?fileIndex=1", now: 700 });
   first.demand.bytes = 10;
   second.demand.bytes = 20;
   const { open, closed } = demand.snapshot(1_000);
   assert.deepEqual(closed, []);
   assert.deepEqual(open.map(entry => [entry.id, entry.attempt, entry.releasedAgeMs, entry.receivedBytes]), [
-    ["GET /api/transcode-sessions/s/progress?generation=1 #1", 1, 900, 10],
-    ["GET /api/transcode-sessions/s/progress?generation=1 #2", 2, 300, 20]
+    ["GET /api/transcode-sessions/s/progress?fileIndex=1 #1", 1, 900, 10],
+    ["GET /api/transcode-sessions/s/progress?fileIndex=1 #2", 2, 300, 20]
   ]);
 });
 
-test("demandPathOf drops consumer wherever it stands and keeps generation", async () => {
+test("demandPathOf drops consumer wherever it stands and keeps the rest of the query", async () => {
   const { demandPathOf } = await load();
-  assert.equal(demandPathOf("/p/seg.m4s?generation=3&consumer=c1"), "/p/seg.m4s?generation=3");
-  assert.equal(demandPathOf("/p/seg.m4s?consumer=c1&generation=3"), "/p/seg.m4s?generation=3");
+  assert.equal(demandPathOf("/p/seg.m4s?fileIndex=3&consumer=c1"), "/p/seg.m4s?fileIndex=3");
+  assert.equal(demandPathOf("/p/seg.m4s?consumer=c1&fileIndex=3"), "/p/seg.m4s?fileIndex=3");
   assert.equal(demandPathOf("/p/seg.m4s?consumer=c1"), "/p/seg.m4s");
   assert.equal(demandPathOf("/p/seg.m4s"), "/p/seg.m4s");
 });
 
 test("demandPathOf and the id stay within the wire's 200 and 240 characters", async () => {
   const { RequestDemand, demandPathOf } = await load();
-  const long = `/transcode/${"a".repeat(400)}/seg.m4s?generation=3`;
+  const long = `/transcode/${"a".repeat(400)}/seg.m4s?fileIndex=3`;
   assert.ok(demandPathOf(long).length <= 200);
   assert.ok(demandPathOf(long).startsWith("/transcode/aaaa"));
   const { id } = new RequestDemand().open({ method: "DELETE", path: long, now: 0 });
@@ -466,7 +466,7 @@ test("generated requests are recorded and reported as before", async (t) => {
       const action = random.pick(["open", "open", "open", "close", "close", "snapshot", "bytes", "reset"]);
       if (action === "open") {
         const request = { method: random.pick(["GET", "POST"]), now: clock,
-          path: `/api/p${random.int(paths)}${random.pick(["", "?consumer=a", "?generation=1&consumer=b"])}` };
+          path: `/api/p${random.int(paths)}${random.pick(["", "?consumer=a", "?fileIndex=1&consumer=b"])}` };
         const pair = [now.open(request), then.open(request)];
         assert.equal(pair[0].id, pair[1].id);
         handles.push(pair);

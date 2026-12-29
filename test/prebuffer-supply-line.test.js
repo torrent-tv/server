@@ -354,8 +354,7 @@ const STARTS = ["#waitForStart", "#startTranscodeProgressPoll", "#waitForPrebuff
 async function metadataDuringPollRead(calls, later, extra = {}, beforeMetadata = async () => {}) {
   const env = Object.assign(extra, { activeFileIndex: -1, initialStats: null, videoElement: new HTMLVideoElement(),
     render: () => calls.push({ what: "render" }),
-    startSelection: () => extra.reportedAt === undefined ? { state: "none" } :
-      { state: "reported", trackIndex: 1, reportedAt: extra.reportedAt } });
+    startSelection: () => extra.chosen ?? { state: "none" } });
   let metadata;
   env.ensureVideoReady = () => new Promise(resolve => { metadata = resolve; });
   const read = heldFirstRead(calls, later);
@@ -422,19 +421,23 @@ test("a pre-buffer wait given no read sends its own first progress request, then
   assert.deepEqual(calls.map(call => call.what), ["ask", "stats"]);
 });
 
-test("the handed-over read keeps the time the poll asked it: a subtitle answered after that is not weighed by it",
-  { timeout: 10_000 }, async () => {
+test("a handed-over read that does not name the track chosen after the poll asked it is followed by an ask at the next pass",
+  { timeout: 10_000 }, async (t) => {
     const calls = [];
+    const naming = trackIndex => readiness(true, { subtitles: { fileIndex: OPENING, trackIndex, ready: true } });
     const env = {};
-    // The poll asks its read; the subtitle is answered after that; the metadata resolves after the answer.
-    const { page, read, starting } = await metadataDuringPollRead(calls, [readiness(true, { subtitles: [] })], env, async () => {
-      await nextTask();
-      env.reportedAt = performance.now();
-      await nextTask();
+    // The poll asks its read; the viewer chooses the track after that; then the metadata resolves.
+    const { read, starting } = await metadataDuringPollRead(calls, [naming(1)], env, async () => {
+      env.chosen = { state: "chosen", fileIndex: OPENING, trackIndex: 1 };
+      // The clock stands still from here, so no ask of the wait's own period can come.
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     });
-    read.release(readiness(true, { subtitles: [] }));
-    page.grow(2);
+    read.release(naming(0));
+    for (let pass = 0; pass < 20; pass += 1) await nextTask();
+    const asks = calls.filter(call => call.what === "ask").length;
+    // Whatever was asked, the wait ends here.
+    env.chosen = { state: "none" };
     await starting;
-    // A read asked after the answer has weighed it: the wait ends on that one, not on the poll's.
-    assert.equal(calls.filter(call => call.what === "ask").length, 2);
+
+    assert.equal(asks, 2);
   });

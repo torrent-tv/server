@@ -5,6 +5,8 @@ Issues: torrent-tv/meta#259, parent torrent-tv/meta#185. Paired proxy change:
 contract; this change is its page side). Code read at server `origin/main`
 d123f6b; hls.js is `1.7.5` (`package.json`), read from its npm tarball.
 
+Amended for torrent-tv/meta#574: `requestDemand` is part of the `report` in the page's store, not a field of a net report's body.
+
 ## Why
 
 The proxy's start forecast puts a fragment on the link when it is produced.

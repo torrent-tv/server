@@ -48,6 +48,12 @@ const DEVIATION_GAIN = 1 / 4;
 const DEVIATION_WEIGHT = 4;
 
 /**
+ * The pause between two attempts to connect again: of the whole connection by
+ * the page, and of the control connection by its owner.
+ */
+export const RECONNECT_BACKOFF_MS = 2_000;
+
+/**
  * @typedef {{ samples: number, meanMs: number, deviationMs: number }} ArrivalEstimate
  */
 
@@ -103,9 +109,9 @@ export function deliveryDueWithinMs(estimate) {
  * are deliveries, not silence.
  *
  * `lost` is the last resort, for a connection that stays silent for as long as
- * a request is given. It does not need anybody to be waiting at that moment:
- * every request that was waiting has timed out by then, and a rule that
- * required one would never fire.
+ * a request is given. It needs nobody to be waiting and no known rhythm: the
+ * proxy sends probes on every channel, so a connection that delivers is never
+ * silent for that long.
  *
  * @param {object} facts
  * @param {number} facts.silentMs - Since the last message of any kind.
@@ -132,7 +138,7 @@ export function silenceVerdict({
   if (messagesWaiting) {
     return { state: "delivering", reason: "messages have arrived and are waiting to be handled" };
   }
-  if (stalledAlready && requestTimeoutMs > 0 && silentMs >= requestTimeoutMs) {
+  if (requestTimeoutMs > 0 && silentMs >= requestTimeoutMs) {
     return {
       state: "lost",
       reason: `nothing arrived for ${Math.round(silentMs)}ms — as long as a request is given — on a channel that still calls itself open`

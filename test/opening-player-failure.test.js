@@ -9,6 +9,7 @@ import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { describeFailure, VIEWER_FAILURE_MESSAGES, viewerError } from "../public/domain/viewer-failure.js";
+import { SeekRefusedError } from "../public/domain/viewing-store.js";
 import { withPageMembers } from "./fixtures/page-source.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
 
@@ -48,6 +49,7 @@ const PAGE = `return class {
   #activeFileIndex = -1; #resumeState = null; #videoElement = env.video; #seekPosition = new SeekPosition();
   #transport = { isHttp: true }; #anotherProxyMayServe = true; #refusedProxiesForThisOpen = new Set();
   #waitingModel = { update() {}, reset() {} };
+  #viewing = { present: null }; #reportedPlace = { loadingStarted() {} };
   #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {} };
   #session = { consumerId: "viewer", current: { sourceType: "torrent" }, abortController: new AbortController(),
     abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); },
@@ -88,7 +90,7 @@ const PAGE = `return class {
 function pageOver(env) {
   Object.assign(env, { players: [], opened: [], failures: [], timers: [], startSeconds: START_SECONDS });
   const scope = { env, HTMLVideoElement, PlaybackTasks, SeekPosition, waitForMediaReady, readinessVerdict, subtitleStartHold, observeReadiness,
-    sameFrameScope, describeFailure, describeMediaFailure, noteElementFailed() {}, viewerError, Loading: { MESSAGES }, LOADING_EVENTS: { PLAYBACK_FAILED: "failed" }, PROXY_EVENTS: { MEASURED: "measured" },
+    sameFrameScope, describeFailure, describeMediaFailure, noteElementFailed() {}, viewerError, SeekRefusedError, Loading: { MESSAGES }, LOADING_EVENTS: { PLAYBACK_FAILED: "failed" }, PROXY_EVENTS: { MEASURED: "measured" },
     PREBUFFER_NUDGE_AFTER_MS: 60_000, bufferedAheadSeconds: () => 0, bufferedEndSeconds: () => 0, pauseWithoutIntent() {}, reportNow() {},
     lastProxyRefusal: () => "", createWebRtcHlsLoader: () => {}, onProxyOutcome: () => () => {},
     location: { search: `?t=${START_SECONDS}` }, readUrlState: () => ({ currentTime: START_SECONDS, fileIndex: OPENING }),

@@ -129,11 +129,24 @@ function environment({ progress, statsMs = 0, activeFileIndex = PLAYING_FILE }) 
   return env;
 }
 
+/**
+ * The fields the page fills when it is built, or with the viewer's store, except the `own` ones of this harness. No part under
+ * test depends on what they hold, so here each answers everything with nothing.
+ */
+function heldFields(own) {
+  const from = source.indexOf("\n  constructor(");
+  const built = source.slice(from, source.indexOf("\n  }\n", from));
+  const names = [...built.matchAll(/this\.(#\w+) = /g), ...source.matchAll(/^ {2}(#\w+) = createViewingStore\(/gm)].map(([, name]) => name);
+  return [...new Set(names)].filter((name) => !own.includes(name));
+}
+const nothing = new Proxy(() => {}, { get: () => undefined, apply: () => undefined });
+
 function page(env) {
   const Page = new Function(...Object.keys(frameScope), "pausedSeekDone", "HTMLVideoElement", "bufferedAheadSeconds", "readinessVerdict", "nextSeekHoldAsk",
     "subtitleStartHold", "observeReadiness", "sourceFileIndexesForOperations", "PROXY_EVENTS", "document", "CustomEvent", "waitTrace", "setTimeout", "performance",
-    "window", "env", withPageMembers(source, `
+    "window", "env", "nothing", withPageMembers(source, `
     return class {
+      ${heldFields(["#session", "#subtitlePlayback"]).map((name) => `${name} = nothing;`).join(" ")}
       #playbackEpoch = 0; #playAwaitsForecast = null; #holds = env.holds; #anotherProxyMayServe = true; #progressPollFailing = false;
       #videoElement = null; #activeFileIndex = env.activeFileIndex; #lastDownloadStats = env.initialStats;
       #bufferingEpoch = 0; #bufferingPoll = null; #bufferingPollTimer = null; #bufferingShown = false;
@@ -160,7 +173,7 @@ function page(env) {
     sourceFileIndexesForOperations, { MEASURED: "measured" }, { dispatchEvent: event => env.published.push(event.detail) }, FakeEvent,
     { event() {}, open() { return () => {}; }, run: (_name, action) => action() },
     (callback, ms) => { env.timeouts.push({ ms, fire: callback }); return 0; }, { now: () => env.clock.now },
-    { setInterval: callback => { env.tick = callback; return 1; }, clearInterval() {} }, env);
+    { setInterval: callback => { env.tick = callback; return 1; }, clearInterval() {} }, env, nothing);
   return new Page();
 }
 
@@ -290,7 +303,7 @@ test("the effective quality is noted once for each answer read", { timeout: BOUN
   await drive(env, loop);
 
   assert.equal(env.quality.length, 4);
-  answers.forEach((answer, index) => assert.equal(env.quality[index], answer, `answer ${index + 1}`));
+  answers.forEach((answer, index) => { assert.equal(env.quality[index], answer, `answer ${index + 1}`); });
 });
 
 test("an answer asked for before the seek was reported is not noted and gets no stats read", { timeout: BOUND }, async () => {

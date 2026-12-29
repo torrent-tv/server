@@ -20,8 +20,8 @@
  * played before this one, can arrive after the page has moved on. Acted on
  * then, `assignment-lost` would seek and reload the video now on screen for a
  * part of another viewing. So every outcome carries the output its request
- * addressed and the generation its request was stamped with, and the page acts
- * only on one that is its own (`outcomeBelongsTo`).
+ * addressed and the seek its request was sent under, and the page acts only on
+ * one that is its own (`outcomeBelongsTo`).
  */
 
 /**
@@ -32,28 +32,23 @@
  * @property {string} path - What was asked for, as it was sent.
  * @property {string} outputId - The output the request addressed: the first
  *   part of the path after `/transcode/`, or empty for any other path.
- * @property {number | null} generation - The viewing the request was stamped
- *   with when it was sent, or null when it carried none.
+ * @property {string | null} seekId - The id of the seek that was present when
+ *   the request was sent, or null for a file without a store.
  */
 
 /** @type {Set<(outcome: ProxyOutcome) => void>} */
 const listeners = new Set();
 
 /**
- * Which output and which viewing a request path names.
- *
- * Read from the path as it was SENT: the loader stamps the generation into the
- * query at the moment it builds the request, which is the only moment that
- * says which viewing the request belongs to.
+ * Which output a request path names.
  *
  * @param {string} path
- * @returns {{ outputId: string, generation: number | null }}
+ * @returns {{ outputId: string }}
  */
 export function viewingOfPath(path) {
   const text = typeof path === "string" ? path : "";
   const queryAt = text.indexOf("?");
   const pathname = queryAt >= 0 ? text.slice(0, queryAt) : text;
-  const query = queryAt >= 0 ? text.slice(queryAt + 1) : "";
   const named = /^\/transcode\/([^/]+)\//.exec(pathname);
   let outputId = "";
   if (named) {
@@ -64,9 +59,7 @@ export function viewingOfPath(path) {
       outputId = "";
     }
   }
-  const stated = new URLSearchParams(query).get("generation");
-  const generation = stated !== null && /^\d+$/.test(stated) ? Number(stated) : null;
-  return { outputId, generation };
+  return { outputId };
 }
 
 /**
@@ -74,9 +67,10 @@ export function viewingOfPath(path) {
  *
  * @param {unknown} parsed - The JSON body of a refused request.
  * @param {string} path - What was asked for, as it was sent.
+ * @param {string | null} [seekId] - The seek it was sent under.
  * @returns {ProxyOutcome | null}
  */
-export function outcomeOf(parsed, path) {
+export function outcomeOf(parsed, path, seekId = null) {
   const outcome = typeof parsed?.outcome === "string" ? parsed.outcome : "";
   if (outcome !== "output-unavailable" && outcome !== "assignment-lost") {
     return null;
@@ -87,7 +81,8 @@ export function outcomeOf(parsed, path) {
     reason: typeof parsed?.reason === "string" ? parsed.reason : "",
     figures: parsed?.figures && typeof parsed.figures === "object" ? parsed.figures : null,
     path: sent,
-    ...viewingOfPath(sent)
+    ...viewingOfPath(sent),
+    seekId
   };
 }
 
@@ -96,15 +91,11 @@ export function outcomeOf(parsed, path) {
  *
  * 1. The output its request addressed must be the one the page is playing. An
  *    answer about the file before this one says nothing about this one.
- * 2. The generation its request was stamped with must be the page's current
- *    one. A lower one belongs to a viewing the viewer has left by seeking; the
- *    page raises its own number before it sends anything, so a higher one
- *    cannot be the page's and is not accepted either.
- * 3. A request that carried no generation — a transport with no loader of
- *    ours — has one viewing, so rule 2 does not apply to it; rule 1 still does.
+ * 2. The seek its request was sent under must be the present one: an answer to
+ *    an earlier one is about a place the viewer has left.
  *
- * @param {Pick<ProxyOutcome, "outputId" | "generation">} outcome
- * @param {{ sessionId: string | null | undefined, generation: number }} current
+ * @param {Pick<ProxyOutcome, "outputId" | "seekId">} outcome
+ * @param {{ sessionId: string | null | undefined, seekId: string | null }} current
  * @returns {{ belongs: boolean, reason: string }}
  */
 export function outcomeBelongsTo(outcome, current) {
@@ -115,8 +106,8 @@ export function outcomeBelongsTo(outcome, current) {
   if (outcome?.outputId !== playing) {
     return { belongs: false, reason: `it is about output ${outcome?.outputId || "unknown"}, and ${playing} is being played` };
   }
-  if (outcome.generation !== null && outcome.generation !== undefined && outcome.generation !== current.generation) {
-    return { belongs: false, reason: `its request was made in viewing ${outcome.generation}, and this is viewing ${current.generation}` };
+  if (outcome.seekId !== current.seekId) {
+    return { belongs: false, reason: `its request was made under the seek ${outcome.seekId}, and the present one is ${current.seekId}` };
   }
   return { belongs: true, reason: "" };
 }

@@ -1,12 +1,14 @@
 import { CONNECT_TIMEOUT_MS } from "../connect-deadline.js";
 import { SignallingSession } from "./signalling-session.js";
-import { deliveryDueWithinMs, emptyArrivalEstimate, noteProbeGap, silenceVerdict } from "./delivery-deadline.js";
+import { silenceVerdict } from "./delivery-deadline.js";
 
 /** A control-only SCTP association with independently renewable signalling. */
 export class ControlConnection {
   #current = null;
   #closed = false;
   #options;
+  #attemptStartedAt = -Infinity;
+  #attempts = 0;
 
   constructor(options) {
     this.#options = options;
@@ -16,10 +18,19 @@ export class ControlConnection {
   get peer() { return this.#current?.pc ?? null; }
   get connectionId() { return this.#current?.id ?? null; }
   get signalSessionId() { return this.#current?.signalling.sessionId ?? null; }
+  /**
+   * When the last attempt to build the association again started, by `performance.now()`; `-Infinity` while the first
+   * one, which builds it, is the only one there was.
+   */
+  get rebuildStartedAt() { return this.#attempts > 1 ? this.#attemptStartedAt : -Infinity; }
 
-  wait(signal) {
+  /**
+   * @param {AbortSignal} [signal]
+   * @param {Promise<void> | null} [held] - An attempt is not to start before this resolves.
+   */
+  wait(signal, held = null) {
     if (signal?.aborted) return Promise.reject(new DOMException("Control wait cancelled.", "AbortError"));
-    const ready = this.open();
+    const ready = held ? held.then(() => this.open()) : this.open();
     if (!signal) return ready;
     return new Promise((resolve, reject) => {
       const aborted = () => reject(new DOMException("Control wait cancelled.", "AbortError"));
@@ -37,6 +48,8 @@ export class ControlConnection {
   open() {
     if (this.#closed) return Promise.reject(new DOMException("Control connection closed.", "AbortError"));
     if (this.#current) return this.#current.ready;
+    this.#attemptStartedAt = performance.now();
+    this.#attempts += 1;
     let pc;
     let channel;
     try {
@@ -46,6 +59,7 @@ export class ControlConnection {
     } catch (error) {
       channel?.close();
       pc?.close();
+      this.#options.onOpenFailed(error);
       return Promise.reject(error);
     }
     let resolve;
@@ -53,9 +67,7 @@ export class ControlConnection {
     const ready = new Promise((yes, no) => { resolve = yes; rejectReady = no; });
     const current = {
       id: crypto.randomUUID(), pc, channel, signalling: null, ready, resolve, reject: rejectReady,
-      opened: false, timer: null, deliveryTimer: null,
-      estimate: emptyArrivalEstimate(), probe: null, arrivalAt: performance.now(), handled: 0,
-      stalled: false, candidateRefusals: 0
+      opened: false, timer: null, deliveryTimer: null, arrivalAt: performance.now(), handled: 0, candidateRefusals: 0
     };
     const reject = (error) => this.#reject(current, error);
     // Signalling can disappear during a server release after the data channel
@@ -82,6 +94,7 @@ export class ControlConnection {
     } catch (error) {
       channel.close();
       pc.close();
+      this.#options.onOpenFailed(error);
       return Promise.reject(error);
     }
     this.#current = current;
@@ -90,23 +103,18 @@ export class ControlConnection {
       if (this.#current !== current) return;
       clearTimeout(current.timer);
       current.opened = true;
+      // A silence is counted from the moment there was something to deliver on.
+      current.arrivalAt = performance.now();
+      this.#armDeliveryCheck(current);
       this.#options.onOpen(channel);
       resolve(channel);
     });
     channel.addEventListener("message", event => {
       if (this.#current !== current) return;
-      const at = performance.now();
-      current.arrivalAt = at;
+      current.arrivalAt = performance.now();
       current.handled++;
-      current.stalled = false;
-      // The accepted event, or null: only a checked probe counts into the rhythm.
-      const accepted = this.#options.onMessage(event.data);
-      const seq = accepted?.type === "link.probe" ? accepted.data.seq : undefined;
-      if (seq !== undefined && (current.probe === null || seq > current.probe.seq)) {
-        if (current.probe !== null) current.estimate = noteProbeGap(current.estimate, at - current.probe.at);
-        current.probe = { seq, at };
-      }
-      this.noteRequest();
+      this.#options.onMessage(event.data);
+      this.#armDeliveryCheck(current);
     });
     channel.addEventListener("close", () => reject(new Error("Control data channel closed.")));
     channel.addEventListener("error", () => reject(new Error("Control data channel failed.")));
@@ -123,22 +131,32 @@ export class ControlConnection {
     return ready;
   }
 
-  /** Keep silence detection separate from the association carrying the film. */
-  noteRequest() {
-    const current = this.#current;
-    if (!current?.opened || current.deliveryTimer !== null ||
-        (this.#options.pending(current.channel) === 0 && !current.stalled)) return;
-    const due = deliveryDueWithinMs(current.estimate);
-    if (due === null) return;
-    const wait = (current.stalled ? this.#options.silenceWindowMs : due) - (performance.now() - current.arrivalAt);
+  /**
+   * Keep silence detection separate from the association carrying the film.
+   *
+   * One check is pending from the opening on, due at the end of the silence
+   * window. A check that an arrival has overtaken only arms the next one.
+   */
+  #armDeliveryCheck(current) {
+    if (this.#current !== current || !current.opened || current.deliveryTimer !== null) return;
+    const dueAt = current.arrivalAt + this.#options.silenceWindowMs;
     current.deliveryTimer = setTimeout(() => {
       current.deliveryTimer = null;
       void this.#checkDelivery(current);
-    }, Math.max(0, wait) + 1);
+    }, Math.max(0, dueAt - performance.now()) + 1);
   }
 
-  async #checkDelivery(current) {
-    if (this.#current !== current) return;
+  /**
+   * @param {RTCDataChannel} channel
+   * @returns {Promise<boolean>} Whether the transport of this channel has received messages the page has not handled;
+   *   false without a receive counter, and for a channel that has ended.
+   */
+  async messagesWaiting(channel) {
+    const current = this.#current;
+    return current?.channel === channel && await this.#holdsMessages(current) && this.#current === current;
+  }
+
+  async #holdsMessages(current) {
     let received = null;
     try {
       const stats = await current.pc.getStats();
@@ -150,22 +168,29 @@ export class ControlConnection {
     } catch {
       // silent-ok: without a receive counter the verdict uses observed arrivals.
     }
+    return received !== null && received > current.handled;
+  }
+
+  async #checkDelivery(current) {
+    if (this.#current !== current) return;
+    const messagesWaiting = await this.#holdsMessages(current);
     if (this.#current !== current) return;
     const verdict = silenceVerdict({
       silentMs: performance.now() - current.arrivalAt,
-      dueWithinMs: deliveryDueWithinMs(current.estimate),
-      outstanding: this.#options.pending(current.channel),
+      // No rhythm of this connection is kept: only the window judges it.
+      dueWithinMs: null,
+      outstanding: 0,
       channelOpen: current.channel.readyState === "open",
-      messagesWaiting: received !== null && received > current.handled,
-      stalledAlready: current.stalled,
+      messagesWaiting,
+      stalledAlready: false,
       requestTimeoutMs: this.#options.silenceWindowMs
     });
     if (verdict.state === "lost") {
       this.#reject(current, new Error(`Control delivery lost: ${verdict.reason}`));
       return;
     }
-    current.stalled = verdict.state === "stalled";
-    this.noteRequest();
+    // The next of the waiting messages arms the check as it is handled.
+    if (!messagesWaiting) this.#armDeliveryCheck(current);
   }
 
   #reject(current, error) {

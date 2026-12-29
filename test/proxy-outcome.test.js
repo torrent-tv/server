@@ -22,56 +22,49 @@ import {
   viewingOfPath
 } from "../public/domain/proxy-outcome.js";
 
-test("an outcome names the output and the viewing its request was sent in", () => {
+test("an outcome names the output its request addressed and the seek it was sent under", () => {
   const outcome = outcomeOf(
     { outcome: "assignment-lost", reason: "gone" },
-    "/transcode/abc%2Fd/v/720/segment-00005.mp4?consumer=c1&generation=3"
+    "/transcode/abc%2Fd/v/720/segment-00005.mp4?consumer=c1",
+    "seek-3"
   );
   assert.equal(outcome.outputId, "abc/d");
-  assert.equal(outcome.generation, 3);
-  assert.deepEqual(viewingOfPath("/api/transcode-sessions/x/progress"), { outputId: "", generation: null });
-  assert.equal(viewingOfPath("/transcode/x/init.mp4?generation=abc").generation, null, "not a number states nothing");
+  assert.equal(outcome.seekId, "seek-3");
 });
 
-test("an outcome of an earlier viewing of the same output is not this viewing's", () => {
-  const outcome = outcomeOf({ outcome: "assignment-lost" }, "/transcode/s1/v/720/segment-00005.mp4?generation=2");
-  const verdict = outcomeBelongsTo(outcome, { sessionId: "s1", generation: 3 });
+test("a path names its output and nothing of the viewing", () => {
+  assert.deepEqual(viewingOfPath("/transcode/abc%2Fd/v/720/segment-00005.mp4?consumer=c1"), { outputId: "abc/d" });
+  assert.deepEqual(viewingOfPath("/api/transcode-sessions/x/progress"), { outputId: "" });
+});
+
+test("an outcome of an earlier seek in the same output is not the present one's", () => {
+  const outcome = outcomeOf({ outcome: "assignment-lost" }, "/transcode/s1/v/720/segment-00005.mp4", "seek-2");
+  const verdict = outcomeBelongsTo(outcome, { sessionId: "s1", seekId: "seek-3" });
   assert.equal(verdict.belongs, false);
-  assert.match(verdict.reason, /viewing 2/);
+  assert.match(verdict.reason, /seek-2/);
 });
 
 test("an outcome about the file played before this one is not this viewing's", () => {
-  const outcome = outcomeOf({ outcome: "assignment-lost" }, "/transcode/old/v/720/segment-00005.mp4?generation=3");
-  assert.equal(outcomeBelongsTo(outcome, { sessionId: "new", generation: 3 }).belongs, false);
-  assert.equal(outcomeBelongsTo(outcome, { sessionId: null, generation: 3 }).belongs, false, "nothing is playing");
+  const outcome = outcomeOf({ outcome: "assignment-lost" }, "/transcode/old/v/720/segment-00005.mp4", "seek-3");
+  assert.equal(outcomeBelongsTo(outcome, { sessionId: "new", seekId: "seek-3" }).belongs, false);
+  assert.equal(outcomeBelongsTo(outcome, { sessionId: null, seekId: "seek-3" }).belongs, false, "nothing is playing");
 });
 
-test("an outcome of the viewing on screen is acted on, stamped or not", () => {
-  const stamped = outcomeOf({ outcome: "output-unavailable" }, "/transcode/s1/v/480/init.mp4?generation=4");
-  assert.equal(outcomeBelongsTo(stamped, { sessionId: "s1", generation: 4 }).belongs, true);
-  const unstamped = outcomeOf({ outcome: "output-unavailable" }, "/transcode/s1/v/480/init.mp4");
-  assert.equal(
-    outcomeBelongsTo(unstamped, { sessionId: "s1", generation: 9 }).belongs,
-    true,
-    "a request with no generation has one viewing"
-  );
-});
-
-test("a generation ahead of the page's is not the page's", () => {
-  const outcome = outcomeOf({ outcome: "assignment-lost" }, "/transcode/s1/v/720/segment-00005.mp4?generation=5");
-  assert.equal(outcomeBelongsTo(outcome, { sessionId: "s1", generation: 4 }).belongs, false);
+test("an outcome of the present seek is acted on", () => {
+  const outcome = outcomeOf({ outcome: "output-unavailable" }, "/transcode/s1/v/480/init.mp4", "seek-4");
+  assert.deepEqual(outcomeBelongsTo(outcome, { sessionId: "s1", seekId: "seek-4" }), { belongs: true, reason: "" });
 });
 
 test("only the two outcomes the proxy states are read as outcomes", () => {
   assert.deepEqual(
-    outcomeOf({ outcome: "assignment-lost", reason: "gone" }, "/transcode/x/v/720/segment-00005.mp4"),
+    outcomeOf({ outcome: "assignment-lost", reason: "gone" }, "/transcode/x/v/720/segment-00005.mp4", "seek-1"),
     {
       outcome: "assignment-lost",
       reason: "gone",
       figures: null,
       path: "/transcode/x/v/720/segment-00005.mp4",
       outputId: "x",
-      generation: null
+      seekId: "seek-1"
     }
   );
   assert.equal(outcomeOf({ outcome: "output-unavailable", figures: { verdict: "does not fit" } }, "/p").figures.verdict, "does not fit");

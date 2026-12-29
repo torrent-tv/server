@@ -1,15 +1,14 @@
 /**
  * @file Which subtitle a file opens with (torrent-tv/meta#8), and whether the
- * start of playback or a seek still has to wait for the report of the current
- * subtitle choice (torrent-tv/meta#261).
+ * start of playback or a seek still has to wait for the current subtitle choice
+ * to be weighed (torrent-tv/meta#261).
  *
  * The first half is the rule `SubtitlePlayback` has always applied, now in one
  * place so that the start wait asks the same question the track modes are set
  * by. The second half is the page's share of the wait: the proxy decides when
  * the chosen track has been read (`playbackReadiness.subtitles`); the page only
- * refuses to release the start or a seek on a forecast asked for before the
- * proxy answered the report of an embedded track, since that forecast may not
- * have weighed it.
+ * refuses to release the start or a seek on a forecast that does not name the
+ * chosen embedded track, since that forecast has not weighed it.
  */
 
 import { containerDefaultSubtitleIndex } from "./subtitle-utils.js";
@@ -101,30 +100,45 @@ export function embeddedStartTrackIndex(file) {
 }
 
 /**
+ * Whether two readings of the current choice (`SubtitlePlayback.startSelection`) are the same one.
+ *
+ * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} one
+ * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} other
+ * @returns {boolean}
+ */
+export function isSameChoice(one, other) {
+  return one.state === other.state && one.fileIndex === other.fileIndex && one.trackIndex === other.trackIndex;
+}
+
+/**
+ * Whether an answer was made with this choice of an embedded track. The proxy
+ * names the choice it weighed also when it refuses the track.
+ *
+ * @param {{ fileIndex: number, trackIndex: number }} choice
+ * @param {{ fileIndex?: number, trackIndex?: number | null } | null | undefined} subtitles - `playbackReadiness.subtitles`.
+ * @returns {boolean}
+ */
+export function namesChoice({ fileIndex, trackIndex }, subtitles) {
+  return subtitles?.fileIndex === fileIndex && subtitles.trackIndex === trackIndex;
+}
+
+/**
  * Whether a forecast the proxy calls ready may release the start or a seek, as
  * far as the current subtitle choice is concerned: the track the file opens
  * with, then whatever the viewer chooses.
  *
- * @param {{ state: "none" | "reporting" | "reported" | "refused", reportedAt?: number }} start -
- *   Where the page's report of the current choice stands (`SubtitlePlayback.startSelection`).
+ * @param {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }} start -
+ *   The embedded track that has to be read (`SubtitlePlayback.startSelection`).
  * @param {object} readiness - The proxy's `playbackReadiness`, already ready.
- * @param {number} readingRequestedAt - When the progress request that carried
- *   it was sent, on the same clock as `reportedAt`.
  * @returns {"subtitles-pending" | "proxy-unaware" | null} null releases the
- *   gate; `proxy-unaware` releases it too, from a proxy that predates the term.
+ *   gate; `proxy-unaware` releases it too, from a proxy that states no subtitle.
  */
-export function subtitleStartHold(start, readiness, readingRequestedAt) {
-  if (start?.state === "reporting") {
-    return "subtitles-pending";
-  }
-  if (start?.state !== "reported") {
+export function subtitleStartHold(start, readiness) {
+  if (start?.state !== "chosen") {
     return null;
   }
   if (!readiness || !Object.hasOwn(readiness, "subtitles")) {
     return "proxy-unaware";
   }
-  // The selection is recorded before the proxy answers the report, so a
-  // reading requested after that answer has weighed it. One requested before
-  // it has not, whatever it says.
-  return readingRequestedAt >= start.reportedAt ? null : "subtitles-pending";
+  return namesChoice(start, readiness.subtitles) ? null : "subtitles-pending";
 }

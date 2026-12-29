@@ -3,11 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { SeekPosition } from "../public/domain/seek-position.js";
+import { stopNetReporter } from "../public/domain/net-report.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { describeFailure } from "../public/domain/viewer-failure.js";
 import { lastProxyRefusal } from "../public/domain/proxy-refusal.js";
 import { LOADING_EVENTS } from "../public/shared/events.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
 // The end of either association of a proxy connection during loading reaches its recovery, and a reported loss closes the
 // whole connection (torrent-tv/meta#247, AC-16). Home Assistant, 2026-12-23: the control association of a connection died
@@ -554,7 +557,7 @@ const HARNESS = `
       if (this.#reconnectCycles > RECONNECT_MAX_CYCLES) { this.#dispatchConnectionLost(); return; }
       await env.attempt?.(this);
     }
-    #resumePlayback(resume) { env.resumes.push(resume); }
+    #resumePlayback() {}
     // The source flows the page starts for a torrent file and for a magnet link: each holds \`#isProcessing\` and refuses to
     // start while another flow holds it, as the page's do. Their body is the scene's.
     async #processPlayback(payload) { await this.#sourceBody("torrent file", [payload]); }
@@ -586,7 +589,6 @@ const HARNESS = `
     // A source flow with no file chosen, started by the page's own handlers of the two events that start one.
     startPlayback(payload) { this.#onProcessPlayback(new CustomEvent("process-playback", { detail: payload })); }
     startMagnet(detail) { this.#onProcessMagnet(new CustomEvent("process-magnet", { detail })); }
-    setResume(resume) { this.#resumeState = resume; }
     retry() { this.#onRetryPlayback(); }
     isAbort(error) { return this.#isAbortError(error); }
     get cancelRequested() { return this.#cancelRequested; }
@@ -628,12 +630,12 @@ async function page(t, { activeFileIndex = -1, videoSeconds = 0, current = FILES
   const world = installFakes(t);
   t.mock.method(console, "error", () => {});
   const env = {
-    logged: [], reconnects: [], resumes: [], events: [], abandoned: 0, connectedEarly: 0, runs: [], sourceStarts: [], busy: 0, parked: null,
+    logged: [], reconnects: [], events: [], abandoned: 0, connectedEarly: 0, runs: [], sourceStarts: [], busy: 0, parked: null,
     attempt: null, sourceBody: null, activeFileIndex, video: new HTMLVideoElement(videoSeconds),
     session: { current, abortPendingRequests() { env.parked?.reject(new DOMException("The wait was cancelled.", "AbortError")); } }
   };
   const Component = create(env, PlaybackTasks, SeekPosition, HTMLVideoElement, describeFailure, lastProxyRefusal, LOADING_EVENTS,
-    { MESSAGES: new Proxy({ connectionLost: CONNECTION_LOST }, { get: (messages, key) => messages[key] ?? String(key) }) },
+    { MESSAGES: new Proxy({}, { get: (_, key) => String(key) }) },
     RECONNECT_MAX_CYCLES, { dispatchEvent(event) { env.events.push(event); } },
     class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
     { current: null, event() {}, finish() {}, actual: { input() {}, finishInput() {}, finish() {}, source() {}, manualRetry() {} } });
@@ -668,8 +670,8 @@ async function page(t, { activeFileIndex = -1, videoSeconds = 0, current = FILES
 }
 
 // File 3 is being opened from 754 s, awaiting its plan request on the control channel.
-async function openingOfFile3(t, options) {
-  const scene = await page(t, options);
+async function openingOfFile3(t) {
+  const scene = await page(t);
   const connection = await scene.connect();
   scene.component.adopt(connection.proxy);
   const opening = scene.component.openFile(3, 754, () => connection.proxy.fetch("/api/playback-plan", { method: "POST", body: "{}" }));
@@ -685,53 +687,6 @@ test("the page hands a connection's loss to its transport-loss handler", () => {
 test("the page hands a connection's control end to its control-end handler", () => {
   assert.match(source, /proxy\.onControlEnded = \(\) => this\.#onControlEnded\(proxy\);/);
 });
-
-// c.1: the opening's reconnect is the same whichever association ends first (the media one already reached it).
-const ENDS_OF_AN_OPENING = [
-  ["an error event on the control channel", ({ control }) => control.fail(), {}],
-  ["a close of the control channel", ({ control }) => control.close(), {}],
-  ["the control peer failing", ({ peers }) => peers[1].become("failed"), {}],
-  ["a close of the media channel", ({ media }) => media.close(), {}]
-];
-
-for (const [name, end, marks] of ENDS_OF_AN_OPENING) {
-  test(`${name} while file 3 opens from 754 s starts one reconnect with that file, position and source`, marks, async t => {
-    const scene = await openingOfFile3(t);
-    end(scene.connection);
-    await scene.opening;
-    await flush();
-    assert.equal(scene.env.reconnects.length, 1);
-    const [resume] = scene.env.reconnects;
-    assert.equal(resume.fileIndex, 3);
-    assert.equal(resume.positionSeconds, 754);
-    assert.equal(resume.sessionCurrent, FILES);
-  });
-
-  test(`${name} while file 3 opens from 754 s is logged as a loss during loading`, marks, async t => {
-    const scene = await openingOfFile3(t);
-    end(scene.connection);
-    await scene.opening;
-    await flush();
-    assert.ok(scene.env.logged.includes("transport lost during loading — reconnecting (file 3, from 754s)"),
-      scene.env.logged.join(" | "));
-  });
-
-  test(`${name} while file 3 opens leaves the plan request's failure ignored as stale`, marks, async t => {
-    const scene = await openingOfFile3(t);
-    end(scene.connection);
-    await scene.opening;
-    await flush();
-    assert.ok(scene.env.logged.some(line => line.startsWith("stale playback failure ignored")), scene.env.logged.join(" | "));
-  });
-
-  test(`${name} while file 3 opens dispatches no playback failure`, marks, async t => {
-    const scene = await openingOfFile3(t);
-    end(scene.connection);
-    await scene.opening;
-    await flush();
-    assert.deepEqual(scene.failures(), []);
-  });
-}
 
 test("the control end of a connection the page no longer uses starts no reconnect and leaves the opening going on", async t => {
   const scene = await openingOfFile3(t);
@@ -783,8 +738,6 @@ const SOURCE_FLOW_LOSSES = [
     {}],
   ["a control error while the source flow is parked in its wait between file list requests", ({ control }) => control.fail(),
     { parked: true }, {}],
-  ["a close of the media channel while the source flow awaits a control request", ({ media }) => media.close(), { parked: false },
-    {}],
   ["a close of the media channel while the source flow is parked in its wait between file list requests",
     ({ media }) => media.close(), { parked: true }, {}]
 ];
@@ -900,12 +853,6 @@ async function exhaustedSourceFlow(t) {
   return scene;
 }
 
-test("a loss of the source flow past the cycle limit dispatches one connection-lost failure that can be retried", {},
-  async t => {
-    const scene = await exhaustedSourceFlow(t);
-    assert.deepEqual(scene.failures().map(event => event.detail), [{ description: CONNECTION_LOST, canRetry: true }]);
-  });
-
 test("a loss of the source flow past the cycle limit runs the source flow no more", async t => {
   const scene = await exhaustedSourceFlow(t);
   assert.equal(scene.env.runs.length, RECONNECT_MAX_CYCLES + 1);
@@ -927,17 +874,6 @@ async function loseSourceFlowOnce(scene) {
   await scene.settled();
   await flush();
 }
-
-test("one loss after Retry of the connection-lost screen reads the torrent again and brings up no second connection-lost screen",
-  async t => {
-    const scene = await exhaustedSourceFlow(t);
-    scene.component.retry();
-    await scene.settled();
-    await flush();
-    await loseSourceFlowOnce(scene);
-    assert.equal(scene.failures().length, 1, "a second connection-lost screen came up");
-    assert.equal(scene.env.runs.length, RECONNECT_MAX_CYCLES + 3);
-  });
 
 test("a playback loss after a source flow restarted the limit's times and then ended without error still runs the reconnect ladder",
   async t => {
@@ -984,35 +920,6 @@ test("a torrent file started by the viewer after a flow that used its restarts g
     assert.deepEqual(scene.failures(), [], "the connection-lost screen came up");
     assert.equal(scene.env.runs.length, 2 * RECONNECT_MAX_CYCLES + 2);
   });
-
-test("Retry after the reconnect ladder gave up gives the ladder its allowance again for the next playback loss",
-  async t => {
-    const scene = await page(t, { activeFileIndex: 2, videoSeconds: 321.5 });
-    const loseConnection = async () => {
-      const connection = await scene.connect();
-      scene.component.adopt(connection.proxy);
-      connection.media.close();
-      await flush();
-    };
-    for (let cycle = 1; cycle <= RECONNECT_MAX_CYCLES + 1; cycle++) await loseConnection();
-    assert.equal(scene.failures().length, 1, "the ladder gave up past the limit");
-    scene.component.setResume({ fileIndex: 2, positionSeconds: 321.5, sessionCurrent: FILES });
-    scene.component.retry();
-    await flush();
-    await loseConnection();
-    assert.equal(scene.failures().length, 1, "a connection-lost screen came up again after Retry");
-    assert.equal(scene.env.reconnects.length, RECONNECT_MAX_CYCLES + 2, "the ladder was run again");
-  });
-
-test("Retry after a lost playback resumes the playback and does not run a source flow", async t => {
-  const scene = await page(t, { activeFileIndex: 2, videoSeconds: 321.5 });
-  scene.component.setResume({ fileIndex: 2, positionSeconds: 321.5, sessionCurrent: FILES });
-  scene.component.retry();
-  await flush();
-  assert.equal(scene.env.resumes.length, 1);
-  assert.equal(scene.env.resumes[0].fileIndex, 2);
-  assert.equal(scene.env.sourceStarts.length, 0);
-});
 
 // c.5: a playback reconnect in progress is not a loading flow of its own: the end of its new connection's control
 // association fails that attempt and starts nothing.
@@ -1072,14 +979,6 @@ test("a control error on the connection of a playback reconnect fails the attemp
   assert.equal(scene.component.isAbort(scene.attempt.error) || scene.component.cancelRequested, false);
 });
 
-test("a control error while file 3 opens is logged as a control end during loading", async t => {
-  const scene = await openingOfFile3(t);
-  scene.connection.control.fail();
-  await scene.opening;
-  await flush();
-  assert.ok(scene.env.logged.includes("control association ended during loading"), scene.env.logged.join(" | "));
-});
-
 test("a control error while the source flow awaits a control request is logged as a control end during loading", async t => {
   const scene = await page(t, { current: NO_FILE_YET });
   scene.useSourceFlow({ parked: false });
@@ -1088,4 +987,126 @@ test("a control error while the source flow awaits a control request is logged a
   scene.env.runs[0].control.fail();
   await scene.settled();
   assert.ok(scene.env.logged.includes("control association ended during loading"), scene.env.logged.join(" | "));
+});
+
+// ---- Part (d): the whole page, where a loss reaches the reconnects and the film goes on. --------------------------------
+// `ViewingPage` runs the production page and everything below it over fakes of the browser and of the proxy.
+
+/** A whole page whose reporter ends with its test: the interval is the module's, and the next test has another clock. */
+async function wholePage(t, proxy) {
+  const viewer = await ViewingPage.load(t, proxy);
+  t.after(stopNetReporter);
+  return viewer;
+}
+const failuresOf = (viewer) => viewer.shown.filter(({ kind }) => kind === "failure" || kind === "error screen");
+const plays = (viewer) => viewer.state === "ADVANCING" && viewer.video.readyState >= 2;
+const SOURCE = /^POST \/api\/sources$/;
+
+const PAGE_ENDS = [
+  ["an error event on the control channel", ({ network }) => { network.open("control").at(-1).dispatchEvent(new Event("error")); }, true],
+  ["a close of the control channel", ({ network }) => { network.loseControl(); }, true],
+  ["the control peer failing", ({ network }) => {
+    const control = network.open("control").at(-1);
+    const peer = network.peers.find(({ channels }) => channels.includes(control));
+    peer.connectionState = "failed";
+    peer.dispatchEvent(new Event("connectionstatechange"));
+  }, true],
+  ["a close of the media channel", ({ network }) => { network.open("media").at(-1).close(); }, false]
+];
+
+for (const [name, end, isControlEnd] of PAGE_ENDS) {
+  test(`${name} while file 3 opens from 754 s runs one reconnect, which opens that file from there without a failure`, async t => {
+    const proxy = new ProxyProcess();
+    proxy.hold(/^POST \/api\/playback-plan$/);
+    const viewer = await wholePage(t, proxy);
+    await viewer.open({ fileIndex: 3, currentTime: 754 });
+    await viewer.until(() => proxy.held.length === 1, "the opening waits for its plan");
+    const next = new ProxyProcess();
+    viewer.network.process = next;
+    end(viewer);
+    await viewer.until(() => plays(viewer), "the film plays");
+    assert.equal(viewer.linesOf(/reconnect attempt/).length, 1);
+    assert.equal(viewer.linesOf(/transport lost during loading — reconnecting \(file 3, from \d+s\)/).length, 1);
+    assert.equal(viewer.linesOf(/control association ended during loading/).length, isControlEnd ? 1 : 0);
+    assert.deepEqual(next.sessionStarts.map(({ body }) => JSON.parse(body).fileIndex), [3]);
+    assert.equal(next.segments[0], Math.floor(754 / 4));
+    assert.deepEqual(failuresOf(viewer), []);
+  });
+}
+
+/** The source flow waits for the proxy to take the source; each process after the first is one the page has reached again. */
+async function readingTheTorrent(t) {
+  const proxy = new ProxyProcess();
+  proxy.hold(SOURCE);
+  const viewer = await wholePage(t, proxy);
+  await viewer.open({ fileIndex: 3, currentTime: 754 });
+  await viewer.until(() => proxy.held.length === 1, "the source flow waits for the proxy");
+  return viewer;
+}
+/** The media channel closes and the source flow reads the torrent again over a new connection, where it waits as before. */
+async function loseReading(viewer) {
+  const next = new ProxyProcess();
+  next.hold(SOURCE);
+  viewer.network.process = next;
+  viewer.network.open("media").at(-1).close();
+  await viewer.pass(1_000);
+  return next;
+}
+
+test("a close of the media channel while the source flow awaits a control request reads the torrent again over a new connection", async t => {
+  const viewer = await readingTheTorrent(t);
+  const [...old] = viewer.network.peers;
+  const next = await loseReading(viewer);
+  assert.equal(next.asked(SOURCE).length, 1);
+  assert.deepEqual(old.map(({ closed }) => closed), old.map(() => 1), "the old connection's peers are closed");
+  assert.equal(viewer.linesOf(/transport lost before a file was chosen — reading the torrent again \(cycle 1\)/).length, 1);
+  assert.deepEqual(viewer.linesOf(/reconnect attempt/), []);
+  assert.deepEqual(failuresOf(viewer), []);
+  next.release();
+  await viewer.until(() => plays(viewer), "the film plays");
+  assert.equal(JSON.parse(next.sessionStarts[0].body).fileIndex, 3);
+});
+
+test("losses of the source flow past the cycle limit bring up one connection-lost screen, and Retry gives the allowance again", async t => {
+  const viewer = await readingTheTorrent(t);
+  for (let cycle = 1; cycle <= RECONNECT_MAX_CYCLES; cycle++) {
+    assert.equal((await loseReading(viewer)).asked(SOURCE).length, 1, `the torrent is read again at cycle ${cycle}`);
+  }
+  assert.deepEqual(failuresOf(viewer), []);
+  const unreached = await loseReading(viewer);
+  assert.deepEqual(viewer.shown.filter(({ kind }) => kind === "failure"), [{ kind: "failure", description: CONNECTION_LOST, canRetry: true }]);
+  assert.deepEqual(unreached.asked(SOURCE), [], "the torrent is read no more");
+  assert.equal(viewer.isRetryOffered, true);
+  await viewer.retry();
+  await viewer.pass(1_000);
+  assert.equal(unreached.asked(SOURCE).length, 1, "Retry reads the torrent again");
+  assert.equal((await loseReading(viewer)).asked(SOURCE).length, 1, "and so does a loss after it");
+  assert.equal(viewer.shown.filter(({ kind }) => kind === "failure").length, 1, "a second connection-lost screen came up");
+});
+
+test("Retry after the reconnects used their allowance resumes the film, reads no torrent, and gives them the allowance again", async t => {
+  const viewer = await wholePage(t, new ProxyProcess());
+  await viewer.play({ fileIndex: 2, currentTime: 321.5 });
+  const reached = () => {
+    const process = new ProxyProcess();
+    process.sessions.add(process.sessionId);
+    return process;
+  };
+  for (let cycle = 1; cycle <= RECONNECT_MAX_CYCLES; cycle++) {
+    await viewer.lose(reached());
+    await viewer.until(() => viewer.linesOf(/seamless resume/).length === cycle, `cycle ${cycle} resumes`);
+  }
+  const next = reached();
+  await viewer.lose(next);
+  await viewer.until(() => viewer.isRetryOffered, "the reconnects give up");
+  assert.equal(viewer.errors.at(-1), CONNECTION_LOST);
+  await viewer.retry();
+  await viewer.until(() => plays(viewer), "the film plays after Retry");
+  assert.deepEqual(next.asked(/\/files$/), [], "the torrent is not read again");
+  assert.deepEqual(next.sessionStarts.map(({ body }) => JSON.parse(body).fileIndex), [2]);
+  assert.ok(viewer.video.currentTime >= 321.5);
+  const known = failuresOf(viewer).length;
+  await viewer.lose(reached());
+  await viewer.until(() => viewer.linesOf(/seamless resume/).length === RECONNECT_MAX_CYCLES + 1, "a later loss is recovered");
+  assert.equal(failuresOf(viewer).length, known);
 });

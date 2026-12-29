@@ -25,12 +25,12 @@ function pendingTransport() {
 test("a request is open from the call, with its path without consumer, attempt and release age", async (t) => {
   const clock = clockAt(t, 1_000);
   const { transport, calls } = pendingTransport();
-  transport.fetch("/api/ptd-open?generation=2&consumer=viewer", { method: "POST" }).catch(() => {});
+  transport.fetch("/api/ptd-open?fileIndex=2&consumer=viewer", { method: "POST" }).catch(() => {});
   clock.now = 2_200;
   const { open, closed } = transport.requestDemandSnapshot(clock.now);
   assert.deepEqual(closed, []);
   assert.equal(open.length, 1);
-  assert.equal(open[0].id, "POST /api/ptd-open?generation=2 #1");
+  assert.equal(open[0].id, "POST /api/ptd-open?fileIndex=2 #1");
   assert.equal(open[0].attempt, 1);
   assert.equal(open[0].releasedAgeMs, 1_200);
   calls[0].resolve({ status: 200 });
@@ -122,6 +122,63 @@ test("a cancelled request is closed before a repeat of it opens, as attempt 2", 
   assert.deepEqual(closed.filter(entry => entry.path === path).map(entry => [entry.id, entry.outcome]),
     [[`GET ${path} #1`, "cancelled"]]);
   calls[1].resolve({ status: 200 });
+});
+
+/** A transport whose requests end as those of `WebRtcProxy` do: an abort rejects them, which their callers hear of later. */
+function abortableTransport() {
+  const transport = new ProxyTransport({ baseUrl: WEBRTC_BASE, fetchFn: (_path, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => { reject(Object.assign(new Error("aborted"), { name: "AbortError" })); });
+  }) });
+  const entriesOf = (path, now) => {
+    const { open, closed } = transport.requestDemandSnapshot(now);
+    const own = (list) => list.filter(entry => entry.path === path);
+    return { open: own(open).map(({ attempt }) => attempt),
+      closed: own(closed).map(({ attempt, outcome, closedAgeMs }) => [attempt, outcome, closedAgeMs]) };
+  };
+  return { transport, entriesOf };
+}
+
+test("a request is closed as cancelled in the step that aborts it, and its rejection adds nothing", async (t) => {
+  const clock = clockAt(t);
+  const { transport, entriesOf } = abortableTransport();
+  const path = "/transcode/ptd-step/seg1.m4s";
+  const abort = new AbortController();
+  const request = transport.fetch(path, { signal: abort.signal });
+  const refused = assert.rejects(request, { name: "AbortError" });
+  clock.now = 100;
+  abort.abort();
+  assert.deepEqual(entriesOf(path, 100), { open: [], closed: [[1, "cancelled", 0]] });
+  clock.now = 400;
+  await refused;
+  assert.deepEqual(entriesOf(path, 500), { open: [], closed: [[1, "cancelled", 400]] });
+});
+
+test("a request made again in the step that aborted it is the only one open", async (t) => {
+  clockAt(t);
+  const { transport, entriesOf } = abortableTransport();
+  const path = "/transcode/ptd-again/seg1.m4s";
+  const aborts = [new AbortController(), new AbortController()];
+  const settledAll = [];
+  const ask = ({ signal }) => { settledAll.push(transport.fetch(path, { signal }).catch(() => {})); };
+  ask(aborts[0]);
+  aborts[0].abort();
+  ask(aborts[1]);
+  assert.deepEqual(entriesOf(path, 0), { open: [2], closed: [[1, "cancelled", 0]] });
+  aborts[1].abort();
+  await Promise.all(settledAll);
+});
+
+test("an abort after the answer leaves the request completed", async (t) => {
+  clockAt(t);
+  const { transport, calls } = pendingTransport();
+  const abort = new AbortController();
+  const request = transport.fetch("/api/ptd-answered", { signal: abort.signal });
+  calls[0].resolve({ status: 200 });
+  await request;
+  abort.abort();
+  await settle();
+  const closed = transport.requestDemandSnapshot(10).closed.filter(entry => entry.path === "/api/ptd-answered");
+  assert.deepEqual(closed.map(({ outcome }) => outcome), ["completed"]);
 });
 
 test("a replaced request is closed as replaced and its asked-again request is open as attempt 2", async (t) => {
@@ -251,4 +308,30 @@ test("a path whose records all left the window restarts at attempt 1, one still 
   transport.fetch(kept).catch(() => {});
   for (const entry of transport.requestDemandSnapshot(clock.now).open) again.push(entry.id);
   assert.deepEqual(again.sort(), [`GET ${gone} #1`, `GET ${kept} #2`]);
+});
+
+test("a request made with a signal already aborted is closed as cancelled in the call", (t) => {
+  clockAt(t);
+  const { transport, entriesOf } = abortableTransport();
+  const path = "/transcode/ptd-aborted/seg1.m4s";
+  const abort = new AbortController();
+  abort.abort();
+  transport.fetch(path, { signal: abort.signal }).catch(() => {});
+  assert.deepEqual(entriesOf(path, 0), { open: [], closed: [[1, "cancelled", 0]] });
+});
+
+test("a cancelled request writes one line of its closing, also when its rejection is heard later", async (t) => {
+  clockAt(t);
+  const saved = { ...waitTrace };
+  const lines = [];
+  t.after(() => Object.assign(waitTrace, saved));
+  t.mock.method(console, "debug", (...values) => lines.push(values.join(" ")));
+  Object.assign(waitTrace, { enabled: true, emit: () => {} });
+  requestDemand.reset();
+  const { transport } = abortableTransport();
+  const abort = new AbortController();
+  const request = transport.fetch("/transcode/ptd-line/seg1.m4s", { signal: abort.signal });
+  abort.abort();
+  await assert.rejects(request);
+  assert.equal(lines.filter(line => line.includes("[demand] closed")).length, 1);
 });

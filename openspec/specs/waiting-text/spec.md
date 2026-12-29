@@ -94,7 +94,7 @@ The page SHALL use the first advancing audio-ready frame as the endpoint through
 
 #### Scenario: A late source or old attempt answers
 - **WHEN** a source read returns after active playback took over, or a request returns after reconnect, cancellation or a replacement seek
-- **THEN** that response cannot change the current endpoint or the observed frame, including when the file and generation were reused
+- **THEN** that response cannot change the current endpoint or the observed frame, including when the same file is read again
 
 
 #### Scenario: Permission to play precedes frame presentation

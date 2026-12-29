@@ -95,14 +95,14 @@ its own move at the target, consumed by the first `seeking` it answers, just bef
 that `seeking` and the page does not report it as a viewer's seek. It SHALL record nothing when nothing is assigned, and
 its log line SHALL name a seek restart, not a recovery. A `seeking` that no record owns SHALL still be reported.
 
-#### Scenario: One click on the time bar sends one `/seek` (AC-52)
+#### Scenario: One click on the time bar writes one seek (AC-52, AC 3.2)
 - **GIVEN** the production `createHlsPlayer` with a fake hls.js instance and a fake `HTMLVideoElement` at `readyState` 4 whose
   `currentTime` setter rounds to whole microseconds and fires one `seeking` per assignment; the page's `#moveToPosition` and
-  `#reportSeekIntent` cut out of `public/components/loading/loading.js` over a fake session that counts `reportSeek` calls, a
+  `#reportSeekIntent` cut out of `public/components/loading/loading.js` over a fake viewing store that counts the seeks written, a
   fake clock and the production `SeekPosition`
-- **WHEN** a control request at 3104.4592893 s is handled, the fake session answers, `seekTo` runs, the first `seeking`
+- **WHEN** a control request at 3104.4592893 s is handled, the fake store answers the seek, `seekTo` runs, the first `seeking`
   (the control's own assignment) and the second `seeking` (`seekTo`'s) fire, and 400 ms of the fake clock pass
-- **THEN** `reportSeek` was called once, the second `seeking` was answered by `wasOwnMove` with `restarted loading at the seek
+- **THEN** one seek was written, the second `seeking` was answered by `wasOwnMove` with `restarted loading at the seek
   target 3104.5s`, and the page logged `restarted loading at the seek target 3104.5s (3104.5s) — not reported as a seek`
 
 #### Scenario: The restart's line names the cause (AC-52)

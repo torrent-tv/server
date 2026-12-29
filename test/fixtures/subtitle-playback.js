@@ -3,6 +3,8 @@
  * answers the test gives, and the browser's globals. No browser, no proxy and no torrent.
  */
 
+import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { MEDIA_INFO_EVENTS } from "../../public/shared/events.js";
 
 const GLOBALS = ["document", "CustomEvent", "HTMLVideoElement", "VTTCue", "window", "fetch"];
@@ -152,6 +154,28 @@ export function fakeTransport({ honoursAbort = true } = {}) {
     selections() {
       return requests.filter((request) => request.options.method === "POST").map((request) => JSON.parse(request.options.body));
     }
+  };
+}
+
+/**
+ * The viewer's store as `SubtitlePlayback` uses it. It keeps the last value, as the real one does: an equal value is no
+ * change. `changes` are the choices written, in order; `choice` is the present one.
+ */
+export function fakeViewing() {
+  const changes = [];
+  let choice;
+  return {
+    changes,
+    get choice() { return choice; },
+    set(fact, value) {
+      assert.equal(fact, "subtitles", "the subtitle choice writes no other fact");
+      if (isDeepStrictEqual(value, choice)) return true;
+      choice = structuredClone(value);
+      changes.push(choice);
+      return true;
+    },
+    /** The page opens another file: its store is a new one, with no choice yet. */
+    openFile() { choice = undefined; }
   };
 }
 

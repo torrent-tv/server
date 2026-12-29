@@ -321,7 +321,7 @@ test("a path that repeats the transcode folder is read in time proportional to i
 test("generated request paths are given the process they had before", () => {
   const random = seeded(584_005);
   const pieces = ["/transcode/", "/transcode/", "/api/sources/", "/api/sources", "/api/transcode-sessions", "a", "/", "?",
-    ".m3u8", "init", ".mp4", ".m4s", ".ts", "/files", "/stats", "/net-report", "/seek", "/audio", "/subtitles",
+    ".m3u8", "init", ".mp4", ".m4s", ".ts", "/files", "/stats", "/audio", "/subtitles",
     "/api/session-progress", "/api/playback-plan", "/api/proxy-clients/choose", "\n", "\r", "\u2028", "\u2029"];
   const trace = new WaitTrace({ enabled: true, emit: () => {} });
   trace.begin("torrent-file");

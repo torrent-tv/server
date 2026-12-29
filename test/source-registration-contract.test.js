@@ -35,7 +35,6 @@ function connectionTo(signalSessionId) {
     signalSessionId,
     isOpen: true,
     posts: 0,
-    identifyViewer() {},
     async fetch(path, options) {
       assert.equal(path, "/api/sources");
       assert.equal(options.method, "POST");

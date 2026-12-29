@@ -11,13 +11,14 @@ import { withPageMembers } from "./fixtures/page-source.js";
 import { observationLine, observedLine, observeReadiness, progressAnswer } from "./fixtures/readiness-observation.js";
 
 const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
-import { announceFilm, answer, FakeVideo, fakeTransport, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
+import { announceFilm, answer, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
 // What the start gate (`#waitForPrebuffer`) and the seek gate (`#holdSeekUntilReady`) tell the readiness observation, seen
 // in its log lines, and the seek gate's hold for the current subtitle choice (torrent-tv/meta#261). The production
 // methods run here without a browser, transport or player, cut out of the page as
 // test/seek-hold-progress-reader.test.js does. Every timer, the progress request's round trip and the statistics read
 // run on one fake clock.
+
 const source = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 const methodStart = name => new RegExp(`^  (?:async )?${name}\\(`, "m").exec(source);
@@ -102,13 +103,14 @@ function fakeClock() {
 function pageOn(t, { script, statsMs = 40 }) {
   const clock = fakeClock();
   const env = {
-    clock, asks: [], lines: [], traced: [], ran: [], endless: ENDLESS, given: [], published: [], ahead: 0, selection: { state: "none" },
+    clock, viewing: fakeViewing(), asks: [], choicesAtAsks: [], lines: [], traced: [], ran: [], endless: ENDLESS, given: [], published: [], ahead: 0, selection: { state: "none" },
     frameShown: false, cancelled: null, failed: null, video: new HTMLVideoElement(),
     holds: new PictureHolds({ held() {}, released() {} }), transport: fakeTransport(),
     async readProgress() {
       const requestedAt = clock.now;
       const { roundTripMs = 60, proxyMs = roundTripMs, readiness, error, answered } = script[Math.min(env.asks.length, script.length - 1)];
       env.asks.push(requestedAt);
+      env.choicesAtAsks.push(env.viewing.choice);
       await clock.after(roundTripMs);
       if (error) throw error;
       if (answered === null) return null;
@@ -139,7 +141,7 @@ function pageOn(t, { script, statsMs = 40 }) {
       } };
       #hlsPlayer = { resumeLoadAt: () => false };
       #subtitlePlayback = { startSelection: () => ({ ...env.selection }) };
-      #transport = env.transport;
+      #transport = env.transport; #viewing = env.viewing;
       #session = { fetchActiveTranscodeProgress: () => env.readProgress(), registerSourceOnProxy: async () => "torrent:abc",
         abortController: new AbortController(), consumerId: "viewer-1", current: { files: [{ name: "film.mkv" }] } };
       #fetchBufferingStats() { return env.readStats(); }
@@ -179,8 +181,12 @@ function pageOn(t, { script, statsMs = 40 }) {
 }
 
 const waiting = (delaySeconds, extra = {}) => ({ readiness: { delaySeconds, ...extra } });
-const ready = { readiness: { ready: true, delaySeconds: 0, reason: "trajectory-safe-now",
-  subtitles: { fileIndex: 0, trackIndex: 1, ready: true } } };
+/** A ready answer that names the embedded track it weighed; the proxy gives the same for a track it cannot read. */
+const readyNaming = trackIndex => ({ readiness: { ready: true, delaySeconds: 0, reason: "trajectory-safe-now",
+  subtitles: { fileIndex: 0, trackIndex, ready: true } } });
+const ready = readyNaming(1);
+/** The viewer's choice of an embedded track of the film, as the page's `SubtitlePlayback` states it. */
+const chosen = trackIndex => ({ state: "chosen", fileIndex: 0, trackIndex });
 
 // --- the start gate ----------------------------------------------------------------------------------------------
 
@@ -239,34 +245,21 @@ test("a buffer grown at the pass that asks anyway has brought no ask forward", {
   assert.equal(env.numeric().some(said => said.path === "event"), false);
 });
 
-test("a start gate says between two asks that the report of the viewer's new subtitle choice is in flight, then not weighed",
-  { timeout: BOUND }, async t => {
-    const { env, page, clock } = pageOn(t, { script: [waiting(3)] });
-    void page.start();
-    await clock.until(400);
-    env.selection = { state: "reporting", fileIndex: 0, trackIndex: 1 };
-    await clock.until(700);
-    assert.equal(env.unknowns().at(-1), "subtitle-report-in-flight");
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 700 };
-    await clock.until(1000);
-
-    assert.equal(env.unknowns().at(-1), "subtitle-choice-not-weighed");
-    assert.deepEqual(env.asks, [0]);
-  });
-
-test("a start gate says between two asks that a second track, already reported, is not weighed", { timeout: BOUND },
-  async t => {
-    const { env, page, clock } = pageOn(t, { script: [waiting(3)] });
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+for (const [name, first, extra] of [["after no subtitles", { state: "none" }, {}],
+  ["after another track", chosen(1), { subtitles: { fileIndex: 0, trackIndex: 1, ready: true } }]]) {
+  test(`a start gate says between two asks that a track chosen ${name} is not weighed`, { timeout: BOUND }, async t => {
+    const { env, page, clock } = pageOn(t, { script: [waiting(3, extra)] });
+    env.selection = first;
     void page.start();
     await clock.until(400);
     assert.equal(env.unknowns().at(-1), "none");
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 2, reportedAt: 400 };
+    env.selection = chosen(2);
     await clock.until(700);
 
     assert.equal(env.unknowns().at(-1), "subtitle-choice-not-weighed");
     assert.deepEqual(env.asks, [0]);
   });
+}
 
 test("a start gate's pass that finds the buffer grown forecasts one answer time from that pass", { timeout: BOUND },
   async t => {
@@ -298,7 +291,7 @@ test("a start gate held by the proxy for a subtitle with a known delay gives the
   { timeout: BOUND }, async t => {
     const { env, page, clock } = pageOn(t, { script: [waiting(2, { reason: "subtitles-pending",
       subtitles: { fileIndex: 0, trackIndex: 1, ready: false, finishSeconds: 2 } })] });
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+    env.selection = chosen(1);
     void page.start();
     await clock.until(150);
 
@@ -316,10 +309,10 @@ test("a start gate answered with nothing asks again at its own period", { timeou
   assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
 });
 
-test("a start gate that cannot read a ready forecast's version keeps its own period after a recorded track", { timeout: BOUND },
+test("a start gate that cannot read a ready forecast's version keeps its own period with a track chosen", { timeout: BOUND },
   async t => {
     const { env, page, clock } = pageOn(t, { script: [{ readiness: { version: 2, ready: true, delaySeconds: 0 } }] });
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+    env.selection = chosen(1);
     void page.start();
     await clock.until(1700);
 
@@ -412,9 +405,9 @@ for (const [gate, name] of [["start", "C1.observation"], ["seek", "S2.observatio
   });
 
   test(`the ${gate} gate names an unmeasured cue service and gives no number`, { timeout: BOUND }, async t => {
-    const { env, page, clock } = pageOn(t, { script: [waiting(2, { subtitles: { ready: false,
+    const { env, page, clock } = pageOn(t, { script: [waiting(2, { subtitles: { fileIndex: 0, trackIndex: 1, ready: false,
       unknown: "subtitle-cue-service-unmeasured" } })] });
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+    env.selection = chosen(1);
     void page[gate]();
     await clock.until(150);
 
@@ -480,8 +473,8 @@ for (const [name, step, outcome, happens] of [
 }
 
 test("a start gate cancelled while it is held for the subtitle ends that hold in the trace too", { timeout: BOUND }, async t => {
-  const { env, page, clock } = pageOn(t, { script: [ready] });
-  env.selection = { state: "reporting", fileIndex: 0, trackIndex: 1 };
+  const { env, page, clock } = pageOn(t, { script: [readyNaming(0)] });
+  env.selection = chosen(1);
   page.start().catch(() => {});
   await clock.until(200);
   env.cancelled = cancellation();
@@ -565,16 +558,19 @@ test("a late answer of the replaced seek gives the second seek no number", { tim
 
 // --- the seek gate and the subtitle choice -----------------------------------------------------------------------
 
-/** A seek whose viewer chooses another embedded track at 30, while its first request is in flight until 60. */
+/**
+ * A seek whose viewer chooses embedded track 1 at 30, while its first request is in flight until 60. That answer does not
+ * name the track. The gate asks again at 100, when the statistics have been read, and that answer, at 160, names it.
+ */
 async function chosenDuringSeek(t) {
-  const run = pageOn(t, { script: [ready] });
+  const run = pageOn(t, { script: [readyNaming(0), ready] });
   const seq = run.page.seek();
   await run.clock.until(30);
-  run.env.selection = { state: "reporting", fileIndex: 0, trackIndex: 1 };
+  run.env.selection = chosen(1);
   return { ...run, held: () => run.env.holds.holdsSeek(seq) };
 }
 
-test("a ready answer does not release a seek while the report of the chosen track is unanswered", { timeout: BOUND },
+test("a ready answer that does not name the chosen track does not release a seek", { timeout: BOUND },
   async t => {
     const { env, clock, held } = await chosenDuringSeek(t);
     await clock.until(100);
@@ -592,7 +588,7 @@ test("while a seek is held for the chosen track the waiting model is given an an
     await clock.until(100);
 
     assert.equal(held(), true);
-    assert.deepEqual(env.given, [{ ...statedBy(ready), ready: false, delaySeconds: null, reason: "subtitles-pending" }]);
+    assert.deepEqual(env.given, [{ ...statedBy(readyNaming(0)), ready: false, delaySeconds: null, reason: "subtitles-pending" }]);
   });
 
 test("while a seek is held for the chosen track the measurements for the overlay carry an answer that is not ready",
@@ -609,7 +605,7 @@ test("a seek held by the proxy for a subtitle with a known delay gives the waiti
   async t => {
     const pending = waiting(2, { reason: "subtitles-pending", subtitles: { fileIndex: 0, trackIndex: 1, ready: false, finishSeconds: 2 } });
     const { env, page, clock } = pageOn(t, { script: [pending] });
-    env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+    env.selection = chosen(1);
     page.seek();
     await clock.until(150);
 
@@ -625,40 +621,47 @@ test("a seek that waits for media and is then released gives the waiting model t
     assert.deepEqual(env.given, [statedBy(SOON), statedBy(READY)]);
   });
 
-test("a ready answer asked before the report settled does not release a seek", { timeout: BOUND }, async t => {
+test("a seek held for the chosen track is released by a ready answer that names it", { timeout: BOUND }, async t => {
   const { env, clock, held } = await chosenDuringSeek(t);
-  await clock.until(50);
-  env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 50 };
-  await clock.until(100);
+  await clock.until(159);
+  assert.equal(held(), true, "held until an answer names the track");
+  await clock.until(160);
 
-  assert.equal(held(), true);
+  assert.equal(held(), false);
+  assert.deepEqual(env.asks, [0, 100]);
 });
 
-for (const [name, selection] of [
-  ["the report settled", { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 100 }],
-  ["the proxy refused the report", { state: "refused", fileIndex: 0, trackIndex: 1 }]
-]) {
-  test(`a seek held for the chosen track is released by the next ready answer after ${name}`, { timeout: BOUND },
-    async t => {
-      const { env, clock, held } = await chosenDuringSeek(t);
-      await clock.until(100);
-      assert.equal(held(), true, "held by the unanswered report");
-      env.selection = selection;
-      await clock.until(3000);
+for (const [name, subtitles] of [["the same track number of another file", { fileIndex: 1, trackIndex: 1, ready: true }],
+  ["no subtitle", null]]) {
+  test(`a ready answer that names ${name} does not release a seek`, { timeout: BOUND }, async t => {
+    const { env, page, clock } = pageOn(t, { script: [{ readiness: { ...ready.readiness, subtitles } }] });
+    env.selection = chosen(1);
+    const seq = page.seek();
+    await clock.until(1000);
 
-      assert.equal(held(), false);
-      assert.equal(env.asks.length, 2);
-    });
+    assert.equal(env.holds.holdsSeek(seq), true);
+  });
 }
 
-// --- the settled report wakes the gate ---------------------------------------------------------------------------
+test("a seek is released by a ready answer of a proxy that states no subtitle at all", { timeout: BOUND }, async t => {
+  const { subtitles: _none, ...unaware } = progressAnswer({ requestedAt: 0, receivedAt: 60, proxyMs: 60, readiness: ready.readiness }).playbackReadiness;
+  const { env, page, clock } = pageOn(t, { script: [ready] });
+  const read = env.readProgress;
+  env.readProgress = async () => ({ ...await read(), playbackReadiness: unaware });
+  env.selection = chosen(1);
+  const seq = page.seek();
+  await clock.until(100);
+
+  assert.equal(env.holds.holdsSeek(seq), false);
+});
+
+// --- a choice wakes the gate -------------------------------------------------------------------------------------
 
 /**
- * The page with its own `SubtitlePlayback` over a film with two embedded tracks and a subtitle file beside it, open at 0.
- * `post(n)` is the n-th report of a choice sent to the proxy: the opening track's, then those of the choices made after it.
- * A report is sent once the one before it has been answered, and not at all when another choice has replaced it by then.
+ * The page with its own `SubtitlePlayback` over a film with three embedded tracks and a subtitle file beside it, open at 0
+ * with track 0. What the viewer chooses is written to `env.viewing`; `env.choicesAtAsks` is what was there at each ask.
  */
-async function pageWithSubtitles(t, { openingAnswered = true, ...options }) {
+async function pageWithSubtitles(t, options) {
   const run = pageOn(t, options);
   const { env, page, clock } = run;
   t.mock.method(performance, "now", () => clock.now);
@@ -671,7 +674,8 @@ async function pageWithSubtitles(t, { openingAnswered = true, ...options }) {
   let keys = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { keys = event.detail.items.map(item => item.key); });
   playback.setPlan({ subtitleTracks: [{ index: 0, textBased: true, language: "eng", isDefault: true },
-    { index: 1, textBased: true, language: "ger" }], sidecarSubtitles: [{ fileIndex: 5, naming: { code: "fra" } }] });
+    { index: 1, textBased: true, language: "ger" }, { index: 2, textBased: true, language: "spa" }],
+  sidecarSubtitles: [{ fileIndex: 5, naming: { code: "fra" } }] });
   playback.setTorrentSubtitleFiles([{ index: 5 }]);
   const loaded = playback.loadForVideo(0);
   await settle();
@@ -679,11 +683,8 @@ async function pageWithSubtitles(t, { openingAnswered = true, ...options }) {
   await loaded;
   env.video.loadTracks();
   await settle();
-  const post = at => env.transport.requests.filter(request => request.options.method === "POST")[at];
-  if (openingAnswered) answer(post(0));
-  await settle();
   const select = suffix => playback.select(keys.find(key => key.endsWith(suffix)));
-  return { ...run, post, choose: trackIndex => select(`:embedded:${trackIndex}`), chooseFile: () => select(":sidecar:5"),
+  return { ...run, choose: trackIndex => select(`:embedded:${trackIndex}`), chooseFile: () => select(":sidecar:5"),
     turnOff: () => playback.select(""), async chooseDownloaded() {
       announceFilm();
       await settle();
@@ -699,50 +700,135 @@ const NO_TRACK = [["turned subtitles off", "turnOff"], ["chose a subtitle file",
   ["chose a downloaded file", "chooseDownloaded"]];
 
 const wokenBy = env => env.traced.map(({ fields }) => fields?.wokenBy).filter(Boolean);
-const READY_AT_ONCE = { script: [ready], statsMs: 0 };
 
-/** A seek at 0 whose viewer chooses another embedded track at 30; its first request is answered `ready: true` at 60. */
-async function choosingDuringSeek(t, options = READY_AT_ONCE) {
-  const run = await pageWithSubtitles(t, options);
+/** The first answer names the opening track, the next one track 1 and every later one track 2. */
+const NAMES_IN_TURN = [readyNaming(0), readyNaming(1), readyNaming(2)];
+const OBSERVATIONS = { start: "C1.observation", seek: "S2.observation" };
+
+/** A seek at 0 whose viewer chooses track 1 at 30; its first request is answered at 60 and does not name that track. */
+async function choosingDuringSeek(t, script) {
+  const run = await pageWithSubtitles(t, { script, statsMs: 0 });
   const seq = run.page.seek();
   await run.clock.until(30);
   run.choose(1);
   return { ...run, held: () => run.env.holds.holdsSeek(seq) };
 }
 
-for (const [name, status] of [["accepted", 200], ["refused", 500]]) {
-  test(`a seek held for the report of the chosen track asks when that report is ${name}, and the ready answer releases it`,
+/**
+ * A seek at 0 whose viewer chose track 1 just before it, so that no choice is made after its ask: the answer at 60, which
+ * does not name the track yet, leaves the next ask to the gate's own rule.
+ */
+async function heldForChoice(t, { script, statsMs = 0 }) {
+  const run = await pageWithSubtitles(t, { script, statsMs });
+  run.choose(1);
+  const seq = run.page.seek();
+  return { ...run, held: () => run.env.holds.holdsSeek(seq) };
+}
+
+test("a seek whose viewer chose another track while its request was in flight asks again at that request's answer",
+  { timeout: BOUND }, async t => {
+    const { env, clock, held } = await choosingDuringSeek(t, NAMES_IN_TURN);
+    await clock.until(119);
+    assert.equal(held(), true, "the first answer does not name the track");
+    await clock.until(400);
+
+    assert.deepEqual(env.asks, [0, 60]);
+    assert.deepEqual(env.choicesAtAsks[1], { fileIndex: 0, trackIndex: 1 }, "the choice is written before that ask");
+    assert.deepEqual(wokenBy(env), ["subtitle-choice-written"]);
+    assert.equal(held(), false);
+  });
+
+test("a start whose viewer chose another track while its request was in flight asks again at its next pass",
+  { timeout: BOUND }, async t => {
+    const { env, page, clock, choose } = await pageWithSubtitles(t, { script: NAMES_IN_TURN });
+    void page.start();
+    await clock.until(30);
+    choose(1);
+    await clock.until(1000);
+
+    // Evaluated at 100, so it passes at 350.
+    assert.deepEqual(env.asks, [0, 350]);
+    assert.deepEqual(env.choicesAtAsks[1], { fileIndex: 0, trackIndex: 1 }, "the choice is written before that ask");
+    assert.deepEqual(wokenBy(env), ["subtitle-choice-written"]);
+    assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
+  });
+
+for (const [gate, asks] of [["seek", [0, 60, 1620]], ["start", [0, 310, 1870]]]) {
+  test(`a ${gate} whose second answer does not name the chosen track either asks next by its own rule`,
     { timeout: BOUND }, async t => {
-      const { env, clock, post, held } = await choosingDuringSeek(t);
-      await clock.until(100);
-      assert.equal(held(), true);
-      answer(post(1), { status });
-      await clock.until(400);
+      const { env, page, clock, choose } = await pageWithSubtitles(t, { script: [readyNaming(0)], statsMs: 0 });
+      void page[gate]();
+      await clock.until(30);
+      choose(1);
+      await clock.until(2000);
 
-      assert.deepEqual(env.asks, [0, 100]);
-      assert.deepEqual(wokenBy(env), ["subtitle-report-settled"]);
-      assert.equal(held(), false);
-    });
-
-  test(`a start held for the report of its opening track asks at its next pass after that report is ${name}`,
-    { timeout: BOUND }, async t => {
-      const { env, page, clock, post } = await pageWithSubtitles(t, { script: [ready], openingAnswered: false });
-      void page.start();
-      await clock.until(400);
-      answer(post(0), { status });
-      await clock.until(1000);
-
-      // Evaluated at 100, so it passes at 350 and 600.
-      assert.deepEqual(env.asks, [0, 600]);
-      assert.deepEqual(wokenBy(env), ["subtitle-report-settled"]);
-      assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
+      assert.deepEqual(env.asks, asks);
+      assert.deepEqual(wokenBy(env), ["subtitle-choice-written"]);
     });
 }
 
+test("an answer that already names a track chosen while its request was in flight releases the seek",
+  { timeout: BOUND }, async t => {
+    const { env, clock, held } = await choosingDuringSeek(t, [ready]);
+    await clock.until(60);
+
+    assert.equal(held(), false);
+    assert.deepEqual(env.asks, [0]);
+  });
+
+test("a ready answer that names a choice the viewer has replaced does not release the seek, the next one does",
+  { timeout: BOUND }, async t => {
+    const { env, clock, choose, held } = await choosingDuringSeek(t, NAMES_IN_TURN);
+    await clock.until(70);
+    choose(2);
+    await clock.until(179);
+    assert.equal(held(), true, "the answer at 120 names track 1");
+    await clock.until(400);
+
+    assert.deepEqual(env.asks, [0, 60, 120]);
+    assert.equal(held(), false);
+  });
+
+test("a seek held for a chosen track asks at once when the viewer chooses another", { timeout: BOUND }, async t => {
+  const { env, clock, choose, held } = await heldForChoice(t, { script: [readyNaming(0), readyNaming(2)] });
+  await clock.until(100);
+  assert.equal(held(), true);
+  assert.deepEqual(env.asks, [0], "no choice was made since the ask");
+  choose(2);
+  await clock.until(400);
+
+  assert.deepEqual(env.asks, [0, 100]);
+  assert.deepEqual(wokenBy(env), ["subtitle-choice-written"]);
+  assert.equal(held(), false);
+});
+
+test("a seek whose viewer chose another track after its answer and before the gate's wait began asks without a wait",
+  { timeout: BOUND }, async t => {
+    const { env, clock, choose, held } = await heldForChoice(t, { script: [readyNaming(0), readyNaming(2)], statsMs: 40 });
+    // Answered at 60 and held; the wait begins at 100, when the statistics have been read.
+    await clock.until(80);
+    choose(2);
+    await clock.until(400);
+
+    assert.deepEqual(env.asks, [0, 100]);
+    assert.equal(held(), false);
+  });
+
+test("a start held for its opening track asks by its own rule, and an answer that names the track releases it",
+  { timeout: BOUND }, async t => {
+    const { env, page, clock } = await pageWithSubtitles(t, { script: [readyNaming(null), readyNaming(0)] });
+    void page.start();
+    await clock.until(2000);
+
+    assert.deepEqual(env.asks, [0, 1600]);
+    assert.deepEqual(wokenBy(env), []);
+    assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
+  });
+
 for (const [name, choice] of NO_TRACK) {
-  test(`a start held for its opening track's report whose viewer ${name} starts at its next pass`, { timeout: BOUND },
+  test(`a start held for its opening track whose viewer ${name} starts at its next pass without an ask`, { timeout: BOUND },
     async t => {
-      const { env, page, clock, ...run } = await pageWithSubtitles(t, { script: [ready], openingAnswered: false });
+      const { env, page, clock, ...run } = await pageWithSubtitles(t, { script: [readyNaming(null)] });
       void page.start();
       await clock.until(400);
       await run[choice]();
@@ -755,77 +841,38 @@ for (const [name, choice] of NO_TRACK) {
     });
 }
 
-test("a start whose ask for a settled report failed asks again at its own period", { timeout: BOUND }, async t => {
-  const { env, page, clock, post } = await pageWithSubtitles(t, { openingAnswered: false,
-    script: [ready, { roundTripMs: 20, error: new Error("unreadable") }, ready] });
+test("a start whose ask for a new choice failed asks again at its own period", { timeout: BOUND }, async t => {
+  const { env, page, clock, choose } = await pageWithSubtitles(t, {
+    script: [readyNaming(null), { roundTripMs: 20, error: new Error("unreadable") }, ready] });
   void page.start();
   await clock.until(400);
-  answer(post(0));
+  choose(1);
   await clock.until(3000);
 
   // The read sent at 600 fails at 620; the passes from there reach the period at 2120.
   assert.deepEqual(env.asks, [0, 600, 2120]);
 });
 
-test("a start's pass that finds the buffer grown and the report settled is woken by the buffer", { timeout: BOUND }, async t => {
-  const { env, page, clock, post } = await pageWithSubtitles(t, { script: [ready], openingAnswered: false });
-  void page.start();
-  await clock.until(400);
-  env.ahead = 6;
-  answer(post(0));
-  await clock.until(1000);
-
-  assert.deepEqual(env.asks, [0, 600]);
-  assert.deepEqual(wokenBy(env), ["buffer-grown"]);
-});
-
-test("the proxy's answer to the report of a choice is written to the page's log", { timeout: BOUND }, async t => {
-  const { env, clock, post } = await choosingDuringSeek(t);
-  answer(post(1));
-  await clock.until(50);
-
-  assert.ok(env.lines.some(({ line }) => line === "subtitles: the proxy recorded the choice of embedded track 1"));
-});
-
-test("the ask after a refused report is forecast as brought forward by an event", { timeout: BOUND }, async t => {
-  const { env, clock, post } = await choosingDuringSeek(t);
-  await clock.until(100);
-  answer(post(1), { status: 500 });
-  await clock.until(400);
-
-  assert.deepEqual(env.numeric().find(said => said.path === "event"), { path: "event", earliestAt: 160, latestAt: 160 });
-});
-
-test("a seek whose report settled while its request was in flight asks again at that request's answer",
-  { timeout: BOUND }, async t => {
-    const { env, clock, post, held } = await choosingDuringSeek(t);
-    await clock.until(50);
-    answer(post(1));
+test("a start's pass that finds the buffer grown and another track chosen is woken by the buffer", { timeout: BOUND },
+  async t => {
+    const { env, page, clock, choose } = await pageWithSubtitles(t, { script: [readyNaming(null), ready] });
+    void page.start();
     await clock.until(400);
+    env.ahead = 6;
+    choose(1);
+    await clock.until(1000);
 
-    assert.deepEqual(env.asks, [0, 60]);
-    assert.deepEqual(wokenBy(env), ["subtitle-report-settled"]);
-    assert.equal(held(), false);
+    assert.deepEqual(env.asks, [0, 600]);
+    assert.deepEqual(wokenBy(env), ["buffer-grown"]);
+    assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
   });
 
-test("a seek whose report was refused after its answer and before the gate's wait began asks without a wait",
-  { timeout: BOUND }, async t => {
-    const { env, clock, post, held } = await choosingDuringSeek(t, { script: [ready], statsMs: 40 });
-    // Answered at 60 and held; the wait begins at 100, when the statistics have been read.
-    await clock.until(80);
-    answer(post(1), { status: 500 });
-    await clock.until(400);
-
-    assert.deepEqual(env.asks, [0, 100]);
-    assert.equal(held(), false);
-  });
-
-test("media that ends a held seek's wait leaves nothing of that wait to the report", { timeout: BOUND }, async t => {
-  const { env, clock, post, held } = await choosingDuringSeek(t);
+test("media that ends a held seek's wait leaves nothing of that wait to a later choice", { timeout: BOUND }, async t => {
+  const { env, clock, choose, held } = await heldForChoice(t, { script: [readyNaming(0), readyNaming(0), readyNaming(2)] });
   await clock.until(100);
   env.video.dispatchEvent(new Event("canplay"));
   await clock.until(200);
-  answer(post(1));
+  choose(2);
   await clock.until(400);
 
   assert.deepEqual(env.asks, [0, 100, 200]);
@@ -833,65 +880,29 @@ test("media that ends a held seek's wait leaves nothing of that wait to the repo
   assert.deepEqual([env.video.listeners, clock.timers()], [0, 0], "nothing of either wait stays behind");
 });
 
-for (const [name, answeredAt] of [["still waits", 1000], ["has stopped waiting", 1700]]) {
-  test(`the settled report wakes a seek whose replaced seek ${name}`, { timeout: BOUND }, async t => {
-    const { env, page, clock, post } = await choosingDuringSeek(t);
+for (const [name, chosenAt] of [["still waits", 1000], ["has stopped waiting", 1700]]) {
+  test(`a choice wakes a seek whose replaced seek ${name}`, { timeout: BOUND }, async t => {
+    const { env, page, clock, choose } = await heldForChoice(t, { script: [readyNaming(0), readyNaming(0), readyNaming(2)] });
     // The replaced seek's wait ends at 1560, the second seek's at 2060.
     await clock.until(500);
     page.seek();
-    await clock.until(answeredAt);
-    answer(post(1));
+    await clock.until(chosenAt);
+    choose(2);
     await clock.until(2000);
 
-    assert.deepEqual(env.asks, [0, 500, answeredAt]);
+    assert.deepEqual(env.asks, [0, 500, chosenAt]);
   });
 }
 
-test("a start whose report settled while its request was in flight asks again at its next pass",
-  { timeout: BOUND }, async t => {
-    const { env, page, clock, post } = await pageWithSubtitles(t, { script: [ready], openingAnswered: false });
-    void page.start();
-    await clock.until(50);
-    answer(post(0));
-    await clock.until(1000);
-
-    assert.deepEqual(env.asks, [0, 350]);
-  });
-
-test("a report refused while the request is in flight holds no seek", { timeout: BOUND }, async t => {
-  const { env, clock, post, held } = await choosingDuringSeek(t);
-  await clock.until(50);
-  answer(post(1), { status: 500 });
-  await clock.until(100);
-
-  assert.equal(held(), false);
-  assert.deepEqual(env.asks, [0]);
-});
-
-test("the report of a choice the viewer has replaced wakes no seek, the report of the current one does",
-  { timeout: BOUND }, async t => {
-    const { env, clock, post, choose } = await choosingDuringSeek(t);
-    await clock.until(70);
-    choose(0);
-    await clock.until(100);
-    answer(post(1));
-    await clock.until(500);
-    assert.deepEqual(env.asks, [0], "the replaced choice's report settled at 100");
-    answer(post(2));
-    await clock.until(900);
-
-    assert.deepEqual(env.asks, [0, 500]);
-  });
-
 for (const [name, choice] of NO_TRACK) {
-  test(`a seek held for a track's report whose viewer ${name} is released then by the answer it has`,
-    { timeout: BOUND }, async t => {
-      const { env, clock, held, ...run } = await choosingDuringSeek(t);
+  test(`a seek held for a chosen track whose viewer ${name} is released then by the answer it has`, { timeout: BOUND },
+    async t => {
+      const { env, clock, held, ...run } = await heldForChoice(t, { script: [readyNaming(0)] });
       await clock.until(100);
       assert.equal(held(), true);
       await run[choice]();
 
-      assert.equal(held(), false, "before the proxy has answered any report");
+      assert.equal(held(), false, "without another answer");
       assert.deepEqual(env.asks, [0]);
       assert.deepEqual(env.outcomes("S2.observation"), ["released"]);
       assert.deepEqual(wokenBy(env), [], "no ask was brought forward");
@@ -902,9 +913,10 @@ for (const [name, choice] of NO_TRACK) {
 
   test(`a seek whose viewer ${name} before the gate's wait began is released without that wait`,
     { timeout: BOUND }, async t => {
-      const { env, clock, held, ...run } = await choosingDuringSeek(t, { script: [ready], statsMs: 40 });
+      const { env, clock, held, ...run } = await heldForChoice(t, { script: [readyNaming(0)], statsMs: 40 });
       // Answered at 60 and held; the wait would begin at 100, when the statistics have been read.
       await clock.until(70);
+      assert.equal(held(), true);
       await run[choice]();
       await clock.until(100);
 
@@ -913,69 +925,28 @@ for (const [name, choice] of NO_TRACK) {
     });
 }
 
-/** A seek held for a track's report whose viewer turns subtitles off at 100 and chooses the track again in the same moment. */
-async function offAndBack(t) {
-  const run = await choosingDuringSeek(t);
-  await run.clock.until(100);
-  run.turnOff();
-  run.choose(1);
-  await settle();
-  return run;
-}
-
 test("a seek whose viewer turns subtitles off and the track on again at once stays held and asks by its own rule",
   { timeout: BOUND }, async t => {
-    const { env, clock, held } = await offAndBack(t);
+    const { env, clock, choose, turnOff, held } = await heldForChoice(t, { script: [readyNaming(0)] });
+    await clock.until(100);
+    turnOff();
+    choose(1);
     await clock.until(1700);
 
     assert.equal(held(), true);
     assert.deepEqual(env.asks, [0, 1560], "1500 ms after its answer");
   });
 
-test("a seek held for a track turned off and on again asks when the report of the last choice settles", { timeout: BOUND },
-  async t => {
-    const { env, clock, post, held } = await offAndBack(t);
-    answer(post(1));
-    await clock.until(200);
-    assert.deepEqual(env.asks, [0], "the report of the replaced choice ends nothing");
-    // Off was replaced before it was sent, so the next report is that of the last choice.
-    answer(post(2), { status: 500 });
-    await clock.until(400);
-
-    assert.deepEqual(env.asks, [0, 200]);
-    assert.deepEqual(env.numeric().find(said => said.path === "event"), { path: "event", earliestAt: 260, latestAt: 260 });
-    assert.equal(held(), false);
-  });
-
-test("a start whose viewer turned subtitles off, with that reported before its next pass, starts without an ask", { timeout: BOUND },
-  async t => {
-    const { env, page, clock, post, turnOff } = await pageWithSubtitles(t, { script: [ready], openingAnswered: false });
-    void page.start();
-    await clock.until(400);
-    turnOff();
-    for (const report of [0, 1]) {
-      answer(post(report));
-      await settle();
-    }
-    await clock.until(1000);
-
-    assert.deepEqual(env.asks, [0]);
-    assert.deepEqual(env.outcomes("C1.observation"), ["released"]);
-  });
-
-for (const [name, answeredAt] of [["while its request was in flight", 50], ["during its wait", 200]]) {
-  test(`a report settled ${name} leaves a seek that waits for media its own next ask`, { timeout: BOUND }, async t => {
-    const { env, page, clock, post, choose } = await pageWithSubtitles(t, { script: [waiting(3)], statsMs: 0 });
+for (const [name, chosenAt] of [["while its request was in flight", 30], ["during its wait", 200]]) {
+  test(`a track chosen ${name} leaves a seek that waits for media its own next ask`, { timeout: BOUND }, async t => {
+    const { env, page, clock, choose } = await pageWithSubtitles(t, { script: [waiting(3)], statsMs: 0 });
     page.seek();
-    await clock.until(30);
+    await clock.until(chosenAt);
     choose(1);
-    await clock.until(answeredAt);
-    answer(post(1));
     await clock.until(1700);
 
     assert.deepEqual(env.asks, [0, 1560]);
     assert.deepEqual(wokenBy(env), []);
-    assert.equal(console.warn.mock.callCount(), 0, "the report was taken without an error");
   });
 }
 
@@ -985,82 +956,69 @@ const PROXY_WAITS = waiting(null, { reason: "subtitles-pending", subtitles: { fi
 // Answered at 60, the start passes every 250 ms from there.
 for (const [gate, asksAt] of [["seek", 200], ["start", 310]]) {
   for (const [name, choice] of [...NO_TRACK, ["chose another track", "choose"]]) {
-    for (const [answered, status] of [["accepted", 200], ["refused", 500]]) {
-      test(`a ${gate} the proxy holds for a subtitle, whose viewer ${name}, asks when the report of that is ${answered}`,
-        { timeout: BOUND }, async t => {
-          const { env, page, clock, post, ...run } = await pageWithSubtitles(t, { script: [PROXY_WAITS, ready], statsMs: 0 });
-          void page[gate]();
-          await clock.until(100);
-          await run[choice](1);
-          await clock.until(199);
-          assert.deepEqual(env.asks, [0], "nothing at the choice");
-          await clock.until(200);
-          answer(post(1), { status });
-          await clock.until(500);
+    test(`a ${gate} the proxy holds for a subtitle, whose viewer ${name}, asks for that choice`, { timeout: BOUND },
+      async t => {
+        const { env, page, clock, ...run } = await pageWithSubtitles(t, { script: [PROXY_WAITS, ready], statsMs: 0 });
+        void page[gate]();
+        await clock.until(200);
+        assert.deepEqual(env.asks, [0]);
+        await run[choice](1);
+        await clock.until(500);
 
-          assert.deepEqual(env.asks, [0, asksAt]);
-          assert.deepEqual(wokenBy(env), ["subtitle-report-settled"]);
-          assert.deepEqual(env.outcomes(gate === "start" ? "C1.observation" : "S2.observation"), ["released"]);
-        });
-    }
+        assert.deepEqual(env.asks, [0, asksAt]);
+        assert.deepEqual(wokenBy(env), ["subtitle-choice-written"]);
+        assert.deepEqual(env.outcomes(OBSERVATIONS[gate]), ["released"]);
+      });
   }
 }
 
 for (const [gate, asksAt, ownAskAt] of [["seek", 60, 1620], ["start", 310, 1870]]) {
-  test(`a ${gate} the proxy holds for a subtitle asks once more for a report settled while its request was in flight`,
+  test(`a ${gate} the proxy holds for a subtitle asks once more for a choice made while its request was in flight`,
     { timeout: BOUND }, async t => {
-      const { env, page, clock, post, choose } = await pageWithSubtitles(t, { script: [PROXY_WAITS], statsMs: 0 });
+      const { env, page, clock, choose } = await pageWithSubtitles(t, { script: [PROXY_WAITS], statsMs: 0 });
       void page[gate]();
       await clock.until(30);
       choose(1);
-      await clock.until(50);
-      answer(post(1));
       await clock.until(2000);
 
-      assert.deepEqual(env.asks, [0, asksAt, ownAskAt], "the answer asked after the report leaves the gate's own rule");
+      assert.deepEqual(env.asks, [0, asksAt, ownAskAt], "the answer asked for after the choice leaves the gate's own rule");
     });
 }
 
-test("a seek the proxy holds for a subtitle asks without a wait for a report settled before that wait began",
+test("a seek the proxy holds for a subtitle asks without a wait for a choice made before that wait began",
   { timeout: BOUND }, async t => {
-    const { env, page, clock, post, choose } = await pageWithSubtitles(t, { script: [PROXY_WAITS, ready], statsMs: 40 });
+    const { env, page, clock, choose } = await pageWithSubtitles(t, { script: [PROXY_WAITS, ready], statsMs: 40 });
     page.seek();
-    await clock.until(30);
-    choose(1);
     // Answered at 60; the wait begins at 100, when the statistics have been read.
     await clock.until(80);
-    answer(post(1));
+    choose(1);
     await clock.until(400);
 
     assert.deepEqual(env.asks, [0, 100]);
   });
 
 for (const gate of ["seek", "start"]) {
-  for (const [name, choose] of [["no choice made", () => {}], ["the report of a choice unanswered", run => run.choose(1)]]) {
-    test(`a ${gate} the proxy holds for a subtitle, with ${name}, asks by its own rule`, { timeout: BOUND }, async t => {
-      const run = await pageWithSubtitles(t, { script: [PROXY_WAITS], statsMs: 0 });
-      void run.page[gate]();
-      await run.clock.until(100);
-      choose(run);
-      await run.clock.until(1700);
+  test(`a ${gate} the proxy holds for a subtitle, with no choice made, asks by its own rule`, { timeout: BOUND }, async t => {
+    const { env, page, clock } = await pageWithSubtitles(t, { script: [PROXY_WAITS], statsMs: 0 });
+    void page[gate]();
+    await clock.until(1700);
 
-      // The seek 1500 ms after its answer, the start at its first pass 1500 ms after its ask.
-      assert.deepEqual(run.env.asks, [0, 1560]);
-      assert.deepEqual(wokenBy(run.env), []);
-    });
-  }
+    // The seek 1500 ms after its answer, the start at its first pass 1500 ms after its ask.
+    assert.deepEqual(env.asks, [0, 1560]);
+    assert.deepEqual(wokenBy(env), []);
+  });
 }
 
 // --- a value of the proxy in the log -----------------------------------------------------------------------------
 
 for (const gate of ["start", "seek"]) {
   for (const [field, stated] of [
-    ["reason", { reason: "first\nsecond", delaySeconds: null }],
-    ["subtitles.unknown", { delaySeconds: 2, subtitles: { ready: false, unknown: "first\nsecond" } }]
+    ["reason", { reason: "first\nsecond", delaySeconds: null, subtitles: { fileIndex: 0, trackIndex: 1, ready: true } }],
+    ["subtitles.unknown", { delaySeconds: 2, subtitles: { fileIndex: 0, trackIndex: 1, ready: false, unknown: "first\nsecond" } }]
   ]) {
     test(`a line break in ${field} stays on the ${gate} gate's log lines, escaped`, { timeout: BOUND }, async t => {
       const { env, page, clock } = pageOn(t, { script: [{ readiness: stated }] });
-      env.selection = { state: "reported", fileIndex: 0, trackIndex: 1, reportedAt: 0 };
+      env.selection = chosen(1);
       void page[gate]();
       await clock.until(200);
       const written = env.lines.map(({ line }) => line).filter(line => line.includes("first"));

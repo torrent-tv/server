@@ -654,6 +654,18 @@ export function readPlayerBuffers(instance, videoElement) {
   return result;
 }
 
+/**
+ * How far past the position asked for hls.js may put the element: its first
+ * fragment can begin later than that by up to the larger of these two
+ * (`seekToStartPos`).
+ *
+ * @param {{ config?: { maxBufferHole?: number, maxFragLookUpTolerance?: number } }} instance
+ * @returns {number} Seconds.
+ */
+function startToleranceOf({ config }) {
+  return Math.max(Number(config?.maxBufferHole) || 0, Number(config?.maxFragLookUpTolerance) || 0);
+}
+
 /** Create a stateful HLS player instance. */
 export function createHlsPlayer(onLog) {
   let hlsInstance = null;
@@ -1092,13 +1104,15 @@ export function createHlsPlayer(onLog) {
     seekTo(position, videoElement) {
       if (!hlsInstance || !Number.isFinite(position) || position < 0) return false;
       hlsInstance.stopLoad();
+      // An element without media is moved twice: here, and by hls.js to its first fragment.
+      const isEmpty = videoElement.readyState === 0;
       restorePosition(videoElement, position, seconds => {
         ownMove = {
           from: seconds,
-          to: seconds,
+          to: isEmpty ? seconds + startToleranceOf(hlsInstance) : seconds,
           at: Date.now(),
           withinMs: null,
-          consume: true,
+          consume: !isEmpty,
           reason: `restarted loading at the seek target ${seconds.toFixed(1)}s`,
         };
       });
@@ -1384,9 +1398,7 @@ export function createHlsPlayer(onLog) {
          * Both halves are needed: the loader is told where to fetch from, and
          * the element is put back there once it will accept a position again.
          * The moves this makes are the player's own, not the viewer's — see
-         * `ownMove`. hls.js may step the start forward by up to the larger of
-         * `maxBufferHole` and `maxFragLookUpTolerance` to where the first
-         * fragment begins (`seekToStartPos`), so that is the range they land in.
+         * `ownMove`, and land in the range of `startToleranceOf`.
          *
          * @param {number} resumeAt - Seconds; not positive means "where hls.js
          *   would start on its own".
@@ -1395,12 +1407,8 @@ export function createHlsPlayer(onLog) {
          */
         const rebuildMediaAt = (resumeAt, reason) => {
           if (resumeAt > 0) {
-            const startTolerance = Math.max(
-              Number(instance.config?.maxBufferHole) || 0,
-              Number(instance.config?.maxFragLookUpTolerance) || 0
-            );
             ownMove = {
-              from: resumeAt, to: resumeAt + startTolerance, at: Date.now(), withinMs: null, consume: false,
+              from: resumeAt, to: resumeAt + startToleranceOf(instance), at: Date.now(), withinMs: null, consume: false,
               reason: `put back at ${resumeAt.toFixed(1)}s after it ${reason}`
             };
           }
@@ -1689,9 +1697,15 @@ export function createHlsPlayer(onLog) {
             sizeByteBudgetForLevel(instance, desiredLevel, forwardBufferCeiling);
             // Deferred to here by `autoStartLoad: false` above, so the first
             // fragment fetched belongs to the variant we chose.
-            instance.startLoad(
-              options.getStartPositionSeconds?.() ?? options.startPosition ?? -1
-            );
+            const startAt = options.getStartPositionSeconds?.() ?? options.startPosition ?? -1;
+            if (startAt > 0) {
+              // hls.js moves the element there once the first fragment is held.
+              ownMove = {
+                from: startAt, to: startAt + startToleranceOf(instance), at: Date.now(), withinMs: null, consume: false,
+                reason: `started at ${startAt.toFixed(1)}s`
+              };
+            }
+            instance.startLoad(startAt);
             resolve();
           };
           const onError = (_event, data) => {

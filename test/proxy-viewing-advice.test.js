@@ -325,26 +325,29 @@ test("a held session sends no request to /progress while the clock runs twenty m
   const previousDocument = globalThis.document;
   globalThis.document = Object.assign(new EventTarget(), { querySelector: () => null, visibilityState: "visible" });
   const requests = [];
-  const session = new TorrentSession(() => {});
+  // A viewer whose seek is answered: nothing the session asks for waits.
+  const viewing = { present: { id: "seek-1", positionSeconds: 0, state: "answered" }, set: () => true, place: () => 0,
+    whenAnswered: async () => {}, untilAnswered: async () => {} };
+  const session = new TorrentSession(() => {}, { viewing });
+  let reports = 0;
   t.after(() => {
     session.releaseActiveTranscodeSessions({ reason: "test" });
     if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
   });
   await session.tryCreateTranscodeSession(recordingTransport(requests), "source", 0, undefined, false, {
-    getBufferLimitSeconds: () => 60, getPositionSeconds: () => 0
+    getBufferLimitSeconds: () => 60, getPositionSeconds: () => { reports += 1; return 0; }
   });
   assert.ok(session.activeTranscodeSessions.has("held-session"), "the session is held");
   const progressRequests = () => requests.filter(request => /\/progress(\?|$)/.test(request.path));
-  const netReports = () => requests.filter(request => request.path.endsWith("/net-report")).length;
   const progressBefore = progressRequests().length;
-  const netReportsBefore = netReports();
+  const reportsBefore = reports;
   // Ten minutes of playback and ten of pause (AC-S5), in steps of the former period.
   for (let step = 0; step < 40; step += 1) {
     t.mock.timers.tick(30_000);
     await flush();
   }
-  // The page's own report to the proxy runs on a timer too: the clock did run.
-  assert.ok(netReports() > netReportsBefore, "the page's other timers fired during the run");
+  // The page's own report reads the position on a timer too: the clock did run.
+  assert.ok(reports > reportsBefore, "the page's other timers fired during the run");
   assert.equal(progressRequests().length - progressBefore, 0, JSON.stringify(progressRequests()));
 });
 

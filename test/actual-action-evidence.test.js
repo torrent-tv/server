@@ -5,6 +5,7 @@ import * as age from "../public/domain/progress-snapshot-age.js";
 const actualAge = age.actualSnapshotAge;
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { FrameForecastEvidence } from "../public/domain/frame-forecast-evidence.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
 
 /** Trace the same public wait, frame-owner and transport boundaries used by the page. */
@@ -19,15 +20,15 @@ function scene(t, global = false) {
     Object.assign(trace, options, { current: null, hlsObservers: new Map(), manifestParseEnds: new Map() });
     t.after(() => Object.assign(trace, saved));
   }
-  let generation = 7;
-  trace.actual?.setViewer(() => ({ consumer: "viewer-a", generation }));
+  let seekId = "seek-a";
+  trace.actual?.setViewer(() => ({ consumer: "viewer-a", seekId }));
   trace.begin("torrent-file", clock.now);
   trace.attempt(0, clock.now, true);
   const action = { id: "frame-1", kind: "open", revision: 0, startedAt: 100, targetSeconds: null };
   trace.actual?.frame(action, trace.current);
   const rows = (event, phase) => records.filter(row => row.version === 2 && row.event === event && (!phase || row.phase === phase));
   const frame = (next, kind) => trace.actual?.frame(next, trace.current, kind);
-  return { trace, clock, records, rows, frame, action, setGeneration: value => { generation = value; } };
+  return { trace, clock, records, rows, frame, action, setSeek: value => { seekId = value; } };
 }
 
 test("actual evidence joins plain transport identity to one job and its terminal dependency", async t => {
@@ -38,15 +39,15 @@ test("actual evidence joins plain transport identity to one job and its terminal
     return { ok: true, status: 200, json: async () => ({}) };
   } });
   await transport.fetch("/api/status");
-  s.setGeneration(8);
-  await transport.fetch("/api/status?consumerId=viewer-b&generation=9");
+  s.setSeek("seek-b");
+  await transport.fetch("/api/status?consumerId=viewer-b");
   const contexts = headers.map(header => JSON.parse(header.get("x-ttv-actual-context") ?? "null"));
   assert.ok(contexts.every(Boolean), "real transport carries request contexts before awaiting");
-  assert.deepEqual(contexts.map(value => [value.consumer, value.generation]), [["viewer-a", 7], ["viewer-b", 9]]);
+  assert.deepEqual(contexts.map(value => [value.consumer, value.seekId]), [["viewer-a", "seek-a"], ["viewer-b", "seek-b"]]);
   assert.notEqual(contexts[0].request, contexts[1].request);
   for (const context of contexts) {
     const identities = s.rows("identity").filter(row => row.request === context.request);
-    assert.ok(identities.some(row => row.action === context.action && row.consumer === context.consumer && row.generation === context.generation));
+    assert.ok(identities.some(row => row.action === context.action && row.consumer === context.consumer && row.seekId === context.seekId));
     const jobs = s.rows("job").filter(row => row.job === context.request);
     assert.deepEqual(jobs.map(row => row.phase), ["begin", "end"]);
     assert.equal(jobs[1].outcome, "success");
@@ -72,7 +73,7 @@ test("actual evidence records cancelled and failed request jobs once and detache
 });
 
 function timing() {
-  return { generation: 7, clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
+  return { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
     snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 };
 }
 
@@ -85,7 +86,7 @@ test("actual evidence records same-request clock brackets and frame request mapp
   } });
   const scope = s.action;
   const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
-  s.trace.actual?.clock(response, timing(), { action: scope, requestRevision: 5, generation: 7 }, { action: scope, requestRevision: 5, generation: 7 });
+  s.trace.actual?.clock(response, timing(), { action: scope, requestRevision: 5, seekId: "seek-a" }, { action: scope, requestRevision: 5, seekId: "seek-a" });
   const clock = s.rows("clock").at(-1);
   assert.ok(clock, "the real received transport response becomes a captured age record");
   assert.deepEqual([clock.sentAt, clock.receiptAt, clock.ageMinMs, clock.ageMaxMs], [100, 200, 10, 90]);
@@ -93,8 +94,9 @@ test("actual evidence records same-request clock brackets and frame request mapp
   assert.ok(request, "frame forecast request must be explicitly joined to the transport identity");
   assert.equal(request.request, clock.request);
   assert.equal(request.action, clock.action);
-  assert.deepEqual([clock.page, clock.revision, clock.generation], [request.page, request.revision, request.generation],
+  assert.deepEqual([clock.page, clock.revision, clock.seekId], [request.page, request.revision, request.seekId],
     "the actual clock record joins the complete request scope");
+  assert.equal(clock.seekId, "seek-a");
   assert.equal(clock.owner, "proxy");
 });
 
@@ -109,11 +111,11 @@ test("actual evidence marks a late receipt stale instead of relabelling it to a 
   s.clock.now = 200;
   answer({ ok: true, status: 200 });
   const response = await pending;
-  const old = { action: s.action, requestRevision: 5, generation: 7 };
+  const old = { action: s.action, requestRevision: 5, seekId: "seek-a" };
   s.trace.actual?.clock(response, timing(), old, old, { current: false });
   const clock = s.rows("clock").at(-1);
   assert.equal(clock?.action, s.action.id, "receipt must retain the original action when it crosses replacement");
-  assert.deepEqual([clock?.revision, clock?.generation], [s.action.revision, 7], "old receipt retains original revision and generation");
+  assert.deepEqual([clock?.revision, clock?.seekId], [s.action.revision, "seek-a"], "old receipt retains original revision and seek");
   assert.equal(clock.reason, "stale-revision");
   assert.equal(clock.ageMinMs, undefined);
   assert.ok(s.rows("action", "end").some(row => row.action === s.action.id && row.outcome === "superseded"));
@@ -129,7 +131,7 @@ test("actual evidence records scope mismatch when a receipt is attributed to ano
   const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
   const revised = { ...s.action, revision: 1 };
   s.frame(revised);
-  const wrong = { action: revised, requestRevision: 5, generation: 7 };
+  const wrong = { action: revised, requestRevision: 5, seekId: "seek-a" };
   s.trace.actual?.clock(response, timing(), wrong, wrong);
   const clock = s.rows("clock").at(-1);
   assert.equal(clock?.reason, "revision-mismatch", "matching a request number alone does not join a different frame revision");
@@ -199,60 +201,214 @@ test("actual evidence records unique overlay and source relations and refuses du
   assert.equal(identity.filter(row => row.file === 2).length, 1);
 });
 
+/** The viewer's store as the media loader reads it: the present seek and the wait for its answer. */
+function loaderStore(id) {
+  return { present: { id }, untilAnswered: async () => {} };
+}
+
+/** A transport whose requests the test settles one by one; `sent(n)` resolves once the n-th is sent. */
+function heldTransport() {
+  const attempts = [];
+  const waiting = new Map();
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: (_path, options) => new Promise((resolve, reject) => {
+    attempts.push({ headers: new Headers(options.headers), resolve, reject });
+    options.actualTraceWire?.(`wire-${attempts.length}`);
+    waiting.get(attempts.length)?.();
+  }) });
+  const sent = count => new Promise(resolve => {
+    if (attempts.length >= count) resolve();
+    else waiting.set(count, resolve);
+  });
+  return { transport, attempts, sent };
+}
+
+const contextOf = attempt => JSON.parse(attempt.headers.get("x-ttv-actual-context") ?? "null");
+const replaced = () => Object.assign(new Error("replaced"), { name: "TransportReplacedError" });
+const answered = () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(4) });
+
+function loadSegment(transport, store) {
+  const Loader = createWebRtcHlsLoader(transport, "viewer-a", store);
+  return new Promise((resolve, reject) => new Loader().load(
+    { url: "http://webrtc-proxy/transcode/a/segment.mp4", responseType: "arraybuffer" }, {}, { onSuccess: resolve, onError: reject }));
+}
+
 test("actual evidence retains HLS reissued demand's captured action across a changed page action",
   { timeout: 10000 }, async t => {
     const s = scene(t, true);
-    const attempts = [];
-    let secondStarted;
-    const second = new Promise(resolve => { secondStarted = resolve; });
-    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: (_path, options) => new Promise((resolve, reject) => {
-      attempts.push({ headers: new Headers(options.headers), resolve, reject });
-      options.actualTraceWire?.(`wire-${attempts.length}`);
-      if (attempts.length === 2) secondStarted();
-    }) });
-    const Loader = createWebRtcHlsLoader(transport, "viewer-a", () => 7);
-    const loader = new Loader();
-    const result = new Promise((resolve, reject) => loader.load({ url: "http://webrtc-proxy/transcode/a/segment.mp4", responseType: "arraybuffer" },
-      {}, { onSuccess: resolve, onError: reject }));
-    assert.equal(attempts.length, 1);
+    const { transport, attempts, sent } = heldTransport();
+    const store = loaderStore("seek-a");
+    const result = loadSegment(transport, store);
+    await sent(1);
     s.clock.now = 150;
     s.frame({ ...s.action, id: "frame-2", startedAt: 150 });
-    attempts[0].reject(Object.assign(new Error("replaced"), { name: "TransportReplacedError" }));
-    await second;
-    attempts[1].resolve({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(4) });
+    s.setSeek("seek-b");
+    store.present = { id: "seek-b" };
+    attempts[0].reject(replaced());
+    await sent(2);
+    attempts[1].resolve(answered());
     await result;
-    const contexts = attempts.map(row => JSON.parse(row.headers.get("x-ttv-actual-context") ?? "null"));
+    const contexts = attempts.map(contextOf);
     assert.ok(contexts.every(Boolean), "both real loader attempts carry a scoped context");
-    assert.deepEqual(contexts.map(value => value.action), ["frame-1", "frame-1"], "the old demand cannot acquire a replacement's identity");
+    assert.deepEqual(contexts.map(value => [value.action, value.revision, value.seekId]),
+      [["frame-1", 0, "seek-a"], ["frame-1", 0, "seek-a"]], "the old demand cannot acquire a replacement's identity");
     assert.notEqual(contexts[0].request, contexts[1].request, "transport incarnations remain distinct");
     assert.deepEqual(s.rows("job", "end").map(row => row.outcome), ["cancelled", "success"]);
     assert.deepEqual(s.rows("identity").filter(row => row.transport).map(row => row.transport), ["wire-1", "wire-2"]);
   });
 
-test("actual evidence uses the active progress producer's own accepted request and capture brackets", async t => {
-  const s = scene(t, true);
+test("actual evidence gives a media request that waited for the seek's answer the action of the moment it is sent",
+  { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    const { transport, attempts, sent } = heldTransport();
+    let answerSeek;
+    const answer = new Promise(resolve => { answerSeek = resolve; });
+    s.setSeek("seek-b");
+    const result = loadSegment(transport, { present: { id: "seek-b" }, untilAnswered: () => answer });
+    s.clock.now = 150;
+    s.frame({ ...s.action, revision: 1 });
+    assert.equal(attempts.length, 0, "nothing is sent before the answer");
+    answerSeek();
+    await sent(1);
+    attempts[0].resolve(answered());
+    await result;
+    const context = contextOf(attempts[0]);
+    assert.ok(context, "the request carries a scoped context");
+    assert.deepEqual([context.action, context.revision, context.seekId], ["frame-1", 1, "seek-b"]);
+  });
+
+test("actual evidence keeps a media request sent with no observed action outside a later one when it is sent again",
+  { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    s.trace.actual.finish("success");
+    const { transport, attempts, sent } = heldTransport();
+    const result = loadSegment(transport, loaderStore("seek-a"));
+    await sent(1);
+    s.frame({ ...s.action, id: "frame-2", startedAt: 150 });
+    attempts[0].reject(replaced());
+    await sent(2);
+    attempts[1].resolve(answered());
+    await result;
+    assert.deepEqual(attempts.map(contextOf), [null, null]);
+    assert.equal(s.rows("job", "begin").length, 0);
+  });
+
+test("actual evidence states no seek, in a written key, before the page has given its viewer",
+  () => {
+    const trace = new WaitTrace({ enabled: true, now: () => 100, emit: () => {} });
+    trace.actual.frame({ id: "frame-1", kind: "open", revision: 0, startedAt: 100 }, null);
+    const context = trace.actual.request("/api/status")?.context;
+    assert.ok(context, "a request of an observed action has a context");
+    assert.ok(Object.hasOwn(context, "seekId"));
+    assert.equal(context.seekId, null);
+  });
+
+/** Send one request under the seek `sent`, and give its answer to the clock with these two scopes. */
+async function clockedAnswer(s, sent, requestScope, forecastScope) {
+  s.setSeek(sent);
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => {
+    s.clock.now += 100;
+    return { ok: true, status: 200 };
+  } });
+  const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
+  const frame = { action: s.action, requestRevision: 5 };
+  s.trace.actual.clock(response, timing(), { ...frame, ...requestScope }, { ...frame, ...forecastScope });
+  return s.rows("clock").at(-1);
+}
+
+test("actual evidence gives no age to an answer whose request scope or forecast has another seek, null included",
+  { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    const under = seekId => ({ seekId });
+    const cases = [
+      ["the forecast names an earlier seek", "seek-b", under("seek-b"), under("seek-a")],
+      ["the forecast names no seek", "seek-b", under("seek-b"), under(null)],
+      ["the request scope has an earlier seek", "seek-b", under("seek-a"), under("seek-b")],
+      ["the request scope has no seek", "seek-b", under(null), under("seek-b")],
+      ["sent before any seek, the forecast names one", null, under(null), under("seek-a")],
+      ["sent before any seek, the request scope has one", null, under("seek-a"), under(null)],
+      ["sent before any seek, the forecast says nothing", null, under(null), {}],
+      ["sent before any seek, the request scope says nothing", null, {}, under(null)]
+    ];
+    for (const [name, sent, requestScope, forecastScope] of cases) {
+      const clock = await clockedAnswer(s, sent, requestScope, forecastScope);
+      assert.ok(clock, `${name}: the answer leaves a clock`);
+      assert.deepEqual([clock.seekId, clock.reason, clock.ageMinMs, clock.ageMaxMs],
+        [sent, "request-mismatch", undefined, undefined], name);
+    }
+  });
+
+test("actual evidence states the age of an answer to a request sent before the first seek",
+  { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    const clock = await clockedAnswer(s, null, { seekId: null }, { seekId: null });
+    assert.ok(clock, "the answer leaves a clock");
+    assert.deepEqual([clock.seekId, clock.reason, clock.ageMinMs, clock.ageMaxMs], [null, undefined, 10, 90]);
+  });
+
+/**
+ * One progress read of the real session under the seek `seek-a`, whose answer names `answerSeek`.
+ * `beforeAnswer` runs while the request is under way.
+ */
+async function progressRead(s, { answerSeek, waited = true, beforeAnswer = () => {} }) {
   const scope = { action: s.action, sourceKey: "fixture", fileIndex: 0, playbackEpoch: 1 };
-  const session = new TorrentSession(() => {}, () => scope);
-  const progressUrl = "https://proxy.invalid/api/transcode-sessions/session/progress?consumer=viewer-a&generation=0";
+  const answered = scope.action;
+  const viewing = { present: { id: "seek-a" } };
+  const session = new TorrentSession(() => {}, { viewing, frameEvidence: new FrameForecastEvidence(() => waited ? scope : null) });
+  const progressUrl = "https://proxy.invalid/api/transcode-sessions/session/progress?consumer=viewer-a";
   const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
     const params = new URL(path, "https://proxy.invalid").searchParams;
+    beforeAnswer(viewing, scope);
     s.clock.now = 200;
     return { ok: true, status: 200, json: async () => ({
-      state: "running", snapshotTransport: { ...timing(), generation: 0 },
+      state: "running", seekId: answerSeek, snapshotTransport: timing(),
       frameForecast: { endpoint: "first-advancing-audio-ready-frame",
-        action: { id: scope.action.id, revision: scope.action.revision },
+        action: { id: answered.id, revision: answered.revision },
         requestRevision: Number(params.get("frameRequest")), sourceKey: scope.sourceKey,
-        fileIndex: scope.fileIndex, generation: 0, phase: "active", state: "available", reason: null, pointMs: null }
+        fileIndex: scope.fileIndex, seekId: answerSeek, phase: "active", state: "available", reason: null, pointMs: null }
     }) };
   } });
   session.activeProgressPoll = { progressUrl, fetchFn: path => transport.fetch(path) };
-  await session.fetchActiveTranscodeProgress();
-  const mark = s.rows("clock").at(-1);
-  assert.equal(mark?.action, s.action.id, "the real active progress producer records its response");
-  assert.deepEqual([mark.revision, mark.generation], [s.action.revision, 0], "the real active progress request binds revision and generation");
-  assert.equal(mark.ageMinMs, 10);
-  assert.equal(mark.ageMaxMs, 90);
-});
+  const progress = await session.fetchActiveTranscodeProgress();
+  return { progress, mark: s.rows("clock").at(-1) };
+}
+
+test("actual evidence uses the active progress producer's own accepted request and capture brackets",
+  async t => {
+    const s = scene(t, true);
+    const { mark } = await progressRead(s, { answerSeek: "seek-a" });
+    assert.equal(mark?.action, s.action.id, "the real active progress producer records its response");
+    assert.deepEqual([mark.revision, mark.seekId], [s.action.revision, "seek-a"], "the real active progress request binds revision and seek");
+    assert.equal(mark.ageMinMs, 10);
+    assert.equal(mark.ageMaxMs, 90);
+  });
+
+for (const [name, read] of [
+  ["that names an earlier seek", { answerSeek: "seek-old" }],
+  ["that arrives after another seek was written", { answerSeek: "seek-a", beforeAnswer: viewing => { viewing.present = { id: "seek-b" }; } }]
+]) {
+  test(`actual evidence records a dropped progress answer ${name} with the seek it was asked under and no age`,
+    async t => {
+      const s = scene(t, true);
+      const { progress, mark } = await progressRead(s, read);
+      assert.equal(progress, null, "the answer says nothing of the place the viewer is at");
+      assert.ok(mark, "the dropped answer still leaves a clock");
+      assert.deepEqual([mark.seekId, mark.reason, mark.ageMinMs, mark.ageMaxMs], ["seek-a", "stale-revision", undefined, undefined]);
+    });
+}
+
+for (const [name, read] of [
+  ["that names the seek written while it was under way, with no frame waited for",
+    { answerSeek: "seek-b", waited: false, beforeAnswer: viewing => { viewing.present = { id: "seek-b" }; } }],
+  ["that arrives after the frame action was revised under the same seek",
+    { answerSeek: "seek-a", beforeAnswer: (_viewing, scope) => { scope.action = { ...scope.action, revision: scope.action.revision + 1 }; } }]
+]) {
+  test(`actual evidence records a progress answer ${name} as stale and with no age`, { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    const { mark } = await progressRead(s, read);
+    assert.ok(mark, "the answer leaves a clock");
+    assert.deepEqual([mark.seekId, mark.reason, mark.ageMinMs, mark.ageMaxMs], ["seek-a", "stale-revision", undefined, undefined]);
+  });
+}
 
 test("actual evidence retires a finished action without attributing later plain transport work to it", async t => {
   const s = scene(t, true);
@@ -308,7 +464,7 @@ test("actual evidence labels unrepresentable proxy clock epochs unavailable inst
         return { ok: true, status: 200 };
       } });
       const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
-      const scope = { action: s.action, requestRevision: 5, generation: 7 };
+      const scope = { action: s.action, requestRevision: 5, seekId: "seek-a" };
       s.trace.actual?.clock(response, { ...timing(), clockEpoch: epoch, snapshotClockEpoch: epoch }, scope, scope);
       const mark = s.rows("clock").at(-1);
       assert.equal(mark?.epoch, "unknown", "clock epoch must be bounded and nonnegative");
@@ -327,7 +483,7 @@ test("actual evidence rejects an otherwise ordered but negative monotonic clock 
     assert.equal(actualAge?.(value)?.reason, "invalid-interval", "clock ordering alone cannot admit a negative monotonic mark");
   });
 
-test("actual evidence keeps reused frame-query names in their captured revision and generation across late receipt",
+test("actual evidence keeps reused frame-query names in their captured revision and seek across late receipt",
   { timeout: 10000 }, async t => {
     const s = scene(t, true);
     const attempts = [];
@@ -335,14 +491,14 @@ test("actual evidence keeps reused frame-query names in their captured revision 
       const header = new Headers(options.headers).get("x-ttv-actual-context");
       attempts.push({ resolve, context: JSON.parse(header ?? "null") });
     }) });
-    const previous = { action: s.action, requestRevision: 5, generation: 7 };
-    const oldPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5&generation=7");
+    const previous = { action: s.action, requestRevision: 5, seekId: "seek-a" };
+    const oldPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
     s.clock.now = 150;
     const renewed = { ...s.action, revision: 1 };
     s.frame(renewed);
-    s.setGeneration(8);
-    const current = { action: renewed, requestRevision: 5, generation: 8 };
-    const currentPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=1&frameRequest=5&generation=8");
+    s.setSeek("seek-b");
+    const current = { action: renewed, requestRevision: 5, seekId: "seek-b" };
+    const currentPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=1&frameRequest=5");
     s.clock.now = 200;
     attempts[0].resolve({ ok: true, status: 200 });
     const oldResponse = await oldPending;
@@ -350,47 +506,48 @@ test("actual evidence keeps reused frame-query names in their captured revision 
     s.clock.now = 250;
     attempts[1].resolve({ ok: true, status: 200 });
     const currentResponse = await currentPending;
-    s.trace.actual?.clock(currentResponse, { ...timing(), generation: 8 }, current, current);
+    s.trace.actual?.clock(currentResponse, timing(), current, current);
     const observations = s.rows("clock");
     assert.equal(observations.length, 2, "the actual producer emits both receipts separately despite reused frame request number");
-    const context = value => [value.page, value.action, value.revision, value.generation, value.request];
+    const context = value => [value.page, value.action, value.revision, value.seekId, value.request];
     assert.deepEqual(observations.map(context), attempts.map(row => context(row.context)),
-      "each serialized clock is joined to the exact issued request scope including revision and generation");
+      "each serialized clock is joined to the exact issued request scope including revision and seek");
+    assert.deepEqual(observations.map(row => row.seekId), ["seek-a", "seek-b"]);
     assert.notEqual(observations[0].request, observations[1].request);
     assert.equal(observations[0].reason, "stale-revision");
     assert.equal(observations[0].ageMinMs, undefined);
     assert.equal(observations[1].reason, undefined);
     assert.deepEqual([observations[1].ageMinMs, observations[1].ageMaxMs], [10, 90]);
 
-    // A reply with the same query/revision but a foreign generation is not a
+    // A reply with the same query/revision but a foreign seek is not a
     // valid observation of the request that reached this transport.
     s.clock.now = 300;
-    const wrongPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=1&frameRequest=5&generation=8");
+    const wrongPending = transport.fetch("/api/status?frameAction=frame-1&frameRevision=1&frameRequest=5");
     s.clock.now = 400;
     attempts[2].resolve({ ok: true, status: 200 });
     const wrongResponse = await wrongPending;
-    s.trace.actual?.clock(wrongResponse, { ...timing(), generation: 8 }, current, { ...current, generation: 7 });
+    s.trace.actual?.clock(wrongResponse, timing(), current, { ...current, seekId: "seek-a" });
     const wrong = s.rows("clock").at(-1);
-    assert.deepEqual(context(wrong), context(attempts[2].context), "mismatched response cannot rewrite the original issued generation");
-    assert.ok(typeof wrong.reason === "string" && wrong.reason.length > 0, "a foreign forecast generation has an explicit invalid reason");
+    assert.deepEqual(context(wrong), context(attempts[2].context), "mismatched response cannot rewrite the original issued seek");
+    assert.ok(typeof wrong.reason === "string" && wrong.reason.length > 0, "a foreign forecast seek has an explicit invalid reason");
     assert.equal(wrong.ageMinMs, undefined);
     assert.equal(wrong.ageMaxMs, undefined);
   });
 
-test("actual evidence refuses a foreign requested generation even when the response matches the transport",
+test("actual evidence refuses a foreign requested seek even when the response matches the transport",
   { timeout: 10000 }, async t => {
     const s = scene(t, true);
     const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => {
       s.clock.now = 200;
       return { ok: true, status: 200 };
     } });
-    const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5&generation=7");
-    const captured = { action: s.action, requestRevision: 5, generation: 7 };
-    s.trace.actual?.clock(response, timing(), { ...captured, generation: 8 }, captured);
+    const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
+    const captured = { action: s.action, requestRevision: 5, seekId: "seek-a" };
+    s.trace.actual?.clock(response, timing(), { ...captured, seekId: "seek-b" }, captured);
     const clock = s.rows("clock").at(-1);
-    assert.equal(clock?.generation, 7, "the receipt retains the generation that was issued");
+    assert.equal(clock?.seekId, "seek-a", "the receipt retains the seek that was issued");
     assert.ok(typeof clock?.reason === "string" && clock.reason.length > 0,
-      "a mismatched forecast request generation cannot price the actual observation");
+      "a mismatched forecast request seek cannot price the actual observation");
     assert.equal(clock.ageMinMs, undefined);
     assert.equal(clock.ageMaxMs, undefined);
   });
@@ -453,6 +610,7 @@ test("actual evidence page closure retires outstanding requests before the strea
     await completed;
     const pending = ["/api/late", "/api/cancelled", "/api/failed"].map(path => transport.fetch(path));
     assert.equal(requests.length, 4);
+    assert.ok(requests.every(request => request.context), "each observed request carries a context");
     s.clock.now = 200;
     // The existing non-persisted pagehide listener calls this close boundary.
     s.trace.actual.close();

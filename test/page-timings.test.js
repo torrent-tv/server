@@ -12,7 +12,7 @@ test("a long frame names the timed calls inside its own interval, and only those
   t.after(stop);
   timed("url-state:write", () => { clock += 40; });          // 1000-1040
   clock = 2000;
-  timed("net-report:fetch", () => { clock += 300; });        // 2000-2300
+  timed("net-report:body", () => { clock += 300; });        // 2000-2300
   noteFrame({ startTime: 1990, duration: 400, blockingDuration: 350,
     scripts: [{ duration: 351, sourceFunctionName: "send", sourceURL: "https://x/domain/net-report.js", invoker: "TimerHandler:setInterval" }] });
   // Kept as it arrives, said with the minute: nothing is formatted or logged
@@ -23,7 +23,7 @@ test("a long frame names the timed calls inside its own interval, and only those
   const frame = lines.find(line => line.includes("long frame"));
   assert.match(frame, /long frame 400ms \(blocking 350ms\)/);
   assert.match(frame, /TimerHandler:setInterval:send@net-report\.js 351ms/);
-  assert.match(frame, /timed calls inside \[net-report:fetch 300ms\]/);
+  assert.match(frame, /timed calls inside \[net-report:body 300ms\]/);
   assert.doesNotMatch(frame, /url-state:write/, "a call that ended before the frame began is not in it");
 });
 

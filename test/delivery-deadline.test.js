@@ -9,12 +9,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import {
-  deliveryDueWithinMs,
-  emptyArrivalEstimate,
-  noteProbeGap,
-  silenceVerdict
-} from "../public/domain/transport/delivery-deadline.js";
+import * as deadline from "../public/domain/transport/delivery-deadline.js";
+
+const { deliveryDueWithinMs, emptyArrivalEstimate, noteProbeGap, silenceVerdict } = deadline;
 
 const TIMEOUT = 60_000;
 
@@ -98,6 +95,27 @@ test("one 21 s gap lengthens the deadline for a measured while and then lets go"
   assert.ok(dueAfter[6] < right / 2, `half after six probes: ${dueAfter[6]}`);
   assert.ok(dueAfter[24] < 1_500, `under 1.5 s after twenty-four probes: ${dueAfter[24]}`);
   assert.ok(dueAfter[30] < 1_000, `under a second after thirty probes: ${dueAfter[30]}`);
+});
+
+test("60 s without a message are a loss whether or not anything waits and whether or not a rhythm was ever seen", () => {
+  for (const outstanding of [0, 3]) {
+    for (const stalledAlready of [false, true]) {
+      for (const dueWithinMs of [null, 540]) {
+        const facts = { ...healthy, outstanding, stalledAlready, dueWithinMs };
+        assert.equal(silenceVerdict({ ...facts, silentMs: TIMEOUT }).state, "lost", JSON.stringify(facts));
+        assert.notEqual(silenceVerdict({ ...facts, silentMs: TIMEOUT - 1 }).state, "lost", JSON.stringify(facts));
+      }
+    }
+  }
+});
+
+test("60 s without a message handled are no loss while the transport holds messages", () => {
+  const verdict = silenceVerdict({ ...healthy, outstanding: 0, silentMs: TIMEOUT, dueWithinMs: 540, messagesWaiting: true });
+  assert.equal(verdict.state, "delivering");
+});
+
+test("the pause between two attempts to connect again has one definition, 2 s", () => {
+  assert.equal(deadline.RECONNECT_BACKOFF_MS, 2_000);
 });
 
 test("a gap that is not a number leaves the estimate alone", () => {

@@ -19,12 +19,16 @@ const EVIDENCE = (() => {
   const match = /^  #frameEvidenceForRead\(/m.exec(source);
   return source.slice(match.index, source.indexOf("\n  }", match.index) + 4);
 })();
+// The statement may hand the session other parts of the page; none of them has a say in this line.
+const known = ["#session", "#logEvt", "#frameEvidenceForRead"];
+const others = [...new Set(BUILD.match(/#\w+/g))].filter((name) => !known.includes(name)).map((name) => `${name} = {};`).join(" ");
 const CLASS = `return class {
   #session;
   #frameForecastEvidence = null;
   #currentFrameScope() { return null; }
   #refreshFrameEndpoint() {}
   ${EVIDENCE}
+  ${others}
   ${LOG_EVT}
   build() { ${BUILD} return this.#session; }
 }`;
@@ -40,7 +44,6 @@ async function registerOnPagesSession(sourceKey) {
   const connection = {
     signalSessionId: "s1",
     isOpen: true,
-    identifyViewer() {},
     fetch: async () => ({ ok: true, json: async () => ({ sourceKey, playbackMapVersion: 1 }) })
   };
   await session.registerSourceOnProxy(ProxyTransport.fromWebRtc(connection));
