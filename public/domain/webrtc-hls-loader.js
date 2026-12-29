@@ -20,7 +20,9 @@
 
 import { recordNetSample } from "./net-report.js";
 import { clearProxyRefusal, noteProxyRefusal } from "./proxy-refusal.js";
+import { fragmentRefusal } from "./proxy-fragment.js";
 import { noteProxyOutcome, outcomeOf } from "./proxy-outcome.js";
+import { playlistRefusal } from "./proxy-playlist.js";
 import { waitTrace } from "./wait-trace.js";
 
 /**
@@ -228,6 +230,20 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
           }
 
           if (cancelled()) return;
+
+          // The numbers the body states decide how long hls.js loops, how much it allocates and when it asks again, so
+          // a body whose numbers do not fit its own bytes never reaches it (torrent-tv/meta#588). The same request
+          // would bring the same body: hls.js is told not to repeat it.
+          const refusal = typeof data === "string" ? playlistRefusal(data) : fragmentRefusal(new Uint8Array(data));
+          if (refusal !== null) {
+            this._traceEnd?.({ outcome: "refused", status: response.status });
+            this._traceEnd = null;
+            console.warn(`[torrent-tv][hls-loader] refused ${path}: ${refusal}`);
+            noteProxyRefusal(refusal);
+            callbacks.onError({ code: 0, text: refusal }, context,
+              { canRetry: false, reason: refusal, status: response.status });
+            return;
+          }
 
           const endedAt = performance.now();
           const byteLength = typeof data === "string" ? data.length : data.byteLength;

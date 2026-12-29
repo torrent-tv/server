@@ -11,6 +11,9 @@ import { pictureSizeOf } from "./visible-picture.js";
 import { FrameForecastEvidence } from "./frame-forecast-evidence.js";
 import { VIEWER_ID } from "./viewer-id.js";
 
+/** The longest the page waits, in ms, before it asks again for what the proxy is still making. A chosen number. */
+const LONGEST_ASK_WAIT_MS = 3000;
+
 function fileAtIndex(files, fileIndex) {
   return Array.isArray(files)
     ? files.find((file) => file?.index === fileIndex) ?? null
@@ -1145,7 +1148,7 @@ export class TorrentSession {
         response.status === 500 && /HLS playlist is still warming up/i.test(details);
       if (isWarmupError && !terminal) {
         attempt += 1;
-        await delay(Math.min(3000, 500 + attempt * 250), this.abortController.signal);
+        await delay(nextAskMs(null, attempt), this.abortController.signal);
         continue;
       }
 
@@ -1443,6 +1446,20 @@ function readOfferedHeights(value) {
 }
 
 /**
+ * How long to wait before asking the proxy again for what it is still making.
+ *
+ * @param {string | null} retryAfter - The answer's `Retry-After`. Only a number of seconds counts; a date and an answer
+ *   without the header take the wait that grows with the attempts.
+ * @param {number} attempt
+ * @returns {number} Milliseconds, at most {@link LONGEST_ASK_WAIT_MS} whatever the answer states.
+ */
+function nextAskMs(retryAfter, attempt) {
+  const seconds = retryAfter ? Number(retryAfter) : NaN;
+  const wait = seconds >= 0 ? Math.max(250, seconds * 1000) : 500 + attempt * 250;
+  return Math.min(LONGEST_ASK_WAIT_MS, wait);
+}
+
+/**
  * @param {string} playlistUrl
  * @param {{
  *   progressUrl?: string,
@@ -1485,11 +1502,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
     try {
       const response = await fetchFn(playlistUrl, { cache: "no-store", signal: signal ?? undefined });
       if (response.status === 202) {
-        const retryAfterHeader = response.headers.get("Retry-After");
-        const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-        const backoffMs = Number.isFinite(retryAfterSec)
-          ? Math.max(250, retryAfterSec * 1000)
-          : Math.min(3000, 500 + attempt * 250);
+        const backoffMs = nextAskMs(response.headers.get("Retry-After"), attempt);
         attempt += 1;
         await delay(backoffMs, signal);
         continue;
@@ -1513,7 +1526,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
           return;
         }
         attempt += 1;
-        await delay(Math.min(3000, 500 + attempt * 250), signal);
+        await delay(nextAskMs(null, attempt), signal);
         continue;
       } else if (response.status >= 400) {
         let details = "";
@@ -1528,10 +1541,8 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
           // reported and raised immediately below.
         }
         if (retryable) {
-          const retryAfterSec = Number(response.headers.get("Retry-After"));
           attempt += 1;
-          await delay(retryAfterSec > 0 ? Math.max(250, retryAfterSec * 1000)
-            : Math.min(3000, 500 + attempt * 250), signal);
+          await delay(nextAskMs(response.headers.get("Retry-After"), attempt), signal);
           continue;
         }
         const suffix = details ? `: ${details}` : "";
@@ -1561,7 +1572,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
       // Playlist can be temporarily unavailable while ffmpeg is warming up.
     }
     attempt += 1;
-    await delay(Math.min(3000, 500 + attempt * 250), signal);
+    await delay(nextAskMs(null, attempt), signal);
   }
 }
 

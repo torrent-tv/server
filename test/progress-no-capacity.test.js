@@ -105,7 +105,7 @@ function pageClass(names, members, scope, { recorded = null } = {}) {
   }
   const stubs = [...used].filter(([name]) => !declared.has(name)).map(([name, kind]) => kind === "call"
     ? `${name}(...args) { harness.calls.push({ name: "${name}", args }); const r = harness.returns["${name}"]; return typeof r === "function" ? r(...args) : r; }`
-    : `${name} = harness.anything();`);
+    : new RegExp(`^  ${name} = null;$`, "m").test(source) ? `${name} = null;` : `${name} = harness.anything();`);
   const body = `${pageHelpers}\nreturn class {\n${members.text}\n${stubs.join("\n")}\n${cutMethods.join("\n")}\n${members.api}\n};`;
   return new Function(...Object.keys(scope), body)(...Object.values(scope));
 }

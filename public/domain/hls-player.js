@@ -1199,6 +1199,10 @@ export function createHlsPlayer(onLog) {
           errorController: fixedOutputErrorController(HlsClass.DefaultConfig.errorController),
           capLevelToPlayerSize: false,
           capLevelOnFPSDrop: false,
+          // The proxy writes no `emsg` and no ID3 track, and the page reads no cue of them. hls.js would search all of
+          // them for each new one (torrent-tv/meta#588).
+          enableEmsgMetadataCues: false,
+          enableID3MetadataCues: false,
           ...(options.loader ? { loader: options.loader } : {}),
           ...loadPolicies,
           // Forward buffer cushion to ride out transient production/delivery
