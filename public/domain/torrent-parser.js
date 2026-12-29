@@ -85,11 +85,10 @@ function parseSingleFile(name, length) {
 /**
  * Did the proxy STATE what is in this torrent, or merely answer?
  *
- * `items` is the statement: which files carry a picture, and what belongs to
- * each of them. An EMPTY list is a statement — the proxy looked and found no
- * picture — while its ABSENCE is not: the proxy never said. One step further on
- * the two are the same thing, an empty list of pictures, so the difference can
- * only be kept here.
+ * `items` is the statement: which files carry a picture. An EMPTY list is a
+ * statement — the proxy looked and found no picture — while its ABSENCE is not:
+ * the proxy never said. One step further on the two are the same thing, an
+ * empty list of pictures, so the difference can only be kept here.
  *
  * Field 2026-09-12: a proxy one release behind answered the shape that predated
  * this question, carrying no `items` at all, and every torrent opened on it was
@@ -107,56 +106,36 @@ export function statesWhatIsInTheTorrent(answer) {
  * The proxy's answer about a torrent, as the three lists the player and the
  * subtitle pipeline consume.
  *
- * The grouping is the proxy's — which files carry a picture, and which
- * soundtracks and subtitle files belong to each of them. All this does is put
- * the answer in the shape the rest of this page already speaks, and decide how
- * each name is SHOWN, which is the one half of it that is presentation.
+ * The proxy says which files carry a picture (`items`) and what kind each file
+ * is (`files`). This takes the pictures from `items`, takes the soundtracks and
+ * subtitle files from the `kind` of each entry in the order of `files`, and
+ * decides how each picture's name is SHOWN, which is the one half of it that is
+ * presentation.
  *
  * @param {Array<object>} files - The proxy's list, already normalized.
- * @param {Array<{ fileIndex: number, audio?: number[], subtitles?: number[] }>} items
+ * @param {Array<{ fileIndex: number }>} items
  * @returns {{ video: object[], audio: object[], subtitles: object[] }}
  */
 export function mediaFilesFrom(files, items) {
   const entries = Array.isArray(files) ? files : [];
   const byIndex = new Map(entries.map((entry) => [entry.index, entry]));
-  /** @type {Map<string, Map<number, object>>} */
-  const lists = new Map([
-    ["video", new Map()],
-    ["audio", new Map()],
-    ["subtitles", new Map()]
-  ]);
-  const put = (list, fileIndex) => {
-    const entry = byIndex.get(fileIndex);
-    if (entry) {
-      lists.get(list).set(fileIndex, entry);
-    }
-  };
+  /** @type {Map<number, object>} */
+  const pictures = new Map();
   for (const item of Array.isArray(items) ? items : []) {
-    put("video", item.fileIndex);
-    for (const fileIndex of item.audio ?? []) {
-      put("audio", fileIndex);
-    }
-    for (const fileIndex of item.subtitles ?? []) {
-      put("subtitles", fileIndex);
-    }
-  }
-  // A soundtrack or a subtitle file that belongs to no picture is still
-  // offered: a viewer can choose it, and hiding it because a name matched
-  // nothing would take away something the release ships.
-  for (const entry of entries) {
-    if (entry.kind === "audio") {
-      put("audio", entry.index);
-    } else if (entry.kind === "subtitle") {
-      put("subtitles", entry.index);
+    const entry = byIndex.get(item.fileIndex);
+    if (entry) {
+      pictures.set(item.fileIndex, entry);
     }
   }
   return {
     // Only the picture's list is shortened. A soundtrack and a subtitle file
     // are named by their language and their author, and those ARE what
     // distinguishes them.
-    video: withDisplayNames([...lists.get("video").values()]),
-    audio: [...lists.get("audio").values()],
-    subtitles: [...lists.get("subtitles").values()]
+    video: withDisplayNames([...pictures.values()]),
+    // Every soundtrack and subtitle file the proxy names is offered: a viewer
+    // can choose it, and hiding it would take away something the release ships.
+    audio: entries.filter((entry) => entry.kind === "audio"),
+    subtitles: entries.filter((entry) => entry.kind === "subtitle")
   };
 }
 
