@@ -408,6 +408,13 @@ export class Loading extends StateDerivedView {
    * @type {number}
    */
   #playbackEpoch = 0;
+  /**
+   * Of the player the opening waits for: aborted when that player cannot continue, also before the wait begins, with the
+   * error the waits of `#waitForStart` then end with. Null until a player is made.
+   *
+   * @type {AbortController | null}
+   */
+  #playerEnded = null;
   #playbackTasks = new PlaybackTasks();
   /**
    * The element as it was when the current wait was noticed, or null when no
@@ -6608,6 +6615,9 @@ export class Loading extends StateDerivedView {
 
     // The attempt this player belongs to. See `onUnrecoverable` below.
     const playerEpoch = this.#playbackEpoch;
+    // This player's own: one it replaced, of this attempt too, no longer ends the wait.
+    const playerEnded = new AbortController();
+    this.#playerEnded = playerEnded;
     const frameAction = this.#frameAction;
     const allocationPosition = this.#seekPosition.value;
     const allocationSubmission = allocationPosition === frameAction?.targetSeconds &&
@@ -6662,7 +6672,8 @@ export class Loading extends StateDerivedView {
             // it would always equal the current one, which is the same as having
             // no guard: a fault from an abandoned attempt's player would then be
             // able to kill the live one.
-            onUnrecoverable: (details) => this.#onPlayerUnrecoverable(details, playerEpoch),
+            onUnrecoverable: (details) => this.#onPlayerUnrecoverable(details, playerEpoch, () =>
+              playerEnded.abort(this.#armRetryableStall(fileIndex, Loading.MESSAGES.playerCannotContinue))),
             onMediaRebuild: (position) => this.#onMediaRebuild(playerEpoch, position),
             ...playOptions,
             attemptId: playerEpoch
@@ -6743,7 +6754,7 @@ export class Loading extends StateDerivedView {
     let handedOver = null;
     try {
       await waitTrace.run("B11.metadata", () => this.#ensureVideoReady({ requireDecodedFrame: false,
-        signal: AbortSignal.any([this.#session.abortController.signal, preparation.signal]) }));
+        signal: AbortSignal.any([this.#session.abortController.signal, preparation.signal, this.#playerEnded?.signal].filter(Boolean)) }));
     } finally {
       // Stop the poll BEFORE pre-buffering, so only #waitForPrebuffer writes the
       // status during the cushion fill. Otherwise both write it (poll every ~1 s,
@@ -6830,6 +6841,7 @@ export class Loading extends StateDerivedView {
     while (true) {
       try {
         this.#throwIfCancelled(epoch);
+        this.#playerEnded?.signal.throwIfAborted();
       } catch (error) {
         endWait(error?.name === "AbortError" ? "cancelled" : "error");
         throw error;
@@ -6916,6 +6928,7 @@ export class Loading extends StateDerivedView {
       }
       try {
         this.#throwIfCancelled(epoch);
+        this.#playerEnded?.signal.throwIfAborted();
       } catch (error) {
         endWait(error?.name === "AbortError" ? "cancelled" : "error");
         throw error;
@@ -7711,14 +7724,19 @@ export class Loading extends StateDerivedView {
    * be told, and given the button that starts it again.
    *
    * @param {string} details - hls.js's own name for what failed.
+   * @param {number} epoch - The attempt the player belongs to.
+   * @param {() => void} [endOpening] - Ends the wait for the start of the opening this player was made for. Absent for
+   *   an element no hls.js player feeds: that wait sees the element's own error.
    * @returns {void}
    */
-  #onPlayerUnrecoverable(details, epoch) {
+  #onPlayerUnrecoverable(details, epoch, endOpening) {
     // While the loading flow is still running it owns the failure path, and it
     // reports with the context this handler does not have. Same division as
-    // `#onTransportLost`.
+    // `#onTransportLost`. The flow waits for media this player will not bring,
+    // so it is told; a player of a replaced attempt has nothing to tell it.
     if (this.#isProcessing) {
       this.#logEvt(`player cannot continue (${details}) — the loading flow will report it`);
+      if (epoch === this.#playbackEpoch) endOpening?.();
       return;
     }
     // A file index of -1 means no load has finished yet, and Retry would then

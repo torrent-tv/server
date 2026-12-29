@@ -214,7 +214,7 @@ test("a handler whose stop check turns true during the stats read keeps no stats
 test("the start wait hands the file being opened to both of its waits",
   async () => {
     const seen = [];
-    const Page = new Function("waitTrace", "seen", `return class {
+    const Page = new Function("waitTrace", "seen", withPageMembers(source, `return class {
       #session = { abortController: new AbortController() };
       #videoElement = {};
       #startTranscodeProgressPoll(onFailure, fileIndex) { seen.push({ wait: "first segment", fileIndex }); return () => {}; }
@@ -222,7 +222,7 @@ test("the start wait hands the file being opened to both of its waits",
       async #waitForPrebuffer(video, epoch, fileIndex) { seen.push({ wait: "prebuffer", fileIndex }); }
       ${method("#waitForStart")}
       start(epoch, fileIndex) { return this.#waitForStart(epoch, fileIndex); }
-    }`)({ run: (_name, action) => action() }, seen);
+    }`))({ run: (_name, action) => action() }, seen);
     await new Page().start(0, OPENING);
     assert.deepEqual(seen, [{ wait: "first segment", fileIndex: OPENING }, { wait: "prebuffer", fileIndex: OPENING }]);
   });

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import Fastify from "fastify";
 import fastifyCors from "@fastify/cors";
@@ -28,6 +30,8 @@ import { ExclusiveCache } from "./services/cache/ExclusiveCache.js";
 import { handleHealthGet } from "./routes/health/get.js";
 import { handleHealthzGet } from "./routes/healthz/get.js";
 import { handleEnvGet } from "./routes/env/get.js";
+import { handleVendorHlsGet } from "./routes/vendor/hls/get.js";
+import { boundUnitReads } from "./utils/hls-js-file.js";
 import { createMetadata } from "./services/metadata/create-metadata.js";
 import { DiskCache } from "./services/cache/DiskCache.js";
 import { MetadataCache } from "./services/metadata/MetadataCache.js";
@@ -52,6 +56,9 @@ const require = createRequire(import.meta.url);
 const { version } = require("./package.json");
 const publicRoot = path.resolve(__dirname, "./public");
 const vendorRoot = path.resolve(__dirname, "./node_modules/hls.js/dist");
+// Changed before anything else starts: a file of hls.js that cannot be changed ends the start, and `--check` with it.
+const hlsJs = boundUnitReads(readFileSync(path.join(vendorRoot, "hls.min.js"), "utf8"));
+const hlsJsEtag = `"${createHash("sha256").update(hlsJs).digest("base64url")}"`;
 const mediaChromeRoot = path.resolve(__dirname, "./node_modules/media-chrome/dist");
 const contractRoot = path.resolve(__dirname, "./node_modules/@torrent-tv/contract");
 const tinybaseRoot = path.resolve(__dirname, "./node_modules/tinybase/min");
@@ -274,6 +281,9 @@ app.get("/healthz", async (req, reply) => handleHealthzGet(req, reply, { shutdow
 app.get("/about", (_req, reply) => reply.sendFile("about.html"));
 
 app.get("/env.js", async (req, reply) => handleEnvGet(req, reply, { version }));
+
+// Taken by the router before the static folder of the other files of hls.js below.
+app.get("/vendor/hls.min.js", async (req, reply) => handleVendorHlsGet(req, reply, { hlsJs, etag: hlsJsEtag }));
 
 await app.register(fastifyStatic, {
   root: publicRoot,

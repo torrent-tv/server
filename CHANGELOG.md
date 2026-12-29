@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.9
+
+### Patch Changes
+
+- A damaged or wrong answer from a proxy no longer makes the page freeze or run out of memory. An answer that cannot be played stops the film with a message, also while it is still being opened.
+
 ## 0.70.8
 
 ### Patch Changes

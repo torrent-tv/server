@@ -72,7 +72,7 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 - **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
 - **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`). The films a proxy holds never leave the server.
 - **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.
-- **Static file serving** — serves the frontend from `public/`.
+- **Static file serving** — serves the frontend from `public/`, and hls.js from `/vendor/`. `hls.min.js` is changed when the server starts (`utils/hls-js-file.js`); with an hls.js file in which the changes cannot be made the server does not start, and `node ./server.js --check` fails.
 
 ### HTTP / WebSocket Routes
 
@@ -88,6 +88,7 @@ POST /api/metadata/episodes           which episode of one season each file is
 GET  /api/metadata/image/:size/:file  a TMDB image, with TMDB's caching headers
 GET  /ws/proxy-tunnel                 persistent WebSocket tunnel from proxy → server
 GET  /ws/browser-signal               WebRTC signalling WebSocket for browser ↔ proxy P2P setup
+GET  /vendor/hls.min.js               hls.js with bounded reads, steps, searches, copies and waits (`utils/hls-js-file.js`): caption units, clock turns, reloads of a growing playlist, MPEG-TS packets and units, audio gaps, buffer holes, variant names, caption cues
 GET  /health                          health check; `disk` states free space of the cache filesystem
 GET  /healthz                         Kubernetes liveness probe
 ```
@@ -200,7 +201,9 @@ Pure ES Modules — no build step, no bundler.
 | `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, seek-to-position handler |
 | `proxy-transport.js` | Unified `fetch(path)` abstraction over HTTP or WebRTC data channel |
 | `webrtc-proxy.js` | WebRTC peer connection + data channel to proxy (signalling, ping, fetch) |
-| `webrtc-hls-loader.js` | Custom HLS.js loader class that routes all requests through the data channel |
+| `webrtc-hls-loader.js` | Custom HLS.js loader class that routes all requests through the data channel; it gives hls.js no playlist or fragment that the two checks below refuse |
+| `proxy-playlist.js` | Checks a playlist text: only the tags the proxy writes, only durations a browser timer holds, only lines of the forms the proxy and its ffmpeg write |
+| `proxy-fragment.js` | Checks the box headers of a fragment: the samples, references and base of the samples it states fit in its boxes and in its bytes |
 | `hls-player.js` | Thin HLS.js wrapper; accepts optional custom loader and `startPosition` for seek restarts |
 
 ### ProxyTransport abstraction

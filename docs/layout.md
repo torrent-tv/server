@@ -13,6 +13,14 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 - `domain/torrent-session.js` — proxy registration, playback plan, HLS start.
   Seeking is server-side: the page does not restart its session to seek.
 - `domain/hls-player.js` — the hls.js wrapper.
+- `domain/webrtc-hls-loader.js` — the loader hls.js gets every playlist and
+  fragment through. It asks `domain/proxy-playlist.js` or
+  `domain/proxy-fragment.js` about each body first. A refused body is not asked
+  for again and writes one line, `[torrent-tv][hls-loader] refused <path>:
+  <reason>`, which names what is at fault: the tag, the stated number, the line,
+  a line end or a missing soundtrack group. The player then cannot
+  continue: during playback `components/loading/loading.js` offers Retry, and
+  while a file is being opened it ends the opening's wait with the same message.
 - `domain/waiting-signal.js` — decides whether a `waiting` from the media
   element is a stall the viewer must be told about, or another track being
   refilled while the picture keeps running (changing a separately published
