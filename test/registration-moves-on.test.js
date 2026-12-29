@@ -769,14 +769,14 @@ for (const [what, options, registered] of [
     });
 }
 
-for (const [what, options, registered, failure] of [
-  ["refuses the torrent", { refusing: ["c"] }, ["b", "a", "c"], () => MESSAGES.proxyCannotKeepUp],
-  ["cannot be connected to", { unreachable: ["c"] }, ["b", "a"], () => "No video source is available right now. Try again later."]
+for (const [what, options, registered] of [
+  ["refuses the torrent", { refusing: ["c"] }, ["b", "a", "c"]],
+  ["cannot be connected to", { unreachable: ["c"] }, ["b", "a"]]
 ]) {
   test(`a limit from the plan stays when its proxy ${what}, after a limit from the name`, { ...BOUND }, async (t) => {
     const { page, env, connectedTo } = await namedAway(t, { pool: ["a", "b", "c"], cannot: ["a"], describedFor: ["c"], ...options });
     assert.deepEqual([env.registered, connectedTo, page.restriction], [registered, ["a", "c"], ["c"]]);
-    assert.deepEqual(env.failures.map((one) => one.description), [failure()]);
+    assert.deepEqual(env.failures, [{ description: MESSAGES.proxyCannotKeepUp, canRetry: true }]);
     assert.ok(!env.logged.includes(GIVEN_UP), env.logged.join("\n"));
   });
 }

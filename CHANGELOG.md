@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.71.1
+
+### Patch Changes
+
+- When the video source you are on cannot play a film, the player now moves you to another one that can.
+
 ## 0.71.0
 
 ### Minor Changes

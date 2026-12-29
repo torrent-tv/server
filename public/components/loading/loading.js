@@ -4317,6 +4317,18 @@ export class Loading extends StateDerivedView {
   }
 
   /**
+   * As `#armRetryableStall`, where a proxy has refused the file and no other one takes it. The error carries the
+   * refusal's `outcome`, as `NoCapacityError` does: whoever catches it reads an answer that stands, not a lost
+   * connection or a failure another attempt could mend.
+   *
+   * @param {number} fileIndex
+   * @returns {Error}
+   */
+  #armRetryAfterRefusal(fileIndex) {
+    return Object.assign(this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp), { outcome: "no-capacity" });
+  }
+
+  /**
    * Arm Retry for the file being opened or, with none, for the one on screen.
    *
    * @returns {boolean} False when there is no such file.
@@ -4478,7 +4490,18 @@ export class Loading extends StateDerivedView {
     // Honest status split: the pick is instant; the time is the WebRTC connect.
     // Relabel to "Connecting to proxy" once the selector starts the connect.
     const onConnecting = () => this.setStatus(Loading.MESSAGES.connectingToProxy);
-    let transport = await waitTrace.run("A10.connect", () => this.#acquireTransport({ onConnecting }));
+    let transport;
+    try {
+      transport = await waitTrace.run("A10.connect", () => this.#acquireTransport({ onConnecting }));
+    } catch (error) {
+      this.#throwIfCancelled();
+      // After a refusal, none of those the pool named could be connected: the refusal stands.
+      if (error?.name === "AbortError" || this.#refusedProxiesForThisOpen.size === 0) {
+        throw error;
+      }
+      this.#debug("no other proxy could be connected after a refusal", { fileIndex, why: String(error?.message ?? error) });
+      throw this.#armRetryAfterRefusal(fileIndex);
+    }
     this.#throwIfCancelled();
     if (!transport) {
       throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
@@ -4512,7 +4535,7 @@ export class Loading extends StateDerivedView {
         throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.connectionLost);
       }
       if (registerError?.outcome === "no-capacity") {
-        throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp);
+        throw this.#armRetryAfterRefusal(fileIndex);
       }
       throw registerError;
     }
@@ -4663,8 +4686,11 @@ export class Loading extends StateDerivedView {
       if (this.#proxy?.proxyId) {
         this.#refusedProxiesForThisOpen.add(this.#proxy.proxyId);
       }
+      const epoch = this.#playbackEpoch;
       const elsewhere = (await this.#proxiesThatCanServe(prepared.mediaInfoForOffer, { process: "A16" }))
         .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+      // The viewer has left meanwhile: nothing is closed, opened or said for this file.
+      this.#throwIfCancelled(epoch);
       if (elsewhere.length > 0) {
         this.#debug("retrying the file on another proxy that can serve it", {
           fileIndex,
@@ -4673,7 +4699,7 @@ export class Loading extends StateDerivedView {
         this.#restrictProxiesToPool(elsewhere);
         return await this.#playVideoFile(fileIndex);
       }
-      throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp);
+      throw this.#armRetryAfterRefusal(fileIndex);
     }
     // Cleared once a proxy has accepted the file: a refusal is about one file
     // on one machine at one moment, and holding the pool narrow afterwards
@@ -6327,8 +6353,8 @@ export class Loading extends StateDerivedView {
    * Each attempt waits once for the answer to the present seek, before it asks
    * for progress or a session. A loss of its connection fails the attempt.
    *
-   * Throws what another attempt cannot mend, a refused seek among it;
-   * cancellation ends it silently. Every attempt is logged on the [torrent-tv]
+   * Throws what another attempt cannot mend, a refused seek and a proxy's refusal of the film
+   * (`outcome: "no-capacity"`) among it; cancellation ends it silently. Every attempt is logged on the [torrent-tv]
    * channel.
    *
    * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean }} resume
@@ -6387,6 +6413,8 @@ export class Loading extends StateDerivedView {
       }
     };
 
+    // The viewing this reconnect is for. `#resumePlayback` takes a cancel back, so it is asked about this one first.
+    const epoch = this.#playbackEpoch;
     for (let attempt = 1; attempt <= RECONNECT_TOTAL_ATTEMPTS; attempt += 1) {
       if (this.#cancelRequested) {
         this.#logEvt(`reconnect abandoned before attempt ${attempt}: the viewer cancelled`);
@@ -6461,6 +6489,7 @@ export class Loading extends StateDerivedView {
           // connected) proxy; rebuilt only when that does not keep the player.
           console.debug("[torrent-tv] reconnect: transcode session gone, starting it again on the new channel");
           if (!(await this.#recreateSessionUnderPlayer(resume))) {
+            this.#throwIfCancelled(epoch);
             showOverlay();
             await this.#resumePlayback(resume);
           }
@@ -6484,8 +6513,10 @@ export class Loading extends StateDerivedView {
           this.#transport = null;
         }
         await this.#acquireTransport();
+        this.#throwIfCancelled(epoch);
         await this.#viewing.whenAnswered(this.#session.abortController.signal);
         if (!playerKept || !(await this.#recreateSessionUnderPlayer(resume))) {
+          this.#throwIfCancelled(epoch);
           showOverlay();
           await this.#resumePlayback(resume);
         }
@@ -6509,6 +6540,10 @@ export class Loading extends StateDerivedView {
         }
         const message = error instanceof Error ? error.message : String(error);
         console.debug(`[torrent-tv] reconnect attempt ${attempt} failed: ${message}`);
+        if (error?.outcome === "no-capacity") {
+          this.#logEvt("reconnect ended: the film was refused for want of capacity, which is no lost connection");
+          throw error;
+        }
         if (error?.canRetry === false || error instanceof SeekRefusedError) throw error;
       }
     }
@@ -6799,8 +6834,9 @@ export class Loading extends StateDerivedView {
    *
    * @param {{ fileIndex: number, positionSeconds: number, opening?: boolean }} resume
    * @returns {Promise<boolean>} Whether the player was kept. False when there
-   *   is no playing element and session to keep, the id differs, or the start
-   *   failed on an open connection. Rejects with an abort, with the refusal of
+   *   is no playing element and session to keep, the id differs, the start
+   *   failed on an open connection, or the proxy refused it and another one is
+   *   connected in its place. Rejects with that refusal when none can be. Rejects with an abort, with the refusal of
    *   the seek, and with `code` `TRANSPORT_LOST` when the connection was lost:
    *   a rebuild over it could not succeed.
    */
@@ -6856,6 +6892,21 @@ export class Loading extends StateDerivedView {
     } catch (error) {
       if (this.#isAbortError(error) || this.#cancelRequested || error instanceof SeekRefusedError || error?.code === "TRANSPORT_LOST") {
         throw error;
+      }
+      // The proxy answered that it cannot take the film: it is left and not asked again, and the rebuild asks another.
+      if (error?.outcome === "no-capacity") {
+        this.#logEvt(`reconnect: the proxy refused to start session ${shown} again; rebuilding on another one`);
+        if (this.#proxy?.proxyId) this.#refusedProxiesForThisOpen.add(this.#proxy.proxyId);
+        this.#leaveProxy();
+        const tried = [...this.#refusedProxiesForThisOpen].map((id) => ({ id, error: "no-capacity" }));
+        try {
+          await this.#acquireTransport({ tried });
+        } catch (connectError) {
+          if (this.#isAbortError(connectError) || this.#cancelRequested) throw connectError;
+          this.#debug("no other proxy could be connected after a refusal", { why: String(connectError?.message ?? connectError) });
+          throw this.#armRetryAfterRefusal(resume.fileIndex);
+        }
+        return false;
       }
       if (this.#transport?.isOpen === false) {
         throw Object.assign(new Error("Proxy connection lost.", { cause: error }), { code: "TRANSPORT_LOST" });
@@ -7163,7 +7214,7 @@ export class Loading extends StateDerivedView {
         if (result === "moved") {
           return await this.#playVideoFile(fileIndex);
         }
-        throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp);
+        throw this.#armRetryAfterRefusal(fileIndex);
       }
       throw error;
     }

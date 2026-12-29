@@ -649,7 +649,7 @@ export class TorrentSession {
    *
    * @param {number} fileIndex
    * @param {ProxyTransport} transport
-   * @returns {Promise<{ sourceKey: string, directUrl: string, mode: "direct" | "hls", audioCodec: string, videoCodec: string, container: string, durationSeconds: number, videoWidth: number, videoHeight: number, audioTracksPending: boolean, pending: boolean }>}
+   * @returns {Promise<{ sourceKey: string, directUrl: string, mode: "direct" | "hls", audioCodec: string, videoCodec: string, container: string, durationSeconds: number, videoWidth: number, videoHeight: number, audioTracksPending: boolean, pending: boolean, cannotServe: string, mediaInfoForOffer: object | null }>}
    */
   async prepareProxyPlaybackPlan(fileIndex, transport) {
     if (!this.current || this.current.type !== "torrent") {
@@ -750,6 +750,13 @@ export class TorrentSession {
       // this very plan, so the menu can be right from the moment the file is
       // opened rather than from the moment an encoder exists.
       offeredHeights: readOfferedHeights(payload?.offeredHeights),
+      // The proxy's answer that it cannot serve this file (empty when it can),
+      // and the description other proxies judge the file by.
+      cannotServe: typeof payload?.cannotServe === "string" ? payload.cannotServe : "",
+      mediaInfoForOffer:
+        payload?.mediaInfoForOffer && typeof payload.mediaInfoForOffer === "object" && !Array.isArray(payload.mediaInfoForOffer)
+          ? payload.mediaInfoForOffer
+          : null,
       pending
     };
   }
