@@ -1,7 +1,8 @@
 /**
  * @file The server chooses the proxy from what proxies say about themselves
- * (torrent-tv/meta#36): one request, one proxy, and the films a proxy holds
- * never leave the server.
+ * (torrent-tv/meta#36): one request, one proxy. What a proxy measured or holds
+ * is not stated to the page, though `move` and the order of the pool follow
+ * from it.
  */
 
 import assert from "node:assert/strict";
@@ -35,6 +36,24 @@ test("the proxy in hand is kept unless another holds the film and it does not", 
   assert.equal(chooseProxy([{ ...idle, holdsThisFilm: true }, { ...busy, holdsThisFilm: true }], { current: "busy" }).chosen.id, "busy");
   // The holder has no room for one more encode: it is not preferred.
   assert.equal(chooseProxy([idle, { ...busy, holdsThisFilm: true, metrics: { ...busy.metrics, encodeSpeedX: 0.9 } }], { current: "idle" }).chosen.id, "idle");
+});
+
+test("the page is told to leave its proxy when another one that has room holds the film and it does not", () => {
+  assert.equal(chooseProxy([proxy("in-hand"), proxy("holder", { holdsThisFilm: true })], { current: "in-hand" }).move, true);
+});
+
+test("the page is told to keep its proxy when the film held gives no reason to leave it", () => {
+  const inHand = proxy("in-hand");
+  const other = proxy("other");
+  const noRoom = { metrics: { ...other.metrics, encodeSpeedX: 0.9 } };
+  const move = (candidates, options = { current: "in-hand" }) => chooseProxy(candidates, options).move;
+  assert.deepEqual({
+    nobodyHolds: move([inHand, other]),
+    bothHold: move([{ ...inHand, holdsThisFilm: true }, { ...other, holdsThisFilm: true }]),
+    holderHasNoRoom: move([inHand, { ...other, ...noRoom, holdsThisFilm: true }]),
+    noProxyInHand: move([inHand, { ...other, holdsThisFilm: true }], {}),
+    noProxyLeft: move([])
+  }, { nobodyHolds: false, bothHold: false, holderHasNoRoom: false, noProxyInHand: false, noProxyLeft: false });
 });
 
 async function waitFor(until, what, limit = 120_000) {
@@ -80,16 +99,16 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
   })));
   const resumedChoice = await waitingChoice;
   assert.equal(resumedChoice.chosen.id, "proxy-1");
+  assert.equal(resumedChoice.move, false, "a page with no proxy in hand has none to leave");
   const restrictedChoice = await Promise.race([
     choose({ infoHash: FILM, onlyIds: ["not-connected"], waitForConnection: true }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("selection waited despite an unsuitable connected pool")), 1000))
   ]);
   assert.equal(restrictedChoice.chosen, null);
-  await waitFor(async () => (await choose({ infoHash: FILM })).chosen?.holdsThisFilm === true, "the proxy's state reaching the choice");
+  await waitFor(async () => (await choose({ infoHash: FILM, current: "another" })).move === true, "the proxy's state reaching the choice");
 
   const answer = await choose({ infoHash: FILM });
   assert.equal(answer.chosen.id, "proxy-1");
-  assert.equal(answer.chosen.metrics.encodeSpeedX, 3);
   assert.equal((await choose({ infoHash: FILM, tried: [{ id: "proxy-1", error: "ICE failed" }] })).chosen, null);
 
   // The proxy's keepalive is answered with a probe; the proxy's echo is the round trip.
@@ -106,8 +125,6 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
   socket.ping();
   await once(socket, "pong");
   assert.equal(probes, 1, "the keepalive is answered with a link.probe");
-  await waitFor(async () => typeof (await choose({})).chosen?.rttMs === "number", "the tunnel round trip measured");
-
   const health = await (await fetch(`http://127.0.0.1:${port}/api/proxy-clients/health`)).text();
   assert.ok(health.includes("proxy-1"), health);
   assert.ok(!health.includes(FILM), "the films a proxy holds are not listed");

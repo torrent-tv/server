@@ -4787,6 +4787,11 @@ export class Loading extends StateDerivedView {
     return magnet ? magnet[1].toLowerCase() : "";
   }
 
+  /** What a choice of a proxy is told about the film in hand. */
+  #filmForChoice() {
+    return { infoHash: this.#currentInfoHash() };
+  }
+
   /**
    * Make sure the proxy in hand is the right one for the film about to be
    * opened, and change it if it is not.
@@ -4820,7 +4825,7 @@ export class Loading extends StateDerivedView {
       return;
     }
     const wanted = await this.#proxySelector.betterProxyIdFor({
-      infoHash,
+      ...this.#filmForChoice(),
       onlyIds: this.#restrictProxiesTo,
       current: this.#proxy.proxyId
     });
@@ -4974,7 +4979,7 @@ export class Loading extends StateDerivedView {
         connectTimeoutMs: 12_000,
         onConnecting,
         signal: record.controller.signal,
-        infoHash: this.#currentInfoHash(),
+        ...this.#filmForChoice(),
         onlyIds: this.#restrictProxiesTo
       });
     } catch (publicOnlyError) {
@@ -5007,7 +5012,7 @@ export class Loading extends StateDerivedView {
           allowPrivateCandidates: true,
           onConnecting,
           signal: record.controller.signal,
-          infoHash: this.#currentInfoHash(),
+          ...this.#filmForChoice(),
           onlyIds: this.#restrictProxiesTo
         });
         endLocalRetry({ outcome: "connected" });

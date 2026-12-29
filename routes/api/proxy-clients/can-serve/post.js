@@ -22,6 +22,9 @@
  *
  * POST /api/proxy-clients/can-serve
  * body: { mediaInfo: { width, height, fps, bitrateKbps, ... }, exclude?: string }
+ *
+ * Answers `{ asked, clients: [{ id }] }`: the proxies that can serve the file.
+ * What each offers and measured stays on this server.
  */
 
 /**
@@ -46,27 +49,25 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
   const clients = await Promise.all(
     connected.map(async (client) => {
       try {
-        const { offer, rttMs } = await tunnelServer.requestCanServe(client.id, mediaInfo);
+        const { offer } = await tunnelServer.requestCanServe(client.id, mediaInfo);
         const heights = [...(offer?.copy ?? []), ...(offer?.transcode ?? [])];
         return {
           id: client.id,
           // Both lists empty is the same answer the refusing proxy gave about
           // itself: no height works here either.
-          canServe: heights.length > 0,
-          offer: offer ?? null,
-          rttMs
+          canServe: heights.length > 0
         };
       } catch {
         // A proxy that did not answer in time, or before its connection closed,
         // is not a proxy to send a viewer to. Reported rather than dropped, so the browser can say how many
         // were asked.
-        return { id: client.id, canServe: false, offer: null, rttMs: null };
+        return { id: client.id, canServe: false };
       }
     })
   );
 
   return reply.send({
     asked: clients.length,
-    clients: clients.filter((client) => client.canServe)
+    clients: clients.filter((client) => client.canServe).map(({ id }) => ({ id }))
   });
 }

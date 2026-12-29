@@ -99,6 +99,47 @@ test("the line of a proxy a page could not reach holds 300 characters of the err
   );
 });
 
+// A choice that narrowed the pool.
+
+const HELD_FILM = "a".repeat(40);
+
+/** The lines written for a choice among connected proxies, each `[id, holds the film, encodeSpeedX]`. */
+async function narrowedChoiceLines(t, proxies) {
+  keepLines(t);
+  const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore() };
+  for (const [id, holds, encodeSpeedX = 3] of proxies) {
+    const socket = fakeSocket();
+    handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": "http://192.168.1.7:9090" } }, { ...deps, serverToken: "" });
+    socket.emit("message", Buffer.from(JSON.stringify({
+      type: "proxy-state",
+      metrics: { cpuLoad: 0.2, memFree: 0.5, encodeSpeedX },
+      holds: holds ? [{ infoHash: HELD_FILM, progress: 1, bytes: 1, wholeFiles: [] }] : []
+    })));
+  }
+  const lines = keepLines(t);
+  await handleApiProxyClientsChoosePost({ body: { infoHash: HELD_FILM }, headers: {}, ip: "127.0.0.1", raw: new EventEmitter() }, fakeReply(), deps);
+  return lines;
+}
+
+test("the line of a narrowed choice holds the proxy id escaped and cut, the size of the pool and the reason", { ...BOUND }, async (t) => {
+  assert.deepEqual(
+    await narrowedChoiceLines(t, [['a\n"b\u001b\\cdef', true], ["second-holder", true], ["without-the-film", false]]),
+    [String.raw`[proxy-choice] chose "a\n\"b\u001b\\cd" of 2, narrowed by content`]
+  );
+});
+
+test("the line of a choice narrowed twice joins the reasons", { ...BOUND }, async (t) => {
+  assert.deepEqual(
+    await narrowedChoiceLines(t, [["no-room", false, 0.9], ["holder", true], ["without-the-film", false]]),
+    ['[proxy-choice] chose "holder" of 1, narrowed by room+content']
+  );
+});
+
+test("a choice that narrowed nothing, or found no proxy, writes no line", { ...BOUND }, async (t) => {
+  assert.deepEqual(await narrowedChoiceLines(t, [["one", true], ["two", true]]), []);
+  assert.deepEqual(await narrowedChoiceLines(t, []), []);
+});
+
 // A proxy id.
 
 const ID_LENGTH = 200;

@@ -2,17 +2,17 @@
 
 ## ADDED Requirements
 
-### Requirement: Reachability data in the health API
-`GET /api/proxy-clients/health` SHALL include per proxy: `reachable` (last
-dial-back probe result; `null` when not probed) and `sameNetwork` (`true`
+### Requirement: Reachability data of a proxy
+The server SHALL keep per proxy `reachable` (last dial-back probe result;
+`null` when not probed); no answer to a page carries it.
+`GET /api/proxy-clients/health` SHALL include per proxy `sameNetwork` (`true`
 when the requesting browser's public IP equals the proxy's reported external
 IP). The browser's public IP SHALL be taken from `CF-Connecting-IP`, falling
 back to the first `X-Forwarded-For` entry, then the socket address.
 
 #### Scenario: Probed proxy
-- **WHEN** the browser requests the health list and a proxy has a completed
-  dial-back probe
-- **THEN** its entry carries the probe result in `reachable`
+- **WHEN** a proxy has a completed dial-back probe
+- **THEN** the server's table carries the probe result in `reachable`
 
 #### Scenario: Viewer on the proxy's network
 - **WHEN** the requesting browser's public IP equals a proxy's reported

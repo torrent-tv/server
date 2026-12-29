@@ -22,7 +22,6 @@ const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
  * @property {string}  id            - Stable proxy identifier.
  * @property {string}  baseUrl       - Advertised HTTP base URL; its port is the LAN port.
  * @property {boolean} sameNetwork   - Shares a public IP with this viewer.
- * @property {boolean} holdsThisFilm - Holds the film being opened.
  */
 
 /**
@@ -39,7 +38,7 @@ export class ProxySelector {
    * Ask the server which proxy to connect to.
    *
    * @param {{ infoHash?: string, onlyIds?: string[] | null, tried?: Array<{ id: string, error: string }>, current?: string }} about
-   * @returns {Promise<{ chosen: ChosenProxy | null, candidates: object[], narrowedBy: string }>}
+   * @returns {Promise<{ chosen: ChosenProxy | null, move: boolean, candidates: ChosenProxy[] }>}
    */
   async #choose({ infoHash = "", onlyIds = null, tried = [], current = "", process = "A2.1",
     waitForConnection = false, signal = null } = {}) {
@@ -64,14 +63,10 @@ export class ProxySelector {
     debugState.proxies = {
       fetchedAt: new Date().toISOString(),
       candidates: Array.isArray(answer.candidates) ? answer.candidates : [],
-      narrowedBy: answer.narrowedBy ?? "",
       tried: tried.map((one) => one.id),
       selectedId: answer.chosen?.id ?? ""
     };
-    if (answer.narrowedBy) {
-      console.info(`[proxy-selector] chosen from ${debugState.proxies.candidates.length} candidate(s) after ${answer.narrowedBy}`);
-    }
-    return { chosen: answer.chosen ?? null, candidates: debugState.proxies.candidates, narrowedBy: answer.narrowedBy ?? "" };
+    return { chosen: answer.chosen ?? null, move: answer.move === true, candidates: debugState.proxies.candidates };
   }
 
   /**
@@ -83,7 +78,7 @@ export class ProxySelector {
    * viewers of one film, 76 seconds apart, on two different proxies, each
    * downloading and encoding it separately. The server keeps the current proxy
    * whenever it is among the best — holding the film when a proxy with room
-   * does — so the page moves only to a proxy that holds this film and has room
+   * does — and says `move` only for a proxy that holds this film and has room
    * while the one in hand does not.
    *
    * @param {{ infoHash?: string, onlyIds?: string[] | null, current?: string }} about
@@ -91,8 +86,8 @@ export class ProxySelector {
    */
   async betterProxyIdFor(about = {}) {
     try {
-      const { chosen } = await this.#choose({ ...about, process: "A3" });
-      return chosen && chosen.id !== about.current && chosen.holdsThisFilm ? chosen.id : "";
+      const { chosen, move } = await this.#choose({ ...about, process: "A3" });
+      return move ? chosen?.id ?? "" : "";
     } catch {
       // silent-ok: a question that cannot be answered leaves the connection in
       // hand alone — it is a preference, not a requirement, and the empty

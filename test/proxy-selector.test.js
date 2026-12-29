@@ -12,14 +12,14 @@ import { ProxySelector } from "../public/components/proxy-selector/proxy-selecto
 const BOUND = { timeout: 5_000 };
 
 /** A chosen proxy as the server answers it now: an id and the base URL, no name. */
-const chosenProxy = { id: "proxy-1", baseUrl: "http://192.168.1.7:9090", sameNetwork: false, holdsThisFilm: false };
+const chosenProxy = { id: "proxy-1", baseUrl: "http://192.168.1.7:9090", sameNetwork: false };
 
 /** The page's fetch: the first choice is the proxy above, the next one is none. */
 function answerChoices(t) {
   let asked = 0;
   t.mock.method(globalThis, "fetch", async () => {
     asked += 1;
-    return { ok: true, json: async () => ({ chosen: asked === 1 ? chosenProxy : null, candidates: [], narrowedBy: "" }) };
+    return { ok: true, json: async () => ({ chosen: asked === 1 ? chosenProxy : null, move: false, candidates: [] }) };
   });
 }
 
@@ -51,3 +51,24 @@ test("the warning about a proxy that could not be connected to names it by its i
   const warning = warnings.find((line) => line.startsWith("[proxy-selector] could not connect to"));
   assert.ok(warning?.startsWith("[proxy-selector] could not connect to proxy-1;"), String(warning));
 });
+
+/** What `betterProxyIdFor` gives the page holding "proxy-in-hand" for one answer of the server. */
+async function idToMoveTo(t, answer, ok = true) {
+  t.mock.method(globalThis, "fetch", async () => ({ ok, status: ok ? 200 : 500, json: async () => answer }));
+  return new ProxySelector().betterProxyIdFor({ current: "proxy-in-hand" });
+}
+
+test("the page moves to the chosen proxy when the server says to move", { ...BOUND }, async (t) => {
+  assert.equal(await idToMoveTo(t, { chosen: chosenProxy, move: true, candidates: [chosenProxy] }), "proxy-1");
+});
+
+for (const [what, answer, ok] of [
+  ["the server says to stay", { chosen: chosenProxy, move: false, candidates: [chosenProxy] }],
+  ["the answer has no move", { chosen: chosenProxy, candidates: [chosenProxy] }],
+  ["no proxy is chosen", { chosen: null, move: false, candidates: [] }],
+  ["the request fails", {}, false]
+]) {
+  test(`the page keeps its proxy when ${what}`, { ...BOUND }, async (t) => {
+    assert.equal(await idToMoveTo(t, answer, ok), "");
+  });
+}

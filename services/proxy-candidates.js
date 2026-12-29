@@ -23,6 +23,9 @@ export function requesterPublicIp(req) {
   return typeof req.ip === "string" && req.ip.length > 0 ? req.ip : null;
 }
 
+/** What a page may know of a proxy (torrent-tv/meta#544): how to reach it, nothing it measured or holds. */
+export const contactOf = ({ id, baseUrl, sameNetwork }) => ({ id, baseUrl, sameNetwork });
+
 /**
  * Every proxy with an open tunnel, as a candidate for one viewer and one film.
  *
