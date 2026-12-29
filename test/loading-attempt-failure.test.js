@@ -31,7 +31,7 @@ function loading(events, logged = []) {
     #activeFileIndex; #activeSourceKey; #resumeState; #selectedAudioTrackIndex; #rememberedAudio;
     #playingHeight; #sourceVideoWidth; #sourceVideoHeight; #audioTracks; #audioRequired;
     #waitingModel = { reset() {} };
-    #refusedProxiesForThisOpen = new Set();
+    #refusedProxiesForThisOpen = new Set(); #restrictProxiesTo = null;
     #session = { abortPendingRequests() {}, fetchActiveTranscodeProgress: async () =>
       ({ state: "failed", error: "source-input-exceeds-memory-capacity" }) };
     #hlsPlayer = { clear() {} };

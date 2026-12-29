@@ -184,7 +184,7 @@ sequenceDiagram
   B->>S: POST /api/proxy-clients/choose { infoHash, tried }
   Note over S: choose from the table: reachable, room, holds this film
   S-->>B: { chosen: { id, baseUrl, sameNetwork }, move }
-  Note over B: cannot connect → ask again with { tried: [{ id, error }] }
+  Note over B: cannot connect, or the proxy refuses the torrent → ask again with { tried: [{ id, error }] }
 ```
 
 ## Frontend (`public/`)

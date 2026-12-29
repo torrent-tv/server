@@ -85,8 +85,8 @@ test("the line of a proxy a page could not reach holds its id and error escaped"
   assert.deepEqual(
     await choiceLines(t, [{ id: 'a\n"b\u001b\\cdef', error: 'no\r\n[tunnel] "answer"' }, { id: "k1-0123456789", error: "ICE failed" }]),
     [
-      String.raw`[proxy-choice] a viewer could not connect to proxy "a\n\"b\u001b\\cd": "no\r\n[tunnel] \"answer\""`,
-      '[proxy-choice] a viewer could not connect to proxy "k1-01234": "ICE failed"'
+      String.raw`[proxy-choice] a viewer could not use proxy "a\n\"b\u001b\\cd": "no\r\n[tunnel] \"answer\""`,
+      '[proxy-choice] a viewer could not use proxy "k1-01234": "ICE failed"'
     ]
   );
 });
@@ -95,7 +95,7 @@ test("the line of a proxy a page could not reach holds 300 characters of the err
   const longest = "x".repeat(300);
   assert.deepEqual(
     await choiceLines(t, [{ id: "p", error: longest }, { id: "p", error: `${longest}y` }, { id: "p" }, { id: "p", error: null }]),
-    [longest, longest, "", ""].map((error) => `[proxy-choice] a viewer could not connect to proxy "p": "${error}"`)
+    [longest, longest, "", ""].map((error) => `[proxy-choice] a viewer could not use proxy "p": "${error}"`)
   );
 });
 

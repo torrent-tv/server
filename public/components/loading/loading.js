@@ -80,6 +80,8 @@ import { categoryOfTorrent } from "../../domain/torrent-category.js";
  *   been chosen. Replayed to a caller that joins after the announcement.
  * @property {AbortController} controller - Cancels the pending pool wait when
  *   this acquisition is abandoned.
+ * @property {string[]} refused - The proxies that refused the torrent, which the
+ *   server is told not to choose. A caller that joins does not change them.
  */
 
 // Auto-reconnect after a mid-playback connection loss (see the auto-reconnect
@@ -288,14 +290,16 @@ export class Loading extends StateDerivedView {
   /**
    * Proxies that answered they could sustain the file being opened, or null.
    *
-   * Set only after one has refused it. The next transport is chosen from these
-   * alone — the ordinary score cannot express "and it must be able to serve
-   * THIS file", because a viewer is given a proxy before the file is known.
+   * Set after one has refused it, or when the file's name says that the proxy in
+   * hand cannot. The next transport is chosen from these alone — the ordinary
+   * score cannot express "and it must be able to serve THIS file", because a
+   * viewer is given a proxy before the file is known. Emptied once a proxy has
+   * accepted the file, and by a new viewing (`#beginPlaybackAttempt`).
    *
    * @type {string[] | null}
    */
   #restrictProxiesTo = null;
-  /** Proxies already refused for the file in the current opening attempt. @type {Set<string>} */
+  /** Proxies that refused the file or its torrent in the current opening attempt. @type {Set<string>} */
   #refusedProxiesForThisOpen = new Set();
   /**
    * False once the pool has said that no proxy but the refusing one can serve the
@@ -2768,7 +2772,8 @@ export class Loading extends StateDerivedView {
    *
    * @param {{ keepRefusedProxies?: boolean }} [options] - A move to another
    *   proxy keeps the proxies that refused, or two of them would send the viewer
-   *   to each other; any other attempt starts a new viewing.
+   *   to each other, and the restriction to those that can serve the file; any
+   *   other attempt starts a new viewing, with neither.
    * @returns {number}
    */
   #beginPlaybackAttempt({ keepRefusedProxies = false } = {}) {
@@ -2784,6 +2789,7 @@ export class Loading extends StateDerivedView {
     this.#waitingModel.reset();
     if (!keepRefusedProxies) {
       this.#refusedProxiesForThisOpen.clear();
+      this.#restrictProxiesTo = null;
     }
     this.#anotherProxyMayServe = true;
     return this.#playbackEpoch;
@@ -2990,11 +2996,7 @@ export class Loading extends StateDerivedView {
       // yet: the last moment at which changing proxy is still cheap.
       await waitTrace.run("A3.choose-holder", () => this.#useProxyThatHoldsTheFilm());
       this.#throwIfCancelled();
-      const transport = await this.#acquireTransport();
-      if (!transport) {
-        throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
-      }
-      const sourceKey = await waitTrace.run("A4.register", () => this.#session.registerSourceOnProxy(transport));
+      const { transport, sourceKey } = await waitTrace.run("A4.register", () => this.#registerTorrent());
       this.#activeSourceKey = sourceKey;
       const contents = await waitTrace.run("A6.files", () => this.#askWhatIsInTheTorrent(transport, sourceKey, () => {
         this.setStatus(Loading.MESSAGES.readingMetadata);
@@ -3502,12 +3504,7 @@ export class Loading extends StateDerivedView {
       this.setStatus(Loading.MESSAGES.fetchingMagnetMetadata);
       const mediaSelection = this.#announceMediaSelection(displayName === "Magnet link" ? [] : [displayName], null, addressed);
 
-      const transport = await this.#acquireTransport();
-      this.#throwIfCancelled();
-      if (!transport) {
-        throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
-      }
-      const sourceKey = await this.#session.registerSourceOnProxy(transport);
+      const { transport, sourceKey } = await this.#registerTorrent();
       this.#activeSourceKey = sourceKey;
       this.#throwIfCancelled();
 
@@ -4253,9 +4250,8 @@ export class Loading extends StateDerivedView {
     this.#coldStartStages = null;
     // Honest status split: the pick is instant; the time is the WebRTC connect.
     // Relabel to "Connecting to proxy" once the selector starts the connect.
-    const transport = await waitTrace.run("A10.connect", () => this.#acquireTransport({
-      onConnecting: () => this.setStatus(Loading.MESSAGES.connectingToProxy)
-    }));
+    const onConnecting = () => this.setStatus(Loading.MESSAGES.connectingToProxy);
+    let transport = await waitTrace.run("A10.connect", () => this.#acquireTransport({ onConnecting }));
     this.#throwIfCancelled();
     if (!transport) {
       throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
@@ -4271,17 +4267,22 @@ export class Loading extends StateDerivedView {
     // Register the torrent source early so we can poll live stats while
     // the proxy pre-fetches file metadata (MOOV atom / EBML headers).
     // prepareProxyPlaybackPlan will reuse the cached sourceKey.
-    this.setStatus(Loading.MESSAGES.fetchingMetadata);
     let earlySourceKey;
     try {
-      earlySourceKey = await waitTrace.run("A10.register", () => this.#session.registerSourceOnProxy(transport));
+      ({ transport, sourceKey: earlySourceKey } = await waitTrace.run("A10.register",
+        () => this.#registerTorrent({ onConnecting })));
       this.#activeSourceKey = earlySourceKey;
+      // Said again: a refused registration may have connected to another proxy.
+      this.setStatus(Loading.MESSAGES.fetchingMetadata);
     } catch (registerError) {
       // See #isTransportClosedError: a transport death here must not become a
       // dead-end fatal error either — same treatment as the plan-poll loop
       // below.
       if (this.#isTransportClosedError(registerError)) {
         throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.connectionLost);
+      }
+      if (registerError?.outcome === "no-capacity") {
+        throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.proxyCannotKeepUp);
       }
       throw registerError;
     }
@@ -4449,7 +4450,8 @@ export class Loading extends StateDerivedView {
     }
     // Cleared once a proxy has accepted the file: a refusal is about one file
     // on one machine at one moment, and holding the pool narrow afterwards
-    // would send every later file to the same few.
+    // would send the rest of this viewing to the same few. A new viewing clears
+    // it itself (`#beginPlaybackAttempt`).
     this.#restrictProxiesTo = null;
     this.#mediaInfoForOffer = prepared.mediaInfoForOffer ?? null;
     // The plan is what the torrent and the probe together produced: from here
@@ -4624,30 +4626,6 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Return the current open transport, or connect a new proxy and create one.
-   * Stores the result in `#proxy` / `#transport` for reuse within the same session.
-   *
-   * Two-stage connect ("prompt-free first"): the first attempt uses only the
-   * proxy's PUBLIC addresses, so the browser never touches the local network
-   * and never asks for the local-network permission — a same-LAN viewer then
-   * connects through the router's public side when it supports looping the
-   * packets back inside (most home routers do). Only when that fails does the
-   * flow obtain the permission (explainer + one click that makes the browser
-   * ask) and retry with the proxy's local addresses included.
-   *
-   * Callers that arrive while a connection is already being built JOIN it
-   * rather than starting a second one. The check above only sees a FINISHED
-   * connection, and two callers run concurrently by design — the background
-   * warm-up starts when the torrent is opened, the playback flow when a file is
-   * picked a moment later — so without this both built one. Measured
-   * 2026-08-14: the proxy took two offers 7 ms apart and brought up two full
-   * connections with two data channels each; one carried 5 MB, the other 1204
-   * bytes and stayed open, unclosed, for the whole session.
-   *
-   * @param {{ onConnecting?: (proxyId: string) => void }} [options]
-   * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
-   */
-  /**
    * Which proxies say they could sustain this file, the one that refused
    * excluded.
    *
@@ -4744,6 +4722,67 @@ export class Loading extends StateDerivedView {
   }
 
   /**
+   * Register the torrent being opened with a proxy, and with the next one while
+   * one refuses it for want of memory (`no-capacity`).
+   *
+   * The server is asked for a proxy with every refuser named as tried. It ends:
+   * each turn adds one proxy to those that refused, and one that is given again
+   * ends it. When no connection to another one can be made, whatever the
+   * failure, the last refusal is thrown. An opening that was cancelled or
+   * replaced meanwhile ends with an `AbortError`, also when the proxy took the
+   * torrent.
+   *
+   * @param {{ onConnecting?: (proxyId: string) => void }} [options]
+   * @returns {Promise<{ transport: import("../../domain/proxy-transport.js").ProxyTransport, sourceKey: string }>}
+   */
+  async #registerTorrent({ onConnecting } = {}) {
+    const epoch = this.#playbackEpoch;
+    let refusal = null;
+    for (;;) {
+      let transport;
+      try {
+        transport = await this.#acquireTransport({
+          onConnecting,
+          refused: refusal ? [...this.#refusedProxiesForThisOpen] : []
+        });
+      } catch (error) {
+        this.#throwIfCancelled(epoch);
+        if (!refusal || error?.name === "AbortError") {
+          throw error;
+        }
+        break;
+      }
+      this.#throwIfCancelled(epoch);
+      if (!transport) {
+        throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
+      }
+      const asked = this.#proxy?.proxyId;
+      try {
+        const sourceKey = await this.#session.registerSourceOnProxy(transport);
+        this.#throwIfCancelled(epoch);
+        return { transport, sourceKey };
+      } catch (error) {
+        if (error?.outcome !== "no-capacity") {
+          throw error;
+        }
+        this.#throwIfCancelled(epoch);
+        const again = refusal !== null && this.#refusedProxiesForThisOpen.has(asked);
+        refusal = error;
+        if (!asked || again) {
+          break;
+        }
+        this.#refusedProxiesForThisOpen.add(asked);
+        this.#leaveProxy();
+      }
+    }
+    // Retry reads the torrent again: no file has been chosen that it could resume.
+    if (this.#sourceFlowHasNoFile()) {
+      this.#resumeState = { restartSource: this.#sourceFlow };
+    }
+    throw refusal;
+  }
+
+  /**
    * Limit the next transport to proxies that answered they can serve this file.
    *
    * @param {string[]} proxyIds
@@ -4751,11 +4790,22 @@ export class Loading extends StateDerivedView {
    */
   #restrictProxiesToPool(proxyIds) {
     this.#restrictProxiesTo = proxyIds;
+    this.#leaveProxy();
+  }
+
+  /**
+   * Close the connection in hand, and give up on one being made: the next
+   * request for a transport asks the server for a proxy.
+   *
+   * @returns {void}
+   */
+  #leaveProxy() {
     this.#abandonTransportAcquisition();
     try {
       this.#proxy?.close();
     } catch {
-      // silent-ok: the refused connection is being replaced either way.
+      // silent-ok: a connection that is already gone needs no closing, and this
+      // one is being replaced either way — the failure carries no information.
     }
     this.#proxy = null;
     this.#transport = null;
@@ -4833,18 +4883,37 @@ export class Loading extends StateDerivedView {
       return;
     }
     this.#logEvt(`proxy ${this.#proxy.proxyId?.slice(0, 8)} is not the best for this film; moving to ${wanted.slice(0, 8)}`);
-    this.#abandonTransportAcquisition();
-    try {
-      this.#proxy.close();
-    } catch {
-      // silent-ok: a connection that is already gone needs no closing, and this
-      // one is being replaced either way — the failure carries no information.
-    }
-    this.#proxy = null;
-    this.#transport = null;
+    this.#leaveProxy();
   }
 
-  async #acquireTransport({ onConnecting } = {}) {
+  /**
+   * Return the current open transport, or connect a new proxy and create one.
+   * Stores the result in `#proxy` / `#transport` for reuse within the same session.
+   *
+   * Two-stage connect ("prompt-free first"): the first attempt uses only the
+   * proxy's PUBLIC addresses, so the browser never touches the local network
+   * and never asks for the local-network permission — a same-LAN viewer then
+   * connects through the router's public side when it supports looping the
+   * packets back inside (most home routers do). Only when that fails does the
+   * flow obtain the permission (explainer + one click that makes the browser
+   * ask) and retry with the proxy's local addresses included.
+   *
+   * Callers that arrive while a connection is already being built JOIN it
+   * rather than starting a second one. The check above only sees a FINISHED
+   * connection, and two callers run concurrently by design — the background
+   * warm-up starts when the torrent is opened, the playback flow when a file is
+   * picked a moment later — so without this both built one. Measured
+   * 2026-08-14: the proxy took two offers 7 ms apart and brought up two full
+   * connections with two data channels each; one carried 5 MB, the other 1204
+   * bytes and stayed open, unclosed, for the whole session.
+   *
+   * @param {{ onConnecting?: (proxyId: string) => void, refused?: string[] }} [options]
+   *   `onConnecting` fires once a proxy is chosen. `refused` are the proxies that
+   *   refused the torrent, which the server is told not to choose; it has no
+   *   effect on a connection in hand or an attempt in flight.
+   * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
+   */
+  async #acquireTransport({ onConnecting, refused = [] } = {}) {
     if (this.#transport && (!this.#proxy || this.#proxy.isOpen)) {
       return this.#transport;
     }
@@ -4874,7 +4943,8 @@ export class Loading extends StateDerivedView {
       promise: /** @type {any} */ (null),
       listeners: new Set(typeof onConnecting === "function" ? [onConnecting] : []),
       announced: null,
-      controller: new AbortController()
+      controller: new AbortController(),
+      refused
     };
     record.promise = this.#connectTransport(record).then((transport) => {
       // Say who is watching, over the connection itself. The proxy can then
@@ -4980,7 +5050,8 @@ export class Loading extends StateDerivedView {
         onConnecting,
         signal: record.controller.signal,
         ...this.#filmForChoice(),
-        onlyIds: this.#restrictProxiesTo
+        onlyIds: this.#restrictProxiesTo,
+        refused: record.refused
       });
     } catch (publicOnlyError) {
       this.#throwIfCancelled();
@@ -5013,7 +5084,8 @@ export class Loading extends StateDerivedView {
           onConnecting,
           signal: record.controller.signal,
           ...this.#filmForChoice(),
-          onlyIds: this.#restrictProxiesTo
+          onlyIds: this.#restrictProxiesTo,
+          refused: record.refused
         });
         endLocalRetry({ outcome: "connected" });
       } catch (error) {

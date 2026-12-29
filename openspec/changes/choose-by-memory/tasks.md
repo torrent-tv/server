@@ -11,9 +11,9 @@ Section and test numbers are those of `design.md`.
 
 ## 2. The page goes on after a refusal at registration
 
-- [ ] 2.1 `registerSourceOnProxy` raises `NoCapacityError` (test 5).
-- [ ] 2.2 `otherProxiesFor`, `#moveToAnotherProxy` at registration, `#registerTorrent` and its three callers (tests 6 to 9).
-- [ ] 2.3 The words of the tried-proxy line; `docs/layout.md`.
+- [x] 2.1 `registerSourceOnProxy` raises `NoCapacityError` (test 5).
+- [x] 2.2 `refused` in `chooseBestProxy`, `#leaveProxy`, `#registerTorrent` and its three callers (tests 6 to 9).
+- [x] 2.3 The words of the tried-proxy line; `docs/layout.md`.
 
 ## 3. The choice by memory
 

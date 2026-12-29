@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { NoCapacityError } from "../public/domain/proxy-outcome.js";
 
 test("an older proxy cannot be cached as supporting map playback", async () => {
   const session = new TorrentSession(() => {});
@@ -185,3 +186,38 @@ test("the webseed log line writes only the origin of the URL", async t => {
   assert.ok(line.includes("https://host.example"), line);
   for (const secret of ["user", "secret", "/path", "token"]) assert.ok(!line.includes(secret), `${secret} in: ${line}`);
 });
+
+/** A proxy that answers every registration with `status` and what `json` gives; `posts` counts them. */
+function refusing(status, json) {
+  const transport = { baseUrl: "proxy", connection: {}, posts: 0, fetch: async () => {
+    transport.posts += 1;
+    return { ok: false, status, json };
+  } };
+  return transport;
+}
+
+const failureOf = (session, transport) => session.registerSourceOnProxy(transport).then(
+  () => assert.fail("the registration was accepted"), (error) => error);
+
+test("a registration refused for capacity fails as no capacity and is asked again the next time", async () => {
+  const transport = refusing(409, async () => ({ outcome: "no-capacity", reason: "memory", figures: null }));
+  const session = sessionOf();
+  for (const posts of [1, 2]) {
+    const error = await failureOf(session, transport);
+    assert.ok(error instanceof NoCapacityError, String(error));
+    assert.equal(error.reason, "memory");
+    assert.equal(transport.posts, posts);
+  }
+});
+
+for (const [what, status, json] of [
+  ["409 with another outcome", 409, async () => ({ outcome: "something-else" })],
+  ["409 with no JSON", 409, async () => { throw new SyntaxError("Unexpected token"); }],
+  ["500", 500, async () => ({ outcome: "no-capacity" })]
+]) {
+  test(`a registration answered ${what} fails with its status`, async () => {
+    const error = await failureOf(sessionOf(), refusing(status, json));
+    assert.ok(!(error instanceof NoCapacityError));
+    assert.equal(error.message, `Proxy source registration failed (${status}).`);
+  });
+}

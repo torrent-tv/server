@@ -109,13 +109,13 @@ export function choosePool(candidates) {
 /**
  * The one proxy to connect to.
  *
- * `tried` are proxies this viewer could not connect to on this attempt; they
- * are left out of this choice only. `onlyIds` are the proxies that answered
- * they could sustain this file after another refused it. `current` is the
- * proxy the viewer is connected to already: it is kept whenever it is among
- * the best — holding the film when any proxy with room does — so a page does
- * not reconnect for a difference in load. `move` says the page should leave
- * `current`: another proxy is chosen and it holds the film.
+ * `tried` are proxies this viewer could not connect to on this attempt, or that
+ * refused the torrent; they are left out of this choice only. `onlyIds` are the
+ * proxies that answered they could sustain this file after another refused it.
+ * `current` is the proxy the viewer is connected to already: it is kept whenever
+ * it is among the best — holding the film when any proxy with room does — so a
+ * page does not reconnect for a difference in load. `move` says the page should
+ * leave `current`: another proxy is chosen and it holds the film.
  *
  * @param {Candidate[]} candidates
  * @param {{ tried?: string[], onlyIds?: string[] | null, current?: string | null }} [options]

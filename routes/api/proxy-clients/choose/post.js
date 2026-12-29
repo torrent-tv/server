@@ -7,10 +7,10 @@
  * Answered from the table every proxy keeps current over its tunnel, so nothing
  * is asked of a proxy and nothing is waited for. The page names the film it is
  * about to open by its infohash and is told ONE proxy. When the page cannot
- * connect to the proxy it was given, it asks again with that proxy and the
- * error in `tried` and is given the next. `tried` applies to that request only:
- * one page reporting failures does not take a proxy out of the pool for anybody
- * else.
+ * connect to the proxy it was given, or that proxy refuses the torrent, it asks
+ * again with that proxy and the error in `tried` and is given the next. `tried`
+ * applies to that request only: one page reporting failures does not take a
+ * proxy out of the pool for anybody else.
  *
  * Answers `{ chosen, move, candidates }`: `chosen` is the proxy (`null` when no
  * proxy is left), `move` whether the page should leave `current` for it,
@@ -54,9 +54,10 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
     return reply.code(400).send({ error: `tried must be { id, error } and onlyIds ids, at most ${MAX_IDS} each.` });
   }
   for (const { id, error } of tried) {
-    // Which proxy a viewer could not reach, and why: the only record of a
-    // proxy that is connected to this server and unusable from outside.
-    console.log(`[proxy-choice] a viewer could not connect to proxy ${JSON.stringify(id.slice(0, LOGGED_ID_LENGTH))}: ${JSON.stringify((error ?? "").slice(0, LOGGED_ERROR_LENGTH))}`);
+    // Which proxy a viewer could not use, and why: the only record here of a
+    // proxy that is connected to this server and unusable from outside, or that
+    // refused a torrent.
+    console.log(`[proxy-choice] a viewer could not use proxy ${JSON.stringify(id.slice(0, LOGGED_ID_LENGTH))}: ${JSON.stringify((error ?? "").slice(0, LOGGED_ERROR_LENGTH))}`);
   }
   const select = () => {
     const candidates = proxyCandidates({ clientsStore, tunnelServer, requesterIp: requesterPublicIp(req), infoHash });
