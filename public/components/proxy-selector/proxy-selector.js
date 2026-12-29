@@ -29,9 +29,10 @@ const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
  *
  * The SERVER chooses (torrent-tv/meta#36): it keeps a table of the proxies,
  * which each proxy keeps current over its tunnel, and answers one request with
- * one proxy. The page names the film it is about to open; which films any
- * proxy holds never reaches the page. When a proxy cannot be connected to, the
- * page asks again naming it and the error, and is given the next.
+ * one proxy. The page names the film it is about to open; no answer states
+ * which films a proxy holds, though `move` and the order of `candidates` follow
+ * from it. When a proxy cannot be connected to, or refuses the torrent, the page
+ * asks again naming it and the error, and is given the next.
  */
 export class ProxySelector {
   /**
@@ -106,14 +107,15 @@ export class ProxySelector {
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
    * thrown as it was.
    *
-   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, onlyIds?: string[] | null, signal?: AbortSignal }} [options]
+   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, onlyIds?: string[] | null, refused?: string[], signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
    *   local-address candidates are dropped, so the browser never asks for the
    *   local-network permission (same-LAN connects via router hairpin when
    *   supported). `onConnecting` fires once a proxy is chosen and the WebRTC
    *   connect is about to begin. `infoHash` is the film about to be opened,
    *   when known; `onlyIds` the proxies that said they could sustain it after
-   *   another refused it.
+   *   another refused it; `refused` the proxies that refused its torrent, named
+   *   as tried from the first question.
    * @returns {Promise<WebRtcProxy>} An open, ready-to-use `WebRtcProxy` instance.
    */
   async chooseBestProxy({
@@ -122,10 +124,11 @@ export class ProxySelector {
     onConnecting,
     infoHash = "",
     onlyIds = null,
+    refused = [],
     signal = null
   } = {}) {
     /** @type {Array<{ id: string, error: string }>} */
-    const tried = [];
+    const tried = refused.map((id) => ({ id, error: "no-capacity" }));
     for (;;) {
       const { chosen } = await this.#choose({ infoHash, onlyIds, tried, waitForConnection: true, signal });
       if (!chosen) {

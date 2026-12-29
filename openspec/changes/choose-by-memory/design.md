@@ -72,64 +72,73 @@ stays; the two texts are corrected in this commit.
 The proxy answers `POST /api/sources` with `409` `{ outcome: "no-capacity", reason: "memory", figures: null }`,
 before the body is read or, for the number of files, after it.
 
-**What exists and is used.** `NoCapacityError` (`proxy-outcome.js:188`) with the viewer's text and Retry;
-`#moveToAnotherProxy` (loading:4719), which notes the refuser for this viewing, finds others, releases, limits
-the next connection to them (`#restrictProxiesToPool`) and says `moved`, `no other proxy` or `moved on`. It finds
-others by `can-serve`, which needs the description of a chosen file. At registration there is none, and
-`#mediaInfoForOffer` may still be that of the film before. Only that step differs.
+**What exists and is used.** `NoCapacityError` (`proxy-outcome.js:188`) with the viewer's text and Retry, and the loop of
+`chooseBestProxy`: it asks the server for a proxy, names in `tried` those it could not use, and goes on to the next one until
+none is left. A proxy that refused the torrent is one more that could not be used, so it only has to stand in `tried` from the
+start. The page then restricts itself to nobody, and each proxy of the pool gets its turn, a less preferred one too, while
+the one that cannot be connected to is not on the viewer's own network: at such a proxy `chooseBestProxy` throws and the
+search stops (below).
 
 1. `torrent-session.js`, `registerSourceOnProxy`: a `409` whose JSON body says `outcome: "no-capacity"` is
    thrown as `new NoCapacityError(body)`, as at line 1607. Every other failure keeps its error.
-2. Selector, new: the other proxies for a film none of them has been asked about.
-
-   ```js
-   async otherProxiesFor({ refused, ...film }) {
-     try {
-       const tried = refused.map((id) => ({ id, error: "no-capacity" }));
-       const { candidates } = await this.#choose({ ...film, tried, process: "A16" });
-       return candidates.map(({ id }) => id);
-     } catch {
-       // silent-ok: an unanswered question is the same as nobody being able to help, and the viewer is told that.
-       return [];
-     }
-   }
-   ```
-
-3. `#moveToAnotherProxy(refusal, { outsideTask, atRegistration = false })`: with `atRegistration` the ids come
-   from `otherProxiesFor({ ...this.#filmForChoice(), refused: [...this.#refusedProxiesForThisOpen] })`, otherwise from
-   `#proxiesThatCanServe` as today. The rest of the method is unchanged.
+2. Selector, `chooseBestProxy({ ..., refused = [] })`: `tried` starts as `refused.map((id) => ({ id, error: "no-capacity" }))`.
+   `onlyIds` is sent as before.
+3. Loading: `#acquireTransport({ onConnecting, refused = [] })` keeps `refused` in the record of the attempt, and
+   `#connectTransport` hands it to both of its questions. A caller that joins an attempt in flight changes nothing of it.
+   The lines that close the connection in hand stand twice today (`#useProxyThatHoldsTheFilm`, `#restrictProxiesToPool`);
+   they become `#leaveProxy()`, used by both and by 4.
 4. Loading, new, the one way an opening registers its torrent:
 
    ```js
    async #registerTorrent({ onConnecting } = {}) {
-     let moved = false;
+     const epoch = this.#playbackEpoch;
+     let refusal = null;
      for (;;) {
-       const transport = await this.#acquireTransport({ onConnecting });
-       this.#throwIfCancelled();
+       let transport;
+       try {
+         transport = await this.#acquireTransport({ onConnecting, refused: refusal ? [...this.#refusedProxiesForThisOpen] : [] });
+       } catch (error) {
+         this.#throwIfCancelled(epoch);
+         if (!refusal || error?.name === "AbortError") throw error;
+         break;
+       }
+       this.#throwIfCancelled(epoch);
        if (!transport) throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
+       const asked = this.#proxy?.proxyId;
        try {
          const sourceKey = await this.#session.registerSourceOnProxy(transport);
-         if (moved) this.#restrictProxiesTo = null;
+         this.#throwIfCancelled(epoch);
          return { transport, sourceKey };
        } catch (error) {
          if (error?.outcome !== "no-capacity") throw error;
-         const result = await this.#moveToAnotherProxy(error, { atRegistration: true });
-         this.#throwIfCancelled();
-         if (result !== "moved") {
-           if (moved) this.#restrictProxiesTo = null;
-           // Retry reads the torrent again: no file has been chosen that it could resume.
-           if (this.#sourceFlowHasNoFile()) this.#resumeState = { restartSource: this.#sourceFlow };
-           throw error;
-         }
-         moved = true;
+         this.#throwIfCancelled(epoch);
+         const again = refusal !== null && this.#refusedProxiesForThisOpen.has(asked);
+         refusal = error;
+         if (!asked || again) break;
+         this.#refusedProxiesForThisOpen.add(asked);
+         this.#leaveProxy();
        }
      }
+     // Retry reads the torrent again: no file has been chosen that it could resume.
+     if (this.#sourceFlowHasNoFile()) this.#resumeState = { restartSource: this.#sourceFlow };
+     throw refusal;
    }
    ```
 
-   It ends: each turn adds one proxy to the refused, and the refused are left out of the next question. The
-   restriction it set itself is dropped at the end, so that a Retry chooses among all proxies; one set by `can-serve`
-   stays until the plan is accepted.
+   It ends: each turn adds one proxy to the refused, and a proxy that is given again ends it.
+   An opening that a newer one has replaced is cancelled by its own epoch and changes nothing of the newer one.
+   `#throwIfCancelled(epoch)` also runs after a registration that succeeded: without it an opening that was replaced
+   or cancelled meanwhile returns normally, and its flow sets `#activeSourceKey` over that of the newer one.
+   After a refusal, a failure to connect to any other proxy ends with the refusal, whatever the failure: none left
+   (`NO_PROXY_AVAILABLE`), or one on the viewer's own network that cannot be reached, whose error `chooseBestProxy` throws as
+   it is. The viewer then has the text for no capacity and Retry. The same failure with no refusal before it stays as it was,
+   and so does any other failure of a registration, also on the second proxy.
+   A restriction set from `can-serve` is not touched by the registration, and a proxy outside it is not asked. It holds for
+   the viewing it was set in: `#beginPlaybackAttempt` empties `#restrictProxiesTo` where it empties
+   `#refusedProxiesForThisOpen`, and a move to another proxy (`keepRefusedProxies`) keeps both. Without this a refusal by
+   the only proxy of the restriction would have every later film and every Retry ask that proxy alone until a reload.
+   `#moveToAnotherProxy` is not used and not changed: it finds proxies for a described file.
+   In `#playVideoFile` the status after the registration is "fetching metadata", not "connecting".
    Without `restartSource` the Retry button would do nothing: `#onRetryPlayback` (loading:6491) returns when
    there is no resume state.
 5. Its callers:
@@ -147,7 +156,7 @@ others by `can-serve`, which needs the description of a chosen file. At registra
 
 **What the viewer sees.** With another proxy: the opening goes on, one connection longer. With none:
 "This proxy doesn't currently have enough capacity to prepare this video. Press Retry in a moment."
-Nothing is closed by the move itself then, and Retry starts with no proxy refused.
+The connection to a refuser is closed when it refuses, the only proxy's too; Retry connects anew and starts with no proxy refused.
 
 ## Commit 3: the choice by memory
 
@@ -283,24 +292,26 @@ earlier tunnel was taken is seen by the entry being there); the fixture of `prox
 5. `source-registration-contract.test.js`: `409` with the three fields is a `NoCapacityError` with `reason`
    `memory`; `409` with another outcome, with no JSON, and `500` keep today's error; nothing is recorded as registered, so
    the next call asks again.
-6. New `registration-moves-on.test.js` (the harness of `opening-player-failure.test.js` with `withPageMembers`; cut out:
-   `#registerTorrent`, `#moveToAnotherProxy`, `#restrictProxiesToPool`, `#sourceFlowHasNoFile`; fakes: the session,
-   `#acquireTransport`, the selector):
+6. `registration-moves-on.test.js`, over the real `ProxySelector` (its `#connect` answered by the test) and the real
+   `chooseProxy`, so that the pool is narrowed as the server narrows it:
    - the first refuses and the second takes: the result is the second's transport and key, the first's connection is
-     closed, `can-serve` is not asked, and the restriction is gone;
-   - two refuse and the third takes: the second question names both;
-   - every proxy refuses: the `NoCapacityError` is thrown, each was asked once, the move closes no connection, the
-     restriction is gone, and the resume state holds the source flow; with a chosen file it does not;
-   - another error is thrown at once and nothing is asked;
-   - cancelled while the server is asked: an `AbortError`, and no connection is closed;
-   - `#mediaInfoForOffer` of an earlier film changes nothing.
+     closed, the question names it in `tried` with `no-capacity`, and `can-serve` is not asked;
+   - A refuses, B, preferred for the film it holds, cannot be connected to: C is asked and takes;
+   - two refuse and the third takes; every proxy refuses: each was asked once, the refusal is thrown, the resume state holds
+     the source flow, with a chosen file it does not;
+   - after a refusal the only other proxy, on the viewer's network, cannot be reached: the refusal with Retry; without a
+     refusal before it the connection's own error;
+   - a restriction from `can-serve` is there unchanged after a refusal, and nobody outside it is asked;
+   - another failure of a registration is thrown at once, on the first proxy and on the second;
+   - cancelled, or replaced by a newer opening, while the next connection is made: an `AbortError`, nothing of the newer changes;
+   - a proxy given again ends it.
 7. The same file, over `#processPlayback` and `#processMagnetPlayback`, each with a refusing and a taking proxy: the
    files are asked of the taking one; with only the refusing one the failure shown is the text of `NoCapacityError` with
    `canRetry: true`, and Retry runs the flow again.
 8. Over `#playVideoFile` up to the plan: refused after a move to a proxy that has not seen the torrent, the next one
    gets the registration and the plan; with none, `proxyCannotKeepUp` with Retry of that file and position.
-9. `proxy-selector.test.js`: `otherProxiesFor` sends the refused in `tried` with `no-capacity` and the infohash, and
-   gives the ids of `candidates`; `[]` when the request fails.
+9. `proxy-selector.test.js`: `chooseBestProxy` with `refused` names them in the first question with `no-capacity`, adds
+   those it could not connect to, and keeps `onlyIds`; without it the first question has no `tried`.
 
 Changed: `log-line-values.test.js` (the words of the line, twice).
 
@@ -324,4 +335,4 @@ Changed: `log-line-values.test.js` (the words of the line, twice).
     three questions, and is absent for a magnet link.
 
 Mutations worth a check: `<` for `<=` (10), `||` for `&&` in `refusesTorrent` (10), the memory step moved after the film held
-(10), the second half of `move` dropped (11), `restartSource` not set (6), the refused not sent (6, 9).
+(10), the second half of `move` dropped (11), `restartSource` not set (6), the refused not sent (6, 9), the connection not left (6), the end at a proxy given again dropped (6).

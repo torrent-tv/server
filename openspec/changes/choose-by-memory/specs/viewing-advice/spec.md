@@ -5,8 +5,8 @@
 ### Requirement: The page takes a torrent to the next proxy when one refuses it
 
 A `409` answer to `POST /api/sources` whose body says `outcome: "no-capacity"` SHALL be raised as `NoCapacityError`. An
-opening SHALL then note the refuser for this viewing, ask the server for the others with every refuser named, and
-register the torrent with one of them, until one takes it or none is left. With none left the viewer SHALL see the
+opening SHALL then note the refuser for this viewing, leave it, ask the server for a proxy with every refuser named
+as tried, and register the torrent with that one, until one takes it or none is left. With none left the viewer SHALL see the
 existing text for no capacity, with a Retry that opens the same again.
 
 #### Scenario: Another proxy takes it
@@ -25,6 +25,29 @@ existing text for no capacity, with a Retry that opens the same again.
 #### Scenario: The viewer leaves meanwhile
 - **WHEN** the opening is cancelled while the server is asked for another proxy
 - **THEN** no further proxy is asked and no error is shown
+
+#### Scenario: A newer opening
+- **WHEN** another opening replaces this one while it connects, registers or asks for another proxy
+- **THEN** it ends with no error shown, and the proxies, the restriction and the Retry of the newer one are unchanged
+
+#### Scenario: No other proxy can be connected to
+- **WHEN** a proxy refuses the registration and none of the others can be connected to
+- **THEN** the viewer sees that there is not enough capacity now, with Retry
+- **AND** the same connection failure with no refusal before it is shown as before
+
+#### Scenario: The next proxy cannot be connected to
+- **GIVEN** three proxies, of which the server prefers the second for this film, and the second not on the viewer's own network
+- **WHEN** the first refuses the registration and the second cannot be connected to
+- **THEN** the torrent is registered with the third
+
+#### Scenario: A restriction to proxies that can serve a described file
+- **WHEN** a registration is refused while the page is restricted to them
+- **THEN** no proxy outside them is asked
+- **AND** the restriction holds for this viewing only: a later film or a Retry is asked of the whole pool, while a move to another proxy keeps it
+
+#### Scenario: A chosen file that moved
+- **WHEN** its registration moved to another proxy
+- **THEN** the status after it says that the file's metadata is fetched, not that a proxy is being connected to
 
 #### Scenario: Another failure
 - **WHEN** a registration fails in any other way

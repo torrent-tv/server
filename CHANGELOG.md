@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.11
+
+### Patch Changes
+
+- When a proxy has no memory for a torrent, the film opens on another one.
+
 ## 0.70.10
 
 ### Patch Changes

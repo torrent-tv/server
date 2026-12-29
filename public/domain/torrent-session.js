@@ -1348,6 +1348,8 @@ export class TorrentSession {
   }
 
   /**
+   * Rejects with `NoCapacityError` when the proxy refuses the torrent for want of memory.
+   *
    * @param {import("./proxy-transport.js").ProxyTransport} transport
    * @returns {Promise<string>} sourceKey
    */
@@ -1378,6 +1380,8 @@ export class TorrentSession {
       })
     });
     if (!response.ok) {
+      const refusal = response.status === 409 ? await response.json().catch(() => null) : null;
+      if (refusal?.outcome === "no-capacity") throw new NoCapacityError(refusal);
       throw new Error(`Proxy source registration failed (${response.status}).`);
     }
 

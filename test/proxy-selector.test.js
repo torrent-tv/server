@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ProxySelector } from "../public/components/proxy-selector/proxy-selector.js";
+import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 
 const BOUND = { timeout: 5_000 };
 
@@ -72,3 +73,34 @@ for (const [what, answer, ok] of [
     assert.equal(await idToMoveTo(t, answer, ok), "");
   });
 }
+
+const FILM = "a".repeat(40);
+
+/** The bodies of the questions of one `chooseBestProxy` over a server whose first proxy cannot be connected to. */
+async function questionsOf(t, about) {
+  const bodies = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ chosen: bodies.length === 1 ? chosenProxy : null, move: false, candidates: [] }) };
+  });
+  t.mock.method(WebRtcProxy.prototype, "connect", async () => { throw new Error("no connection in the test"); });
+  t.mock.method(WebRtcProxy.prototype, "close", () => {});
+  t.mock.method(console, "warn", () => {});
+  await assert.rejects(new ProxySelector().chooseBestProxy(about), { code: "NO_PROXY_AVAILABLE" });
+  return bodies;
+}
+
+test("the proxies that refused the film stand in tried from the first question, before those that could not be connected to",
+  { ...BOUND }, async (t) => {
+    const refused = [{ id: "proxy-8", error: "no-capacity" }, { id: "proxy-9", error: "no-capacity" }];
+    const bodies = await questionsOf(t, { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], refused: ["proxy-8", "proxy-9"] });
+    assert.deepEqual(bodies.map(({ infoHash, onlyIds, tried }) => ({ infoHash, onlyIds, tried })), [
+      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: refused },
+      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: [...refused, { id: "proxy-1", error: "no connection in the test" }] }
+    ]);
+  });
+
+test("with no refusal the first question has no tried", { ...BOUND }, async (t) => {
+  const [first] = await questionsOf(t, { infoHash: FILM });
+  assert.equal("tried" in first, false);
+});

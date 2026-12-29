@@ -114,7 +114,14 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   opened again at the position it stands at, with every proxy that refused
   left out. With no other proxy that can serve it, or while the file cannot be
   opened again (a rebuild or a playback task is running), the wait goes on
-  asking.
+  asking. A proxy that answers the registration of the torrent
+  (`POST /api/sources`) with the same `409` is left too (`#registerTorrent`):
+  no file is described yet that the proxies could be asked about, so the
+  server is asked for a proxy with every refuser named in `tried`, and the
+  opening goes on with that one, or with the next when that one cannot be
+  connected to and is not on the viewer's own network. When that search ends
+  with no connection, the viewer is told that there is not enough capacity now,
+  and Retry opens the same again.
 
 ## Subtitles and track menus
 
