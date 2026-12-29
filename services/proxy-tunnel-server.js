@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import { createDropLog, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
+import { createActualTrace, createDropLog, isOpeningId, OPENING_MAX_OPERATIONS, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { loggedProxyId } from "../utils/proxy-id.js";
 import { createMessageHandling, isObject, isText, optional, wrongField } from "./websocket-messages.js";
 
@@ -150,6 +150,7 @@ export function createTunnelDropLog(proxyId) {
  *   every entry whose proxy `isKnown` does not accept, and returns the rest.
  * @property {(proxyId: string) => boolean} isConnected
  *   Return true when the proxy has an open tunnel connection.
+ * @property {(socket: import("ws").WebSocket) => void} retireOpeningSignals
  * @property {(handler: (sessionId: string, signal: WebRtcSignal) => void) => void} setSignalHandler
  *   Wire up the callback that receives WebRTC signals from proxies.
  *   Called once during server bootstrap.
@@ -166,7 +167,7 @@ export function createTunnelDropLog(proxyId) {
  * @property {(proxyId: string, mediaInfo: object, timeoutMs?: number) => Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>} requestCanServe
  *   Ask a proxy whether it could sustain a file it is only told about. Rejects
  *   when the time runs out or the connection it was asked on closes.
- * @property {(proxyId: string, sessionId: string, signal: WebRtcSignal) => boolean} sendSignal
+ * @property {(proxyId: string, sessionId: string, signal: WebRtcSignal, browser?: import("ws").WebSocket) => boolean} sendSignal
  *   Forward a WebRTC signal from the browser to a proxy. Returns `true` when it
  *   was sent and `false` when the proxy has no open tunnel; nothing is kept then.
  * @property {(proxyId: string, listener: () => void) => (() => void) | null} whenConnected
@@ -201,6 +202,50 @@ export function createProxyTunnelServer() {
   const source = sourceOf("servers", randomUUID());
   /** @type {Map<string, import("ws").WebSocket>} */
   const connections = new Map();
+  // Created only after an opted-in offer reaches an open tunnel.
+  let openingSignals;
+
+  function forgetOpeningSignal(link, flow) {
+    openingSignals.flows.delete(link);
+    const byRole = openingSignals.sessions.get(flow.sessionId);
+    if (byRole?.get(flow.connectionId) !== link) return;
+    byRole.delete(flow.connectionId);
+    if (!byRole.size) openingSignals.sessions.delete(flow.sessionId);
+  }
+
+  function retireOpeningSignals(socket) {
+    if (!openingSignals?.touched.has(socket)) return;
+    for (const [link, flow] of openingSignals.flows) {
+      if (flow.browser !== socket && flow.tunnel !== socket) continue;
+      forgetOpeningSignal(link, flow);
+      openingSignals.stream.write("opening-witness", { row: "Signal", resource: flow.resource, link, phase: "reject", reason: "stale-result" });
+    }
+  }
+
+  function openingAnswer(sessionId, signal, proxyId, tunnel) {
+    const hasCarrier = Object.hasOwn(signal, "openingTraceId");
+    let product = signal;
+    if (hasCarrier) {
+      const { openingTraceId: _untrusted, ...ordinary } = signal;
+      product = ordinary;
+    }
+    if (!openingSignals?.flows.size || signal.type !== "answer") return product;
+    const { flows, sessions, stream } = openingSignals;
+    const openingTraceId = signal.openingTraceId;
+    const flow = isOpeningId(openingTraceId) ? flows.get(openingTraceId) : undefined;
+    if (flow && flow.sessionId === sessionId && flow.tunnel === tunnel && connections.get(proxyId) === tunnel &&
+        flow.browser.readyState === 1 && flow.connectionId === signal.connectionId) {
+      forgetOpeningSignal(openingTraceId, flow);
+      stream.write("opening-witness", { row: "Signal", resource: flow.resource, link: openingTraceId, phase: "signal-answer" });
+      return { ...product, openingTraceId };
+    }
+    const pendingLink = sessions.get(sessionId)?.get(signal.connectionId);
+    if (pendingLink !== undefined) {
+      stream.write("opening-witness", { row: "Signal", resource: flows.get(pendingLink).resource,
+        link: pendingLink, phase: "reject", reason: "ambiguous-signal" });
+    }
+    return product;
+  }
   /**
    * What each connected proxy last said about itself: its load and free
    * memory, its room for one more encode, the largest torrent it takes, and
@@ -396,7 +441,7 @@ export function createProxyTunnelServer() {
 
     // WebRTC signalling: forward proxy → browser via signal hub.
     if (message.type === "signal") {
-      onSignalFromProxy?.(message.sessionId, message.signal);
+      onSignalFromProxy?.(message.sessionId, openingAnswer(message.sessionId, message.signal, proxyId, socket));
     }
   }
 
@@ -423,6 +468,7 @@ export function createProxyTunnelServer() {
       if (previousOpen) {
         const stateOf = (isVerified) => (isVerified ? "key proved" : "no proof");
         console.log(`[tunnel] Proxy ${loggedProxyId(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
+        retireOpeningSignals(previousSocket);
         previousSocket.close(1000, "replaced");
       }
       departures.delete(proxyId);
@@ -450,6 +496,7 @@ export function createProxyTunnelServer() {
         }
       });
       socket.on("close", (code, reason) => {
+        retireOpeningSignals(socket);
         for (const [requestId, pending] of pendingCanServeRequests) {
           if (pending.socket === socket) {
             pendingCanServeRequests.delete(requestId);
@@ -647,13 +694,56 @@ export function createProxyTunnelServer() {
      * @param {string} proxyId
      * @param {string} sessionId
      * @param {object} signal
+     * @param {import("ws").WebSocket} [browser] opted-in browser socket for an offer
      * @returns {boolean} `true` when it was sent, `false` when the proxy has no
      *   open tunnel and nothing was kept.
      */
-    sendSignal(proxyId, sessionId, signal) {
+    retireOpeningSignals,
+
+    sendSignal(proxyId, sessionId, signal, browser) {
+      // The hub validates and binds an offer to its browser session before
+      // calling here. Replacing it retires the prior role's diagnostic lease
+      // even when the new offer is untraced or cannot reach its tunnel.
+      if (openingSignals && signal.type === "offer") {
+        const { flows, sessions, stream } = openingSignals;
+        const previous = sessions.get(sessionId)?.get(signal.connectionId);
+        if (previous !== undefined) {
+          const flow = flows.get(previous);
+          forgetOpeningSignal(previous, flow);
+          stream.write("opening-witness", { row: "Signal", resource: flow.resource, link: previous,
+            phase: "reject", reason: "stale-result" });
+        }
+      }
       const socket = connections.get(proxyId);
       if (!socket || socket.readyState !== 1 /* OPEN */) return false;
-      socket.send(JSON.stringify({ type: "signal", sessionId, signal }));
+      if (!browser) {
+        socket.send(JSON.stringify({ type: "signal", sessionId, signal }));
+        return true;
+      }
+      openingSignals ??= {
+        flows: new Map(),
+        sessions: new Map(),
+        aliases: new WeakMap(),
+        touched: new WeakSet(),
+        stream: createActualTrace({ producer: "relay", emit: record => console.debug(`[actual-action-trace] ${JSON.stringify(record)}`) })
+      };
+      const { stream, flows, sessions, aliases, touched } = openingSignals;
+      if (flows.size >= OPENING_MAX_OPERATIONS) {
+        stream.write("loss", { reason: "overflow", count: 1 });
+        socket.send(JSON.stringify({ type: "signal", sessionId, signal }));
+        return true;
+      }
+      const link = randomUUID();
+      const resource = aliases.get(browser) ?? randomUUID();
+      aliases.set(browser, resource);
+      touched.add(browser);
+      touched.add(socket);
+      socket.send(JSON.stringify({ type: "signal", sessionId, signal: { ...signal, openingTraceId: link } }));
+      flows.set(link, { browser, tunnel: socket, sessionId, resource, connectionId: signal.connectionId });
+      const byRole = sessions.get(sessionId) ?? new Map();
+      byRole.set(signal.connectionId, link);
+      sessions.set(sessionId, byRole);
+      stream.write("opening-witness", { row: "Signal", resource, link, phase: "signal-forward" });
       return true;
     }
   };

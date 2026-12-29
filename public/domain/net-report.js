@@ -418,19 +418,23 @@ export function stopNetReporter() {
  * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<void>}
  */
-export async function measureLink(transport, { signal } = {}) {
+export async function measureLink(transport, { signal, opening, openingResource } = {}) {
   let bytes = FIRST_PROBE_BYTES;
   let measurable = 0;
   for (let ask = 0; ask < 8 && bytes !== null; ask += 1) {
     const startedAt = performance.now();
+    const observed = opening?.op("A2.5", { resource: openingResource, role: "competing", demand: null });
+    observed?.work("bytes", { provenance: "measured", total: bytes, reason: "workload-unknown" });
     let received = 0;
     let ms = 0;
     try {
       if (signal?.aborted) {
+        observed?.end("cancelled");
         return;
       }
       const response = await transport.fetch(`/api/link-probe?bytes=${bytes}`, { signal });
       if (response?.ok === false) {
+        observed?.end("failed", "unsupported");
         return; // a proxy one release behind has no such route
       }
       received = await asBytes(response);
@@ -443,14 +447,18 @@ export async function measureLink(transport, { signal } = {}) {
           ? /** @type {{ transferMs: number }} */ (response).transferMs
           : performance.now() - startedAt;
     } catch {
+      observed?.end("failed", "connect-failed");
       // silent-ok: a proxy one release behind has no such route and a channel
       // that is not up cannot be measured. Both mean the same thing — no
       // figure — and the estimate fills from segments as it always did.
       return;
     }
     if (received <= 0 || signal?.aborted) {
+      observed?.end(signal?.aborted ? "cancelled" : "failed", "invalid-result");
       return;
     }
+    observed?.work("bytes", { provenance: "measured", done: received, reason: "workload-unknown" });
+    observed?.end("success");
     recordNetSample(received, ms, transport);
     if (ms >= MIN_SAMPLE_MS) {
       measurable += 1;

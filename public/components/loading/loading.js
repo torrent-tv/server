@@ -366,6 +366,18 @@ export class Loading extends StateDerivedView {
   /** @type {string} Proxy source currently supplying the active file. */
   #activeSourceKey = "";
   /** Ends the separately timed wait for a viewer to choose a file. */
+  #openingFilesRetry;
+  #openingTransport;
+  #openingSource;
+  #openingContents;
+  #openingHolder;
+  #openingHolderPending;
+  #openingCapacity;
+  #openingPrerequisites;
+  #openingPlanWait;
+  #openingPlaylistChoice;
+  #openingHolderMove;
+  #openingPoolMove;
   #playlistChoiceEnd = null;
   /** @type {number} Invalidates late sidecar metadata responses after a file switch. */
   #audioMetadataRefreshSeq = 0;
@@ -2585,11 +2597,15 @@ export class Loading extends StateDerivedView {
    * file is chosen can run it again over a new connection.
    *
    * @param {() => Promise<void>} flow
+   * @param {(() => void)} [onOpeningRestart] - Observation at the accepted task entry.
    * @returns {Promise<void>}
    */
-  #startSourceFlow(flow) {
+  #startSourceFlow(flow, onOpeningRestart) {
     this.#sourceFlow = flow;
-    return this.#runPlaybackTask(() => this.#runSourceFlow(flow));
+    return this.#runPlaybackTask(() => {
+      onOpeningRestart?.();
+      return this.#runSourceFlow(flow);
+    });
   }
 
   /**
@@ -2636,6 +2652,7 @@ export class Loading extends StateDerivedView {
     }, () => {
       if (traceId && waitTrace.current?.wait === traceId) waitTrace.event("preparation-reset");
       this.#cancelRequested = true;
+      this.#retireOpeningWaits();
       this.#suspendFrameAttempt();
       this.#playbackEpoch += 1;
       this.#qualityPreparation?.abort();
@@ -2759,7 +2776,45 @@ export class Loading extends StateDerivedView {
   };
 
   /** Forget source preferences and publish empty source facts to their owners. */
+  #retireOpeningWaits() {
+    this.#openingPlaylistChoice?.end("cancelled");
+    this.#openingPlaylistChoice = undefined;
+    this.#finishOpeningFilesRetry(this.#openingFilesRetry, "cancelled", "stale-result");
+    this.#openingHolderMove?.end("cancelled");
+    this.#openingHolderMove = undefined;
+    this.#openingHolderPending = undefined;
+    this.#openingPoolMove?.end("cancelled");
+    this.#openingPoolMove = undefined;
+    this.#openingPlanWait?.operation.end("cancelled", "stale-result");
+    this.#openingPlanWait = undefined;
+  }
+
+  #finishOpeningFilesRetry(operation, outcome, reason) {
+    // A woken retry is still the actual pending operation until its request
+    // settles, or the playback owning it is retired. A late old continuation
+    // must not finish the newer retry, or emit a second terminal record.
+    if (!operation || this.#openingFilesRetry !== operation) return;
+    this.#openingFilesRetry = undefined;
+    operation.retry(outcome === "cancelled" ? "discard" : "end", reason, { outcome });
+    operation.end(outcome, outcome === "failed" || outcome === "cancelled" ? reason : undefined);
+  }
+
+  #clearOpeningPrerequisite(row) {
+    const operation = this.#openingPrerequisites?.get(row);
+    operation?.end("superseded", "stale-result");
+    this.#openingPrerequisites?.delete(row);
+  }
+
+  #retireOpeningPrerequisites() {
+    if (!this.#openingPrerequisites) return;
+    for (const row of this.#openingPrerequisites.keys()) this.#clearOpeningPrerequisite(row);
+  }
+
   #resetSourceState() {
+    this.#retireOpeningWaits();
+    this.#retireOpeningPrerequisites();
+    this.#openingSource?.owner.retire();
+    this.#openingSource = this.#openingContents = this.#openingHolder = this.#openingHolderPending = this.#openingCapacity = undefined;
     this.#retryFrame = null;
     this.#pendingChoiceStartedAt = null;
     this.#closeViewing();
@@ -2800,6 +2855,13 @@ export class Loading extends StateDerivedView {
     this.#playbackTasks.invalidate();
     this.#chapters.clear();
     this.#cancelRequested = true;
+    this.#retireOpeningWaits();
+    this.#retireOpeningPrerequisites();
+    if (options.keepSource !== true) {
+      this.#openingSource?.owner.retire();
+      this.#openingSource = this.#openingContents = this.#openingHolder = this.#openingHolderPending =
+        this.#openingCapacity = undefined;
+    }
     this.#playbackEpoch += 1;
     this.#seekPosition.reset();
     this.#seekEventPosition = null;
@@ -2828,6 +2890,8 @@ export class Loading extends StateDerivedView {
       this.#proxy.close();
       this.#proxy = null;
       this.#transport = null;
+      this.#openingTransport?.owner?.retire();
+      this.#openingTransport = undefined;
     }
     if (this.#videoElement instanceof HTMLVideoElement) {
       pauseWithoutIntent(this.#videoElement);
@@ -2853,7 +2917,8 @@ export class Loading extends StateDerivedView {
 
     this.#viewing.onConnectionFailed = (connection, reason) => { connection.lose(reason); };
     this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
-    waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null }));
+    waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null,
+      generation: this.#playbackEpoch }));
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
@@ -3091,6 +3156,7 @@ export class Loading extends StateDerivedView {
     this.#playbackTasks.invalidate();
     this.#logEvt("loading cancelled by user");
     this.#cancelRequested = true;
+    this.#retireOpeningWaits();
     // A connect in flight is part of this attempt and dies with it. Left in
     // place it would be handed to whoever asks next, and fail them with this
     // cancellation.
@@ -3160,11 +3226,16 @@ export class Loading extends StateDerivedView {
       this.#subtitlePlayback.clear();
       this.#session.clear();
       this.#chapters.clear();
+      const opening = waitTrace.opening;
+      const owner = opening?.inputOwner(meta);
+      const install = opening?.op("A1", { resource: owner?.resource });
       const parsed = waitTrace.run("A1.source-details", () => this.#session.openParsedTorrentDetails({
         fileName: file.name,
         torrentBytes,
         meta
       }));
+      install?.end("success");
+      if (owner) this.#openingSource = { owner, current: this.#session.current };
       if (parsed.files.length === 1 || Number.isSafeInteger(payload?.fileIndex)) {
         const fileIndex = Number.isSafeInteger(payload?.fileIndex)
           ? payload.fileIndex : (Number.isSafeInteger(parsed.files[0]?.index) ? parsed.files[0].index : 0);
@@ -3254,6 +3325,7 @@ export class Loading extends StateDerivedView {
       }
       if (videoCount > 1 && this.#sharedVideoFileIndex() == null) {
         this.#playlistChoiceEnd = waitTrace.open("A7.playlist-choice", { process: "A7", videoCount });
+        this.#openingPlaylistChoice = waitTrace.opening?.op("A7", { role: "external" });
       }
       // Start the torrent NOW, before the viewer has picked an episode. None of
       // what a cold torrent must do first depends on which file is wanted:
@@ -3274,6 +3346,7 @@ export class Loading extends StateDerivedView {
         this.#pendingFileIndex = null;
         await this.#playVideoFile(sharedVideoFileIndex);
       } else {
+        this.#openingPlaylistChoice ??= waitTrace.opening?.op("A7", { role: "external" });
         this.setStatus(Loading.MESSAGES.chooseVideoFile);
         document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOICE_READY));
         document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.OPEN_PLAYLIST));
@@ -3434,27 +3507,46 @@ export class Loading extends StateDerivedView {
     const asked = `${selection}:${fileIndex}`;
     if (this.#fingerprintsAsked.has(asked)) return;
     this.#fingerprintsAsked.add(asked);
+    const opening = waitTrace.opening;
+    const capture = opening?.capture();
+    const competing = opening?.op("A13", { role: "competing", statement: "fingerprint", demand: capture });
     try {
       for (;;) {
-        if (selection !== this.#mediaSelection) return;
+        if (selection !== this.#mediaSelection) {
+          competing?.end("cancelled", "stale-result");
+          return;
+        }
         const response = await transport.fetch(
           `/api/sources/${encodeURIComponent(sourceKey)}/files/${fileIndex}/fingerprint`,
           { signal: this.#session.abortController.signal, timeoutMs: 0 }
         );
-        if (selection !== this.#mediaSelection) return;
+        if (selection !== this.#mediaSelection) {
+          competing?.end("cancelled", "stale-result");
+          return;
+        }
         if (response.status === 200) {
           const fingerprint = await response.json();
-          if (/^[0-9a-f]{16}$/u.test(fingerprint?.hash) && Number.isInteger(fingerprint?.size)) {
+          const valid = /^[0-9a-f]{16}$/u.test(fingerprint?.hash) && Number.isInteger(fingerprint?.size);
+          if (competing) {
+            const current = selection === this.#mediaSelection && opening.isCurrent(capture);
+            competing.end(!current ? "cancelled" : valid ? "success" : "failed",
+              !current ? "stale-result" : valid ? undefined : "invalid-result");
+          }
+          if (valid) {
             document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.FINGERPRINT, {
               detail: { selection, fileIndex, fingerprint: { hash: fingerprint.hash, size: fingerprint.size } }
             }));
           }
           return;
         }
-        if (response.status !== 202) return;
+        if (response.status !== 202) {
+          competing?.end("failed", "invalid-result");
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, 2_000));
       }
     } catch (error) {
+      competing?.end(this.#isAbortError(error) ? "cancelled" : "failed");
       if (!this.#isAbortError(error)) this.#logEvt(`file hash unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -3478,6 +3570,9 @@ export class Loading extends StateDerivedView {
     const asked = `${selection}:${fileIndex}`;
     if (this.#containerAsked.has(asked)) return;
     this.#containerAsked.add(asked);
+    const opening = waitTrace.opening;
+    const capture = opening?.capture();
+    const competing = opening?.op("A13", { role: "competing", statement: "metadata", demand: capture });
     const ask = async (path) => {
       for (;;) {
         if (selection !== this.#mediaSelection) return null;
@@ -3491,7 +3586,14 @@ export class Loading extends StateDerivedView {
     try {
       const response = await ask("container-metadata");
       const container = response ? await response.json() : null;
-      if (!container || typeof container !== "object") return;
+      if (!container || typeof container !== "object") {
+        competing?.end(selection !== this.#mediaSelection ? "cancelled" : "failed", "invalid-result");
+        return;
+      }
+      if (competing) {
+        const current = selection === this.#mediaSelection && opening.isCurrent(capture);
+        competing.end(current ? "success" : "cancelled", current ? undefined : "stale-result");
+      }
       document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CONTAINER, { detail: { selection, fileIndex, container } }));
       if (!container.cover) return;
       const image = await ask("cover");
@@ -3500,6 +3602,7 @@ export class Loading extends StateDerivedView {
       const cover = new Blob([await image.arrayBuffer()], { type });
       document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CONTAINER_COVER, { detail: { selection, fileIndex, cover } }));
     } catch (error) {
+      competing?.end(this.#isAbortError(error) ? "cancelled" : "failed");
       if (!this.#isAbortError(error)) this.#logEvt(`container metadata unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -3553,6 +3656,21 @@ export class Loading extends StateDerivedView {
    * @throws {Error} When the answer carries no statement of what is in the torrent.
    */
   async #askWhatIsInTheTorrent(transport, sourceKey, whileWaiting) {
+    const opening = waitTrace.opening;
+    const demand = opening?.capture();
+    const isMagnet = this.#session.current?.sourceType === "magnet";
+    if (isMagnet && opening) {
+      if (this.#openingSource?.owner) {
+        opening.branch("A3", "route-not-used", demand, this.#openingSource.owner.resource);
+      }
+      this.#observeOpeningCut(opening, demand, { metadataPending: true });
+    }
+    this.#clearOpeningPrerequisite("A6");
+    let retry;
+    let previous;
+    const openingEpoch = opening ? this.#playbackEpoch : undefined;
+    const controller = opening ? this.#session.abortController : undefined;
+    const originalSource = opening ? this.#session.current : undefined;
     for (;;) {
       this.#throwIfCancelled();
       const query = new URLSearchParams({ consumerId: this.#session.consumerId });
@@ -3561,13 +3679,59 @@ export class Loading extends StateDerivedView {
       const request = this.#frameEvidenceForRead().begin(query, { phase: "file", seekId, sourceKey,
         current: () => (this.#viewing.present?.id ?? null) === seekId && this.#playbackEpoch === epoch });
       const requestStartedAt = performance.now();
-      const response = await transport.fetch(
-        `/api/sources/${encodeURIComponent(sourceKey)}/files?${query}`,
-        { signal: this.#session.abortController.signal, timeoutMs: 0 }
-      );
+      const connection = opening ? transport.connection : undefined;
+      const observedDispatch = opening && !controller.signal.aborted && openingEpoch === epoch;
+      if (retry && this.#openingFilesRetry === retry && observedDispatch) opening.retry();
+      let control;
+      const onDispatch = observedDispatch ? emitted => {
+        control = connection?.openingControlChannel;
+        if (retry && this.#openingFilesRetry === retry) {
+          retry.retry("dispatch", "retry-timer", { request: emitted.request, attempt: emitted.demand.attempt.id,
+            ...(previous?.request ? { link: previous.request } : {}) });
+        }
+      } : undefined;
+      let response;
+      try {
+        response = await transport.fetch(
+          `/api/sources/${encodeURIComponent(sourceKey)}/files?${query}`,
+          { signal: this.#session.abortController.signal, timeoutMs: 0,
+            ...(opening ? { openingDemand: observedDispatch ? opening.recapture(demand) : null,
+              onOpeningDispatch: onDispatch } : {}) }
+        );
+      } catch (error) {
+        if (retry) {
+          const cancelled = this.#isAbortError(error) || error?.name === "TransportReplacedError" ||
+            controller.signal.aborted || this.#cancelRequested || epoch !== this.#playbackEpoch;
+          this.#finishOpeningFilesRetry(retry, cancelled ? "cancelled" : "failed",
+            cancelled ? "stale-result" : "connect-failed");
+        }
+        throw error;
+      }
+      const observed = opening?.response(response);
+      if (opening && (this.#cancelRequested || controller.signal.aborted || epoch !== this.#playbackEpoch)) {
+        observed?.finish("cancelled", "stale-result", undefined, { body: false });
+        this.#finishOpeningFilesRetry(retry, "cancelled", "stale-result");
+      }
       this.#throwIfCancelled();
       if (response.ok) {
-        const body = await response.json();
+        let body;
+        try {
+          body = await response.json();
+        } catch (error) {
+          const cancelled = opening && (this.#isAbortError(error) || this.#cancelRequested ||
+            controller.signal.aborted || epoch !== this.#playbackEpoch || !opening.isCurrent(observed?.demand));
+          observed?.finish(cancelled ? "cancelled" : "failed", cancelled ? "stale-result" : "invalid-result", undefined, { body: false });
+          this.#finishOpeningFilesRetry(retry, cancelled ? "cancelled" : "failed", cancelled ? "stale-result" : "invalid-result");
+          throw error;
+        }
+        const current = !opening || (!controller.signal.aborted && epoch === this.#playbackEpoch &&
+          (this.#viewing.present?.id ?? null) === seekId && transport.connection === connection &&
+          this.#session.current === originalSource &&
+          opening.isCurrent(observed?.demand));
+        if (!current) {
+          observed?.finish("cancelled", "stale-result");
+          this.#finishOpeningFilesRetry(retry, "cancelled", "stale-result");
+        }
         this.#throwIfCancelled(epoch);
         if (request) {
           const timing = body?.sourceSnapshotTransport;
@@ -3591,22 +3755,53 @@ export class Loading extends StateDerivedView {
           // and is explained there. Retryable, because the next attempt may be
           // answered by another proxy.
           if (!statesWhatIsInTheTorrent(body)) {
+            observed?.finish("failed", "invalid-result");
+            this.#finishOpeningFilesRetry(retry, "failed", "invalid-result");
             throw viewerError(Loading.MESSAGES.torrentContentsNotStated, { canRetry: true });
           }
+          if (current) {
+            observed?.finish("success");
+            if (observed?.operation) this.#openingContents = { operation: observed.operation, demand: observed.demand,
+              current: originalSource, transport, connection, control, sourceKey };
+          }
+          this.#finishOpeningFilesRetry(retry, current ? "success" : "cancelled", current ? "retry-timer" : "stale-result");
           return body;
         }
+        if (current) observed?.finish("pending", isMagnet ? "metadata-pending" : "pending-result");
       } else {
+        observed?.finish("failed", "invalid-result", undefined, { body: false });
+        this.#finishOpeningFilesRetry(retry, "failed", "invalid-result");
         const error = new Error(`Torrent file list request failed (${response.status}).`);
         error.canRetry = response.status >= 500;
         throw error;
       }
       whileWaiting?.();
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      this.#finishOpeningFilesRetry(retry, "pending", "pending-result");
+      previous = observed;
+      retry = observed && opening.isCurrent(observed.demand)
+        ? opening.op("FilesRetry", { phase: "suspend", demand: observed.demand }) : undefined;
+      const armed = retry;
+      const attempt = observed?.demand.attempt.id;
+      if (armed) this.#openingFilesRetry = armed;
+      await new Promise((resolve) => {
+        const scheduledAt = armed ? opening.now() : undefined;
+        setTimeout(() => {
+          armed?.retry("wake", "retry-timer", attempt ? { attempt } : {});
+          resolve();
+        }, 2_000);
+        armed?.retry("arm", "retry-timer", { scheduledAt, dueAt: scheduledAt + 2_000, delayMs: 2_000,
+          ...(attempt ? { attempt, request: observed.request } : {}) });
+      });
+      if (armed && (controller.signal.aborted || epoch !== this.#playbackEpoch || this.#cancelRequested)) {
+        this.#finishOpeningFilesRetry(armed, "cancelled", "stale-result");
+        retry = undefined;
+      }
     }
   }
 
   #warmSourceInBackground(fileIndex, positionSeconds = 0) {
     const epoch = this.#playbackEpoch;
+    const observed = waitTrace.opening?.op("A8", { role: "competing" });
     const endTrace = waitTrace.open("A8.warm-up", { fileIndex });
     void (async () => {
       try {
@@ -3617,16 +3812,19 @@ export class Loading extends StateDerivedView {
         // request — and the two are indistinguishable in the log.
         if (epoch !== this.#playbackEpoch) {
           this.#logEvt(`warm-up abandoned before registering: a newer attempt began (file ${fileIndex ?? "-"})`);
+          observed?.end("superseded", "stale-result");
           endTrace({ outcome: "superseded", phase: "before-register" });
           return;
         }
         const sourceKey = await this.#session.registerSourceOnProxy(transport);
         if (epoch !== this.#playbackEpoch) {
           this.#logEvt(`warm-up abandoned after registering: a newer attempt began (file ${fileIndex ?? "-"})`);
+          observed?.end("superseded", "stale-result");
           endTrace({ outcome: "superseded", phase: "after-register" });
           return;
         }
         this.#logEvt(`source ${sourceKey} registered for viewer-owned preparation`);
+        observed?.end("success");
         endTrace({ outcome: "registered", sourceKey });
       } catch (error) {
         if (this.#isAbortError(error)) {
@@ -3635,10 +3833,12 @@ export class Loading extends StateDerivedView {
           // happened and never explained itself reads afterwards as a proxy
           // that ignored the request.
           this.#logEvt("warm-up abandoned: the attempt was cancelled");
+          observed?.end("cancelled");
           endTrace({ outcome: "cancelled" });
           return;
         }
         this.#logEvt(`warm-up skipped: ${error instanceof Error ? error.message : String(error)}`);
+        observed?.end("failed");
         endTrace({ outcome: "error", error: String(error?.message ?? error) });
       }
     })();
@@ -3686,7 +3886,17 @@ export class Loading extends StateDerivedView {
       this.#subtitlePlayback.clear();
       this.#session.clear();
       this.#chapters.clear();
+      const opening = waitTrace.opening;
+      const owner = opening?.owner();
+      const magnet = opening?.op("Magnet", { role: "envelope" });
+      if (owner) {
+        // The actual magnet entry uses no locally reconstructed torrent.
+        for (const row of ["A0.0", "A0.1", "A0.2"]) opening.branch(row, "route-not-used", opening.capture(), owner.resource);
+      }
+      const installed = opening?.op("A1", { resource: owner?.resource });
       const current = this.#session.openMagnetDetails({ magnetUri });
+      installed?.end("success");
+      if (owner) this.#openingSource = { owner, current };
       const addressed = this.#addressedRecord();
       this.#recordSourceIntent();
 
@@ -3724,6 +3934,7 @@ export class Loading extends StateDerivedView {
       current.name = name;
       current.files = files;
       current.isMultiFile = files.length > 1;
+      magnet?.end("success");
       this.#announceMediaContents(mediaSelection, contents, files, transport, sourceKey);
       this.#nameTheFilmInTheLog(name, contents?.infoHash);
 
@@ -3767,6 +3978,7 @@ export class Loading extends StateDerivedView {
         this.#pendingFileIndex = null;
         await this.#playVideoFile(sharedVideoFileIndex);
       } else {
+        this.#openingPlaylistChoice ??= waitTrace.opening?.op("A7", { role: "external" });
         this.setStatus(Loading.MESSAGES.chooseVideoFile);
         document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOICE_READY));
         document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.OPEN_PLAYLIST));
@@ -4383,9 +4595,10 @@ export class Loading extends StateDerivedView {
 
   /**
    * @param {number} fileIndex
+   * @param {(() => void)} [onOpeningRestart] - Observation at the accepted retry entry.
    * @returns {Promise<void>}
    */
-  async #playVideoFile(fileIndex) {
+  async #playVideoFile(fileIndex, onOpeningRestart) {
     if (!Number.isInteger(fileIndex) || fileIndex < 0) {
       throw viewerError(Loading.MESSAGES.noVideoFile);
     }
@@ -4396,8 +4609,11 @@ export class Loading extends StateDerivedView {
     if (!file || file.isVideo !== true) {
       throw viewerError(Loading.MESSAGES.selectedFileNotFound);
     }
+    onOpeningRestart?.();
     const waitStartedAt = this.#pendingOriginalWaitStartedAt ?? this.#pendingChoiceStartedAt ?? performance.now();
     this.#pendingChoiceStartedAt = null;
+    this.#openingPlaylistChoice?.end("success");
+    this.#openingPlaylistChoice = undefined;
     this.#playlistChoiceEnd?.({ outcome: "chosen", fileIndex });
     this.#playlistChoiceEnd = null;
     waitTrace.attempt(fileIndex, waitStartedAt, this.#pendingOriginalWaitStartedAt !== null);
@@ -4436,6 +4652,11 @@ export class Loading extends StateDerivedView {
       detail: { fileIndex, startedAt: waitStartedAt }
     }));
     if (!hasWebseed) {
+      const evidence = waitTrace.opening;
+      const demand = evidence?.capture();
+      const planWait = evidence?.blocked("A12", "dependency-pending", demand, undefined, true);
+      this.#openingPlanWait?.operation.end("superseded", "stale-result");
+      if (planWait) this.#openingPlanWait = { operation: planWait, current, fileIndex };
       await waitTrace.run("A9.capacity", () => this.#preferProxyFromFilename(fileIndex));
       this.#throwIfCancelled();
     }
@@ -4443,15 +4664,45 @@ export class Loading extends StateDerivedView {
     if (hasWebseed) {
       // Played without a proxy, so nobody is told of the viewer.
       this.#closeViewing();
+      const evidence = waitTrace.opening;
+      const demand = evidence?.capture();
+      const native = evidence?.op("Webseed", { demand, lane: "direct" });
+      const epoch = native ? this.#playbackEpoch : undefined;
+      const priorPreparation = native ? { source: current, sourceKey: proxySourceKey, transport: this.#transport,
+        connection: this.#transport?.connection, control: this.#proxy?.openingControlChannel,
+        input: this.#openingSource, inputDemand: this.#openingSource?.demand,
+        holder: this.#openingHolder, contents: this.#openingContents,
+        selected: this.#openingTransport } : undefined;
       this.setStatus(Loading.MESSAGES.startingDirectPlayback);
-      await this.#session.streamFileToVideo(fileIndex, this.#videoElement);
+      let output;
+      try {
+        output = await this.#session.streamFileToVideo(fileIndex, this.#videoElement,
+          native ? { openingResource: native.resource } : undefined);
+      } catch (error) {
+        native?.end(this.#isAbortError(error) ? "cancelled" : "failed", "invalid-result");
+        throw error;
+      }
       try {
         await this.#ensureVideoReady();
         this.#setActiveMediaFile(fileIndex);
+        if (native && output?.mode === "webseed" && epoch === this.#playbackEpoch && evidence.isCurrent(demand)) {
+          native.end("success");
+          evidence.write("opening-witness", { row: "Webseed", link: native.op, op: native.op,
+            resource: native.resource, request: native.op, ...evidence.scoped(demand), phase: "adopt" });
+          this.#associateOpeningPreparation(evidence, demand, priorPreparation);
+          evidence.branch("A9", "route-not-used", demand, native.resource);
+          evidence.branch("A15", "route-not-used", demand, native.resource);
+          evidence.branch("A17", "route-not-used", demand, native.resource);
+          evidence.cut("no-plan", demand, { link: native.op });
+        } else {
+          native?.end("cancelled", "stale-result");
+        }
       } catch (error) {
+        native?.end(this.#isAbortError(error) ? "cancelled" : "failed", this.#isUnsupportedError(error) ? "unsupported" : undefined);
         if (!this.#isUnsupportedError(error)) {
           throw error;
         }
+        evidence?.state("Webseed", "off-path", "unsupported", demand);
         this.setStatus(Loading.MESSAGES.fallingBackToTranscode);
         const transport = await this.#acquireTransport();
         this.#throwIfCancelled();
@@ -4490,10 +4741,12 @@ export class Loading extends StateDerivedView {
     // Honest status split: the pick is instant; the time is the WebRTC connect.
     // Relabel to "Connecting to proxy" once the selector starts the connect.
     const onConnecting = () => this.setStatus(Loading.MESSAGES.connectingToProxy);
+    const connect = waitTrace.opening?.op("A10", { role: "envelope", lane: "transport" });
     let transport;
     try {
       transport = await waitTrace.run("A10.connect", () => this.#acquireTransport({ onConnecting }));
     } catch (error) {
+      connect?.end(this.#isAbortError(error) ? "cancelled" : "failed", "connect-failed");
       this.#throwIfCancelled();
       // After a refusal, none of those the pool named could be connected: the refusal stands.
       if (error?.name === "AbortError" || this.#refusedProxiesForThisOpen.size === 0) {
@@ -4504,8 +4757,10 @@ export class Loading extends StateDerivedView {
     }
     this.#throwIfCancelled();
     if (!transport) {
+      connect?.end("failed", "no-proxy");
       throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
     }
+    connect?.end("success");
     this.#coldStart.t1 = performance.now();
     // The connection is made, so stop saying it is being made. Nothing cleared
     // this step before, and the next one was published much later — so the
@@ -4518,9 +4773,11 @@ export class Loading extends StateDerivedView {
     // the proxy pre-fetches file metadata (MOOV atom / EBML headers).
     // prepareProxyPlaybackPlan will reuse the cached sourceKey.
     let earlySourceKey;
+    const register = waitTrace.opening?.op("A10", { role: "envelope" });
     try {
       ({ transport, sourceKey: earlySourceKey } = await waitTrace.run("A10.register",
         () => this.#registerTorrent({ onConnecting })));
+      register?.end("success");
       this.#activeSourceKey = earlySourceKey;
       // Before the plan, so the proxy knows where the viewer is when it is asked for one.
       this.#openViewing(transport, earlySourceKey, fileIndex);
@@ -4528,6 +4785,7 @@ export class Loading extends StateDerivedView {
       this.setStatus(Loading.MESSAGES.fetchingMetadata);
       waitTrace.actual.source(earlySourceKey);
     } catch (registerError) {
+      register?.end(this.#isAbortError(registerError) ? "cancelled" : "failed");
       // See #isTransportClosedError: a transport death here must not become a
       // dead-end fatal error either — same treatment as the plan-poll loop
       // below.
@@ -4542,6 +4800,7 @@ export class Loading extends StateDerivedView {
     const stopStatsPoll = this.#startTorrentStatsPoll(transport, earlySourceKey, fileIndex);
 
     let prepared;
+    const openingEpoch = waitTrace.enabled ? this.#playbackEpoch : undefined;
     // Warm the file that was actually chosen. The warm-up above runs while the
     // viewer is still reading the list, so it can only name a file when the
     // torrent holds exactly one — on a twelve-episode release it sends none, and
@@ -4554,7 +4813,10 @@ export class Loading extends StateDerivedView {
     try {
       this.#throwIfCancelled();
       try {
-        prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport));
+        this.#openingPlanWait?.operation.end("superseded", "stale-result");
+        this.#openingPlanWait = undefined;
+        prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport,
+          waitTrace.opening ? { openingCurrent: () => !this.#cancelRequested && this.#playbackEpoch === openingEpoch } : undefined));
       } catch (planError) {
         if (this.#isTransportClosedError(planError)) {
           this.#logEvt("transport closed while preparing source declarations");
@@ -4653,10 +4915,13 @@ export class Loading extends StateDerivedView {
         ? chosenAudioTrack.codec
         : prepared.audioCodec;
     finishTrackSetup();
+    const codecs = waitTrace.opening?.op("A15");
     const codecSupport = await waitTrace.run("A15.codecs", () => this.#predictCodecSupport({
       audioCodec: chosenAudioCodec,
       videoCodec: prepared.videoCodec
-    }));
+    }, codecs));
+    codecs?.mark("milestone", { mark: "branch-selected" });
+    codecs?.end("success", codecSupport.videoSupported && codecSupport.audioSupported ? undefined : "unsupported");
     // Decide per stream, independently: transcode the video track only if the
     // browser cannot decode the video codec, and the audio track only if it
     // cannot decode the audio codec.  The proxy's advisory `mode` is NOT used
@@ -4675,6 +4940,9 @@ export class Loading extends StateDerivedView {
     // at this moment.
     if (typeof prepared.cannotServe === "string" && prepared.cannotServe.length > 0) {
       this.#debug("proxy cannot serve this file", { fileIndex, why: prepared.cannotServe });
+      const evidence = waitTrace.opening;
+      const old = evidence?.capture();
+      const retry = this.#observeCapacityRetry(evidence, old);
       // Before giving up: ask the rest of the pool the same question. They can
       // answer it because the description travels with the refusal — the
       // expensive half, finding out what this file IS, was paid once here, and
@@ -4687,18 +4955,47 @@ export class Loading extends StateDerivedView {
         this.#refusedProxiesForThisOpen.add(this.#proxy.proxyId);
       }
       const epoch = this.#playbackEpoch;
-      const elsewhere = (await this.#proxiesThatCanServe(prepared.mediaInfoForOffer, { process: "A16" }))
-        .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
-      // The viewer has left meanwhile: nothing is closed, opened or said for this file.
-      this.#throwIfCancelled(epoch);
+      let elsewhere;
+      try {
+        elsewhere = (await this.#proxiesThatCanServe(prepared.mediaInfoForOffer, { process: "A16" }))
+          .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+        // The viewer may have left while the candidates were being asked.
+        this.#throwIfCancelled(epoch);
+      } catch (error) {
+        this.#finishCapacityRetry(retry, error, epoch);
+        throw error;
+      }
       if (elsewhere.length > 0) {
         this.#debug("retrying the file on another proxy that can serve it", {
           fileIndex,
           candidates: elsewhere
         });
         this.#restrictProxiesToPool(elsewhere);
-        return await this.#playVideoFile(fileIndex);
+        let handled = false;
+        const observeEntry = retry ? () => {
+          handled = true;
+          if (this.#cancelRequested || !evidence.isCurrent(old)) {
+            retry.retry("discard", "stale-result", { outcome: "cancelled" });
+            retry.end("cancelled", "stale-result");
+            return;
+          }
+          evidence.retry();
+          const next = evidence.capture();
+          if (next) {
+            retry.associate(next);
+            retry.retry("dispatch", "capacity-refused", { attempt: next.attempt.id });
+          }
+          retry.end("success");
+        } : undefined;
+        try {
+          return await this.#playVideoFile(fileIndex, observeEntry);
+        } catch (error) {
+          // A synchronous invalid/cancelled entry can fail before the observer.
+          if (!handled) this.#finishCapacityRetry(retry, error);
+          throw error;
+        }
       }
+      retry?.end("failed", "no-proxy");
       throw this.#armRetryAfterRefusal(fileIndex);
     }
     // Cleared once a proxy has accepted the file: a refusal is about one file
@@ -4741,6 +5038,7 @@ export class Loading extends StateDerivedView {
     // A forced quality must go through the transcode path, so skip every
     // direct-play shortcut when it is set.
     const canProbeDirectUrl = transport.isHttp && !forceAudioRemux;
+    if (!canProbeDirectUrl) waitTrace.opening?.state("A17", "inapplicable", "route-not-used");
 
     if (
       canProbeDirectUrl &&
@@ -4891,10 +5189,11 @@ export class Loading extends StateDerivedView {
    * @param {object | null | undefined} mediaInfo
    * @returns {Promise<string[]>}
    */
-  async #proxiesThatCanServe(mediaInfo, { includeCurrent = false, process = "A9" } = {}) {
+  async #proxiesThatCanServe(mediaInfo, { includeCurrent = false, process = "A9", openingResult } = {}) {
     if (!mediaInfo || typeof mediaInfo !== "object") {
       return [];
     }
+    const observed = waitTrace.opening?.op(process);
     try {
       const response = await waitTrace.fetch("/api/proxy-clients/can-serve", {
         method: "POST",
@@ -4908,13 +5207,19 @@ export class Loading extends StateDerivedView {
         })
       }, process);
       if (!response.ok) {
+        observed?.end("failed", "invalid-result");
+        if (observed) openingResult?.(observed);
         return [];
       }
       const payload = await response.json();
+      observed?.end(Array.isArray(payload.clients) ? "success" : "failed", Array.isArray(payload.clients) ? undefined : "invalid-result");
+      if (observed) openingResult?.(observed);
       return Array.isArray(payload.clients)
         ? payload.clients.map((client) => client.id).filter((id) => typeof id === "string")
         : [];
     } catch {
+      observed?.end("failed", "connect-failed");
+      if (observed) openingResult?.(observed);
       // silent-ok: an unanswered question is the same as nobody being able to
       // help, and the viewer is told that instead.
       return [];
@@ -4935,24 +5240,48 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<void>}
    */
   async #preferProxyFromFilename(fileIndex) {
+    this.#clearOpeningPrerequisite("A9");
     if (this.#restrictProxiesTo) {
+      // An existing pool limit is more authoritative than a new filename hint.
+      const opening = waitTrace.opening;
+      const operation = opening?.branch("A9", "not-required", opening.capture());
+      if (operation) this.#openingCapacity = { operation, current: this.#session.current, fileIndex };
       return;
     }
     const file = this.#session.current?.files?.find((entry) => entry?.index === fileIndex);
     const hint = mediaInfoHintFromFilename(file?.name);
     if (!hint) {
+      const opening = waitTrace.opening;
+      const operation = opening?.branch("A9", "not-required", opening.capture());
+      if (operation) this.#openingCapacity = { operation, current: this.#session.current, fileIndex };
+
       return;
     }
     const epoch = this.#playbackEpoch;
-    const candidates = (await this.#proxiesThatCanServe(hint, { includeCurrent: true }))
-      .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+    const current = this.#session.current;
+    let observed;
+    const candidates = (await this.#proxiesThatCanServe(hint, { includeCurrent: true,
+      ...(waitTrace.enabled ? { openingResult: operation => { observed = operation; } } : {})
+    })).filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+    if (observed && (this.#cancelRequested || epoch !== this.#playbackEpoch || this.#session.current !== current)) {
+      observed.retire();
+    }
     this.#throwIfCancelled(epoch);
+    if (observed && this.#session.current === current) {
+      const opening = waitTrace.opening;
+      const effect = observed.available ? observed
+        : opening?.branch("A9", "capacity-unknown", opening.capture(), undefined, "unknown");
+      if (effect) this.#openingCapacity = { operation: effect, current, fileIndex };
+    }
     // A filename is not authoritative. Use the hint only when at least one
     // proxy answers positively; otherwise the actual playback plan decides.
     if (candidates.length === 0 || candidates.includes(this.#proxy?.proxyId)) {
       return;
     }
     this.#logEvt(`filename hints ${hint.width}x${hint.height}${hint.codec ? ` ${hint.codec}` : ""}; trying a proxy that reports capacity`);
+    const opening = waitTrace.opening;
+    this.#openingPoolMove = opening?.op("A9r", { reason: "route-changed" });
+    opening?.retry();
     this.#restrictProxiesToPool(candidates, { fromName: true });
   }
 
@@ -5017,12 +5346,21 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<{ transport: import("../../domain/proxy-transport.js").ProxyTransport, sourceKey: string }>}
    */
   async #registerTorrent({ onConnecting } = {}) {
+    this.#clearOpeningPrerequisite("A4");
     const epoch = this.#playbackEpoch;
     let refusal = null;
     const unreachable = [];
+    let openingRetry;
+    let refusedDemand;
     for (;;) {
       let transport;
+      const opening = waitTrace.opening;
+      let nextDemand;
       try {
+        if (openingRetry && opening?.isCurrent(refusedDemand)) {
+          opening.retry();
+          nextDemand = opening.capture();
+        }
         transport = await this.#acquireTransport({
           onConnecting,
           tried: refusal
@@ -5031,24 +5369,42 @@ export class Loading extends StateDerivedView {
           onUnreachable: (proxy) => unreachable.push(proxy)
         });
       } catch (error) {
+        this.#finishCapacityRetry(openingRetry, error, epoch);
         this.#throwIfCancelled(epoch);
         if (!refusal || error?.name === "AbortError") {
           throw error;
         }
         break;
       }
+      if (openingRetry && (epoch !== this.#playbackEpoch || this.#cancelRequested)) {
+        openingRetry?.retry("discard", "stale-result", { outcome: "cancelled" });
+        openingRetry?.end("cancelled", "stale-result");
+      }
       this.#throwIfCancelled(epoch);
       if (!transport) {
+        openingRetry?.end("failed", "no-proxy");
         throw viewerError(Loading.MESSAGES.noProxyAndNoWebseed);
       }
       const asked = this.#proxy?.proxyId;
       try {
-        const sourceKey = await this.#session.registerSourceOnProxy(transport);
+        const replacement = openingRetry;
+        const onOpeningDispatch = replacement && nextDemand ? ({ demand, request }) => {
+          if (demand.attempt === nextDemand.attempt && opening.isCurrent(demand)) {
+            replacement.associate(demand);
+            replacement.retry("dispatch", "capacity-refused", { attempt: demand.attempt.id, request });
+          }
+        } : undefined;
+        const sourceKey = await this.#session.registerSourceOnProxy(transport, onOpeningDispatch);
         this.#throwIfCancelled(epoch);
+        openingRetry?.end("success");
         return { transport, sourceKey };
       } catch (error) {
         if (error?.outcome !== "no-capacity") {
+          this.#finishCapacityRetry(openingRetry, error, epoch);
           throw error;
+        }
+        if (openingRetry && (epoch !== this.#playbackEpoch || this.#cancelRequested)) {
+          this.#finishCapacityRetry(openingRetry, error, epoch);
         }
         this.#throwIfCancelled(epoch);
         const again = refusal !== null && this.#refusedProxiesForThisOpen.has(asked);
@@ -5056,6 +5412,9 @@ export class Loading extends StateDerivedView {
         if (!asked || again) {
           break;
         }
+        openingRetry?.end("failed", "capacity-refused");
+        refusedDemand = opening?.capture();
+        openingRetry = this.#observeCapacityRetry(opening, refusedDemand);
         this.#refusedProxiesForThisOpen.add(asked);
         this.#leaveProxy();
       }
@@ -5064,7 +5423,23 @@ export class Loading extends StateDerivedView {
     if (this.#sourceFlowHasNoFile()) {
       this.#resumeState = { restartSource: this.#sourceFlow };
     }
+    openingRetry?.end("failed", "no-proxy");
     throw refusal;
+  }
+
+  #observeCapacityRetry(opening, demand) {
+    if (!demand) return undefined;
+    const retry = opening.op("A16", { reason: "capacity-refused", demand });
+    retry?.retry("arm", "capacity-refused", { attempt: demand.attempt.id });
+    retry?.retry("wake", "capacity-refused", { attempt: demand.attempt.id });
+    return retry;
+  }
+
+  #finishCapacityRetry(retry, error, epoch) {
+    if (!retry) return;
+    const cancelled = this.#isAbortError(error) || this.#cancelRequested || epoch !== undefined && epoch !== this.#playbackEpoch;
+    if (cancelled) retry.retry("discard", "stale-result", { outcome: "cancelled" });
+    retry.end(cancelled ? "cancelled" : "failed", cancelled ? "stale-result" : "connect-failed");
   }
 
   /**
@@ -5097,6 +5472,8 @@ export class Loading extends StateDerivedView {
     }
     this.#proxy = null;
     this.#transport = null;
+    this.#openingTransport?.owner?.retire();
+    this.#openingTransport = undefined;
   }
 
   /**
@@ -5163,20 +5540,40 @@ export class Loading extends StateDerivedView {
    */
   async #useProxyForTheFilm() {
     const infoHash = this.#currentInfoHash();
+    const opening = waitTrace.opening;
+    this.#clearOpeningPrerequisite("A3");
     if (!infoHash || !this.#proxy) {
+      if (this.#openingSource?.owner) opening?.branch("A3", "not-required", opening.capture(), this.#openingSource.owner.resource);
       return;
     }
     const epoch = this.#playbackEpoch;
+    const holderDemand = opening?.capture();
+    const holder = opening?.op("A3", { demand: holderDemand });
+    const holderSource = opening ? this.#session.current : undefined;
+    const holderConnection = opening ? this.#transport?.connection : undefined;
+    let answered;
     const wanted = await this.#proxySelector.betterProxyIdFor({
       ...this.#filmForChoice(),
       onlyIds: this.#restrictProxiesTo,
       current: this.#proxy.proxyId
-    });
+    }, holder ? result => { answered = result; } : undefined);
+    if (holder && (this.#cancelRequested || epoch !== this.#playbackEpoch)) holder.end("cancelled", "stale-result");
     this.#throwIfCancelled(epoch);
+    holder?.end(answered === "failed" ? "failed" : "success",
+      answered === "failed" ? "connect-failed" : answered === "empty" ? "no-proxy" : wanted ? "holder-changed" : "no-change");
     if (!wanted) {
+      if (holder && holderSource === this.#session.current && holderConnection === this.#transport?.connection) {
+        const effect = answered === "failed"
+          ? opening.branch("A3", "connect-failed", opening.capture(), undefined, "unknown")
+          : holder;
+        if (effect) this.#openingHolder = { operation: effect, demand: holderDemand, current: holderSource, connection: holderConnection };
+      }
       return;
     }
     this.#logEvt(`proxy ${this.#proxy.proxyId?.slice(0, 8)} is not the best for this film; moving to ${wanted.slice(0, 8)}`);
+    this.#openingHolderMove = opening?.op("A3r", { reason: "holder-changed" });
+    if (holder) this.#openingHolderPending = { operation: holder, demand: holderDemand, current: holderSource, move: this.#openingHolderMove };
+    opening?.retry();
     this.#leaveProxy();
   }
 
@@ -5210,7 +5607,41 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
   async #acquireTransport({ onConnecting, tried = [], onUnreachable } = {}) {
+    const opening = waitTrace.opening;
+    const demand = opening?.capture();
+    const early = demand ? () => {
+      if (this.#session?.current?.sourceType === "magnet" && this.#openingFileIndex === null) return;
+      this.#observeOpeningCut(opening, demand);
+    } : undefined;
     if (this.#transport && (!this.#proxy || this.#proxy.isOpen)) {
+      const held = this.#openingTransport;
+      if (held?.connection === this.#transport.connection && demand) {
+        const channelsHeld = this.#proxy?.openingChannelsHeld !== false;
+        this.#observeOpeningTransport(held.owner, demand, channelsHeld);
+        if (channelsHeld) {
+          held.pending?.end("superseded", "stale-result");
+          held.pending = undefined;
+          const control = this.#proxy?.openingControlChannel;
+          if (control !== held.control) {
+            // The product kept the media peer but its control association was
+            // replaced. Observe that currently held result, not a second start
+            // or a retain of the old acquisition's liveness result.
+            const current = opening.op("A2", { demand, phase: "milestone", reason: "already-held" });
+            current?.mark("milestone", { mark: "both-open" });
+            current?.end("success");
+            if (current) { held.operation = current; held.control = control; }
+          } else {
+            held.operation.link("retain", demand);
+          }
+          held.operation.work("operations", { provenance: "measured", total: 1, done: 1, remaining: 0 });
+        } else {
+          held.pending?.end("superseded", "stale-result");
+          held.pending = opening.blocked("A2", "dependency-pending", demand, held.owner?.resource);
+        }
+      } else if (demand) {
+        opening.state("A2", "unknown", "before-opt-in", demand);
+      }
+      early?.();
       return this.#transport;
     }
     const running = this.#transportAcquisition;
@@ -5232,6 +5663,8 @@ export class Loading extends StateDerivedView {
           }
         }
       }
+      this.#attachOpeningTransport(running, demand);
+      early?.();
       return running.promise;
     }
     /** @type {TransportAcquisition} */
@@ -5243,7 +5676,28 @@ export class Loading extends StateDerivedView {
       tried,
       onUnreachable
     };
+    if (opening) {
+      this.#openingTransport?.owner?.retire();
+      this.#openingTransport = undefined;
+      record.openingOwner = opening.owner();
+      record.openingOperation = opening.op("A2", { resource: record.openingOwner?.resource, demand: null, role: "envelope" });
+      record.openingEdges = [];
+      record.openingHolderMove = this.#openingHolderMove;
+      record.openingHolderPending = this.#openingHolderPending;
+      record.openingPoolMove = this.#openingPoolMove;
+      if (record.openingPoolMove) record.openingPoolSelection = { source: this.#session.current, file: this.#openingFileIndex };
+      this.#attachOpeningTransport(record, demand);
+      early?.();
+    }
     record.promise = this.#connectTransport(record).then((transport) => {
+      if (record.openingOperation) {
+        const adopted = this.#openingAcquisitionIsCurrent(record, transport);
+        const outcome = adopted ? "success" : "cancelled";
+        this.#finishOpeningTransport(record, outcome);
+        if (adopted) this.#openingTransport = { operation: record.openingOperation,
+          owner: record.openingOwner, connection: record.openingConnection, control: this.#proxy?.openingControlChannel };
+        this.#finishOpeningMoves(record, outcome, transport);
+      }
       // From here the page's own log goes to the PROXY, which keeps it beside
       // its own on a durable disk. Until now it went to the registry server's
       // standard output, which every release of it destroys — and explaining a
@@ -5260,11 +5714,18 @@ export class Loading extends StateDerivedView {
       // figure used to come only from segments of the film itself, so it did
       // not exist until playback had begun — after every decision that wants
       // it. Best-effort and unawaited: nothing here waits on it.
-      void waitTrace.run("A2.5.link-probe", () => measureLink(transport), {
+      void waitTrace.run("A2.5.link-probe", () => measureLink(transport, opening && record.openingOperation
+        ? { opening, openingResource: record.openingOperation.resource } : undefined), {
         process: "A2.5",
         traceContext: waitTrace.contextForOperation("A2")
       });
       return transport;
+    }, error => {
+      const outcome = error?.name === "AbortError" ? "cancelled" : "failed";
+      this.#finishOpeningTransport(record, outcome);
+      this.#finishOpeningMoves(record, outcome);
+      record.openingOwner?.retire();
+      throw error;
     }).finally(() => {
       // Only if it is still ours: an abandoned attempt was replaced long ago
       // and must not clear the connect that replaced it.
@@ -5274,6 +5735,161 @@ export class Loading extends StateDerivedView {
     });
     this.#transportAcquisition = record;
     return record.promise;
+  }
+
+  #associateOpeningPreparation(opening, demand, direct) {
+    const source = this.#session.current;
+    const transport = this.#transport;
+    const connection = this.#transport?.connection;
+    const input = this.#openingSource;
+    const owner = input && input.current === source && (!direct || direct.source === source && direct.input === input &&
+      opening.sameOpeningDemand(direct.inputDemand, demand)) ? input.owner : null;
+    if (owner) {
+      if (direct) owner.retain(demand);
+      else owner.adopt(demand);
+      input.demand = demand;
+    }
+    // At a direct cut, the old selected connection can contribute only if the
+    // same physical handle and both real channels survived native preparation.
+    const selected = this.#openingTransport;
+    const retainedTransport = !direct || direct.source === source && direct.transport === transport &&
+      direct.connection === connection && direct.selected === selected && selected?.connection === connection &&
+      this.#proxy === connection && transport?.isOpen && this.#proxy?.openingChannelsHeld &&
+      direct.control === this.#proxy.openingControlChannel && direct.control === selected.control;
+    if (direct && retainedTransport) {
+      selected.owner?.retain(demand);
+      selected.operation?.associate(demand);
+    }
+    const holder = this.#openingHolder;
+    const contents = this.#openingContents;
+    const sourceKey = direct ? direct.sourceKey : this.#activeSourceKey;
+    const holderRetained = retainedTransport && holder && holder.current === source && holder.connection === connection &&
+      (!direct || direct.holder === holder && opening.sameOpeningDemand(holder.demand, demand));
+    const contentsRetained = retainedTransport && contents && contents.current === source && contents.connection === connection &&
+      contents.sourceKey === sourceKey && (!direct || direct.contents === contents && contents.transport === transport &&
+        contents.control === direct.control && opening.sameOpeningDemand(contents.demand, demand));
+    if (holderRetained) holder.operation.associate(demand);
+    if (contentsRetained) contents.operation.associate(demand);
+    if (direct && contentsRetained) this.#session.retainOpeningRegistration(transport, demand, sourceKey);
+    return { source, owner, holderRetained, contentsRetained };
+  }
+
+  #observeOpeningCut(opening, demand, { metadataPending = false } = {}) {
+    if (!demand || opening.hasCut("early", demand)) return;
+    const { source, owner, holderRetained, contentsRetained } = this.#associateOpeningPreparation(opening, demand);
+    const capacity = this.#openingCapacity;
+    if (capacity && capacity.current === source && capacity.fileIndex === this.#openingFileIndex) capacity.operation.associate(demand);
+
+    const waiting = (row, reason, suspended = false) => {
+      this.#clearOpeningPrerequisite(row);
+      const operation = opening.blocked(row, reason, demand, owner?.resource, suspended);
+      if (operation) (this.#openingPrerequisites ??= new Map()).set(row, operation);
+    };
+    opening.state("A5", "unknown", "no-snapshot", demand);
+    opening.state("A15", "not-released", "not-reached", demand);
+    if (!holderRetained && source?.sourceType !== "magnet") waiting("A3", "dependency-pending");
+    if (!this.#activeSourceKey) {
+      waiting("A4", "source-pending", true);
+      for (const row of ["W2", "W3", "W4", "W5"]) opening.state(row, "not-released", "dependency-pending", demand);
+    } else {
+      this.#session.retainOpeningRegistration(this.#transport, demand);
+      if (metadataPending) {
+        opening.state("W3", "unknown", "first-peer-pending", demand);
+        opening.state("W4", "blocked", "metadata-pending", demand);
+        opening.state("W5", "not-released", "metadata-pending", demand);
+      }
+    }
+    const beforeChoice = this.#openingFileIndex === null && !Number.isSafeInteger(this.#frameFile);
+    if (!contentsRetained) waiting("A6", metadataPending ? "metadata-pending" : "source-pending", true);
+    const planWait = this.#openingPlanWait;
+    const preparingSelectedFile = planWait && planWait.current === source && planWait.fileIndex === this.#openingFileIndex;
+    if (preparingSelectedFile) planWait.operation.associate(demand);
+    if (beforeChoice || !this.#activeSourceKey || preparingSelectedFile) {
+      for (const row of ["P2", "P3", "P4", "P4.1", "P5", "X1"]) {
+        opening.state(row, "not-released", "dependency-pending", demand);
+      }
+    }
+    if (!capacity || capacity.current !== source || capacity.fileIndex !== this.#openingFileIndex) {
+      waiting("A9", beforeChoice ? "file-not-chosen" : "dependency-pending");
+    }
+    opening.cut("early", demand);
+  }
+
+  #observeOpeningTransport(owner, demand, held) {
+    if (!owner || !demand) return;
+    owner.adopt(demand);
+    // Missing candidate callbacks are not evidence of zero ICE work. The
+    // currently adopted owner is known, but has no observed event for these
+    // optional paths. Pending handshakes own their actual unfinished rows.
+    for (const row of ["A2.2.4", "A2.2.5"]) {
+      owner.missing(row, held ? "workload-unknown" : "dependency-pending", demand);
+    }
+    if (held) owner.missing("A2.3", "workload-unknown", demand);
+    if (!held) {
+      for (const row of ["A2.1", "A2.2.1", "A2.2.2", "A2.2.3", "A2.2m", "A2.2c", "A2.3"]) {
+        owner.missing(row, "dependency-pending", demand);
+      }
+      for (const row of ["A2.4.1", "A2.4.2", "A2.4.3", "A2.4.4", "A2.4.5"]) {
+        owner.missing(row, "route-undecided", demand);
+      }
+    }
+  }
+
+  #attachOpeningTransport(record, demand) {
+    if (!demand || !record.openingOperation) return;
+    if (record.openingEdges.length >= 64) {
+      waitTrace.opening?.write("loss", { reason: "overflow", count: 1 });
+      return;
+    }
+    const edge = record.openingOperation.link("attach", demand);
+    record.openingEdges.push({ edge, demand });
+    record.openingHolderMove?.associate(demand);
+    record.openingPoolMove?.associate(demand);
+    this.#observeOpeningTransport(record.openingOwner, demand, false);
+  }
+
+  #finishOpeningTransport(record, outcome) {
+    const operation = record?.openingOperation;
+    if (!operation) return;
+    operation.end(outcome, outcome === "failed" ? "connect-failed" : undefined);
+    for (const { edge, demand } of record.openingEdges) {
+      const opening = waitTrace.opening;
+      const current = outcome === "success" && opening?.isCurrent(demand);
+      if (current) this.#observeOpeningTransport(record.openingOwner, demand, true);
+      operation.link(current ? "satisfy" : "detach", demand, edge, current ? {} : { reason: "stale-result" });
+    }
+    record.openingEdges.length = 0;
+  }
+
+  #openingAcquisitionIsCurrent(record, transport) {
+    return this.#transportAcquisition === record && this.#transport === transport &&
+      this.#proxy === record.openingProxy && transport?.connection === record.openingConnection && transport?.isOpen;
+  }
+
+  #finishOpeningMoves(record, outcome, transport) {
+    if (!record) return;
+    const { openingHolderMove: holder, openingHolderPending: proposal, openingPoolMove: pool,
+      openingPoolSelection: selection } = record;
+    if (!holder && !pool) return;
+    // The suggestion/route restriction is not success. Its exact acquisition
+    // must have been adopted and its opening demand satisfied first.
+    const adopted = outcome === "success" && this.#openingAcquisitionIsCurrent(record, transport);
+    const currentHolder = adopted && holder && proposal && holder === this.#openingHolderMove && proposal?.move === holder &&
+      proposal.current === this.#session.current;
+    const currentPool = adopted && pool && selection && pool === this.#openingPoolMove && selection?.source === this.#session.current &&
+      selection.file === this.#openingFileIndex;
+    const finish = (operation, current) => operation?.end(current ? "success" :
+      outcome === "failed" ? "failed" : "cancelled", current ? undefined : outcome === "failed" ? "connect-failed" : "stale-result");
+    finish(holder, currentHolder);
+    finish(pool, currentPool);
+    if (currentHolder) {
+      this.#openingHolder = { operation: proposal.operation, demand: proposal.demand, current: proposal.current, connection: transport.connection };
+    }
+    if (holder === this.#openingHolderMove) {
+      this.#openingHolderMove = undefined;
+      this.#openingHolderPending = undefined;
+    }
+    if (pool === this.#openingPoolMove) this.#openingPoolMove = undefined;
   }
 
   /**
@@ -5294,6 +5910,9 @@ export class Loading extends StateDerivedView {
     // abandoned attempt still has a second half to run (the local-address
     // retry), and its status line would otherwise re-label a screen that has
     // moved on.
+    this.#finishOpeningTransport(this.#transportAcquisition, "cancelled");
+    this.#finishOpeningMoves(this.#transportAcquisition, "cancelled");
+    this.#transportAcquisition?.openingOwner?.retire();
     this.#transportAcquisition?.controller.abort();
     this.#transportAcquisition?.listeners.clear();
     this.#transportAcquisition = null;
@@ -5313,6 +5932,16 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
   async #connectTransport(record) {
+    const opening = waitTrace.opening;
+    const openingResource = record.openingOperation?.resource;
+    const retryOpeningTransport = record.openingOwner ? () => {
+      record.openingOwner.resetTransport();
+      const prior = record.openingEdges.at(-1)?.demand;
+      if (prior && opening.isCurrent(prior)) {
+        opening.retry();
+        this.#attachOpeningTransport(record, opening.capture());
+      }
+    } : undefined;
     const traceContext = waitTrace.contextForOperation("A2");
     const onConnecting = (proxyId) => {
       record.announced = proxyId;
@@ -5351,8 +5980,15 @@ export class Loading extends StateDerivedView {
         ...this.#filmForChoice(),
         onlyIds: this.#restrictProxiesTo,
         tried: record.tried,
-        onUnreachable
+        onUnreachable,
+        openingResource, openingRetry: retryOpeningTransport
       });
+      if (record.openingOwner) {
+        // A usable public-only transport actually bypassed the entire permission path.
+        for (const row of ["A2.4.1", "A2.4.2", "A2.4.3", "A2.4.4", "A2.4.5"]) {
+          opening.branch(row, "route-not-used", null, record.openingOwner.resource);
+        }
+      }
     } catch (publicOnlyError) {
       this.#throwIfCancelled();
       // Checked separately from cancellation: playback can be torn down
@@ -5362,7 +5998,7 @@ export class Loading extends StateDerivedView {
       // waiting for is worse than merely wasteful.
       this.#throwIfAbandoned(record);
       if (publicOnlyError?.code === "NO_PROXY_AVAILABLE") {
-        return this.#connectBeyondName(record, unreached, publicOnlyError);
+        return this.#connectBeyondName(record, unreached, publicOnlyError, retryOpeningTransport);
       }
       const lanProbeUrl =
         publicOnlyError instanceof Error && typeof publicOnlyError.lanProbeUrl === "string"
@@ -5372,13 +6008,17 @@ export class Loading extends StateDerivedView {
         process: "A2.4", proxyId: record.announced ?? null,
         publicOnlyError: String(publicOnlyError?.message ?? publicOnlyError)
       }, traceContext);
+      const demand = record.openingEdges?.at(-1)?.demand ?? null;
+      const reason = opening && this.#proxySelector.openingLivenessFailed(publicOnlyError) ? "liveness-failed" : "connect-failed";
+      const local = opening?.op("A2.4", { ...(openingResource ? { resource: openingResource } : {}), demand, reason });
       try {
         this.#logEvt(`public-only connect failed (${publicOnlyError?.message ?? publicOnlyError}); trying local path`);
-        await this.#ensureLocalNetworkPermission(lanProbeUrl, traceContext);
+        await this.#ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, record.openingOwner);
         this.#throwIfCancelled();
         this.#throwIfAbandoned(record);
         // Attempt 2: all addresses, permission (when the browser has such a
         // mechanism) obtained above.
+        retryOpeningTransport?.();
         proxy = await this.#proxySelector.chooseBestProxy({
           allowPrivateCandidates: true,
           onConnecting,
@@ -5386,15 +6026,18 @@ export class Loading extends StateDerivedView {
           ...this.#filmForChoice(),
           onlyIds: this.#restrictProxiesTo,
           tried: record.tried,
-          onUnreachable
+          onUnreachable,
+          openingResource, openingRetry: retryOpeningTransport
         });
+        local?.end("success");
         endLocalRetry({ outcome: "connected" });
       } catch (error) {
+        local?.end(error?.name === "AbortError" ? "cancelled" : "failed", "connect-failed");
         endLocalRetry({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
           error: String(error?.message ?? error) });
         // silent-ok: the error goes to `#connectBeyondName`, which throws it, or
         // logs that the limit is given up.
-        return this.#connectBeyondName(record, unreached, error);
+        return this.#connectBeyondName(record, unreached, error, retryOpeningTransport);
       }
     }
     // Adopting now would hand a live proxy to a component that has torn its
@@ -5403,7 +6046,12 @@ export class Loading extends StateDerivedView {
       proxy.close();
       this.#throwIfAbandoned(record);
     }
-    return this.#adoptProxy(proxy);
+    const transport = this.#adoptProxy(proxy);
+    if (record.openingOperation) {
+      record.openingProxy = proxy;
+      record.openingConnection = transport.connection;
+    }
+    return transport;
   }
 
   /**
@@ -5419,7 +6067,7 @@ export class Loading extends StateDerivedView {
    * @param {unknown} error - Why there is no connection.
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
-  async #connectBeyondName(record, unreached, error) {
+  async #connectBeyondName(record, unreached, error, openingRetry) {
     if (this.#restrictProxiesTo === null || !this.#restrictionFromName || error?.name === "AbortError") {
       throw error;
     }
@@ -5434,6 +6082,8 @@ export class Loading extends StateDerivedView {
     const refused = [...this.#refusedProxiesForThisOpen].map((id) => ({ id, error: "no-capacity" }));
     const tried = [...record.tried, ...unreached, ...local, ...refused];
     record.tried = tried.filter((one, index) => tried.findIndex(({ id }) => id === one.id) === index);
+    record.openingPoolMove?.mark("milestone", { mark: "branch-selected", reason: "route-changed" });
+    openingRetry?.();
     return this.#connectTransport(record);
   }
 
@@ -5521,6 +6171,18 @@ export class Loading extends StateDerivedView {
     }
     this.#frameTailSamples = [];
     this.#frameTailCandidate = null;
+    if (waitTrace.enabled) {
+      const reconnect = proxy.openingReconnect;
+      if (reconnect && proxy.isOpen) {
+        this.#openingTransport?.owner?.retire();
+        this.#openingTransport = { ...reconnect, connection: proxy, control: proxy.openingControlChannel };
+        const demand = waitTrace.opening?.capture();
+        if (demand) {
+          reconnect.operation.associate(demand);
+          this.#observeOpeningTransport(reconnect.owner, demand, true);
+        }
+      }
+    }
     this.#proxy = proxy;
     this.#tunnelWatch.start();
     if (this.#transport && !this.#transport.isHttp) {
@@ -5547,38 +6209,64 @@ export class Loading extends StateDerivedView {
    * @param {string | null} lanProbeUrl - `http://<proxy-lan-ip>:<port>/healthz`, when known.
    * @returns {Promise<void>}
    */
-  async #ensureLocalNetworkPermission(lanProbeUrl, traceContext) {
+  async #ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, owner) {
+    const opening = waitTrace.opening;
+    const observe = opening && local ? row => opening.op(row, { resource: local.resource, demand }) : null;
+    const skipped = opening && owner ? reason => {
+      for (const row of ["A2.4.2", "A2.4.3", "A2.4.4", "A2.4.5"]) {
+        if (!owner.hasObserved(row)) opening.branch(row, reason, demand, owner.resource);
+      }
+    } : undefined;
     for (;;) {
       this.#throwIfCancelled();
+      const query = observe?.("A2.4.1");
       const state = await waitTrace.run("A2.4.1.query-local-network-permission",
         () => queryLocalNetworkPermission(), { process: "A2.4.1", traceContext });
+      if (query) {
+        const reason = state === "granted" || state === "denied" || state === "prompt" || state === "unsupported"
+          ? `permission-${state}` : "invalid-result";
+        query.end(reason === "invalid-result" ? "failed" : "success", reason);
+      }
       waitTrace.event("A2.4.permission-state", { process: "A2.4.1", state }, traceContext);
       if (state === "unsupported" || state === "granted") {
+        skipped?.("route-not-used");
         return;
       }
       if (state === "prompt") {
         if (!lanProbeUrl) {
           // Nothing to probe — cannot make the browser ask. Proceed; the
           // attempt itself will succeed or fail on its own.
+          skipped?.("no-local-address");
           return;
         }
+        const prompt = observe?.("A2.4.2");
         await waitTrace.run("A2.4.2.show-local-network-permission-explainer", () =>
-          this.setStatus(Loading.MESSAGES.lanPermissionExplainer),
+          {
+            this.setStatus(Loading.MESSAGES.lanPermissionExplainer);
+            prompt?.mark("milestone", { mark: "prompt-published" });
+            prompt?.end("success");
+          },
         { process: "A2.4.2", traceContext });
+        const allow = observe?.("A2.4.3");
         await waitTrace.run("A2.4.3.wait-for-local-network-allow-click", () =>
-          this.#waitForActionClick(Loading.MESSAGES.lanAllowButton),
+          this.#waitForActionClick(Loading.MESSAGES.lanAllowButton, allow),
         { process: "A2.4.3", traceContext });
         this.#throwIfCancelled();
-        await waitTrace.run("A2.4.4.request-local-network-permission", async () => {
+        const gesture = observe?.("A2.4.4");
+        const responded = await waitTrace.run("A2.4.4.request-local-network-permission", async () => {
           this.setStatus(Loading.MESSAGES.lanPermissionWaiting);
           return probeLocalNetwork(lanProbeUrl);
         }, { process: "A2.4.4", traceContext });
+        gesture?.mark("milestone", { mark: "actual-permission" });
+        gesture?.end(responded ? "success" : "failed", responded ? undefined : "invalid-result");
         continue; // re-check the permission state
       }
       // denied — the browser will not ask again; guide to the site settings.
+      const recheck = observe?.("A2.4.5");
+      recheck?.retry("arm", "external-choice");
       await waitTrace.run("A2.4.5.wait-for-local-network-permission-check-again", async () => {
         this.setStatus(Loading.MESSAGES.lanPermissionDenied);
-        return this.#waitForActionClick(Loading.MESSAGES.lanCheckAgainButton);
+        return this.#waitForActionClick(Loading.MESSAGES.lanCheckAgainButton, recheck, true);
       }, { process: "A2.4.5", traceContext });
     }
   }
@@ -5591,17 +6279,23 @@ export class Loading extends StateDerivedView {
    * @param {string} label
    * @returns {Promise<void>}
    */
-  #waitForActionClick(label) {
+  #waitForActionClick(label, opening, retry = false) {
     return new Promise((resolve) => {
       const button = this.#actionButton;
       button.textContent = label;
       button.hidden = false;
       const cancelPoll = setInterval(() => {
         if (this.#cancelRequested) {
+          opening?.end("cancelled");
           finish();
         }
       }, 250);
-      const onClick = () => finish();
+      const onClick = () => {
+        if (retry) opening?.retry("wake", "external-choice");
+        opening?.mark("milestone", { mark: "viewer-click" });
+        opening?.end("success");
+        finish();
+      };
       const finish = () => {
         clearInterval(cancelPoll);
         button.removeEventListener("click", onClick);
@@ -5771,14 +6465,17 @@ export class Loading extends StateDerivedView {
    */
   async #tryPlayDirectUrl(directUrl, options) {
     this.#renewFrameAttempt();
+    const observed = waitTrace.opening?.op("A17");
     const endTrace = waitTrace.open("A17.direct-play");
     this.setStatus(options.statusMessage);
     try {
       await this.#session.playFromUrl(this.#videoElement, directUrl);
       await this.#ensureVideoReady();
+      observed?.end("success");
       endTrace({ outcome: "supported" });
       return true;
     } catch (error) {
+      observed?.end(this.#isAbortError(error) ? "cancelled" : "failed", this.#isUnsupportedError(error) ? "unsupported" : undefined);
       if (!this.#isUnsupportedError(error)) {
         endTrace({ outcome: "error", error: String(error?.message ?? error) });
         throw error;
@@ -6327,8 +7024,32 @@ export class Loading extends StateDerivedView {
       this.#dispatchConnectionLost();
       return;
     }
+    const opening = waitTrace.opening;
+    const preceding = opening?.capture();
+    const recovery = preceding ? opening.op("Recovery", { reason: "connect-failed", demand: preceding }) : undefined;
+    recovery?.retry("arm", "connect-failed", { attempt: preceding.attempt.id });
+    recovery?.retry("wake", "connect-failed", { attempt: preceding.attempt.id });
+    let dispatched = false;
+    const observeRestart = recovery ? () => {
+      if (!opening.isCurrent(preceding, { sameGeneration: false })) return;
+      opening.retry();
+      const current = opening.capture();
+      if (!current) return;
+      dispatched = true;
+      recovery.associate(current);
+      recovery.retry("dispatch", "connect-failed", { attempt: current.attempt.id });
+      recovery.end("success");
+    } : undefined;
     this.#logEvt(`transport lost before a file was chosen — reading the torrent again (cycle ${this.#sourceFlowCycles})`);
-    void this.#startSourceFlow(this.#sourceFlow);
+    const task = this.#startSourceFlow(this.#sourceFlow, observeRestart);
+    if (recovery) {
+      const retireUnstarted = () => {
+        if (dispatched) return;
+        recovery.retry("discard", "stale-result", { outcome: "cancelled" });
+        recovery.end("cancelled", "stale-result");
+      };
+      void task.then(retireUnstarted, retireUnstarted);
+    }
   }
 
   /**
@@ -6415,20 +7136,35 @@ export class Loading extends StateDerivedView {
 
     // The viewing this reconnect is for. `#resumePlayback` takes a cancel back, so it is asked about this one first.
     const epoch = this.#playbackEpoch;
+    const evidence = waitTrace.opening;
     for (let attempt = 1; attempt <= RECONNECT_TOTAL_ATTEMPTS; attempt += 1) {
       if (this.#cancelRequested) {
         this.#logEvt(`reconnect abandoned before attempt ${attempt}: the viewer cancelled`);
         return;
       }
+      const preceding = evidence?.capture();
+      let wakeReason = "connect-failed";
+      let recovery;
+      const wakeFields = preceding ? { attempt: preceding.attempt.id } : undefined;
       if (attempt === 2) {
-        await this.#sleep(RECONNECT_BACKOFF_MS);
+        wakeReason = "retry-timer";
+        recovery = preceding ? evidence.op("Recovery", { reason: wakeReason, demand: preceding }) : undefined;
+        await this.#sleep(RECONNECT_BACKOFF_MS, recovery, wakeFields);
       }
       if (typeof navigator === "object" && navigator.onLine === false) {
         if (overlayShown) {
           this.setStatus(Loading.MESSAGES.waitingForNetwork);
         }
-        await this.#waitForOnline();
+        // The timer released only its own gate; the online callback releases
+        // the connection attempt if the network was still down at that point.
+        recovery?.end("success");
+        wakeReason = "online";
+        recovery = preceding && evidence.isCurrent(preceding)
+          ? evidence.op("Recovery", { reason: wakeReason, demand: preceding }) : undefined;
+        await this.#waitForOnline(recovery, wakeFields);
         if (this.#cancelRequested) {
+          recovery?.retry("discard", "stale-result", { ...wakeFields, outcome: "cancelled" });
+          recovery?.end("cancelled", "stale-result");
           this.#logEvt(`reconnect abandoned while waiting for the network: the viewer cancelled (attempt ${attempt})`);
           return;
         }
@@ -6443,8 +7179,27 @@ export class Loading extends StateDerivedView {
         `[torrent-tv] reconnect attempt ${attempt}/${RECONNECT_TOTAL_ATTEMPTS} ` +
           (sameProxy ? "(same proxy, seamless)" : "(reselect, rebuild)")
       );
+      const observeDispatch = preceding ? reason => {
+        if (this.#cancelRequested || !evidence.isCurrent(preceding)) {
+          recovery?.retry("discard", "stale-result", { ...wakeFields, outcome: "cancelled" });
+          recovery?.end("cancelled", "stale-result");
+          recovery = undefined;
+          return;
+        }
+        if (wakeReason === "connect-failed") {
+          recovery = evidence.op("Recovery", { demand: preceding, reason: wakeReason });
+          recovery?.retry("arm", wakeReason, wakeFields);
+          recovery?.retry("wake", wakeReason, wakeFields);
+        }
+        evidence.retry();
+        const next = evidence.capture();
+        if (!recovery || !next) return;
+        recovery.associate(next);
+        recovery.retry("dispatch", reason, { attempt: next.attempt.id });
+      } : undefined;
       try {
         if (sameProxy) {
+          observeDispatch?.(wakeReason);
           const proxy = await this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
             connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
             signal: this.#session.abortController.signal
@@ -6482,6 +7237,7 @@ export class Loading extends StateDerivedView {
             this.#subtitlePlayback.onTransportReconnected();
             console.debug("[torrent-tv] reconnect: seamless resume");
             this.#armStabilityTimer();
+            recovery?.end("success", "no-change");
             return;
           }
           // Channel is good but the transcode session is gone (the proxy
@@ -6494,6 +7250,7 @@ export class Loading extends StateDerivedView {
             await this.#resumePlayback(resume);
           }
           this.#armStabilityTimer();
+          recovery?.end("success");
           return;
         }
 
@@ -6512,6 +7269,7 @@ export class Loading extends StateDerivedView {
           showOverlay();
           this.#transport = null;
         }
+        observeDispatch?.("route-changed");
         await this.#acquireTransport();
         this.#throwIfCancelled(epoch);
         await this.#viewing.whenAnswered(this.#session.abortController.signal);
@@ -6521,9 +7279,12 @@ export class Loading extends StateDerivedView {
           await this.#resumePlayback(resume);
         }
         this.#armStabilityTimer();
+        recovery?.end("success");
         return;
       } catch (error) {
-        if (this.#isAbortError(error) || this.#cancelRequested) {
+        const abandoned = this.#isAbortError(error) || this.#cancelRequested;
+        recovery?.end(abandoned ? "cancelled" : "failed", abandoned ? "stale-result" : "connect-failed");
+        if (abandoned) {
           // A reconnect that stops here leaves the viewer looking at whatever
           // was on screen, so it must be findable afterwards: the two reasons
           // need opposite readings — the viewer gave up, or the attempt was
@@ -6961,13 +7722,21 @@ export class Loading extends StateDerivedView {
    * @param {number} ms
    * @returns {Promise<void>}
    */
-  #sleep(ms) {
+  #sleep(ms, opening, wakeFields) {
     const signal = this.#session.abortController.signal;
     return new Promise((resolve, reject) => {
-      const finished = () => { signal.removeEventListener("abort", aborted); resolve(); };
+      const finished = () => {
+        opening?.retry("wake", "retry-timer", wakeFields);
+        signal.removeEventListener("abort", aborted);
+        resolve();
+      };
+      const scheduledAt = opening ? waitTrace.now() : undefined;
       const timer = setTimeout(finished, ms);
+      opening?.retry("arm", "retry-timer", { ...wakeFields, scheduledAt, dueAt: scheduledAt + ms, delayMs: ms });
       const aborted = () => {
         clearTimeout(timer);
+        opening?.retry("discard", "stale-result", { ...wakeFields, outcome: "cancelled" });
+        opening?.end("cancelled", "stale-result");
         signal.removeEventListener("abort", aborted);
         reject(new DOMException("Playback preparation was cancelled.", "AbortError"));
       };
@@ -6981,7 +7750,7 @@ export class Loading extends StateDerivedView {
    *
    * @returns {Promise<void>}
    */
-  #waitForOnline() {
+  #waitForOnline(opening, wakeFields) {
     const signal = this.#session.abortController.signal;
     return new Promise((resolve, reject) => {
       let done = false;
@@ -6993,8 +7762,16 @@ export class Loading extends StateDerivedView {
         if (error) reject(error);
         else resolve();
       };
-      const online = () => finish();
-      const aborted = () => finish(new DOMException("Playback preparation was cancelled.", "AbortError"));
+      opening?.retry("arm", "online", wakeFields);
+      const online = () => {
+        opening?.retry("wake", "online", wakeFields);
+        finish();
+      };
+      const aborted = () => {
+        opening?.retry("discard", "stale-result", { ...wakeFields, outcome: "cancelled" });
+        opening?.end("cancelled", "stale-result");
+        finish(new DOMException("Playback preparation was cancelled.", "AbortError"));
+      };
       window.addEventListener("online", online);
       signal.addEventListener("abort", aborted, { once: true });
       if (signal.aborted || this.#cancelRequested) aborted();
@@ -7820,10 +8597,10 @@ export class Loading extends StateDerivedView {
    * @param {{ audioCodec?: string, videoCodec?: string }} codecs
    * @returns {Promise<{ audioSupported: boolean, videoSupported: boolean }>}
    */
-  async #predictCodecSupport(codecs) {
+  async #predictCodecSupport(codecs, observed) {
     const [audioSupported, videoSupported] = await Promise.all([
-      this.#isAudioCodecLikelySupported(codecs.audioCodec),
-      this.#isVideoCodecLikelySupported(codecs.videoCodec)
+      this.#isAudioCodecLikelySupported(codecs.audioCodec, observed),
+      this.#isVideoCodecLikelySupported(codecs.videoCodec, observed)
     ]);
     return { audioSupported, videoSupported };
   }
@@ -7832,12 +8609,12 @@ export class Loading extends StateDerivedView {
    * @param {string | undefined} codec
    * @returns {Promise<boolean>}
    */
-  async #isAudioCodecLikelySupported(codec) {
+  async #isAudioCodecLikelySupported(codec, observed) {
     const normalized = typeof codec === "string" ? codec.trim().toLowerCase() : "";
     if (!normalized) {
       return true;
     }
-    const mediaCapabilities = await this.#checkMediaCapabilitiesAudioSupport(normalized);
+    const mediaCapabilities = await this.#checkMediaCapabilitiesAudioSupport(normalized, observed);
     if (mediaCapabilities != null) {
       return mediaCapabilities;
     }
@@ -7847,6 +8624,7 @@ export class Loading extends StateDerivedView {
       return false;
     }
     for (const mime of mimeCandidates) {
+      observed?.mark("dispatch");
       const support = audio.canPlayType(mime);
       if (support === "probably" || support === "maybe") {
         return true;
@@ -7859,7 +8637,7 @@ export class Loading extends StateDerivedView {
    * @param {string | undefined} codec
    * @returns {Promise<boolean>}
    */
-  async #isVideoCodecLikelySupported(codec) {
+  async #isVideoCodecLikelySupported(codec, observed) {
     const normalized = typeof codec === "string" ? codec.trim().toLowerCase() : "";
     if (!normalized) {
       // Unknown video codec: do NOT assume it is playable. Copying an
@@ -7868,7 +8646,7 @@ export class Loading extends StateDerivedView {
       // as unsupported so the video track is transcoded to H.264.
       return false;
     }
-    const mediaCapabilities = await this.#checkMediaCapabilitiesVideoSupport(normalized);
+    const mediaCapabilities = await this.#checkMediaCapabilitiesVideoSupport(normalized, observed);
     if (mediaCapabilities != null) {
       return mediaCapabilities;
     }
@@ -7878,6 +8656,7 @@ export class Loading extends StateDerivedView {
       return false;
     }
     for (const mime of mimeCandidates) {
+      observed?.mark("dispatch");
       const support = video.canPlayType(mime);
       if (support === "probably" || support === "maybe") {
         return true;
@@ -7899,10 +8678,13 @@ export class Loading extends StateDerivedView {
    */
   #startTorrentStatsPoll(transport, sourceKey, fileIndex) {
     let stopped = false;
+    const opening = waitTrace.opening;
+    const polling = opening?.op("A11", { role: "envelope" });
 
     const poll = async () => {
       while (!stopped) {
         let request = null;
+        let observed;
         try {
           const query = new URLSearchParams({
             fileIndex: String(fileIndex),
@@ -7918,6 +8700,7 @@ export class Loading extends StateDerivedView {
             `/api/sources/${encodeURIComponent(sourceKey)}/stats?${query}`,
             { cache: "no-store", waitProcess: "A11" }
           );
+          observed = opening?.response(resp);
           if (!stopped && resp.ok) {
             const stats = await resp.json();
             const responseReceivedAt = performance.now();
@@ -7945,14 +8728,28 @@ export class Loading extends StateDerivedView {
               else delete stats.frameForecast;
               if (!ageRange) delete stats.sourceSnapshotAgeRangeMs;
               this.#updateMetadataStatus(stats);
+              if (observed && opening.isCurrent(observed.demand)) {
+                const snapshot = opening.op("A5", { demand: observed.demand });
+                snapshot?.end("success");
+                observed.finish("success", undefined, "first-progress");
+              } else {
+                observed?.finish("cancelled", "stale-result");
+              }
               document.dispatchEvent(new CustomEvent(PROXY_EVENTS.MEASURED, {
                 detail: { downloadStats: stats }
               }));
+            } else {
+              observed?.finish("cancelled", "stale-result");
             }
-          } else if (request) {
-            this.#frameForecastEvidence.receive(request, null, null);
+          } else {
+            observed?.finish(stopped ? "cancelled" : "failed", stopped ? "stale-result" : "invalid-result", undefined, { body: false });
+            if (request) this.#frameForecastEvidence.receive(request, null, null);
           }
         } catch (error) {
+          if (observed) {
+            const aborted = stopped || this.#isAbortError(error) || !opening.isCurrent(observed.demand);
+            observed.finish(aborted ? "cancelled" : "failed", aborted ? "stale-result" : "invalid-result", undefined, { body: false });
+          }
           if (request) this.#frameForecastEvidence.receive(request, null, null);
           // The file's own metadata line under the waiting interface. Losing it
           // leaves that line empty for the rest of the wait.
@@ -7973,6 +8770,7 @@ export class Loading extends StateDerivedView {
     void poll();
     return () => {
       stopped = true;
+      polling?.end("success");
     };
   }
 
@@ -8666,7 +9464,7 @@ export class Loading extends StateDerivedView {
    * @param {string} codec
    * @returns {Promise<boolean | null>}
    */
-  async #checkMediaCapabilitiesAudioSupport(codec) {
+  async #checkMediaCapabilitiesAudioSupport(codec, observed) {
     if (
       typeof navigator !== "object" ||
       !navigator ||
@@ -8678,6 +9476,7 @@ export class Loading extends StateDerivedView {
     const mimeCandidates = AUDIO_CODEC_MIME_CANDIDATES[codec] ?? [];
     for (const contentType of mimeCandidates) {
       try {
+        observed?.mark("dispatch");
         const result = await navigator.mediaCapabilities.decodingInfo({
           type: "file",
           audio: {
@@ -8709,7 +9508,7 @@ export class Loading extends StateDerivedView {
    * @param {string} codec
    * @returns {Promise<boolean | null>}
    */
-  async #checkMediaCapabilitiesVideoSupport(codec) {
+  async #checkMediaCapabilitiesVideoSupport(codec, observed) {
     if (
       typeof navigator !== "object" ||
       !navigator ||
@@ -8721,6 +9520,7 @@ export class Loading extends StateDerivedView {
     const mimeCandidates = VIDEO_CODEC_MIME_CANDIDATES[codec] ?? [];
     for (const contentType of mimeCandidates) {
       try {
+        observed?.mark("dispatch");
         const result = await navigator.mediaCapabilities.decodingInfo({
           type: "file",
           video: {

@@ -72,6 +72,7 @@ export class Torrent extends StateDerivedView {
    * @type {number | null}
    */
   #pendingFileIndex = null;
+  #urlMagnetOrigin;
 
   /**
    * Demo button: route the demo magnet through the field + form — the single
@@ -88,7 +89,9 @@ export class Torrent extends StateDerivedView {
   /** @param {SubmitEvent} event */
   #onFormSubmit = (event) => {
     event.preventDefault();
-    this.#submitMagnetField(performance.now());
+    const origin = this.#urlMagnetOrigin;
+    this.#urlMagnetOrigin = undefined;
+    this.#submitMagnetField(performance.now(), origin);
   };
 
   /**
@@ -105,7 +108,7 @@ export class Torrent extends StateDerivedView {
   };
 
   /** Start the magnet flow from the text field (button, Enter or auto-start). */
-  #submitMagnetField(startedAt = performance.now()) {
+  #submitMagnetField(startedAt = performance.now(), openingOriginAt) {
     const value = this.#magnetInput.value.trim();
     if (value.length === 0) {
       return;
@@ -121,12 +124,12 @@ export class Torrent extends StateDerivedView {
     // Consistent with the file input: the field clears once the flow starts
     // (an instant retry would not help a no-peers failure anyway).
     this.#magnetInput.value = "";
-    this.#processMagnet(value, startedAt);
+    this.#processMagnet(value, startedAt, openingOriginAt);
   }
 
   /** @param {string} magnetUri @param {number} startedAt */
-  #processMagnet(magnetUri, startedAt = performance.now()) {
-    waitTrace.begin("magnet", startedAt);
+  #processMagnet(magnetUri, startedAt = performance.now(), openingOriginAt) {
+    waitTrace.begin("magnet", startedAt, openingOriginAt);
     // Consume any pending position/file from a shared URL (one-shot).
     const currentTime = this.#pendingCurrentTime;
     const fileIndex = this.#pendingFileIndex;
@@ -261,7 +264,9 @@ export class Torrent extends StateDerivedView {
       // lost the torrent entirely.
       this.#magnetInput.value = magnet;
       this.#clearFileError();
+      if (waitTrace.enabled) this.#urlMagnetOrigin = startedAt;
       this.#form.requestSubmit();
+      this.#urlMagnetOrigin = undefined;
       return;
     }
 
@@ -276,15 +281,23 @@ export class Torrent extends StateDerivedView {
     history.replaceState(null, "", newSearch ? `?${newSearch}` : location.pathname);
 
     let bytes;
+    let decode;
     try {
       waitTrace.begin("torrent-address", startedAt);
+      const opening = waitTrace.opening;
+      const owner = opening?.beginPicker();
+      decode = opening?.op("A0.0", { resource: owner?.resource });
       bytes = waitTrace.run("A0.0.decode-address", () => {
         const binary = atob(torrentBase64);
         const decoded = new Uint8Array(binary.length);
         for (let index = 0; index < binary.length; index++) decoded[index] = binary.charCodeAt(index);
         return decoded;
       }, { process: "A0.0" });
+      decode?.work("items", { provenance: "measured", total: torrentBase64.length, done: torrentBase64.length, remaining: 0 });
+      decode?.work("bytes", { provenance: "measured", total: bytes.byteLength, done: bytes.byteLength, remaining: 0 });
+      decode?.end("success");
     } catch {
+      decode?.end("failed", "invalid-result");
       // silent-ok: the file input reports it to the viewer (constraint
       // validation, like the magnet field); the app is in IDLE, which cannot
       // show the error view.
@@ -395,12 +408,29 @@ export class Torrent extends StateDerivedView {
     }
     this.#clearFileError();
 
+    let read, parse;
     try {
-      if (waitTrace.current?.startedAt !== startedAt) waitTrace.begin("torrent-file", startedAt);
+      const opening = waitTrace.opening;
+      let owner = opening?.picker();
+      if (waitTrace.current?.startedAt !== startedAt) {
+        waitTrace.begin("torrent-file", startedAt);
+        owner = opening?.beginPicker();
+        if (owner) opening.branch("A0.0", "route-not-used", opening.capture(), owner.resource);
+      }
+      const demand = opening?.capture();
+      read = opening?.op("A0.1", { demand, resource: owner?.resource });
+      if (read && Number.isSafeInteger(torrentFile.size) && torrentFile.size >= 0) {
+        read.work("bytes", { provenance: "measured", total: torrentFile.size, reason: "device-service-unobserved" });
+      }
       const torrentBytes = new Uint8Array(await waitTrace.run("A0.1.read-file", () => torrentFile.arrayBuffer(),
         { process: "A0.1" }));
-      const meta = await waitTrace.run("A0.2.parse-and-hash", () => parseTorrentBytes(torrentBytes),
+      read?.work("bytes", { provenance: "measured", total: torrentBytes.byteLength, done: torrentBytes.byteLength, remaining: 0 });
+      read?.end("success");
+      parse = opening?.op("A0.2", { demand, resource: owner?.resource });
+      const meta = await waitTrace.run("A0.2.parse-and-hash", () => parseTorrentBytes(torrentBytes, parse, opening?.now),
         { process: "A0.2" });
+      parse?.end("success");
+      if (owner) opening.acceptedInput(meta, owner);
       // Consume any pending position/file from a shared URL (one-shot).
       const currentTime = this.#pendingCurrentTime;
       const fileIndex = this.#pendingFileIndex;
@@ -420,6 +450,8 @@ export class Torrent extends StateDerivedView {
         })
       );
     } catch (_error) {
+      read?.end("failed", "invalid-result");
+      parse?.end("failed", "invalid-result");
       waitTrace.finish("error", { phase: "torrent-parse", error: String(_error?.message ?? _error) });
       // silent-ok: as above — the file input reports the failure to the viewer.
       this.#reportFileError(Torrent.MESSAGES.parseFailed);

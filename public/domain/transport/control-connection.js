@@ -69,11 +69,19 @@ export class ControlConnection {
       id: crypto.randomUUID(), pc, channel, signalling: null, ready, resolve, reject: rejectReady,
       opened: false, timer: null, deliveryTimer: null, arrivalAt: performance.now(), handled: 0, candidateRefusals: 0
     };
+    const opening = this.#options.opening;
+    const openingPeer = opening ? crypto.randomUUID() : undefined;
+    if (opening) {
+      current.openingPeer = openingPeer;
+      current.opening = opening.op("A2.2c", { resource: this.#options.openingResource,
+        demand: null, peer: openingPeer });
+    }
     const reject = (error) => this.#reject(current, error);
     // Signalling can disappear during a server release after the data channel
     // is established. Keep that channel; its next replacement gets a new socket.
     current.signalling = new SignallingSession({
       proxyId: this.#options.proxyId,
+      opening, openingPeer, openingResource: this.#options.openingResource,
       connectionId: current.id,
       createPeer: sessionId => {
         console.debug(`[ice-control] session=${sessionId} connectionId=${current.id}`);
@@ -92,6 +100,7 @@ export class ControlConnection {
     try {
       current.signalling.open();
     } catch (error) {
+      current.opening?.end("failed", "connect-failed");
       channel.close();
       pc.close();
       this.#options.onOpenFailed(error);
@@ -106,6 +115,8 @@ export class ControlConnection {
       // A silence is counted from the moment there was something to deliver on.
       current.arrivalAt = performance.now();
       this.#armDeliveryCheck(current);
+      current.opening?.mark("milestone", { mark: "control-open" });
+      current.opening?.end("success");
       this.#options.onOpen(channel);
       resolve(channel);
     });
@@ -123,7 +134,23 @@ export class ControlConnection {
       if (pc.connectionState === "failed" || pc.connectionState === "closed") reject(new Error("Control peer connection failed."));
     });
     pc.addEventListener("icecandidate", event => {
-      if (this.#current !== current || !event.candidate) return;
+      if (this.#current !== current) return;
+      if (opening && !current.openingGatherDone) {
+        current.openingGather ??= opening.op("A2.2.5", { resource: this.#options.openingResource,
+          demand: null, peer: openingPeer,
+          phase: event.candidate ? "start" : "milestone",
+          ...(event.candidate ? {} : { reason: "before-opt-in" })
+        });
+        if (event.candidate) {
+          if (!current.openingGatherCount) current.openingGather?.mark("milestone", { mark: "gathering-start" });
+          current.openingGatherCount = (current.openingGatherCount ?? 0) + 1;
+        } else {
+          current.openingGather?.mark("milestone", { mark: "gathering-end", count: current.openingGatherCount ?? 0 });
+          current.openingGather?.end("success");
+          current.openingGatherDone = true;
+        }
+      }
+      if (!event.candidate) return;
       if (!current.signalling.sendCandidate(event.candidate) && !current.opened) {
         reject(new Error("Control signalling is not open."));
       }
@@ -196,6 +223,9 @@ export class ControlConnection {
   #reject(current, error) {
     if (this.#current !== current) return;
     this.#current = null;
+    current.opening?.end(error?.name === "AbortError" ? "cancelled" : "failed", "connect-failed");
+    current.openingGather?.end("cancelled", "stale-result");
+    if (current.openingPeer) this.#options.opening?.retirePeer(this.#options.openingResource, current.openingPeer, true);
     clearTimeout(current.timer);
     clearTimeout(current.deliveryTimer);
     current.reject(error);

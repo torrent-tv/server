@@ -493,8 +493,39 @@ export class WebRtcProxy {
    * @param {{ signal?: AbortSignal }} [options]
    * @returns {Promise<void>}
    */
-  async connect(timeoutMs = CONNECT_TIMEOUT_MS, { signal } = {}) {
+  #opening;
+  #openingResource;
+  #openingPeer;
+  #openingJoin;
+  #openingGatherCount = 0;
+  #openingJoinReplaced = false;
+  #openingReconnect;
+
+  get openingReconnect() { return this.#openingReconnect; }
+
+  get openingChannelsHeld() {
+    return this.#channel?.readyState === "open" && this.#controlChannel?.readyState === "open";
+  }
+
+  get openingControlChannel() { return this.#controlChannel; }
+
+  observeOpeningReconnect(owner, operation) {
+    this.#openingReconnect = { owner, operation };
+  }
+
+  #observeOpening(row, dimensions) {
+    return this.#opening?.op(row, { resource: this.#openingResource, demand: null,
+      peer: this.#openingPeer, ...dimensions });
+  }
+
+  async connect(timeoutMs = CONNECT_TIMEOUT_MS, { signal, openingResource } = {}) {
     if (signal?.aborted) throw new DOMException("Proxy connection was cancelled.", "AbortError");
+    this.#opening = waitTrace.opening;
+    if (this.#opening) {
+      this.#openingResource = openingResource ?? crypto.randomUUID();
+      this.#openingPeer = crypto.randomUUID();
+      this.#openingJoin = this.#observeOpening("A2.J");
+    }
     this.#traceContext = waitTrace.contextForOperation("A2");
     const finishConnect = waitTrace.open("A2.connection-attempt", { proxyId: this.#proxyId }, this.#traceContext);
     this.#traceSessionEnd = waitTrace.open("A2.2.websocket-session", {
@@ -505,6 +536,7 @@ export class WebRtcProxy {
       this.#signalling.open();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      this.#openingJoin?.end("failed", "connect-failed");
       this.#traceSessionEnd?.({ outcome: "error", error: message });
       this.#traceSessionEnd = null;
       finishConnect({ outcome: "error", error: message });
@@ -523,6 +555,7 @@ export class WebRtcProxy {
       let settled = false;
       const settle = (err) => {
         if (settled) return;
+        if (err) this.#openingJoin?.end("failed", "connect-failed");
         const traceResult = { outcome: err ? "error" : "ready", error: err?.message };
         this.#traceSignalEnd?.(traceResult);
         this.#traceSessionEnd?.(traceResult);
@@ -557,6 +590,7 @@ export class WebRtcProxy {
     const settle = (error) => this.#connectSettler?.(error);
     const session = new SignallingSession({
       proxyId: this.#proxyId,
+      opening: this.#opening, openingPeer: this.#openingPeer, openingResource: this.#openingResource,
       createPeer: (sessionId) => {
         this.#traceSessionEnd?.({ outcome: "session-received", connection: sessionId });
         this.#traceSessionEnd = null;
@@ -704,6 +738,8 @@ export class WebRtcProxy {
    * @returns {RTCPeerConnection}
    */
   #createPeerConnection(settle) {
+    const media = this.#observeOpening("A2.2m");
+    const gathering = this.#opening ? { operation: null, done: false } : null;
     this.#traceMediaEnd = waitTrace.open("A2.2m.media-transport", { connection: this.#signalSessionId }, this.#traceContext);
     this.#traceGatherEnd = waitTrace.open("A2.2.ice-gathering", {
       process: "A2.2.5", connection: this.#signalSessionId
@@ -742,6 +778,10 @@ export class WebRtcProxy {
     this.#channel.bufferedAmountLowThreshold = REQUEST_BUFFERED_LOW_BYTES;
 
     this.#channel.addEventListener("open", () => {
+      if (!this.#closedByUser) {
+        media?.mark("milestone", { mark: "media-open" });
+        media?.end("success");
+      }
       waitTrace.event("A2.media-open", { connection: this.#signalSessionId }, this.#traceContext);
       this.#traceMediaEnd?.({ outcome: "open" });
       this.#traceMediaEnd = null;
@@ -751,6 +791,7 @@ export class WebRtcProxy {
     });
 
     this.#channel.addEventListener("error", (event) => {
+      media?.end("failed", "connect-failed");
       settle(new Error(`Data channel error: ${event.message ?? "unknown"}`));
     });
 
@@ -759,6 +800,8 @@ export class WebRtcProxy {
     });
 
     this.#channel.addEventListener("close", () => {
+      media?.end("cancelled", "stale-result");
+      gathering?.operation?.end("cancelled", "stale-result");
       this.#fireConnectionLost("media channel closed");
     });
 
@@ -766,7 +809,12 @@ export class WebRtcProxy {
       console.debug(`[ice] local ${WebRtcProxy.#describeCandidate(event.candidate?.candidate)}`);
       waitTrace.event("A2.2.local-candidate", { connection: this.#signalSessionId,
         disposition: event.candidate ? "sent" : "complete" }, this.#traceContext);
+      if (gathering && event.candidate && !gathering.done) {
+        this.#beginOpeningGathering(gathering);
+        ++this.#openingGatherCount;
+      }
       if (!event.candidate) {
+        if (gathering) this.#finishOpeningGathering(gathering);
         this.#traceGatherEnd?.({ outcome: "complete" });
         this.#traceGatherEnd = null;
       }
@@ -783,7 +831,9 @@ export class WebRtcProxy {
       console.debug(`[ice] iceGatheringState=${this.#pc?.iceGatheringState}`);
       waitTrace.event("A2.2.ice-gathering-state", { connection: this.#signalSessionId,
         state: this.#pc?.iceGatheringState }, this.#traceContext);
+      if (gathering && this.#pc?.iceGatheringState === "gathering") this.#beginOpeningGathering(gathering);
       if (this.#pc?.iceGatheringState === "complete") {
+        if (gathering) this.#finishOpeningGathering(gathering);
         this.#traceGatherEnd?.({ outcome: "complete" });
         this.#traceGatherEnd = null;
       }
@@ -805,14 +855,35 @@ export class WebRtcProxy {
     return this.#pc;
   }
 
+  #beginOpeningGathering(gathering) {
+    if (gathering.operation || gathering.done) return;
+    gathering.operation = this.#observeOpening("A2.2.5");
+    gathering.operation?.mark("milestone", { mark: "gathering-start" });
+  }
+
+  #finishOpeningGathering(gathering) {
+    if (gathering.done) return;
+    gathering.operation ??= this.#observeOpening("A2.2.5", { phase: "milestone", reason: "before-opt-in" });
+    gathering.operation?.mark("milestone", { mark: "gathering-end", count: this.#openingGatherCount });
+    gathering.operation?.end("success");
+    gathering.done = true;
+  }
+
   #settleConnected(settle) {
     if (!this.#controlNegotiated) return;
     if (this.#channel?.readyState !== "open") return;
     if (this.#controlLink && this.#controlChannel?.readyState !== "open") return;
     if (!this.#connected) {
+      this.#openingJoin?.mark("milestone", { mark: "both-open" });
+      this.#openingJoin?.end("success");
       this.#traceJoinEnd?.({ outcome: "ready", mediaOpen: true, controlReady: true });
       this.#traceJoinEnd = null;
       waitTrace.event("A2.both-open", { process: "A2.J", phase: "end", connection: this.#signalSessionId }, this.#traceContext);
+    } else if (this.#opening && this.#openingJoinReplaced) {
+      this.#openingJoinReplaced = false;
+      const renewed = this.#observeOpening("A2.J", { phase: "milestone" });
+      renewed?.mark("milestone", { mark: "both-open" });
+      renewed?.end("success");
     }
     const isFirst = !this.#connected;
     this.#connected = true;
@@ -866,6 +937,7 @@ export class WebRtcProxy {
     waitTrace.event("A2.control-start", { connection: this.#signalSessionId }, this.#traceContext);
     this.#controlLink = new ControlConnection({
       proxyId: this.#proxyId,
+      opening: this.#opening, openingResource: this.#openingResource,
       iceServers: ICE_SERVERS,
       silenceWindowMs: TRANSPORT_SILENCE_WINDOW_MS,
       acceptCandidate: candidate => {
@@ -890,6 +962,7 @@ export class WebRtcProxy {
       },
       onOpenFailed: error => this.#onControlAttemptFailed(error),
       onClosed: (channel, error, opened) => {
+        if (this.#opening && opened) this.#openingJoinReplaced = true;
         if (this.#controlChannel === channel) this.#controlChannel = null;
         this.#controlDrops?.close();
         this.#controlDrops = null;
@@ -1501,10 +1574,13 @@ export class WebRtcProxy {
       signal.addEventListener("abort", onAbort);
     }
 
+    const opening = options.actualTraceOpening;
     try {
       channel.send(request);
+      opening?.dispatch("transport");
       if (payload.length > 0 && payload.length <= REQUEST_CHUNK_BYTES) {
         channel.send(WebRtcProxy.#buildBodyFrame(true, requestId, payload));
+        opening?.bodyAccepted?.(payload.length, payload.length);
       }
     } catch (err) {
       // channel.send() can throw if the channel transitions to closing/closed
@@ -1521,7 +1597,7 @@ export class WebRtcProxy {
     if (payload.length > REQUEST_CHUNK_BYTES) {
       const frames = Math.ceil(payload.length / REQUEST_CHUNK_BYTES);
       console.debug(`[dc] request chunked ${method} ${url.pathname} body=${payload.length}B frames=${frames}`);
-      void this.#sendBody(channel, requestId, payload);
+      void this.#sendBody(channel, requestId, payload, opening?.bodyAccepted);
     }
 
     return responsePromise;
@@ -1554,15 +1630,17 @@ export class WebRtcProxy {
    * @param {RTCDataChannel} channel - The one the request was sent on.
    * @param {string} requestId
    * @param {Uint8Array} payload
+   * @param {(done: number, total: number) => void} [bodyAccepted]
    * @returns {Promise<void>}
    */
-  async #sendBody(channel, requestId, payload) {
+  async #sendBody(channel, requestId, payload, bodyAccepted) {
     try {
       for (let offset = 0; offset < payload.length; offset += REQUEST_CHUNK_BYTES) {
         await this.#waitForRequestBufferDrain(channel);
         if (!this.#pending.has(requestId)) return;
         const end = offset + REQUEST_CHUNK_BYTES;
         channel.send(WebRtcProxy.#buildBodyFrame(end >= payload.length, requestId, payload.subarray(offset, end)));
+        bodyAccepted?.(Math.min(end, payload.length), payload.length);
       }
     } catch (err) {
       // Send failed mid-body (channel closing, etc.). Reject the pending entry
@@ -1628,10 +1706,12 @@ export class WebRtcProxy {
    * @returns {Promise<number>} RTT in milliseconds.
    */
   async ping() {
+    const opening = this.#observeOpening("A2.3");
     const endTrace = waitTrace.open("A2.3.ping", {}, this.#traceContext);
     if (!this.isOpen) {
       const error = new Error("Data channel is not open.");
       endTrace({ outcome: "error", error: error.message });
+      opening?.end("failed", "liveness-failed");
       throw error;
     }
     try {
@@ -1672,11 +1752,13 @@ export class WebRtcProxy {
         entry?.reject(error);
       }
       const rtt = await rttPromise;
+      opening?.end("success");
       endTrace({ outcome: "echo", rttMs: rtt });
       return rtt;
     } catch (error) {
       endTrace({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
         error: String(error?.message ?? error) });
+      opening?.end("failed", "liveness-failed");
       throw error;
     }
   }
@@ -2001,6 +2083,8 @@ export class WebRtcProxy {
    * Close the data channel, peer connection, and signalling WebSocket.
    */
   close() {
+    this.#openingReconnect?.owner.retire();
+    this.#openingReconnect = undefined;
     // Deliberate close — must not be reported as a lost connection.
     this.#closedByUser = true;
     this.#connectSettler?.(new DOMException("Proxy connection was cancelled.", "AbortError"));
@@ -2017,6 +2101,7 @@ export class WebRtcProxy {
    * reported loss closes the connection the same way.
    */
   #teardown() {
+    if (this.#openingPeer) this.#opening?.retirePeer(this.#openingResource, this.#openingPeer);
     if (this.#deliveryCheck !== null) {
       clearTimeout(this.#deliveryCheck);
       this.#deliveryCheck = null;

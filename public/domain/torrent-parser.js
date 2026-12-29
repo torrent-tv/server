@@ -316,7 +316,8 @@ async function sha1(bytes) {
   return new Uint8Array(hashBuffer);
 }
 
-export async function parseTorrentBytes(torrentBytes) {
+export async function parseTorrentBytes(torrentBytes, opening, now) {
+  const startedAt = opening ? now() : undefined;
   const { value: rootNode, values } = decodeBencode(torrentBytes);
   if (!rootNode || typeof rootNode !== "object" || Array.isArray(rootNode)) {
     throw new Error("Invalid torrent root node.");
@@ -337,7 +338,15 @@ export async function parseTorrentBytes(torrentBytes) {
   }
 
   const infoBytes = torrentBytes.slice(infoStart, infoEnd);
+  if (opening) {
+    const endedAt = now();
+    opening.work("ms", { provenance: "measured", activeMs: endedAt - startedAt,
+      sampleStart: startedAt, sampleEnd: endedAt, reason: "workload-unknown" });
+    opening.mark("suspend", { reason: "device-service-unobserved" });
+  }
   const infoHashBytes = await sha1(infoBytes);
+  const resumedAt = opening ? now() : undefined;
+  opening?.mark("resume");
   const name = normalizeString(infoNode.name) || "Unnamed torrent";
   const pieceLength = toNumber(infoNode["piece length"]);
   const piecesBytes = normalizeBytes(infoNode.pieces);
@@ -363,7 +372,7 @@ export async function parseTorrentBytes(torrentBytes) {
   // the swarm never carry it — only the `.torrent` file does.
   const created = toNumber(rootNode["creation date"]);
 
-  return {
+  const result = {
     name,
     infoHashHex: bytesToHex(infoHashBytes),
     pieceLength,
@@ -378,6 +387,14 @@ export async function parseTorrentBytes(torrentBytes) {
     createdAt: Number.isInteger(created) && created > 0 ? created : null,
     isMultiFile
   };
+  if (opening) {
+    const endedAt = now();
+    opening.work("ms", { provenance: "measured", activeMs: endedAt - resumedAt,
+      sampleStart: resumedAt, sampleEnd: endedAt, reason: "workload-unknown" });
+    opening.work("files", { provenance: "measured", total: files.length, done: files.length, remaining: 0 });
+    opening.work("pieces", { provenance: "measured", total: pieceCount, done: pieceCount, remaining: 0 });
+  }
+  return result;
 }
 
 /**

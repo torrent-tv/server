@@ -505,7 +505,7 @@ export class TorrentSession {
     const transport = options.transport ?? null;
 
     if (fileUrl) {
-      const probe = await probeWebSeed(fileUrl, { signal: this.abortController.signal });
+      const probe = await probeWebSeed(fileUrl, { signal: this.abortController.signal, openingResource: options.openingResource });
       if (!probe.supportsRange) {
         this.onLog("Webseed does not report Accept-Ranges: bytes.");
       }
@@ -651,7 +651,7 @@ export class TorrentSession {
    * @param {ProxyTransport} transport
    * @returns {Promise<{ sourceKey: string, directUrl: string, mode: "direct" | "hls", audioCodec: string, videoCodec: string, container: string, durationSeconds: number, videoWidth: number, videoHeight: number, audioTracksPending: boolean, pending: boolean, cannotServe: string, mediaInfoForOffer: object | null }>}
    */
-  async prepareProxyPlaybackPlan(fileIndex, transport) {
+  async prepareProxyPlaybackPlan(fileIndex, transport, selection = {}) {
     if (!this.current || this.current.type !== "torrent") {
       throw new Error("Only parsed .torrent file can be streamed in this mode.");
     }
@@ -663,6 +663,10 @@ export class TorrentSession {
       throw new Error("No selected proxy client.");
     }
 
+    const opening = waitTrace.opening;
+    const demand = opening?.capture();
+    const signal = demand ? this.abortController.signal : undefined;
+    const connection = opening ? transport.connection : undefined;
     const sourceKey = await this.registerSourceOnProxy(transport);
     const directProxyUrl = this.buildDirectProxyUrl(transport, sourceKey, fileIndex);
     const response = await transport.fetch("/api/playback-plan", {
@@ -671,6 +675,7 @@ export class TorrentSession {
         "Content-Type": "application/json"
       },
       signal: this.abortController.signal,
+      ...(opening ? { actualTraceScope: demand?.legacyScope, openingDemand: demand } : {}),
       body: JSON.stringify({
         sourceKey,
         fileIndex,
@@ -680,6 +685,7 @@ export class TorrentSession {
       })
     });
 
+    const observed = opening?.response(response);
     if (!response.ok) {
       let details = "";
       let canRetry = true;
@@ -698,10 +704,23 @@ export class TorrentSession {
       const error = new Error(`Proxy playback plan request failed (${response.status})${suffix}`);
       error.canRetry = canRetry;
       error.code = code;
+      observed?.finish("failed", "invalid-result");
       throw error;
     }
 
-    const payload = await response.json();
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (observed) {
+        const aborted = signal?.aborted || isAbortError(error) || !opening.isCurrent(observed.demand);
+        observed.finish(aborted ? "cancelled" : "failed", aborted ? "stale-result" : "invalid-result", undefined, { body: false });
+      }
+      throw error;
+    }
+    const traceCurrent = observed && !(signal?.aborted ||
+      transport.connection !== connection || !opening.isCurrent(observed.demand));
+    if (observed && !traceCurrent) observed.finish("cancelled", "stale-result");
     const mode = payload?.mode === "hls" ? "hls" : "direct";
     const directUrl =
       typeof payload?.directUrl === "string" && payload.directUrl.trim().length > 0
@@ -724,9 +743,12 @@ export class TorrentSession {
     if (payload?.pending === true) {
       const error = new Error("This proxy requires an update to support source preparation events.");
       error.canRetry = false;
+      observed?.finish("pending", "pending-result");
       throw error;
     }
     const pending = payload?.pending === true;
+    if (traceCurrent && selection.openingCurrent?.() !== false) observed.finish("success", undefined, "plan");
+    else if (traceCurrent) observed.finish("cancelled", "stale-result");
 
     return {
       sourceKey,
@@ -1111,56 +1133,117 @@ export class TorrentSession {
     });
   }
 
+  #openingRegistrations;
+
+  retainOpeningRegistration(transport, demand, sourceKey) {
+    if (!demand || !this.current || !transport) return;
+    const sourceId = `${this.current.sourceType}|${this.current.sourceValue}`;
+    const registered = this.registeredSourceKeys.get(transport.connection);
+    const key = registered?.get(sourceId);
+    if (!key) return;
+    const proof = this.#openingRegistrations?.get(registered)?.get(sourceId);
+    if (!proof || proof.current !== this.current || proof.sourceKey !== key) return;
+    if (sourceKey !== undefined && (sourceKey !== key || proof.transport !== transport ||
+        proof.control !== transport.connection?.openingControlChannel ||
+        !waitTrace.opening?.sameOpeningDemand(proof.demand, demand))) return;
+    proof.operation.associate(demand);
+  }
+
   /**
    * Rejects with `NoCapacityError` when the proxy refuses the torrent for want of memory.
    *
    * @param {import("./proxy-transport.js").ProxyTransport} transport
+   * @param {((openingRequest: object) => void)} [onOpeningDispatch] - Exact successful wire-send observation.
    * @returns {Promise<string>} sourceKey
    */
-  async registerSourceOnProxy(transport) {
+  async registerSourceOnProxy(transport, onOpeningDispatch) {
     if (!this.current) {
       throw new Error("Torrent source is not loaded.");
     }
 
     // The connection is read once, before the request: a registration that finishes after the transport swapped its
     // connection is the old connection's, and does not count for the new one.
+    const opening = waitTrace.opening;
+    const demand = opening?.capture();
+    const signal = demand ? this.abortController.signal : undefined;
+    const current = demand ? this.current : undefined;
     const connection = transport.connection;
     const sourceId = `${this.current.sourceType}|${this.current.sourceValue}`;
     const existing = this.registeredSourceKeys.get(connection)?.get(sourceId);
     if (existing) {
+      if (opening) {
+        this.retainOpeningRegistration(transport, demand);
+        const held = opening.op("A4", { phase: "milestone", demand, reason: "already-held" });
+        held?.mark("milestone", { mark: "branch-selected", reason: "already-held" });
+        held?.end("success");
+      }
       return existing;
     }
 
+    const body = JSON.stringify({
+      sourceType: this.current.sourceType,
+      source: this.current.sourceValue,
+      consumerId: this.consumerId
+    });
+    let control;
+    const observeDispatch = demand ? trace => {
+      control = connection?.openingControlChannel;
+      onOpeningDispatch?.(trace);
+    } : undefined;
     const response = await transport.fetch("/api/sources", {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
       signal: this.abortController.signal,
-      body: JSON.stringify({
-        sourceType: this.current.sourceType,
-        source: this.current.sourceValue,
-        consumerId: this.consumerId
-      })
+      body,
+      ...(opening ? { openingDemand: demand, actualTraceScope: demand?.legacyScope, onOpeningDispatch: observeDispatch } : {})
     });
+    const observed = opening?.response(response);
     if (!response.ok) {
       const refusal = response.status === 409 ? await response.json().catch(() => null) : null;
+      observed?.finish("failed", refusal?.outcome === "no-capacity" ? "capacity-refused" : "invalid-result");
       if (refusal?.outcome === "no-capacity") throw new NoCapacityError(refusal);
       throw new Error(`Proxy source registration failed (${response.status}).`);
     }
 
-    const payload = await response.json();
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (observed) {
+        const aborted = signal?.aborted || isAbortError(error) || !opening.isCurrent(observed.demand);
+        observed.finish(aborted ? "cancelled" : "failed", aborted ? "stale-result" : "invalid-result", undefined, { body: false });
+      }
+      throw error;
+    }
+    const traceCurrent = observed && !signal?.aborted && current === this.current &&
+      transport.connection === connection && opening.isCurrent(observed.demand);
+    if (observed && !traceCurrent) observed.finish("cancelled", "stale-result");
     if (payload?.playbackMapVersion !== 1) {
+      observed?.finish("failed", "invalid-result");
       throw new Error("The assigned proxy needs an update before this page can prepare playback.");
     }
     const sourceKey = typeof payload?.sourceKey === "string" ? payload.sourceKey : "";
     if (!sourceKey) {
+      observed?.finish("failed", "invalid-result");
       throw new Error("Proxy did not return sourceKey.");
     }
     const onConnection = this.registeredSourceKeys.get(connection) ?? new Map();
     onConnection.set(sourceId, sourceKey);
     this.registeredSourceKeys.set(connection, onConnection);
     this.onLog(`source ${sourceKey} registered on connection ${connection?.signalSessionId ?? transport.baseUrl}`);
+    if (traceCurrent && observed.operation) {
+      const registrations = (this.#openingRegistrations ??= new WeakMap());
+      const proofs = registrations.get(onConnection) ?? new Map();
+      if (proofs.size >= 64 && !proofs.has(sourceId)) {
+        proofs.delete(proofs.keys().next().value);
+        opening.write("loss", { reason: "overflow", count: 1 });
+      }
+      proofs.set(sourceId, { operation: observed.operation, demand: observed.demand, current, sourceKey, transport, control });
+      registrations.set(onConnection, proofs);
+    }
+    observed?.finish("success");
     return sourceKey;
   }
 

@@ -44,6 +44,11 @@ export class ProxySelector {
     this.#page = { viewing, insideAttempt };
   }
 
+  #openingPingFailures;
+
+  openingLivenessFailed(error) {
+    return this.#openingPingFailures?.has(error) ?? false;
+  }
   /**
    * Ask the server which proxy to connect to.
    *
@@ -52,33 +57,43 @@ export class ProxySelector {
    * @returns {Promise<{ chosen: ChosenProxy | null, move: boolean, candidates: ChosenProxy[] }>}
    */
   async #choose({ infoHash = "", torrent = null, onlyIds = null, tried = [], current = "", process = "A2.1",
-    waitForConnection = false, signal = null } = {}) {
+    waitForConnection = false, signal = null, openingResource } = {}) {
     const traceContext = process === "A2.1" ? waitTrace.contextForOperation("A2") : null;
-    const response = await waitTrace.run(`${process}.choose`, () => waitTrace.fetch("/api/proxy-clients/choose", {
-      method: "POST",
-      headers: requestHeaders(),
-      ...(signal ? { signal } : {}),
-      body: JSON.stringify({
-        ...(infoHash ? { infoHash } : {}),
-        ...(torrent ? { torrent } : {}),
-        ...(Array.isArray(onlyIds) && onlyIds.length > 0 ? { onlyIds } : {}),
-        ...(tried.length > 0 ? { tried } : {}),
-        ...(current ? { current } : {}),
-        ...(waitForConnection ? { waitForConnection: true } : {})
-      })
-    }, process), { process, traceContext });
-    if (!response.ok) {
-      throw new Error(`Proxy choice request failed (${response.status}).`);
+    const choice = process === "A2.1" ? waitTrace.opening?.op("A2.1", {
+      ...(openingResource ? { resource: openingResource } : {}), demand: null }) : null;
+    try {
+      const response = await waitTrace.run(`${process}.choose`, () => waitTrace.fetch("/api/proxy-clients/choose", {
+        method: "POST",
+        headers: requestHeaders(),
+        ...(signal ? { signal } : {}),
+        body: JSON.stringify({
+          ...(infoHash ? { infoHash } : {}),
+          ...(torrent ? { torrent } : {}),
+          ...(Array.isArray(onlyIds) && onlyIds.length > 0 ? { onlyIds } : {}),
+          ...(tried.length > 0 ? { tried } : {}),
+          ...(current ? { current } : {}),
+          ...(waitForConnection ? { waitForConnection: true } : {})
+        })
+      }, process), { process, traceContext });
+      if (!response.ok) {
+        throw new Error(`Proxy choice request failed (${response.status}).`);
+      }
+      const answer = await response.json();
+      const debugState = getDebugState();
+      debugState.proxies = {
+        fetchedAt: new Date().toISOString(),
+        candidates: Array.isArray(answer.candidates) ? answer.candidates : [],
+        tried: tried.map((one) => one.id),
+        selectedId: answer.chosen?.id ?? ""
+      };
+      choice?.work("items", { provenance: "measured", total: debugState.proxies.candidates.length,
+        done: debugState.proxies.candidates.length, remaining: 0 });
+      choice?.end("success", answer.chosen ? undefined : "no-proxy");
+      return { chosen: answer.chosen ?? null, move: answer.move === true, candidates: debugState.proxies.candidates };
+    } catch (error) {
+      choice?.end(error?.name === "AbortError" ? "cancelled" : "failed", "invalid-result");
+      throw error;
     }
-    const answer = await response.json();
-    const debugState = getDebugState();
-    debugState.proxies = {
-      fetchedAt: new Date().toISOString(),
-      candidates: Array.isArray(answer.candidates) ? answer.candidates : [],
-      tried: tried.map((one) => one.id),
-      selectedId: answer.chosen?.id ?? ""
-    };
-    return { chosen: answer.chosen ?? null, move: answer.move === true, candidates: debugState.proxies.candidates };
   }
 
   /**
@@ -98,11 +113,13 @@ export class ProxySelector {
    *   current?: string }} about
    * @returns {Promise<string>} The id to move to, or "" to stay.
    */
-  async betterProxyIdFor(about = {}) {
+  async betterProxyIdFor(about = {}, openingResult) {
     try {
       const { chosen, move } = await this.#choose({ ...about, process: "A3" });
+      openingResult?.(chosen ? "success" : "empty");
       return move ? chosen?.id ?? "" : "";
     } catch {
+      openingResult?.("failed");
       // silent-ok: a question that cannot be answered leaves the connection in
       // hand alone — it is a preference, not a requirement, and the empty
       // answer IS the result the caller acts on.
@@ -142,12 +159,14 @@ export class ProxySelector {
     onlyIds = null,
     tried: triedBefore = [],
     onUnreachable,
-    signal = null
+    signal = null,
+    openingResource,
+    openingRetry
   } = {}) {
     /** @type {Array<{ id: string, error: string }>} */
     const tried = [...triedBefore];
     for (;;) {
-      const { chosen } = await this.#choose({ infoHash, torrent, onlyIds, tried, waitForConnection: true, signal });
+      const { chosen } = await this.#choose({ infoHash, torrent, onlyIds, tried, waitForConnection: true, signal, openingResource });
       if (!chosen) {
         // Said to the viewer: no proxy is connected to the pool at all, or
         // none of them could be reached from here — a fact about now and not
@@ -157,13 +176,14 @@ export class ProxySelector {
         throw error;
       }
       try {
-        return await this.#connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting });
+        return await this.#connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting, openingResource });
       } catch (error) {
         if (chosen.sameNetwork) {
           throw error;
         }
         tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error) });
         onUnreachable?.(tried.at(-1));
+        openingRetry?.();
         console.warn(`[proxy-selector] could not connect to ${chosen.id}; asking for another (${tried.at(-1).error})`);
       }
     }
@@ -176,7 +196,7 @@ export class ProxySelector {
    * @param {{ allowPrivateCandidates: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void }} options
    * @returns {Promise<WebRtcProxy>}
    */
-  async #connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting }) {
+  async #connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting, openingResource }) {
     // The proxy's local HTTP port (from baseUrl) — used to fire a Local Network
     // Access preflight to the proxy's LAN address, so the browser grants the
     // permission that lets WebRTC data flow to a same-LAN private candidate.
@@ -216,7 +236,7 @@ export class ProxySelector {
 
     const proxy = new WebRtcProxy(chosen.id, proxyLocalPort, allowPrivateCandidates, this.#page);
     try {
-      await proxy.connect(effectiveConnectTimeoutMs);
+      await proxy.connect(effectiveConnectTimeoutMs, openingResource ? { openingResource } : undefined);
     } catch (error) {
       // Attach the LAN probe URL (when a private candidate was seen) so the
       // caller can run the local-network permission flow and retry, then make
@@ -245,6 +265,7 @@ export class ProxySelector {
     } catch (pingError) {
       const error = pingError instanceof Error ? pingError : new Error(String(pingError));
       error.lanProbeUrl = proxy.lanProbeUrl;
+      if (waitTrace.opening) (this.#openingPingFailures ??= new WeakSet()).add(error);
       proxy.close();
       throw error;
     }
@@ -265,9 +286,23 @@ export class ProxySelector {
    */
   async reconnectTo({ proxyId, proxyLocalPort, allowPrivateCandidates }, { connectTimeoutMs, signal, beside = false } = {}) {
     const proxy = new WebRtcProxy(proxyId, proxyLocalPort ?? null, allowPrivateCandidates !== false, { ...this.#page, beside });
+    const opening = waitTrace.opening;
+    const owner = opening?.owner();
+    const operation = owner ? opening.op("A2", { resource: owner.resource, demand: null }) : null;
+    if (operation) proxy.observeOpeningReconnect(owner, operation);
     try {
-      await proxy.connect(connectTimeoutMs, { signal });
+      await proxy.connect(connectTimeoutMs, { signal, ...(owner ? { openingResource: owner.resource } : {}) });
+      if (owner) {
+        operation?.end("success");
+        // This helper dials the existing descriptor directly. It runs no
+        // chooser, separate ping, or interactive permission flow.
+        for (const row of ["A2.1", "A2.3", "A2.4.1", "A2.4.2", "A2.4.3", "A2.4.4", "A2.4.5"]) {
+          opening.branch(row, "route-not-used", null, owner.resource);
+        }
+      }
     } catch (error) {
+      operation?.end(error?.name === "AbortError" ? "cancelled" : "failed", "connect-failed");
+      owner?.retire();
       proxy.close();
       throw error;
     }

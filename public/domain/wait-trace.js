@@ -5,6 +5,8 @@ export class WaitTrace {
   #actual;
   #actualNow;
 
+  get opening() { return this.enabled ? this.actual.opening : null; }
+
   get actual() {
     if (!this.#actual || this.#actualNow !== this.now) {
       this.#actualNow = this.now;
@@ -25,13 +27,13 @@ export class WaitTrace {
       manifestParseEnds: new Map(), hlsObservers: new Map() });
   }
 
-  begin(kind, startedAt = this.now()) {
+  begin(kind, startedAt = this.now(), openingOriginAt = startedAt, actualInput = true) {
     if (!this.enabled) return;
     if (this.current) this.finish("superseded");
     this.current = { wait: this.id(), attempt: 0, startedAt, fileIndex: null };
     this.emitMs = 0;
-    if (["magnet", "torrent-address", "torrent-file", "file-choice"].includes(kind)) {
-      this.actual.input(kind === "file-choice" ? "playlist" : "open", startedAt);
+    if (actualInput && ["magnet", "torrent-address", "torrent-file", "file-choice"].includes(kind)) {
+      this.actual.input(kind === "file-choice" ? "playlist" : "open", startedAt, { openingOriginAt });
     }
     this.event("action", { kind, process: "A0", phase: "begin", startedAt });
   }
@@ -45,7 +47,11 @@ export class WaitTrace {
   attempt(fileIndex, startedAt, originalOpen) {
     if (!this.enabled) return;
     if (!this.current || (this.current.fileIndex === null && !originalOpen) ||
-      (this.current.fileIndex !== null && this.current.fileIndex !== fileIndex)) this.begin("file-choice", startedAt);
+      (this.current.fileIndex !== null && this.current.fileIndex !== fileIndex)) {
+      // The legacy wait can be recreated after a real source-flow recovery.
+      // Its automatic first file is still the original input, not a choice.
+      this.begin("file-choice", startedAt, startedAt, !originalOpen);
+    }
     if (this.current.attempt > 0) this.closeHlsObservers({ outcome: "cancelled", reason: "attempt-changed" });
     this.current.fileIndex = fileIndex;
     this.current.attempt++;
@@ -144,10 +150,10 @@ export class WaitTrace {
     for (const closePending of this.hlsObservers.values()) closePending(result);
   }
 
-  request(path, method, processOverride = null, actualScope = undefined) {
+  request(path, method, processOverride = null, actualScope = undefined, openingDemand = undefined) {
     const process = processOverride ?? processForRequest(path);
     const end = this.open("proxy-response", { path, method, process });
-    const actual = this.actual.request(path, actualScope, process ?? "request");
+    const actual = this.actual.request(path, actualScope, process ?? "request", openingDemand);
     return { end, actual, headers: { ...(actual?.header ?? {}), ...(end.context ? { "x-ttv-wait-trace": end.context.wait,
       "x-ttv-wait-attempt": String(end.context.attempt), "x-ttv-wait-operation": end.operation,
       "x-ttv-wait-process": process ?? "" } : {}) } };
