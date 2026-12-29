@@ -140,6 +140,43 @@ test("a choice that narrowed nothing, or found no proxy, writes no line", { ...B
   assert.deepEqual(await narrowedChoiceLines(t, []), []);
 });
 
+// A choice with a stated torrent.
+
+const STATED = { bodyBytes: 925_204, values: 2_355 };
+
+/** The lines written for a choice with a stated torrent among connected proxies, each `[id, metrics]`. */
+async function torrentChoiceLines(t, proxies) {
+  keepLines(t);
+  const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore() };
+  for (const [id, metrics] of proxies) {
+    const socket = fakeSocket();
+    handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": "http://192.168.1.7:9090" } }, { ...deps, serverToken: "" });
+    socket.emit("message", Buffer.from(JSON.stringify({ type: "proxy-state", metrics: { cpuLoad: 0.2, memFree: 0.5, ...metrics }, holds: [] })));
+  }
+  const lines = keepLines(t);
+  await handleApiProxyClientsChoosePost({ body: { torrent: STATED }, headers: {}, ip: "127.0.0.1", raw: new EventEmitter() }, fakeReply(), deps);
+  return lines;
+}
+
+test("the line of a choice with a torrent holds its size and what the proxy takes, in KiB and values", { ...BOUND }, async (t) => {
+  assert.deepEqual(await torrentChoiceLines(t, [["one", { takesBodyBytes: 8_107_791, takesValues: 99_668 }]]),
+    ['[proxy-choice] chose "one" of 1; torrent 904 KiB, 2355 value(s); it takes 7917 KiB, 99668 value(s)']);
+});
+
+test("the line of a choice with a torrent says that a proxy did not state what it takes", { ...BOUND }, async (t) => {
+  assert.deepEqual(await torrentChoiceLines(t, [["old", {}]]),
+    ['[proxy-choice] chose "old" of 1; torrent 904 KiB, 2355 value(s); it takes not stated KiB, not stated value(s)']);
+});
+
+test("the line of a choice narrowed by memory names the reason before the numbers", { ...BOUND }, async (t) => {
+  assert.deepEqual(await torrentChoiceLines(t, [["short", { takesBodyBytes: 1, takesValues: 1 }], ["enough", { takesBodyBytes: 8_107_791, takesValues: 99_668 }]]),
+    ['[proxy-choice] chose "enough" of 1, narrowed by memory; torrent 904 KiB, 2355 value(s); it takes 7917 KiB, 99668 value(s)']);
+});
+
+test("a choice with a torrent that found no proxy writes no line", { ...BOUND }, async (t) => {
+  assert.deepEqual(await torrentChoiceLines(t, []), []);
+});
+
 // A proxy id.
 
 const ID_LENGTH = 200;

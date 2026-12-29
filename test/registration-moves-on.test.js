@@ -1,19 +1,23 @@
 /**
  * @file A proxy that refuses a torrent at its registration is left for another
  * one, and the opening goes on (torrent-tv/meta#588, criterion 8). The methods
- * of the page run here cut out of its text, over the real `ProxySelector` and
- * the server's own `chooseProxy`; the session, the network, the connection and
- * the document are fakes, so nothing is connected to.
+ * of the page run here cut out of its text, over the real `ProxySelector`, the
+ * server's own `chooseProxy` and its `can-serve` route; the session, the
+ * network, the connection and the document are fakes, so nothing is connected
+ * to.
  */
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { afterEach, beforeEach, mock } from "node:test";
 import { ProxySelector } from "../public/components/proxy-selector/proxy-selector.js";
+import { openingAudioTrack } from "../public/domain/audio-opening.js";
 import { PlaybackTasks } from "../public/domain/playback-tasks.js";
 import { NoCapacityError } from "../public/domain/proxy-outcome.js";
+import { mediaInfoHintFromFilename } from "../public/domain/release-hints.js";
 import { describeFailure, viewerError } from "../public/domain/viewer-failure.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
+import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { contactOf } from "../services/proxy-candidates.js";
 import { chooseProxy } from "../services/proxy-choice.js";
 import { withPageMembers } from "./fixtures/page-source.js";
@@ -29,6 +33,8 @@ function method(name) {
   assert.ok(match, `the page has no ${name}`);
   return source.slice(match.index, source.indexOf("\n  }\n", match.index) + 4);
 }
+// The method that moves the page to another proxy for the film.
+const [, MOVE] = /^  async (#useProxy\w+Film)\(/m.exec(source);
 const messagesAt = source.indexOf("  static MESSAGES = {");
 const MESSAGES = new Function(`return ${source.slice(source.indexOf("{", messagesAt), source.indexOf("\n  };", messagesAt) + 4)}`)();
 
@@ -57,13 +63,15 @@ const PROXIES = `
   }
   // The connection the page took as it opened, before anything was known of the film.
   holding(id) { this.#adoptProxy({ proxyId: id }); }
+  // The connection the page makes by its own question.
+  connect() { return this.#acquireTransport(); }
   // A transport with no proxy connection of its own to name.
   holdingTransport(id) { this.#transport = { id }; this.#proxy = null; }
   // The connection in hand stops being open and another caller begins to replace it.
   connectAgain() { this.#proxy.isOpen = false; void this.#acquireTransport().catch(() => {}); }
   abandon() { this.#abandonTransportAcquisition(); }
   // The two other places that leave a connection: the move to the proxy that holds the film, and to those that can serve it.
-  moveForTheFilm() { return this.#useProxyThatHoldsTheFilm(); }
+  moveForTheFilm() { return this.${MOVE}(); }
   limitTo(ids) { this.#restrictProxiesToPool(ids); }
   refuse(id) { this.#refusedProxiesForThisOpen.add(id); }
   restrictTo(ids) { this.#restrictProxiesTo = ids; }
@@ -82,15 +90,15 @@ const PROXIES = `
  * unless its proxy is unreachable.
  */
 function fakeNetwork(env) {
-  const candidate = (id) => ({ id, baseUrl: "", metrics: { cpuLoad: 0.2, memFree: 0.5 }, rttMs: 10, reachable: true,
+  const candidate = (id) => ({ id, baseUrl: "", metrics: metricsOf(env, id), rttMs: 10, reachable: true,
     sameNetwork: env.sameNetwork.includes(id), holdsThisFilm: env.holders.includes(id) });
   mock.method(globalThis, "fetch", async (_url, options) => {
-    const { infoHash, tried = [], onlyIds = null, current = null } = JSON.parse(options.body);
+    const { infoHash, torrent = null, tried = [], onlyIds = null, current = null } = JSON.parse(options.body);
     if (tried.length > 0) {
       env.asked.push({ infoHash, tried });
       env.whileAsked?.();
     }
-    const { chosen, move, pool } = chooseProxy(env.pool.map(candidate), { tried: tried.map((one) => one.id), onlyIds, current });
+    const { chosen, move, pool } = chooseProxy(env.pool.map(candidate), { tried: tried.map((one) => one.id), onlyIds, current, torrent });
     const named = env.named ? candidate(env.named) : chosen;
     return { ok: true, status: 200, json: async () => ({ chosen: named && contactOf(named), move, candidates: pool.map(contactOf) }) };
   });
@@ -105,13 +113,51 @@ function fakeNetwork(env) {
 }
 
 /**
+ * A proxy that has taken the torrent has that much less memory for another, and
+ * states so. It is not sent the same torrent twice.
+ */
+function hold(env, id) {
+  const { takes, torrent, held } = env;
+  if (!torrent || !takes[id] || held.has(id)) return;
+  held.add(id);
+  env.takes = { ...takes, [id]: { takesBodyBytes: takes[id].takesBodyBytes - torrent.bodyBytes,
+    takesValues: takes[id].takesValues - torrent.values } };
+}
+
+/** What a proxy says of its machine: `env.takes[id]` is what it takes of a torrent. */
+const metricsOf = (env, id) => ({ cpuLoad: 0.2, memFree: 0.5, ...env.takes[id] });
+
+/**
+ * The server's own `can-serve` route over the proxies of `env`. A proxy can
+ * serve what a file's name says when it is in `env.namedFor`, and what the file
+ * was found to be when it is in `env.describedFor`.
+ */
+async function canServe(env, body) {
+  let status = 200;
+  let answer = null;
+  const reply = { code(code) { status = code; return reply; }, send(value) { answer = value; return reply; } };
+  await handleApiProxyClientsCanServePost({ body }, reply, {
+    clientsStore: { listClients: () => env.pool.map((id) => ({ id })) },
+    tunnelServer: {
+      isConnected: () => true,
+      stateOf: (id) => ({ metrics: metricsOf(env, id), holds: [] }),
+      requestCanServe: async (id, mediaInfo) => {
+        const serves = mediaInfo.height === DESCRIBED.height ? env.describedFor : env.namedFor;
+        return { offer: { copy: serves.includes(id) ? [mediaInfo.height] : [], transcode: [] }, rttMs: 10 };
+      }
+    }
+  });
+  return { ok: status === 200, status, json: async () => answer };
+}
+
+/**
  * A page over `pool`, of which `refusing` refuse every registration.
  *
  * @returns the page and what happened to it.
  */
 function pageOver(members, { pool, refusing = [], fails = null, failing = [], unreachable = [], noTransport = false,
-  holders = [], sameNetwork = [] }) {
-  const env = { pool, holders, sameNetwork, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
+  holders = [], sameNetwork = [], takes = {}, torrent = null, cannot = [], namedFor = [], describedFor = [] }) {
+  const env = { pool, holders, sameNetwork, takes, torrent, held: new Set(), cannot, namedFor, describedFor, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
     failures: [], video: new HTMLVideoElement(), statuses: [], statusAtPlan: null, connects: 0, unreachable, noTransport,
     unreached: new Error("ICE failed") };
   env.session = {
@@ -123,12 +169,18 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
       if (fails) throw fails;
       if (failing.includes(id)) throw new Error("Proxy source registration failed (500).");
       if (refusing.includes(id)) throw new NoCapacityError({ reason: "memory" });
+      hold(env, id);
       return `key-${id}`;
     },
-    releaseActiveTranscodeSessions() {}, abortPendingRequests() {}, clear() {},
+    releaseActiveTranscodeSessions() {}, abortPendingRequests() {}, clear() {}, torrentSize: () => env.torrent,
     openParsedTorrentDetails: () => { env.whileParsing?.(); return { name: "Film", files: [{ index: 0 }, { index: 1 }] }; },
     openMagnetDetails: () => ({}),
-    async prepareProxyPlaybackPlan(_fileIndex, { id }) { env.plansOf.push(id); env.statusAtPlan = env.statuses.at(-1); throw stop(); }
+    async prepareProxyPlaybackPlan(_fileIndex, { id }) {
+      env.plansOf.push(id);
+      env.statusAtPlan = env.statuses.at(-1);
+      if (env.cannot.includes(id)) return { cannotServe: "no height", mediaInfoForOffer: DESCRIBED, sourceKey: `key-${id}` };
+      throw stop();
+    }
   };
   env.selector = new ProxySelector();
   fakeNetwork(env);
@@ -137,20 +189,23 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
     Loading: { MESSAGES }, categoryOfTorrent: () => "", getDebugState: () => ({}), window: {}, measureLink: () => {},
     LOADING_EVENTS: { PLAYBACK_FAILED: "failed", FILE_CHOSEN: "chosen", SHOW: "show" }, PLAYER_EVENTS: {},
     location: { search: "" }, readUrlState: () => ({ currentTime: POSITION, magnet: "" }),
-    fileOpenState: () => ({}), viewerHasStopped: () => false,
+    fileOpenState: () => ({}), viewerHasStopped: () => false, mediaInfoHintFromFilename, openingAudioTrack,
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
     document: { dispatchEvent: (event) => { if (event.type === "failed") env.failures.push(event.detail); } },
     waitTrace: {
       current: null, event() {}, finish() {}, attempt() {}, contextForOperation: () => null, open: () => () => {},
       run: (_name, action) => action(),
       actual: { input() {}, finishInput() {}, finish() {}, source() {}, manualRetry() {} },
-      fetch: async (path) => { env.canServe.push(path); return { ok: true, json: async () => ({ clients: [] }) }; }
+      fetch: async (path, options) => { env.canServe.push(path); return canServe(env, JSON.parse(options.body)); }
     }
   };
   const body = `return class {\n${PROXIES}\n${members()}\n}`;
   const Page = new Function(...Object.keys(scope), withPageMembers(source, body))(...Object.values(scope));
   return { page: new Page(), env };
 }
+
+/** What a plan found a file to be; its height is not the one its name states. */
+const DESCRIBED = { height: 720 };
 
 /** What ends a flow here once it has shown which proxy it goes on with: the page is silent about an abort. */
 const stop = () => Object.assign(new Error("the test ends the flow here"), { name: "AbortError" });
@@ -541,3 +596,59 @@ test("after a registration that moved, the status says the metadata is fetched a
   assert.equal(env.statuses.filter((status) => status === MESSAGES.connectingToProxy).length, 2);
   assert.equal(env.statusAtPlan, MESSAGES.fetchingMetadata);
 });
+
+// A chosen file whose name says what picture it holds.
+
+/** The page about to open a file named by its picture, asking the server what the name says. */
+function playingNamed(options) {
+  const built = pageOver(() => `
+    #videoElement = env.video; #activeSourceKey = ""; #pendingOriginalWaitStartedAt = null; #pendingCurrentTime = null;
+    #currentPlaybackWaitStartedAt = null; #playlistChoiceEnd = null; #frameAction = null; #navigatingHistory = false;
+    #mediaSelection = null; #coldStart = null; #coldStartStages = null; #audioMetadataRefreshSeq = 0;
+    #playbackTasks = new PlaybackTasks(); #waitingModel = { reset() {} }; #hlsPlayer = { clear() {} };
+    #subtitlePlayback = { clear() {}, setPlan() {} }; #chapters = { clear() {}, select() {} };
+    #beginFrameAction() {} #renewFrameAttempt() {} #cancelFrameAction() {} #suspendFrameAttempt() {} #writePlaybackState() {}
+    #currentMagnetUri() { return ""; }
+    #startTorrentStatsPoll() { return () => {}; } #warmSourceInBackground() {}
+    #announceFingerprint() {} #announceContainerMetadata() {} #refreshFrameEndpoint() {} #startSubtitlesForVideo() {}
+    #applyRememberedAudioTrack() {} async #predictCodecSupport() { return {}; }
+    #resumePositionFor() { return { position: ${POSITION} }; }
+    ${["#playVideoFile", "#runPlaybackTask", "#preferProxyFromFilename", "#proxiesThatCanServe"].map(method).join("\n")}
+    play() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE})); }
+    register() { return this.#registerTorrent(); }
+    // The opening a move to another proxy makes: the refusers and the limit of this viewing stay.
+    playAfterMove() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE}), { keepRefusedProxies: true }); }`, options);
+  built.env.session.current.files[0].name = "Film.1080p.mkv";
+  return built;
+}
+
+test("the name of a file does not take the page back to the proxy it left for want of memory",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({
+      pool: ["a", "b"], refusing: ["a"], namedFor: ["a"],
+      torrent: { bodyBytes: 2000, values: 10 },
+      takes: { a: { takesBodyBytes: 1000, takesValues: 100 }, b: { takesBodyBytes: 4000, takesValues: 100 } }
+    });
+    page.holding("a");
+    await page.moveForTheFilm();
+    await page.connect();
+    await page.play();
+    await settled();
+    assert.deepEqual([env.registered, env.plansOf, env.failures], [["b"], ["b"], []]);
+  });
+
+test("the name of a file leaves the page with the proxy that holds the torrent, whatever memory that one has left",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({
+      pool: ["a", "b"], namedFor: ["a", "b"], torrent: { bodyBytes: 2000, values: 10 },
+      takes: { a: { takesBodyBytes: 3000, takesValues: 100 }, b: { takesBodyBytes: 4000, takesValues: 100 } }
+    });
+    page.holding("a");
+    await page.register();
+    await page.play();
+    await settled();
+    assert.deepEqual([env.closed, env.plansOf, env.failures, page.restriction], [[], ["a"], [], null]);
+  });
+

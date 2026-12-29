@@ -15,17 +15,27 @@
  * benchmarks, without adding the torrent, fetching a byte or running ffmpeg. So
  * the whole pool can be asked in the time one round trip takes.
  *
- * The viewer is picked a proxy before the file is known — the scoring reads
- * processor load, free memory and round-trip time, none of which can answer a
- * question about a particular source. This route is where that ordering is
- * repaired, after the fact and only when it went wrong.
+ * The viewer is picked a proxy before the file is described — the choice reads
+ * what a proxy states about its machine and the size of the torrent, none of
+ * which says whether it can play a particular picture. This route is where that
+ * ordering is repaired. The page also asks it with what a file's name says.
+ *
+ * A proxy that states less memory than the torrent needs would refuse the
+ * torrent, so it is neither asked nor named. The proxy the page is connected to,
+ * `current`, is not judged so: it holds this torrent already, which lowers what
+ * it states, and is not sent it again. When that leaves every proxy out, the
+ * answer is empty.
  *
  * POST /api/proxy-clients/can-serve
- * body: { mediaInfo: { width, height, fps, bitrateKbps, ... }, exclude?: string }
+ * body: { mediaInfo: { width, height, fps, bitrateKbps, ... }, exclude?: string,
+ *   current?: string, torrent?: { bodyBytes: number, values: number } }
  *
  * Answers `{ asked, clients: [{ id }] }`: the proxies that can serve the file.
  * What each offers and measured stays on this server.
  */
+
+import { isTorrentSize, refusesTorrent } from "../../../../services/proxy-choice.js";
+import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -38,6 +48,14 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
   if (!mediaInfo || typeof mediaInfo !== "object") {
     return reply.code(400).send({ error: "mediaInfo is required." });
   }
+  const torrent = req.body?.torrent ?? null;
+  if (torrent !== null && !isTorrentSize(torrent)) {
+    return reply.code(400).send({ error: "torrent must be { bodyBytes, values }, integers from 0." });
+  }
+  const current = req.body?.current ?? null;
+  if (current !== null && (typeof current !== "string" || current.length > MAX_PROXY_ID_LENGTH)) {
+    return reply.code(400).send({ error: "current must be a proxy id." });
+  }
   // The one that refused. Asking it again would cost a round trip to be told
   // what we already know.
   const exclude = typeof req.body?.exclude === "string" ? req.body.exclude : "";
@@ -46,8 +64,15 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
     .listClients()
     .filter((client) => client.id !== exclude && tunnelServer.isConnected(client.id));
 
+  const takers = connected.filter(
+    (client) => client.id === current || !refusesTorrent(tunnelServer.stateOf(client.id), torrent)
+  );
+  if (takers.length < connected.length) {
+    console.log(`[proxy-choice] can serve: ${connected.length - takers.length} of ${connected.length} left out for memory; torrent ${Math.ceil(torrent.bodyBytes / 1024)} KiB, ${torrent.values} value(s)`);
+  }
+
   const clients = await Promise.all(
-    connected.map(async (client) => {
+    takers.map(async (client) => {
       try {
         const { offer } = await tunnelServer.requestCanServe(client.id, mediaInfo);
         const heights = [...(offer?.copy ?? []), ...(offer?.transcode ?? [])];

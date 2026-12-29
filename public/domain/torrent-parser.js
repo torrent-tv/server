@@ -338,7 +338,7 @@ async function sha1(bytes) {
 }
 
 export async function parseTorrentBytes(torrentBytes) {
-  const rootNode = decodeBencode(torrentBytes);
+  const { value: rootNode, values } = decodeBencode(torrentBytes);
   if (!rootNode || typeof rootNode !== "object" || Array.isArray(rootNode)) {
     throw new Error("Invalid torrent root node.");
   }
@@ -391,6 +391,7 @@ export async function parseTorrentBytes(torrentBytes) {
     pieceCount,
     totalSize,
     files,
+    values,
     announce,
     announceList,
     webSeeds,

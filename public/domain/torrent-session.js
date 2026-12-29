@@ -633,6 +633,12 @@ export class TorrentSession {
     return this.current;
   }
 
+  /** What a proxy must take of the torrent in hand; null for a magnet link, whose description is not known yet. */
+  torrentSize() {
+    const { sourceType, sourceValue, values } = this.current ?? {};
+    return sourceType === "torrent" ? { bodyBytes: sourceValue.length, values } : null;
+  }
+
   /**
    * Open a magnet link as the current source. The file list is unknown until
    * the proxy fetches the metadata from the swarm — the caller enriches

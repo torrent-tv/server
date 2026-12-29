@@ -109,3 +109,69 @@ test("nothing answered at all is not an error", () => {
   assert.deepEqual(choosePool([]).pool, []);
   assert.deepEqual(choosePool(undefined).pool, []);
 });
+
+// The torrent a viewer brings: the length of its text and the number of its values.
+const TORRENT = { bodyBytes: 925_204, values: 2_355 };
+
+const taking = (id, takesBodyBytes = TORRENT.bodyBytes, takesValues = TORRENT.values, extra = {}) =>
+  reachable(id, { ...extra, metrics: { takesBodyBytes, takesValues, ...extra.metrics } });
+const tooSmall = (id, extra = {}) => taking(id, TORRENT.bodyBytes - 1, TORRENT.values, extra);
+
+const chosenFrom = (candidates, torrent = TORRENT) => {
+  const { pool, narrowedBy } = choosePool(candidates, torrent);
+  return { pool: pool.map((one) => one.id), narrowedBy };
+};
+
+test("a proxy that takes a shorter body than the torrent's text is left out", () => {
+  assert.deepEqual(chosenFrom([tooSmall("short"), taking("enough")]), { pool: ["enough"], narrowedBy: "memory" });
+});
+
+test("a proxy that takes fewer values than the torrent states is left out", () => {
+  assert.deepEqual(chosenFrom([taking("few", TORRENT.bodyBytes, TORRENT.values - 1), taking("enough")]),
+    { pool: ["enough"], narrowedBy: "memory" });
+});
+
+test("a proxy that takes exactly the torrent's numbers is enough", () => {
+  assert.deepEqual(chosenFrom([tooSmall("short"), taking("exact")]).pool, ["exact"]);
+});
+
+test("a proxy that states neither number is not judged by memory", () => {
+  assert.deepEqual(chosenFrom([tooSmall("short"), reachable("silent"), reachable("no-numbers", { metrics: { cpuLoad: 0.2 } })]).pool.sort(),
+    ["no-numbers", "silent"]);
+});
+
+test("a proxy that states one of the two numbers is judged by it", () => {
+  const only = (id, metrics) => reachable(id, { metrics });
+  assert.deepEqual(chosenFrom([
+    only("short-body", { takesBodyBytes: TORRENT.bodyBytes - 1 }),
+    only("few-values", { takesValues: TORRENT.values - 1 }),
+    only("long-body", { takesBodyBytes: TORRENT.bodyBytes }),
+    only("many-values", { takesValues: TORRENT.values })
+  ]).pool.sort(), ["long-body", "many-values"]);
+});
+
+test("when every proxy would refuse the torrent, all stay", () => {
+  assert.deepEqual(chosenFrom([tooSmall("one"), tooSmall("two")]), { pool: ["one", "two"], narrowedBy: "" });
+});
+
+test("without a torrent nobody is left out for its memory", () => {
+  const candidates = [taking("none", 0, 0), taking("enough")];
+  assert.equal(chosenFrom(candidates, null).pool.length, 2);
+  assert.equal(choosePool(candidates).pool.length, 2);
+});
+
+test("a proxy that holds the film and would refuse the torrent is not preferred", () => {
+  assert.deepEqual(chosenFrom([tooSmall("holder", { holdsThisFilm: true }), taking("empty")]).pool, ["empty"]);
+});
+
+test("a proxy with the memory and no room for an encode comes before one with room and no memory", () => {
+  assert.deepEqual(chosenFrom([
+    tooSmall("room", { metrics: { encodeSpeedX: 2 } }),
+    taking("memory", TORRENT.bodyBytes, TORRENT.values, { metrics: { encodeSpeedX: 0.9 } })
+  ]), { pool: ["memory"], narrowedBy: "memory" });
+});
+
+test("an unreachable proxy with the memory does not come before a reachable one without it", () => {
+  assert.deepEqual(chosenFrom([taking("unreachable", TORRENT.bodyBytes, TORRENT.values, { reachable: false }), tooSmall("reachable")]),
+    { pool: ["reachable"], narrowedBy: "reachability" });
+});

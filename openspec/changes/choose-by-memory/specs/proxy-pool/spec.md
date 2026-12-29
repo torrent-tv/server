@@ -45,11 +45,11 @@ not. The page SHALL leave its proxy before a torrent is sent only when `move` is
 
 Among the proxies left by reachability, and before room for an encode and the film held, the server SHALL prefer
 those that would not refuse the stated torrent. A proxy would refuse it when the `takesBodyBytes` or the
-`takesListedFiles` it stated is below the torrent's number. The server SHALL compute no need of memory. When every proxy
+`takesValues` it stated is below the torrent's number. The server SHALL compute no need of memory. When every proxy
 would refuse, all SHALL stay.
 
 #### Scenario: One proxy has the memory
-- **WHEN** a torrent of 713856 bytes and 10786 files is stated, one proxy states 3711321 and 8723, another 8107791 and 18998
+- **WHEN** a torrent of 713856 bytes and 64741 values is stated, one proxy states 3711321 and 52365, another 8107791 and 99668
 - **THEN** the second is chosen, also when the first holds the film
 
 #### Scenario: No proxy has the memory
@@ -60,10 +60,30 @@ would refuse, all SHALL stay.
 - **WHEN** a proxy stated neither number, or no torrent is stated
 - **THEN** memory leaves nobody out
 
+### Requirement: A proxy without the memory is not named as one that can serve
+
+`POST /api/proxy-clients/can-serve` SHALL accept the torrent's size as `choose` does, and SHALL neither ask nor name a proxy
+that would refuse that torrent. The proxy the page names as the one in hand (`current`) has the torrent already and SHALL be
+asked whatever it states. When it leaves one out it SHALL log how many and the torrent's size.
+
+#### Scenario: The proxy that suits the picture has no memory
+- **GIVEN** a proxy that could serve the described file and states a number below the torrent's
+- **WHEN** the page asks with the torrent's size
+- **THEN** that proxy is not in the answer
+
+#### Scenario: The proxy in hand
+- **GIVEN** the proxy in hand holds the torrent and states less than the torrent needs
+- **WHEN** the page asks which proxies can serve a file by its name
+- **THEN** that proxy is asked, and when it can serve the file the page stays with it
+
+#### Scenario: A wrong size
+- **WHEN** `torrent` is not two whole numbers from 0
+- **THEN** the answer is `400`
+
 ### Requirement: The page states the size of its torrent
 
-When the page asks for a proxy for a `.torrent` file it SHALL state `torrent: { bodyBytes, files }`, the length of the
-torrent's text as it is sent and its number of files. For a magnet link it SHALL state none. A `torrent` whose numbers are
+When the page asks for a proxy for a `.torrent` file it SHALL state `torrent: { bodyBytes, values }`, the length of the
+torrent's text as it is sent and its number of bencoded values, keys included. For a magnet link it SHALL state none. A `torrent` whose numbers are
 not both safe integers from 0 SHALL be answered `400`.
 
 #### Scenario: A torrent file and a magnet link
@@ -78,8 +98,8 @@ not both safe integers from 0 SHALL be answered `400`.
 
 For each choice that narrowed the pool and each one with a stated torrent the server SHALL write one line
 `[proxy-choice] chose "<id8>" of <n>`, followed by `, narrowed by <reasons>` when it was narrowed and by
-`; torrent <n> KiB, <n> file(s); it takes <n> KiB, <n> file(s)` when a torrent was stated, `not stated` standing for the proxy's numbers when it
-stated none. The reasons are `reachability`, `memory`, `room` and `content`, joined by `+`. A choice of no proxy SHALL write no such line.
+`; torrent <n> KiB, <n> value(s); it takes <n> KiB, <n> value(s)` when a torrent was stated, `not stated` standing for each number the proxy did
+not state. The reasons are `reachability`, `memory`, `room` and `content`, joined by `+`. A choice of no proxy SHALL write no such line.
 
 #### Scenario: One proxy in the pool
 - **WHEN** a torrent is stated and the only proxy takes it

@@ -40,7 +40,7 @@ const WRONG = {
 };
 
 const HOLD = { infoHash: FILM, progress: 0.5, bytes: 1, wholeFiles: [0] };
-const METRICS = { cpuLoad: 0.25, memFree: 0.5, encodeSpeedX: 2, encodeOccupiedCostSec: 0.5 };
+const METRICS = { cpuLoad: 0.25, memFree: 0.5, encodeSpeedX: 2, encodeOccupiedCostSec: 0.5, takesBodyBytes: 3_711_321, takesValues: 52_365 };
 const STATE = { type: "proxy-state", metrics: METRICS, holds: [HOLD] };
 const ANSWER = { type: "answer", sdp: "v=0" };
 const CANDIDATE = { type: "candidate", candidate: "candidate:1", mid: "0" };
@@ -59,6 +59,8 @@ const TUNNEL_FIELDS = [
   ["proxy-state", "metrics.memFree", ["absent", "number"], (memFree) => ({ ...STATE, metrics: { ...METRICS, memFree } })],
   ["proxy-state", "metrics.encodeSpeedX", ["absent", "null", "number"], (encodeSpeedX) => ({ ...STATE, metrics: { ...METRICS, encodeSpeedX } })],
   ["proxy-state", "metrics.encodeOccupiedCostSec", ["absent", "number"], (encodeOccupiedCostSec) => ({ ...STATE, metrics: { ...METRICS, encodeOccupiedCostSec } })],
+  ["proxy-state", "metrics.takesBodyBytes", ["absent", "number"], (takesBodyBytes) => ({ ...STATE, metrics: { ...METRICS, takesBodyBytes } })],
+  ["proxy-state", "metrics.takesValues", ["absent", "number"], (takesValues) => ({ ...STATE, metrics: { ...METRICS, takesValues } })],
   ["proxy-state", "holds", ["array"], (holds) => ({ ...STATE, holds })],
   ["proxy-state", "holds", ["absent", "object"], (hold) => ({ ...STATE, holds: [HOLD, hold] })],
   ["proxy-state", "holds.infoHash", ["text"], (infoHash) => ({ ...STATE, holds: [HOLD, { ...HOLD, infoHash }] })],
@@ -236,7 +238,7 @@ test("a number that is not finite is a wrong type in a tunnel message", { ...BOU
   }
 });
 
-test("a valid proxy-state is stored with the four metrics the server uses and no other", { ...BOUND }, (t) => {
+test("a valid proxy-state is stored with the six metrics the server uses and no other", { ...BOUND }, (t) => {
   const w = world(t);
   w.connectProxy().receive({ ...STATE, metrics: { ...METRICS, uptime: 5, note: { more: [1] } } });
   const state = w.tunnelServer.stateOf("proxy-1");
@@ -248,11 +250,20 @@ test("a valid proxy-state is stored with the four metrics the server uses and no
 test("a proxy-state with no encode metrics, or with encodeSpeedX null, is stored", { ...BOUND }, (t) => {
   const w = world(t);
   const socket = w.connectProxy();
-  for (const metrics of [{ cpuLoad: 0.5, memFree: 0.5 }, { ...METRICS, encodeSpeedX: null }, {}]) {
+  for (const metrics of [{ cpuLoad: 0.5, memFree: 0.5 }, { ...METRICS, encodeSpeedX: null }, { takesValues: 1 }, {}]) {
     socket.receive({ type: "proxy-state", metrics, holds: [] });
     assert.deepEqual(w.tunnelServer.stateOf("proxy-1").metrics, metrics);
   }
   assert.deepEqual(w.lines, []);
+});
+
+test("a number that is not finite in what a proxy takes drops its state", { ...BOUND }, (t) => {
+  for (const name of ["takesBodyBytes", "takesValues"]) {
+    const w = world(t);
+    w.connectProxy().receive(`{"type":"proxy-state","metrics":{"${name}":1e999},"holds":[]}`);
+    assert.equal(w.tunnelServer.stateOf("proxy-1"), null, name);
+    assert.deepEqual(w.lines, [`[tunnel] "proxy-1": message dropped ("proxy-state": metrics.${name})`]);
+  }
 });
 
 test("a valid can-serve-response is given on with copy and transcode only", { ...BOUND }, async (t) => {

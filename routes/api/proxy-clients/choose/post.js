@@ -2,11 +2,13 @@
  * Which proxy this viewer should connect to (torrent-tv/meta#36).
  *
  * POST /api/proxy-clients/choose
- * body: { infoHash?: string, tried?: { id: string, error: string }[], onlyIds?: string[], current?: string }
+ * body: { infoHash?: string, torrent?: { bodyBytes: number, values: number }, tried?: { id: string, error: string }[],
+ *   onlyIds?: string[], current?: string }
  *
  * Answered from the table every proxy keeps current over its tunnel, so nothing
  * is asked of a proxy and nothing is waited for. The page names the film it is
- * about to open by its infohash and is told ONE proxy. When the page cannot
+ * about to open by its infohash, states the size of its `.torrent` in `torrent`
+ * (a proxy whose memory is below it would refuse it) and is told ONE proxy. When the page cannot
  * connect to the proxy it was given, or that proxy refuses the torrent, it asks
  * again with that proxy and the error in `tried` and is given the next. `tried`
  * applies to that request only: one page reporting failures does not take a
@@ -17,10 +19,11 @@
  * `candidates` the pool it was chosen from, best first, for the page's own debug
  * view. Each proxy is its contact data only (`contactOf`): what it measured or
  * holds is not stated, though `move` and the order of `candidates` follow from
- * it. Why the pool was narrowed goes to the server's log.
+ * it. Why the pool was narrowed, and the torrent's size beside what the chosen
+ * proxy takes, go to the server's log.
  */
 
-import { chooseProxy } from "../../../../services/proxy-choice.js";
+import { chooseProxy, isTorrentSize } from "../../../../services/proxy-choice.js";
 import { contactOf, proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
 import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
 
@@ -32,6 +35,20 @@ const MAX_IDS = 64;
 /** How much of a tried proxy's id and error a log line holds (`log-lines`). */
 const LOGGED_ID_LENGTH = 8;
 const LOGGED_ERROR_LENGTH = 300;
+
+/**
+ * The end of a choice's line when a torrent was stated: its size, rounded up to
+ * KiB, and what the proxy takes, rounded down.
+ *
+ * @param {{ bodyBytes: number, values: number }} torrent
+ * @param {{ takesBodyBytes?: number, takesValues?: number } | null} metrics - The chosen proxy's.
+ * @returns {string}
+ */
+function loggedSizes({ bodyBytes, values }, metrics) {
+  const { takesBodyBytes, takesValues } = metrics ?? {};
+  const takenKiB = takesBodyBytes === undefined ? "not stated" : Math.floor(takesBodyBytes / 1024);
+  return `; torrent ${Math.ceil(bodyBytes / 1024)} KiB, ${values} value(s); it takes ${takenKiB} KiB, ${takesValues ?? "not stated"} value(s)`;
+}
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -53,6 +70,10 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
       (body.current != null && typeof body.current !== "string")) {
     return reply.code(400).send({ error: `tried must be { id, error } and onlyIds ids, at most ${MAX_IDS} each.` });
   }
+  const torrent = body.torrent ?? null;
+  if (torrent !== null && !isTorrentSize(torrent)) {
+    return reply.code(400).send({ error: "torrent must be { bodyBytes, values }, integers from 0." });
+  }
   for (const { id, error } of tried) {
     // Which proxy a viewer could not use, and why: the only record here of a
     // proxy that is connected to this server and unusable from outside, or that
@@ -64,7 +85,8 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
     return { candidates, ...chooseProxy(candidates, {
       tried: tried.map((one) => one.id),
       onlyIds,
-      current: typeof body.current === "string" ? body.current : null
+      current: typeof body.current === "string" ? body.current : null,
+      torrent
     }) };
   };
   let selection = select();
@@ -91,8 +113,10 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
     }
   }
   const { chosen, move, pool, narrowedBy } = selection;
-  if (chosen && narrowedBy) {
-    console.log(`[proxy-choice] chose ${JSON.stringify(chosen.id.slice(0, LOGGED_ID_LENGTH))} of ${pool.length}, narrowed by ${narrowedBy}`);
+  if (chosen && (narrowedBy || torrent)) {
+    const narrowed = narrowedBy ? `, narrowed by ${narrowedBy}` : "";
+    const sizes = torrent ? loggedSizes(torrent, chosen.metrics) : "";
+    console.log(`[proxy-choice] chose ${JSON.stringify(chosen.id.slice(0, LOGGED_ID_LENGTH))} of ${pool.length}${narrowed}${sizes}`);
   }
   return reply.send({
     chosen: chosen ? contactOf(chosen) : null,

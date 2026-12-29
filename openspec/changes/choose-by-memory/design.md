@@ -14,7 +14,7 @@ off its answers. So 1 is reverted only together with 3; 2 and 3 can each be reve
 | after that, before anything is sent: `#useProxyThatHoldsTheFilm` (loading:2991) asks `choose` | the same: here the choice by memory is made |
 | a magnet link | the infohash; no size and no files until the proxy has read them from the swarm |
 
-The server needs two numbers of it: the length of the text and the number of files. The size of the
+The server needs two numbers of it: the length of the text and the number of values it states. The size of the
 film does not count: what a torrent costs at its registration is its description.
 
 ## Commit 1: answers with contact data only
@@ -70,7 +70,7 @@ stays; the two texts are corrected in this commit.
 ## Commit 2: the page goes on after a refusal at registration
 
 The proxy answers `POST /api/sources` with `409` `{ outcome: "no-capacity", reason: "memory", figures: null }`,
-before the body is read or, for the number of files, after it.
+before the body is read or, for the number of values, after it.
 
 **What exists and is used.** `NoCapacityError` (`proxy-outcome.js:188`) with the viewer's text and Retry, and the loop of
 `chooseBestProxy`: it asks the server for a proxy, names in `tried` those it could not use, and goes on to the next one until
@@ -160,8 +160,9 @@ The connection to a refuser is closed when it refuses, the only proxy's too; Ret
 
 ## Commit 3: the choice by memory
 
-**What a proxy states.** `metrics.takesBodyBytes` and `metrics.takesListedFiles`: the longest body and the
-longest list of files it takes now, by its own rule. The need of a torrent is never computed here: a torrent
+**What a proxy states.** `metrics.takesBodyBytes` and `metrics.takesValues`: the longest body and the
+most values it takes now, by its own rule. A value of a torrent's text is a string, a key, an integer, a list or a
+dictionary; the proxy foresees the memory of a parsed torrent from their number, a file of the usual form being six. The need of a torrent is never computed here: a torrent
 above either number would be refused, and that comparison is all the server does. `services/proxy-tunnel-server.js`:
 both names in `KEPT_METRICS`, one row each in `TUNNEL_MESSAGES` (`optional(Number.isFinite)`). The spec
 `websocket-messages` gets a requirement of its own for them: the existing one is longer than `openspec validate --strict`
@@ -170,27 +171,30 @@ accepts in a changed requirement.
 **What the page states.** `TorrentSession.torrentSize()`, beside the registration that sends the torrent:
 
 ```js
-/** What a proxy must take of the torrent in hand; null for a magnet link, whose files are not known yet. */
+/** What a proxy must take of the torrent in hand; null for a magnet link, whose description is not known yet. */
 torrentSize() {
-  const { sourceType, sourceValue, files } = this.current ?? {};
-  return sourceType === "torrent" ? { bodyBytes: sourceValue.length, files: files.length } : null;
+  const { sourceType, sourceValue, values } = this.current ?? {};
+  return sourceType === "torrent" ? { bodyBytes: sourceValue.length, values } : null;
 }
 ```
 
-`#filmForChoice` adds `torrent: this.#session.torrentSize()`; `#choose` sends it when it is not null, and
-`chooseBestProxy` passes it on. The body that is sent is longer by its other fields (about a hundred bytes), and a
-torrent of one film lists no files and is stated as 1: neither changes a verdict but at the edge itself, where the
-proxy decides.
+The page reads every value already: `decodeNode` of `public/domain/bencode.js` runs once for each, keys included, which is
+how the proxy counts. It is handed a counter and adds one at its start; `decodeBencode` answers `{ value, values }` to its one
+caller, `parseTorrentBytes`, which puts `values` beside `files`, and the session keeps it in `current`. Nothing is parsed twice.
 
-`choose/post.js` accepts `torrent: { bodyBytes, files }`, both safe integers from 0; anything else is `400`.
+`#filmForChoice` adds `torrent: this.#session.torrentSize()`; `#choose` sends it when it is not null, and
+`chooseBestProxy` passes it on. The body that is sent is longer by its other fields (about a hundred bytes):
+that changes a verdict only at the edge itself, where the proxy decides.
+
+`choose/post.js` accepts `torrent: { bodyBytes, values }`, both safe integers from 0; anything else is `400`.
 
 **The rule**, `services/proxy-choice.js`:
 
 ```js
 /** A proxy that states less than the torrent needs would refuse it. One that states nothing is not judged. */
 function refusesTorrent(candidate, torrent) {
-  const { takesBodyBytes, takesListedFiles } = candidate?.metrics ?? {};
-  return torrent != null && (takesBodyBytes < torrent.bodyBytes || takesListedFiles < torrent.files);
+  const { takesBodyBytes, takesValues } = candidate?.metrics ?? {};
+  return torrent != null && (takesBodyBytes < torrent.bodyBytes || takesValues < torrent.values);
 }
 ```
 
@@ -223,18 +227,57 @@ const move = chosen !== null && Boolean(current) && chosen.id !== current &&
 The page moves before it sends the torrent, for one new connection. A proxy left out for another reason is still
 kept, as today. `#useProxyThatHoldsTheFilm` is renamed `#useProxyForTheFilm`, and its comment says both reasons.
 
+**The proxies that can serve a file.** The page also asks `can-serve`: with what the plan found, after a refusal, and
+with what the file's name says, before the plan. It limits itself to the answer and leaves the proxy in hand. An answer that
+names a proxy without the memory takes the page away from the one it moved to. So the request carries `torrent` too, from
+`#proxiesThatCanServe`, and the route leaves out, before it asks, every connected proxy for which
+`refusesTorrent(tunnelServer.stateOf(client.id), torrent)` is true. The proxy in hand is not judged so: it holds this
+torrent already, which lowers what it states, and is not sent it again. The question about a name includes it, so there
+`#proxiesThatCanServe` sends `current: <its id>` and no `exclude`; the route asks that proxy whatever it states. A `current`
+that is no text of at most `MAX_PROXY_ID_LENGTH` is `400`, as in `choose`. `refusesTorrent` is exported. The check of a stated
+`torrent` is one function beside it, `isTorrentSize(value)`, for both routes; a wrong one is `400` here as well. With nobody left the
+answer is empty, which the page already reads as "no restriction" for a name and as "no other proxy" after a refusal. When it leaves
+somebody out the route writes `[proxy-choice] can serve: <n> of <n> left out for memory; torrent <n> KiB, <n> value(s)`.
+
 **A magnet link.** No size is stated, so memory narrows nothing; free memory counts through the score, as today.
-Nothing is asked again when the files become known: the proxy then has the torrent and its peers.
+Nothing is asked again when its description becomes known: the proxy then has the torrent and its peers.
 
 **Log.** The line of commit 1 is also written for every choice with a stated torrent, and then ends in
-`; torrent <n> KiB, <n> file(s); it takes <n> KiB, <n> file(s)`, with `not stated` in the place of the last two
-numbers for a proxy that sent none. KiB of the torrent are rounded up and those of the proxy down. So the field shows with one proxy too that the numbers
+`; torrent <n> KiB, <n> value(s); it takes <n> KiB, <n> value(s)`, with `not stated` in the place of each of the
+last two numbers that the proxy did not send. KiB of the torrent are rounded up and those of the proxy down. So the field shows with one proxy too that the numbers
 arrive. Every value in it is a number the server has checked, or the id through `JSON.stringify`.
 
 **When it changes a choice.** With real torrents only on a proxy with little free memory: the largest of 574
-needs 134 MiB, the one with the most files 466 MiB. On the present host the least free memory in the field log
+needs 134 MiB, the one with the most files 466 MiB, on 2026-12-29. On the present host the least free memory in the field log
 is 2315 MiB, and the pool has one proxy. What a viewing itself takes is not part of the comparison: see the proxy's
 `report-free-memory`, "What is left out".
+
+## Commit 4: a proxy that refused is not chosen again
+
+Found by the review of commit 3, there before it. `#preferProxyFromFilename` runs at every opening of a chosen file and
+knows neither who refused it nor that the page is limited already, so it can take the page back to a refuser.
+
+1. It asks nothing when `#restrictProxiesTo` is set: that limit comes from what the plan found in the file, or from
+   this question itself, and a name says less.
+2. It leaves `#refusedProxiesForThisOpen` out of the answer. With nobody left there is no restriction. Each refusal adds
+   one proxy to that set and nothing takes one out during a viewing, so the openings of a file end.
+3. `#registerTorrent` asks for the next proxy with the refusers only, and one that could not be connected to in an earlier turn
+   is tried again, for up to the connect timeout of 12 s. `chooseBestProxy` gets `tried`, a list of `{ id, error }`, in the place of
+   `refused`, and a callback `onUnreachable({ id, error })`, called where it notes such a proxy. `#registerTorrent` keeps
+   what it is told for its own turns, and names it with the refusers. It is not kept longer: a proxy that was
+   not reachable once may be later.
+4. `#useProxyForTheFilm` waits for an answer and then leaves the proxy in hand. An opening that was cancelled or replaced
+   meanwhile must not: `#throwIfCancelled(epoch)` after the wait, with the epoch read before it. `#preferProxyFromFilename`
+   waits for `can-serve` and then limits the page and leaves the proxy in hand: the same check, in the same place.
+5. A limit that comes from a name is given up when no proxy within it takes the torrent or can be reached: a name is
+   no more than a hint, and the proxy that was left may be the one that serves. The page keeps with the limit whether it
+   comes from a name. Where `#connectTransport` has no connection within such a limit (none given, or none reached), it
+   empties the limit and chooses once more among all, with those it could not reach among the `tried`. A refusal needs
+   nothing of its own: the refuser is `tried` in the next question, so the limit has nobody left. A limit from the plan stays.
+   Line: `the proxies the file's name suggests cannot take it; choosing among all`.
+
+Not changed: the question whether to leave the proxy in hand does not name proxies that an earlier opening could not
+connect to. It costs one connect timeout, and only when the page has such a proxy to move to.
 
 ## Order of release
 
@@ -258,11 +301,13 @@ Server and proxy can be updated in any order. The page is served by the server a
 | 2 | `public/domain/torrent-session.js`, selector, loading | 75 |
 | 2 | `routes/api/proxy-clients/choose/post.js` (one line), `docs/layout.md:111-118` (the move after a refused registration) | 10 |
 | 3 | `services/proxy-choice.js`, `services/proxy-tunnel-server.js` (with the typedef `ProxyState`), `routes/api/proxy-clients/choose/post.js` | 45 |
-| 3 | `public/domain/torrent-session.js`, selector, loading | 20 |
+| 3 | `public/domain/bencode.js`, `torrent-parser.js`, `torrent-session.js`, selector, loading | 25 |
 | 3 | `README.md` "Proxy table and choice", `:119`, `:135`, `:184-185` | 8 |
-| each | one changeset, patch: 1 "The page is told only how to reach a proxy, not how busy it is." 2 "When a proxy has no memory for a torrent, the film opens on another one." 3 "A viewer is sent to a proxy that has the memory for the torrent." | 5 |
+| 3 | `routes/api/proxy-clients/can-serve/post.js`, `services/proxy-choice.js`, `loading` (`#proxiesThatCanServe`) | 25 |
+| 4 | selector, `loading` (`#preferProxyFromFilename`, `#registerTorrent`, `#acquireTransport`, `#useProxyForTheFilm`) | 25 |
+| each | one changeset, patch: 1 "The page is told only how to reach a proxy, not how busy it is." 2 "When a proxy has no memory for a torrent, the film opens on another one." 3 "A viewer is sent to a proxy that has the memory for the torrent." 4 "A proxy that has refused a film is not asked for it again." | 5 |
 
-The spec delta of this change is added with commit 1 and the change is archived in commit 3.
+The spec delta of this change is added with commit 1 and the change is archived in commit 4.
 
 ## Tests
 
@@ -316,8 +361,8 @@ earlier tunnel was taken is seen by the entry being there); the fixture of `prox
 Changed: `log-line-values.test.js` (the words of the line, twice).
 
 **Commit 3**
-10. `proxy-preference.test.js`, `choosePool` with a torrent of 925 204 bytes and 333 files:
-    - the proxy whose body number is below is left out, and `narrowedBy` is `memory`; the same for the number of files;
+10. `proxy-preference.test.js`, `choosePool` with a torrent of 925 204 bytes and 2 355 values:
+    - the proxy whose body number is below is left out, and `narrowedBy` is `memory`; the same for the number of values;
       a number equal to the torrent's is enough;
     - a proxy that states nothing stays; one that states only one number is judged by it;
     - when all would refuse all stay, and `narrowedBy` is empty;
@@ -330,9 +375,32 @@ Changed: `log-line-values.test.js` (the words of the line, twice).
 13. The route: a `torrent` with a negative, a fractional, a missing or a text number, or an array, is `400`;
     `null` or none is none. `proxy-answers-contact.test.js`: the two numbers are in no answer.
 14. `log-line-values.test.js`: the line with a stated torrent for a proxy that states its numbers and for one that does not.
-15. `torrentSize`: of a parsed torrent (the length of the base64 text, the number of files), `null` for a magnet link before and
-    after its files are known, `null` with no source. `proxy-selector.test.js`: `torrent` is in the request of each of the
+15. `torrentSize`: of a parsed torrent (the length of the base64 text, its number of values), `null` for a magnet link before and
+    after its files are known, `null` with no source. The number of values, over small texts written in the test: one
+    file gives the values one counts by hand, a list and a dictionary count themselves and what they hold, a key counts, and
+    100 files more give 600 more. `proxy-selector.test.js`: `torrent` is in the request of each of the
     three questions, and is absent for a magnet link.
+
+16. `can-serve`, in `proxy-answers-contact.test.js` or a file of its own: with a `torrent` one proxy would refuse, that one is not asked
+    and not named; both numbers, one stated number, none stated; all left out gives an empty list; a wrong `torrent` is `400`; without one
+    everybody is asked. The line, only when somebody was left out.
+17. `registration-moves-on.test.js`, over the real `#preferProxyFromFilename` and `#proxiesThatCanServe`, a file whose name gives a
+    hint and a `can-serve` answered as the route does: the page moved from A to B for memory and only A could serve the name's
+    picture: B gets the registration, no error.
+
+**Commit 4**
+18. The same set-up: A refused the plan, B takes the file, the name says A only: B plays it and A is not opened again; the page is
+    limited by the plan: the name asks nothing; the name says A and C, A refused: only C is left.
+19. `#registerTorrent` over the real selector: A refuses, B cannot be connected to, C refuses, D takes: B is connected to once.
+    `proxy-selector.test.js`: `tried` is named in the first question with its errors, `onUnreachable` gets each one that could not be
+    connected to, not one on the viewer's own network (test 9 changes with the name).
+20. `#useProxyForTheFilm`, and `#preferProxyFromFilename`: cancelled or replaced while the server is asked: the connection in
+    hand stays open, and the page is not limited by the name.
+21. The proxy in hand A holds the torrent, so it states less than the torrent needs; B states enough and the name suits both:
+    A stays, nothing is closed. The route: `current` is asked and named whatever it states, another one below the torrent is not; a wrong
+    `current` is `400`. (With commit 3.)
+22. The name suits A only, B is in hand: A refuses, or cannot be connected to: B takes the torrent, and A is connected to once. The
+    same with a limit from the plan: it stays, and the opening ends as today.
 
 Mutations worth a check: `<` for `<=` (10), `||` for `&&` in `refusesTorrent` (10), the memory step moved after the film held
 (10), the second half of `move` dropped (11), `restartSource` not set (6), the refused not sent (6, 9), the connection not left (6), the end at a proxy given again dropped (6).

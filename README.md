@@ -70,7 +70,7 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 
 - **Messages from the proxy to the page** — the proxy pushes `viewing-advice` (the height and cushion it asks for and its serving verdict, for one session) and `session-gone` (it no longer has the session) on the connection, when they change; in playback and in pause the page does not poll for them, and the waits (the start, a seek, a stall) still read the same fields from the progress answers they ask for. Wire format: the proxy's [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md). The server itself does not carry them.
 - **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
-- **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`). The films a proxy holds are not stated to the page, though `move` and the order of `candidates` in the answer follow from them.
+- **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the longest body and the most values of a torrent it takes, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`): it prefers, in this order, one that is reachable, one that takes the torrent the page states the size of, one with room for an encode, and one that holds the film. The films a proxy holds are not stated to the page, though `move` and the order of `candidates` in the answer follow from them.
 - **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.
 - **Static file serving** — serves the frontend from `public/`, and hls.js from `/vendor/`. `hls.min.js` is changed when the server starts (`utils/hls-js-file.js`); with an hls.js file in which the changes cannot be made the server does not start, and `node ./server.js --check` fails.
 
@@ -80,9 +80,9 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 POST /api/proxy-clients/register      answers 200 and writes nothing (kept for proxies released before the tunnel registered them)
 GET  /api/proxy-clients               list all registered proxy clients
 GET  /api/proxy-clients/health        the connected proxies, each as its contact data (id, baseUrl, sameNetwork), and `left`: how the tunnel of each proxy that has left closed (id, code, ownStop), only for proxies the pool knows by record; an entry goes when that proxy connects again
-POST /api/proxy-clients/choose        the proxy this viewer should connect to, for a film
+POST /api/proxy-clients/choose        the proxy this viewer should connect to, for a film and the size of its torrent
 POST /api/proxy-clients/seen          `{ seen }`: whether the server holds an open tunnel for the proxy id in the body
-POST /api/proxy-clients/can-serve     which proxies could sustain a described file
+POST /api/proxy-clients/can-serve     which proxies could sustain a described file; one that would refuse the stated torrent for memory is not asked or named, except the one the page is connected to
 POST /api/metadata/identify           which work a release is (TMDB and AniList), from its names
 POST /api/metadata/episodes           which episode of one season each file is
 GET  /api/metadata/image/:size/:file  a TMDB image, with TMDB's caching headers
@@ -132,7 +132,7 @@ sequenceDiagram
   participant S as Server
   participant P as Proxy
 
-  B->>S: POST /api/proxy-clients/choose { infoHash }
+  B->>S: POST /api/proxy-clients/choose { infoHash, torrent }
   S-->>B: { chosen, move }
 
   B->>S: WebSocket /ws/browser-signal
@@ -181,8 +181,8 @@ sequenceDiagram
   P->>S: link.ping {} keepalive
   S->>P: link.probe { sentAt }
   P->>S: link.echo { sentAt } → rttMs
-  B->>S: POST /api/proxy-clients/choose { infoHash, tried }
-  Note over S: choose from the table: reachable, room, holds this film
+  B->>S: POST /api/proxy-clients/choose { infoHash, torrent, tried }
+  Note over S: choose from the table: reachable, takes the torrent, room, holds this film
   S-->>B: { chosen: { id, baseUrl, sameNetwork }, move }
   Note over B: cannot connect, or the proxy refuses the torrent → ask again with { tried: [{ id, error }] }
 ```
