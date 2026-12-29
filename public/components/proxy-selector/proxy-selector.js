@@ -112,16 +112,17 @@ export class ProxySelector {
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
    * thrown as it was.
    *
-   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, refused?: string[], signal?: AbortSignal }} [options]
+   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, tried?: { id: string, error: string }[], onUnreachable?: (proxy: { id: string, error: string }) => void, signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
    *   local-address candidates are dropped, so the browser never asks for the
    *   local-network permission (same-LAN connects via router hairpin when
    *   supported). `onConnecting` fires once a proxy is chosen and the WebRTC
    *   connect is about to begin. `infoHash` is the film about to be opened,
    *   when known; `torrent` the size of its `.torrent`, when the page has one;
-   *   `onlyIds` the proxies that said they could sustain it after
-   *   another refused it; `refused` the proxies that refused its torrent, named
-   *   as tried from the first question.
+   *   `onlyIds` the proxies that said they could sustain it, after another
+   *   refused it or by what its name says; `tried` the proxies not to be chosen,
+   *   each with its error, named from the first question; `onUnreachable` is told
+   *   each proxy this call could not connect to and asks another in place of.
    * @returns {Promise<WebRtcProxy>} An open, ready-to-use `WebRtcProxy` instance.
    */
   async chooseBestProxy({
@@ -131,11 +132,12 @@ export class ProxySelector {
     infoHash = "",
     torrent = null,
     onlyIds = null,
-    refused = [],
+    tried: triedBefore = [],
+    onUnreachable,
     signal = null
   } = {}) {
     /** @type {Array<{ id: string, error: string }>} */
-    const tried = refused.map((id) => ({ id, error: "no-capacity" }));
+    const tried = [...triedBefore];
     for (;;) {
       const { chosen } = await this.#choose({ infoHash, torrent, onlyIds, tried, waitForConnection: true, signal });
       if (!chosen) {
@@ -153,6 +155,7 @@ export class ProxySelector {
           throw error;
         }
         tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error) });
+        onUnreachable?.(tried.at(-1));
         console.warn(`[proxy-selector] could not connect to ${chosen.id}; asking for another (${tried.at(-1).error})`);
       }
     }

@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.15
+
+### Patch Changes
+
+- A proxy that has refused a film is not asked for it again.
+
 ## 0.70.14
 
 ### Patch Changes

@@ -52,7 +52,7 @@ const PROXIES = `
   #anotherProxyMayServe = true; #mediaInfoForOffer = null; #resumeState = null;
   #sourceFlow = null; #sourceFlowRunning = false; #openingFileIndex = null;
   #session = env.session; #proxySelector = env.selector;
-  #seekPosition = { reset() {} }; #holds = { end() {}, clear() {}, reset() {} }; #debug() {} #logEvt() {}
+  #seekPosition = { reset() {} }; #holds = { end() {}, clear() {}, reset() {} }; #debug() {} #logEvt(line) { env.logged.push(line); }
   async #ensureLocalNetworkPermission() {}
   setStatus(status) { env.statuses.push(status); }
   #adoptProxy({ proxyId }) {
@@ -94,6 +94,14 @@ function fakeNetwork(env) {
     sameNetwork: env.sameNetwork.includes(id), holdsThisFilm: env.holders.includes(id) });
   mock.method(globalThis, "fetch", async (_url, options) => {
     const { infoHash, torrent = null, tried = [], onlyIds = null, current = null } = JSON.parse(options.body);
+    // The present tests ask at most 6 questions per proxy of the pool (measured
+    // 2026-12-29 over this file); past that the choice repeats without end.
+    env.questions = (env.questions ?? 0) + 1;
+    if (env.questions > 6 * env.pool.length) return new Promise(() => {});
+    if (current) {
+      env.limitAsked = onlyIds;
+      env.whileChoosing?.();
+    }
     if (tried.length > 0) {
       env.asked.push({ infoHash, tried });
       env.whileAsked?.();
@@ -120,7 +128,7 @@ function hold(env, id) {
   const { takes, torrent, held } = env;
   if (!torrent || !takes[id] || held.has(id)) return;
   held.add(id);
-  env.takes = { ...takes, [id]: { takesBodyBytes: takes[id].takesBodyBytes - torrent.bodyBytes,
+  env.takes = { ...takes, [id]: { ...takes[id], takesBodyBytes: takes[id].takesBodyBytes - torrent.bodyBytes,
     takesValues: takes[id].takesValues - torrent.values } };
 }
 
@@ -135,6 +143,7 @@ const metricsOf = (env, id) => ({ cpuLoad: 0.2, memFree: 0.5, ...env.takes[id] }
 async function canServe(env, body) {
   let status = 200;
   let answer = null;
+  env.whileCanServe?.();
   const reply = { code(code) { status = code; return reply; }, send(value) { answer = value; return reply; } };
   await handleApiProxyClientsCanServePost({ body }, reply, {
     clientsStore: { listClients: () => env.pool.map((id) => ({ id })) },
@@ -157,7 +166,7 @@ async function canServe(env, body) {
  */
 function pageOver(members, { pool, refusing = [], fails = null, failing = [], unreachable = [], noTransport = false,
   holders = [], sameNetwork = [], takes = {}, torrent = null, cannot = [], namedFor = [], describedFor = [] }) {
-  const env = { pool, holders, sameNetwork, takes, torrent, held: new Set(), cannot, namedFor, describedFor, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
+  const env = { pool, holders, sameNetwork, takes, torrent, held: new Set(), logged: [], cannot, namedFor, describedFor, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
     failures: [], video: new HTMLVideoElement(), statuses: [], statusAtPlan: null, connects: 0, unreachable, noTransport,
     unreached: new Error("ICE failed") };
   env.session = {
@@ -229,6 +238,7 @@ function registering(options, { openingFile = null } = {}) {
 }
 
 const tried = (...ids) => ids.map((id) => ({ id, error: "no-capacity" }));
+const sortedById = (list) => [...list].sort((a, b) => a.id.localeCompare(b.id));
 
 test("a refused torrent is registered with the next proxy, on a new connection", { ...BOUND }, async () => {
   const { page, env } = registering({ pool: ["a", "b"], refusing: ["a"] });
@@ -617,7 +627,8 @@ function playingNamed(options) {
     play() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE})); }
     register() { return this.#registerTorrent(); }
     // The opening a move to another proxy makes: the refusers and the limit of this viewing stay.
-    playAfterMove() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE}), { keepRefusedProxies: true }); }`, options);
+    playAfterMove() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE}), { keepRefusedProxies: true }); }
+    preferByName() { return this.#preferProxyFromFilename(${CHOSEN_FILE}); }`, options);
   built.env.session.current.files[0].name = "Film.1080p.mkv";
   return built;
 }
@@ -638,6 +649,58 @@ test("the name of a file does not take the page back to the proxy it left for wa
     assert.deepEqual([env.registered, env.plansOf, env.failures], [["b"], ["b"], []]);
   });
 
+// A proxy that refused is not chosen again.
+
+test("after a refusal of the plan the file plays on the proxy that takes it, and the refuser is not opened again",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({ pool: ["a", "b"], cannot: ["a"], namedFor: ["a"], describedFor: ["b"] });
+    await page.play();
+    await settled();
+    // A repetition ends at the count of registrations the session allows.
+    assert.deepEqual([env.registered, env.plansOf], [["a", "b"], ["a", "b"]]);
+  });
+
+test("a page limited to proxies by what the file was found to be asks nothing of its name",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({ pool: ["a", "b"], namedFor: ["a"] });
+    page.restrictTo(["b"]);
+    await page.playAfterMove();
+    await settled();
+    assert.deepEqual([env.canServe, env.registered], [[], ["b"]]);
+  });
+
+test("a proxy that refused is left out of those the name of a file suggests", { ...BOUND }, async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { page, env } = playingNamed({ pool: ["a", "b", "c"], namedFor: ["a", "c"] });
+  page.holding("b");
+  page.refuse("a");
+  await page.playAfterMove();
+  await settled();
+  assert.deepEqual([env.registered, page.restriction], [["c"], ["c"]]);
+});
+
+test("when the name of a file suggests only a proxy that refused, the page is not limited by it",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({ pool: ["a", "b"], namedFor: ["a"] });
+    page.holding("b");
+    page.refuse("a");
+    await page.playAfterMove();
+    await settled();
+    assert.deepEqual([env.registered, page.restriction, env.closed], [["b"], null, []]);
+  });
+
+test("with no refusal the name of a file moves the page to the proxy it suggests", { ...BOUND }, async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { page, env } = playingNamed({ pool: ["a", "b"], namedFor: ["b"] });
+  page.holding("a");
+  await page.play();
+  await settled();
+  assert.deepEqual([env.registered, env.closed], [["b"], ["a"]]);
+});
+
 test("the name of a file leaves the page with the proxy that holds the torrent, whatever memory that one has left",
   { ...BOUND }, async (t) => {
     t.mock.method(console, "error", () => {});
@@ -652,3 +715,169 @@ test("the name of a file leaves the page with the proxy that holds the torrent, 
     assert.deepEqual([env.closed, env.plansOf, env.failures, page.restriction], [[], ["a"], [], null]);
   });
 
+// A limit that comes from a name only, and no proxy within it takes the torrent.
+
+const GIVEN_UP = "the proxies the file's name suggests cannot take it; choosing among all";
+
+/**
+ * A page holding "b", which has the torrent, opens a file whose name suits "a"
+ * only. Each proxy connected to from then on is noted.
+ */
+async function namedAway(t, options) {
+  t.mock.method(console, "error", () => {});
+  const built = playingNamed({
+    pool: ["a", "b"], namedFor: ["a"], torrent: { bodyBytes: 2000, values: 10 },
+    takes: { a: { takesBodyBytes: 4000, takesValues: 100 }, b: { takesBodyBytes: 3000, takesValues: 100 },
+      c: { takesBodyBytes: 4000, takesValues: 100 } },
+    ...options
+  });
+  const { page, env } = built;
+  page.holding("b");
+  await page.register();
+  const connectedTo = [];
+  env.whileConnecting = (id) => { connectedTo.push(id); };
+  await page.play();
+  await settled();
+  return { ...built, connectedTo };
+}
+
+for (const [what, options, registered] of [
+  ["refuses the torrent", { refusing: ["a"] }, ["b", "a", "b"]],
+  ["cannot be connected to", { unreachable: ["a"] }, ["b", "b"]]
+]) {
+  test(`when the only proxy a name suggests ${what}, the proxy left for it takes the file`,
+    { ...BOUND }, async (t) => {
+      const { page, env, connectedTo } = await namedAway(t, options);
+      // A repetition ends at the counts of connections and registrations the set-up allows.
+      assert.deepEqual([env.registered, env.plansOf, connectedTo, env.failures, page.restriction],
+        [registered, ["b"], ["a", "b"], [], null]);
+      assert.equal(env.logged.filter((line) => line === GIVEN_UP).length, 1, env.logged.join("\n"));
+      if (options.refusing) assert.deepEqual(sortedById(env.asked.at(-1).tried), tried("a"));
+    });
+}
+
+for (const [what, options, registered, failure] of [
+  ["refuses the torrent", { refusing: ["c"] }, ["b", "a", "c"], () => MESSAGES.proxyCannotKeepUp],
+  ["cannot be connected to", { unreachable: ["c"] }, ["b", "a"], () => "No video source is available right now. Try again later."]
+]) {
+  test(`a limit from the plan stays when its proxy ${what}, after a limit from the name`, { ...BOUND }, async (t) => {
+    const { page, env, connectedTo } = await namedAway(t, { pool: ["a", "b", "c"], cannot: ["a"], describedFor: ["c"], ...options });
+    assert.deepEqual([env.registered, connectedTo, page.restriction], [registered, ["a", "c"], ["c"]]);
+    assert.deepEqual(env.failures.map((one) => one.description), [failure()]);
+    assert.ok(!env.logged.includes(GIVEN_UP), env.logged.join("\n"));
+  });
+}
+
+test("a refuser is not chosen again once a name is given up, and the proxy left for the file takes it",
+  { ...BOUND }, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { page, env } = playingNamed({
+      pool: ["a", "b", "c"], refusing: ["a"], namedFor: ["c"], unreachable: ["c"],
+      torrent: { bodyBytes: 2000, values: 10 },
+      takes: { b: { takesBodyBytes: 4000, takesValues: 100, encodeSpeedX: 1 },
+        c: { memFree: 0.1, takesBodyBytes: 4000, takesValues: 100, encodeSpeedX: 1 } }
+    });
+    page.refuse("a");
+    const connectedTo = [];
+    env.whileConnecting = (id) => { connectedTo.push(id); };
+    await page.playAfterMove();
+    await settled();
+    assert.deepEqual([env.registered, connectedTo, env.plansOf, env.failures], [["b"], ["c", "b"], ["b"], []]);
+    assert.deepEqual(sortedById(env.asked.at(-1).tried), sortedById([...tried("a"), { id: "c", error: "ICE failed" }]));
+  });
+
+/** A registration over four proxies of which the second cannot be connected to and the first and third refuse. */
+async function pastAnUnreachable() {
+  const built = registering({ pool: ["a", "b", "c", "d"], refusing: ["a", "c"], unreachable: ["b"] });
+  const connectedTo = [];
+  built.env.whileConnecting = (id) => { connectedTo.push(id); };
+  const registered = await built.page.register();
+  return { ...built, connectedTo, registered };
+}
+
+test("a proxy that could not be connected to is not tried again for the same registration",
+  { ...BOUND }, async () => {
+    const { connectedTo, registered } = await pastAnUnreachable();
+    assert.deepEqual([registered.sourceKey, connectedTo], ["key-d", ["a", "b", "c", "d"]]);
+  });
+
+test("the one proxy a name suggests, on the viewer's own network and unreachable, leaves the proxy left for it to take the file",
+  { ...BOUND }, async (t) => {
+    const { page, env, connectedTo } = await namedAway(t, { unreachable: ["a"], sameNetwork: ["a"] });
+    assert.deepEqual([env.registered, env.plansOf, connectedTo, env.failures, page.restriction],
+      [["b", "b"], ["b"], ["a", "a", "b"], [], null]);
+    assert.equal(env.logged.filter((line) => line === GIVEN_UP).length, 1, env.logged.join("\n"));
+  });
+
+test("after a later refusal the server is told the proxy that could not be connected to, with its error",
+  { ...BOUND }, async () => {
+    const { env } = await pastAnUnreachable();
+    const last = [...env.asked.at(-1).tried].sort((a, b) => a.id.localeCompare(b.id));
+    assert.deepEqual(last, [...tried("a"), { id: "b", error: "ICE failed" }, ...tried("c")]);
+  });
+
+test("a later registration tries again a proxy that an earlier one could not connect to", { ...BOUND }, async () => {
+  const { page, env } = registering({ pool: ["a", "b", "c"], refusing: ["a"], unreachable: ["b"] });
+  assert.equal((await page.register()).sourceKey, "key-c");
+  env.unreachable.length = 0;
+  page.limitTo(["b"]);
+  assert.equal((await page.register()).sourceKey, "key-b");
+});
+
+test("after a refusal in a later registration, a proxy that an earlier one could not connect to is asked", { ...BOUND }, async () => {
+  const refusing = ["a"];
+  const { page, env } = registering({ pool: ["a", "b", "c"], refusing, unreachable: ["b"] });
+  assert.equal((await page.register()).sourceKey, "key-c");
+  env.unreachable.length = 0;
+  refusing.push("c");
+  assert.equal((await page.register()).sourceKey, "key-b");
+});
+
+test("a proxy that only the attempt over the local network could not connect to is not tried again",
+  { ...BOUND }, async () => {
+    const pool = ["a", "b", "c", "d", "e"];
+    const { page, env } = registering({ pool, refusing: ["a", "d"], unreachable: ["b", "c"], sameNetwork: ["b"] });
+    const connectedTo = [];
+    // "b" leaves the pool as its connection by public addresses fails, so the attempt with local ones is given others.
+    env.whileConnecting = (id) => {
+      connectedTo.push(id);
+      if (id === "b") pool.splice(pool.indexOf("b"), 1);
+    };
+    page.holding("a");
+    assert.equal((await page.register()).sourceKey, "key-e");
+    assert.deepEqual(connectedTo, ["b", "c", "d", "e"]);
+  });
+
+// The question whether to leave the proxy in hand, overtaken.
+
+for (const [what, overtake] of [
+  ["cancelled", (page) => page.cancel()],
+  ["replaced", (page) => page.replace()]
+]) {
+  test(`an opening ${what} while the server is asked about the film leaves the connection in hand open`,
+    { ...BOUND }, async () => {
+      const { page, env } = registering({ pool: ["a", "b"], holders: ["b"] });
+      page.holding("a");
+      env.whileChoosing = () => overtake(page);
+      await assert.rejects(page.moveForTheFilm(), { name: "AbortError" });
+      assert.deepEqual(env.closed, []);
+    });
+}
+
+for (const [what, overtake] of [
+  ["cancelled", (page) => page.cancel()],
+  ["replaced", (page) => page.replace()]
+]) {
+  test(`an opening ${what} while the server is asked about the file's name leaves the connection and does not limit the page`,
+    { ...BOUND }, async () => {
+      const { page, env } = playingNamed({ pool: ["a", "b"], namedFor: ["b"] });
+      page.holding("a");
+      env.whileCanServe = () => overtake(page);
+      const ended = await page.preferByName().then(() => "went on", (error) => error.name);
+      const closed = [...env.closed];
+      // The newer opening asks its own question.
+      page.replace();
+      await page.moveForTheFilm();
+      assert.deepEqual([closed, env.limitAsked, ended], [[], null, "AbortError"]);
+    });
+}

@@ -17,7 +17,7 @@ record stays one line.
   `msg` 2000. The line is `[client <tag> <sessionId>[ sig=<signalSessionId>][ batch=<seq>]] <ts> <level>: <msg>`.
 - **Every other value** SHALL be written through `JSON.stringify`, which adds quotes and escapes quotes, backslashes and control
   characters. A proxy id is cut to 200 characters, or to 8 where the line holds only its beginning; the error a page
-  gives for a proxy it could not reach to 300. In a `[contract]` line the type and the path of a message are cut to 64 and escaped without
+  gives for a proxy it could not use to 300. In a `[contract]` line the type and the path of a message are cut to 64 and escaped without
   quotes, each character outside U+0021 to U+007E as `\uXXXX` (`message-contract`).
 
 #### Scenario: A page's line (AC-2.6)
@@ -33,8 +33,8 @@ record stays one line.
 - **THEN** the line holds it without its last character
 
 #### Scenario: A proxy a page could not reach (AC-2.6)
-- **WHEN** a page names a tried proxy with its error
-- **THEN** the line is `[proxy-choice] a viewer could not connect to proxy <id8>: <error>`, `<id8>` the first 8 characters of the id, both
+- **WHEN** a page names a tried proxy, one it could not reach or one that refused, with its error
+- **THEN** the line is `[proxy-choice] a viewer could not use proxy <id8>: <error>`, `<id8>` the first 8 characters of the id, both
   through `JSON.stringify`; a missing error is `""`
 
 #### Scenario: A proxy id in a line (AC-2.6)

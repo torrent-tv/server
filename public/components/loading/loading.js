@@ -80,8 +80,14 @@ import { categoryOfTorrent } from "../../domain/torrent-category.js";
  *   been chosen. Replayed to a caller that joins after the announcement.
  * @property {AbortController} controller - Cancels the pending pool wait when
  *   this acquisition is abandoned.
- * @property {string[]} refused - The proxies that refused the torrent, which the
- *   server is told not to choose. A caller that joins does not change them.
+ * @property {{ id: string, error: string }[]} tried - The proxies the server is
+ *   told not to choose, each with why, each proxy at most once. A caller that
+ *   joins does not change them. A limit from a file's name that is given up adds
+ *   those not reached within it and those that refused in this viewing.
+ * @property {((proxy: { id: string, error: string }) => void) | undefined} onUnreachable -
+ *   Told each proxy that could not be connected to and was asked another in place
+ *   of (none on the viewer's own network). That of the caller that began the
+ *   attempt.
  */
 
 // Auto-reconnect after a mid-playback connection loss (see the auto-reconnect
@@ -294,11 +300,17 @@ export class Loading extends StateDerivedView {
    * hand cannot. The next transport is chosen from these alone — the ordinary
    * score cannot express "and it must be able to serve THIS file", because a
    * viewer is given a proxy before the file is known. Emptied once a proxy has
-   * accepted the file, and by a new viewing (`#beginPlaybackAttempt`).
+   * accepted the file, and by a new viewing (`#beginPlaybackAttempt`). One that
+   * comes from a name is also emptied when no connection is made within it.
    *
    * @type {string[] | null}
    */
   #restrictProxiesTo = null;
+  /**
+   * Whether the limit last set comes from what a file's name says, which is no
+   * more than a hint. Says nothing while `#restrictProxiesTo` is null.
+   */
+  #restrictionFromName = false;
   /** Proxies that refused the file or its torrent in the current opening attempt. @type {Set<string>} */
   #refusedProxiesForThisOpen = new Set();
   /**
@@ -4761,20 +4773,39 @@ export class Loading extends StateDerivedView {
     }
   }
 
+  /**
+   * Before the plan of a file, limit the next transport to the proxies that say
+   * they can serve what its name states, when the one in hand is not among them.
+   * A proxy that refused in this viewing is left out of them. A page that is
+   * limited already asks nothing: that limit comes from what the file was found
+   * to be, or from this question, and a name says less. An opening cancelled or
+   * replaced while the server is asked ends there, and the name limits nothing.
+   * The limit set here is given up when no connection is made within it
+   * (`#connectBeyondName`).
+   *
+   * @param {number} fileIndex
+   * @returns {Promise<void>}
+   */
   async #preferProxyFromFilename(fileIndex) {
+    if (this.#restrictProxiesTo) {
+      return;
+    }
     const file = this.#session.current?.files?.find((entry) => entry?.index === fileIndex);
     const hint = mediaInfoHintFromFilename(file?.name);
     if (!hint) {
       return;
     }
-    const candidates = await this.#proxiesThatCanServe(hint, { includeCurrent: true });
+    const epoch = this.#playbackEpoch;
+    const candidates = (await this.#proxiesThatCanServe(hint, { includeCurrent: true }))
+      .filter((id) => !this.#refusedProxiesForThisOpen.has(id));
+    this.#throwIfCancelled(epoch);
     // A filename is not authoritative. Use the hint only when at least one
     // proxy answers positively; otherwise the actual playback plan decides.
     if (candidates.length === 0 || candidates.includes(this.#proxy?.proxyId)) {
       return;
     }
     this.#logEvt(`filename hints ${hint.width}x${hint.height}${hint.codec ? ` ${hint.codec}` : ""}; trying a proxy that reports capacity`);
-    this.#restrictProxiesToPool(candidates);
+    this.#restrictProxiesToPool(candidates, { fromName: true });
   }
 
   /**
@@ -4826,7 +4857,8 @@ export class Loading extends StateDerivedView {
    * Register the torrent being opened with a proxy, and with the next one while
    * one refuses it for want of memory (`no-capacity`).
    *
-   * The server is asked for a proxy with every refuser named as tried. It ends:
+   * The server is asked for a proxy with every refuser named as tried, and with
+   * every proxy that could not be connected to on an earlier turn. It ends:
    * each turn adds one proxy to those that refused, and one that is given again
    * ends it. When no connection to another one can be made, whatever the
    * failure, the last refusal is thrown. An opening that was cancelled or
@@ -4839,12 +4871,16 @@ export class Loading extends StateDerivedView {
   async #registerTorrent({ onConnecting } = {}) {
     const epoch = this.#playbackEpoch;
     let refusal = null;
+    const unreachable = [];
     for (;;) {
       let transport;
       try {
         transport = await this.#acquireTransport({
           onConnecting,
-          refused: refusal ? [...this.#refusedProxiesForThisOpen] : []
+          tried: refusal
+            ? [...[...this.#refusedProxiesForThisOpen].map((id) => ({ id, error: "no-capacity" })), ...unreachable]
+            : [],
+          onUnreachable: (proxy) => unreachable.push(proxy)
         });
       } catch (error) {
         this.#throwIfCancelled(epoch);
@@ -4887,10 +4923,13 @@ export class Loading extends StateDerivedView {
    * Limit the next transport to proxies that answered they can serve this file.
    *
    * @param {string[]} proxyIds
+   * @param {{ fromName?: boolean }} [options] - `fromName`: they were named for
+   *   what the file's name says, not for what the file was found to be.
    * @returns {void}
    */
-  #restrictProxiesToPool(proxyIds) {
+  #restrictProxiesToPool(proxyIds, { fromName = false } = {}) {
     this.#restrictProxiesTo = proxyIds;
+    this.#restrictionFromName = fromName;
     this.#leaveProxy();
   }
 
@@ -4969,6 +5008,9 @@ export class Loading extends StateDerivedView {
    * fetched and header pieces are downloaded — and all of that is lost on a
    * change.
    *
+   * An opening that was cancelled or replaced while the server was asked ends
+   * with an `AbortError` and leaves the connection in hand.
+   *
    * @returns {Promise<void>}
    */
   async #useProxyForTheFilm() {
@@ -4976,11 +5018,13 @@ export class Loading extends StateDerivedView {
     if (!infoHash || !this.#proxy) {
       return;
     }
+    const epoch = this.#playbackEpoch;
     const wanted = await this.#proxySelector.betterProxyIdFor({
       ...this.#filmForChoice(),
       onlyIds: this.#restrictProxiesTo,
       current: this.#proxy.proxyId
     });
+    this.#throwIfCancelled(epoch);
     if (!wanted) {
       return;
     }
@@ -5009,13 +5053,15 @@ export class Loading extends StateDerivedView {
    * connections with two data channels each; one carried 5 MB, the other 1204
    * bytes and stayed open, unclosed, for the whole session.
    *
-   * @param {{ onConnecting?: (proxyId: string) => void, refused?: string[] }} [options]
-   *   `onConnecting` fires once a proxy is chosen. `refused` are the proxies that
-   *   refused the torrent, which the server is told not to choose; it has no
-   *   effect on a connection in hand or an attempt in flight.
+   * @param {{ onConnecting?: (proxyId: string) => void, tried?: { id: string, error: string }[], onUnreachable?: (proxy: { id: string, error: string }) => void }} [options]
+   *   `onConnecting` fires once a proxy is chosen. `tried` are the proxies the
+   *   server is told not to choose; `onUnreachable` is told each proxy that could
+   *   not be connected to and was asked another in place of (none on the viewer's
+   *   own network). Neither has an effect on a connection in hand or an attempt in
+   *   flight.
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
-  async #acquireTransport({ onConnecting, refused = [] } = {}) {
+  async #acquireTransport({ onConnecting, tried = [], onUnreachable } = {}) {
     if (this.#transport && (!this.#proxy || this.#proxy.isOpen)) {
       return this.#transport;
     }
@@ -5046,7 +5092,8 @@ export class Loading extends StateDerivedView {
       listeners: new Set(typeof onConnecting === "function" ? [onConnecting] : []),
       announced: null,
       controller: new AbortController(),
-      refused
+      tried,
+      onUnreachable
     };
     record.promise = this.#connectTransport(record).then((transport) => {
       // Say who is watching, over the connection itself. The proxy can then
@@ -5110,9 +5157,11 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Build a transport: pick a proxy, connect, adopt it. The single flight
-   * behind {@link #acquireTransport} — never call it directly, or the
-   * duplicate-connection it exists to prevent comes back.
+   * Build a transport: pick a proxy, connect, adopt it. Where no connection is
+   * made within a limit from a file's name, it chooses once more among all
+   * (`#connectBeyondName`). The single flight behind {@link #acquireTransport}
+   * — never call it directly, or the duplicate-connection it exists to prevent
+   * comes back.
    *
    * @param {TransportAcquisition} record - This attempt: who is waiting on it,
    *   and what has been announced to them. The same object the component holds
@@ -5141,6 +5190,11 @@ export class Loading extends StateDerivedView {
       this.#proxy.close();
       this.#proxy = null;
     }
+    const unreached = [];
+    const onUnreachable = (one) => {
+      unreached.push(one);
+      record.onUnreachable?.(one);
+    };
     let proxy;
     try {
       // Attempt 1: public addresses only — never triggers the permission
@@ -5153,7 +5207,8 @@ export class Loading extends StateDerivedView {
         signal: record.controller.signal,
         ...this.#filmForChoice(),
         onlyIds: this.#restrictProxiesTo,
-        refused: record.refused
+        tried: record.tried,
+        onUnreachable
       });
     } catch (publicOnlyError) {
       this.#throwIfCancelled();
@@ -5164,7 +5219,7 @@ export class Loading extends StateDerivedView {
       // waiting for is worse than merely wasteful.
       this.#throwIfAbandoned(record);
       if (publicOnlyError?.code === "NO_PROXY_AVAILABLE") {
-        throw publicOnlyError;
+        return this.#connectBeyondName(record, unreached, publicOnlyError);
       }
       const lanProbeUrl =
         publicOnlyError instanceof Error && typeof publicOnlyError.lanProbeUrl === "string"
@@ -5187,13 +5242,16 @@ export class Loading extends StateDerivedView {
           signal: record.controller.signal,
           ...this.#filmForChoice(),
           onlyIds: this.#restrictProxiesTo,
-          refused: record.refused
+          tried: record.tried,
+          onUnreachable
         });
         endLocalRetry({ outcome: "connected" });
       } catch (error) {
         endLocalRetry({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
           error: String(error?.message ?? error) });
-        throw error;
+        // silent-ok: the error goes to `#connectBeyondName`, which throws it, or
+        // logs that the limit is given up.
+        return this.#connectBeyondName(record, unreached, error);
       }
     }
     // Adopting now would hand a live proxy to a component that has torn its
@@ -5203,6 +5261,37 @@ export class Loading extends StateDerivedView {
       this.#throwIfAbandoned(record);
     }
     return this.#adoptProxy(proxy);
+  }
+
+  /**
+   * No connection was made within the limit of an attempt. A limit that comes
+   * from a file's name is given up, and a proxy is chosen once more among all,
+   * the ones not reached and the ones that refused in this viewing
+   * (`no-capacity`) named as tried, each proxy at most once. Any other limit
+   * stays, and the error is thrown as it is.
+   *
+   * @param {TransportAcquisition} record
+   * @param {{ id: string, error: string }[]} unreached - Those the attempt could
+   *   not connect to and asked another in place of.
+   * @param {unknown} error - Why there is no connection.
+   * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
+   */
+  async #connectBeyondName(record, unreached, error) {
+    if (this.#restrictProxiesTo === null || !this.#restrictionFromName || error?.name === "AbortError") {
+      throw error;
+    }
+    this.#throwIfCancelled();
+    this.#throwIfAbandoned(record);
+    this.#logEvt("the proxies the file's name suggests cannot take it; choosing among all");
+    this.#restrictProxiesTo = null;
+    // One on the viewer's own network is not asked another in place of, so it is not among `unreached`.
+    const last = record.announced;
+    const local = last === null || unreached.some(({ id }) => id === last)
+      ? [] : [{ id: last, error: String(error?.message ?? error) }];
+    const refused = [...this.#refusedProxiesForThisOpen].map((id) => ({ id, error: "no-capacity" }));
+    const tried = [...record.tried, ...unreached, ...local, ...refused];
+    record.tried = tried.filter((one, index) => tried.findIndex(({ id }) => id === one.id) === index);
+    return this.#connectTransport(record);
   }
 
   /**

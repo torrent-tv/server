@@ -272,7 +272,8 @@ knows neither who refused it nor that the page is limited already, so it can tak
 5. A limit that comes from a name is given up when no proxy within it takes the torrent or can be reached: a name is
    no more than a hint, and the proxy that was left may be the one that serves. The page keeps with the limit whether it
    comes from a name. Where `#connectTransport` has no connection within such a limit (none given, or none reached), it
-   empties the limit and chooses once more among all, with those it could not reach among the `tried`. A refusal needs
+   empties the limit and chooses once more among all. The `tried` are then also those it could not reach and those
+   that refused in this viewing (`#refusedProxiesForThisOpen`, error `no-capacity`), whoever asked for the connection. A refusal needs
    nothing of its own: the refuser is `tried` in the next question, so the limit has nobody left. A limit from the plan stays.
    Line: `the proxies the file's name suggests cannot take it; choosing among all`.
 
@@ -401,6 +402,8 @@ Changed: `log-line-values.test.js` (the words of the line, twice).
     `current` is `400`. (With commit 3.)
 22. The name suits A only, B is in hand: A refuses, or cannot be connected to: B takes the torrent, and A is connected to once. The
     same with a limit from the plan: it stays, and the opening ends as today.
+23. A refused the registration and states no memory, B took the torrent and has no room for one more encode, the name suits C
+    only, C cannot be connected to: A is not connected to again, B takes the file.
 
 Mutations worth a check: `<` for `<=` (10), `||` for `&&` in `refusesTorrent` (10), the memory step moved after the film held
 (10), the second half of `move` dropped (11), `restartSource` not set (6), the refused not sent (6, 9), the connection not left (6), the end at a proxy given again dropped (6).

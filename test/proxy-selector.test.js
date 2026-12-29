@@ -90,15 +90,42 @@ async function questionsOf(t, about) {
   return bodies;
 }
 
-test("the proxies that refused the film stand in tried from the first question, before those that could not be connected to",
+test("the proxies already tried stand in tried from the first question with their errors, before those that could not be connected to",
   { ...BOUND }, async (t) => {
-    const refused = [{ id: "proxy-8", error: "no-capacity" }, { id: "proxy-9", error: "no-capacity" }];
-    const bodies = await questionsOf(t, { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], refused: ["proxy-8", "proxy-9"] });
+    const before = [{ id: "proxy-8", error: "no-capacity" }, { id: "proxy-9", error: "ICE failed" }];
+    const bodies = await questionsOf(t, { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: before });
     assert.deepEqual(bodies.map(({ infoHash, onlyIds, tried }) => ({ infoHash, onlyIds, tried })), [
-      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: refused },
-      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: [...refused, { id: "proxy-1", error: "no connection in the test" }] }
+      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: before },
+      { infoHash: FILM, onlyIds: ["proxy-1", "proxy-8"], tried: [...before, { id: "proxy-1", error: "no connection in the test" }] }
     ]);
   });
+
+/** What `onUnreachable` was told in a selection that was given `proxies` in turn and could connect to none. */
+async function toldUnreachable(t, proxies) {
+  let asked = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const chosen = proxies[asked] ?? null;
+    asked += 1;
+    return { ok: true, json: async () => ({ chosen, move: false, candidates: [] }) };
+  });
+  t.mock.method(WebRtcProxy.prototype, "connect", async function connect() { throw new Error(`no route to ${this.proxyId}`); });
+  t.mock.method(WebRtcProxy.prototype, "close", () => {});
+  t.mock.method(console, "warn", () => {});
+  const told = [];
+  await assert.rejects(new ProxySelector().chooseBestProxy({ onUnreachable: (one) => told.push(one) }));
+  return told;
+}
+
+test("each proxy that could not be connected to is told to the caller with its error", { ...BOUND }, async (t) => {
+  assert.deepEqual(await toldUnreachable(t, [chosenProxy, { ...chosenProxy, id: "proxy-2" }]), [
+    { id: "proxy-1", error: "no route to proxy-1" },
+    { id: "proxy-2", error: "no route to proxy-2" }
+  ]);
+});
+
+test("a proxy on the viewer's own network that cannot be connected to is not told as unreachable", { ...BOUND }, async (t) => {
+  assert.deepEqual(await toldUnreachable(t, [{ ...chosenProxy, sameNetwork: true }]), []);
+});
 
 test("with no refusal the first question has no tried", { ...BOUND }, async (t) => {
   const [first] = await questionsOf(t, { infoHash: FILM });

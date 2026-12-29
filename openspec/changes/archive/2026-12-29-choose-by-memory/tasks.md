@@ -19,13 +19,13 @@ Section and test numbers are those of `design.md`.
 
 - [x] 3.1 The two metrics, the request's `torrent`, the preference, `move`, the log line (tests 10 to 14).
 - [x] 3.2 The page states the torrent's size (test 15).
-- [ ] 3.3 `can-serve` leaves out a proxy without the memory (tests 16 and 17).
-- [ ] 3.4 `README.md`.
+- [x] 3.3 `can-serve` leaves out a proxy without the memory (tests 16, 17 and 21).
+- [x] 3.4 `README.md`.
 
 ## 4. A proxy that refused is not chosen again
 
-- [ ] 4.1 The name, the unreachable, the wait (tests 18 to 20).
-- [ ] 4.2 This change archived.
+- [x] 4.1 The name, the unreachable, the wait (tests 18 to 20, 22, 23).
+- [x] 4.2 This change archived.
 
 ## After the release
 

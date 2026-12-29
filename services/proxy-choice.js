@@ -148,7 +148,8 @@ export function choosePool(candidates, torrent = null) {
  *
  * `tried` are proxies this viewer could not connect to on this attempt, or that
  * refused the torrent; they are left out of this choice only. `onlyIds` are the
- * proxies that answered they could sustain this file after another refused it.
+ * proxies that answered they could sustain this file, after another refused it
+ * or by what its name says.
  * `current` is the proxy the viewer is connected to already: it is kept whenever
  * it is among the best — holding the film when any proxy with room does — so a
  * page does not reconnect for a difference in load. `move` says the page should
