@@ -217,6 +217,7 @@ Unit: `chooseBestProxy`. Integration: the page's methods cut out of its text ove
 | 21, `proxy-answers-contact` | `current` is asked and named whatever it states, and is not counted as left out | another one below the torrent is not asked; a `current` that is no text of at most `MAX_PROXY_ID_LENGTH` is `400`; none, `null` and the greatest length are answered |
 
 | 22, `registration-moves-on` | the one proxy the name suggests refuses, or cannot be connected to (on the viewer's own network too, tried on the public and the local path): the proxy left for it takes the file, each is connected to once, the page is not limited, the line is written once | a limit from the plan, set after one from the name, stays: refused or unreachable, the opening ends as before, and no line |
+| 23, `registration-moves-on` | A refused in this viewing and states no memory; B takes the torrent and has no room for one more encode; the name suits C only, which states less free memory and cannot be connected to: A is not connected to again, and B takes the file | a proxy given up as a refuser is not chosen again once a name is given up; the proxy left for the file is B |
 
 In these set-ups a proxy that has taken the torrent states that much less, and is not lowered again by the same torrent.
 

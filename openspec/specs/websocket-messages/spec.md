@@ -45,7 +45,8 @@ is accepted absent but not null, unless null is named:
 | page | `candidate` | `mid` | text, or absent |
 | page | `offer`, `candidate` | `connectionId` | text, or absent |
 
-A message of any other type SHALL be dropped. Of `metrics` only the four fields above SHALL be kept, and of `offer` only `copy`
+A message of any other type SHALL be dropped. Of `metrics` only the four fields above and the two of "The largest
+torrent a proxy takes is checked and kept" SHALL be kept, and of `offer` only `copy`
 and `transcode`, so that nothing else a proxy sends is in an answer to a page.
 
 The line is `[tunnel] <proxy id>: message dropped (<reason>)` or `[signal] session <id8>: message dropped (<reason>)`, `<id8>`
@@ -72,9 +73,9 @@ without a line; every other text but its proof is dropped as `message-contract` 
 - **THEN** the message is dropped as one of a wrong type
 
 #### Scenario: What a proxy says about itself (AC-2.5)
-- **WHEN** a proxy sends a valid `proxy-state` with other metrics beside the four, or a valid `can-serve-response` with other
+- **WHEN** a proxy sends a valid `proxy-state` with other metrics beside the six, or a valid `can-serve-response` with other
   fields in its `offer`
-- **THEN** the four metrics, or `copy` and `transcode`, are kept and the others are not
+- **THEN** the six metrics, or `copy` and `transcode`, are kept and the others are not
 
 #### Scenario: A type the socket does not know (AC-2.5)
 - **WHEN** a proxy or a page sends a text `type` that is in no row of its socket, `constructor` or a very long one included
@@ -126,3 +127,18 @@ sender.
 #### Scenario: Compression (AC-2.5)
 - **WHEN** a client that offers compression sends a message of 262,145 bytes
 - **THEN** its socket is closed with the code 1009, whether or not the server agreed to compression
+
+### Requirement: The largest torrent a proxy takes is checked and kept
+
+Beside the metrics of `proxy-state` named in "Every message received on a WebSocket is checked before its use", the server
+SHALL keep `metrics.takesBodyBytes` and `metrics.takesValues`, each a number or absent. A message with another type in
+one of them SHALL be dropped whole, with the line that requirement states. A metric named in neither requirement SHALL
+still not be kept.
+
+#### Scenario: Both numbers, one or none
+- **WHEN** a proxy sends a valid `proxy-state` with both numbers, with one of them or with neither
+- **THEN** the message is taken, and what was sent of the two is kept beside the other metrics
+
+#### Scenario: A wrong type
+- **WHEN** one of the two is null, a text, an array, an object, a boolean or a number that is not finite
+- **THEN** nothing of the message is stored, the line names the field, and the connection stays open

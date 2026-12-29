@@ -120,9 +120,15 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   no file is described yet that the proxies could be asked about, so the
   server is asked for a proxy with every refuser named in `tried`, and the
   opening goes on with that one, or with the next when that one cannot be
-  connected to and is not on the viewer's own network. When that search ends
-  with no connection, the viewer is told that there is not enough capacity now,
-  and Retry opens the same again.
+  connected to and is not on the viewer's own network; one that could not be
+  connected to is named in `tried` too until this registration ends. When that
+  search ends with no connection, the viewer is told that there is not enough
+  capacity now, and Retry opens the same again. Before the plan of a file the
+  pool is asked about what the file's name states (`#preferProxyFromFilename`):
+  a proxy that refused in this viewing is left out of the answer, and nothing is
+  asked while the page is already limited to some proxies. A limit that comes
+  from the name is given up when no proxy within it takes the torrent or can be
+  connected to: the page chooses once more among all.
 
 ## Subtitles and track menus
 
