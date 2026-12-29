@@ -112,7 +112,7 @@ for (const [name, path] of Object.entries(IMPORT_MAP).filter(([key]) => !key.end
   });
 }
 
-test("the page's own modules find every import, and load the envelope, the validators, the replica and the actual trace of the contract",
+test("the page's own modules find every import and load exactly the expected contract modules",
   BOUND, async () => {
   const { html, imports } = await servedPage();
   const entries = [...html.matchAll(/<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/g)].map((match) => address(match[1]));
@@ -120,16 +120,19 @@ test("the page's own modules find every import, and load the envelope, the valid
   const asked = await loadModules(entries, imports);
   assert.ok(asked.includes("/domain/webrtc-proxy.js"), "the search did not reach the page's transport");
   assert.deepEqual(asked.filter((path) => path.startsWith("/vendor/contract/")).sort(),
-    ["/vendor/contract/actual-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
+    ["/vendor/contract/actual-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
+      "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
 });
 
-test("actual trace contract is served as the pinned package's JavaScript module", BOUND, async () => {
-  const path = "/vendor/contract/actual-trace.js";
-  const asked = await loadModules([address(path)], IMPORT_MAP);
-  assert.ok(asked.includes(path));
-  const response = await fetch(address(path));
-  assert.equal(await response.text(),
-    await readFile(new URL(import.meta.resolve("@torrent-tv/contract/actual-trace.js")), "utf8"));
+test("the trace and opening replay modules are served from the pinned contract package", BOUND, async () => {
+  for (const module of ["actual-trace.js", "opening-trace-replay.js"]) {
+    const path = `/vendor/contract/${module}`;
+    const asked = await loadModules([address(path)], IMPORT_MAP);
+    assert.ok(asked.includes(path), path);
+    const response = await fetch(address(path));
+    assert.equal(await response.text(),
+      await readFile(new URL(import.meta.resolve(`@torrent-tv/contract/${module}`)), "utf8"), path);
+  }
 });
 
 /**

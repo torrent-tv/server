@@ -30,6 +30,7 @@
 
 import { requestDemand } from "./request-demand.js";
 import { waitTrace } from "./wait-trace.js";
+import { OPENING_GENERATION_HEADER } from "@torrent-tv/contract/envelope.js";
 /** @import { WebRtcProxy } from './webrtc-proxy.js' */
 
 /**
@@ -117,7 +118,7 @@ export class ProxyTransport {
    * @returns {Promise<Response>}
    */
   fetch(path, options = {}) {
-    const { waitProcess = null, actualTraceScope = undefined, ...fetchOptions } = options;
+    const { waitProcess = null, actualTraceScope = undefined, openingDemand = undefined, onOpeningDispatch, ...fetchOptions } = options;
     const method = options.method ?? "GET";
     // The log sender's request is in the ledger (it takes the control link) but writes no
     // line: the client logger copies the line into this request, which would log itself.
@@ -140,7 +141,7 @@ export class ProxyTransport {
     else signal?.addEventListener("abort", cancel, { once: true });
     let request;
     try {
-      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess, actualTraceScope);
+      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch);
     } catch (error) {
       close("failed");
       throw error;
@@ -154,13 +155,34 @@ export class ProxyTransport {
     });
   }
 
-  #fetchWithTrace(path, fetchOptions, options, waitProcess, actualTraceScope) {
+  #fetchWithTrace(path, fetchOptions, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch) {
     if (!waitTrace.enabled || path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
-    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess, actualTraceScope);
+    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess, actualTraceScope, openingDemand);
+    const opening = trace.actual?.opening;
+    const actualTraceOpening = opening ? {
+      dispatch: lane => {
+        if (opening.dispatch(lane)) onOpeningDispatch?.(opening);
+      },
+      bodyAccepted: opening.bodyAccepted
+    } : undefined;
     const headers = Object.fromEntries(new Headers(fetchOptions.headers ?? {}).entries());
     Object.assign(headers, trace.headers);
+    // Only the existing same-proxy path carries this optional observation.
+    // Native Fetch and generic registry fetches do not receive private hooks.
+    const generation = trace.actual?.openingGeneration;
+    if (generation !== undefined && /^\/(?![/\\])/.test(path)) {
+      try {
+        if (new URL(path, this.#baseUrl).origin === new URL(this.#baseUrl).origin) {
+          headers[OPENING_GENERATION_HEADER] = JSON.stringify(generation);
+        }
+      } catch {
+        // silent-ok: an unreadable destination has no opening bridge; the ordinary request still reaches its transport.
+      }
+    }
     try {
-      return this.#fetchFn(path, { ...fetchOptions, headers, ...(trace.actual && !this.isHttp ? { actualTraceWire: trace.actual.wire } : {}) }).then(response => {
+      return this.#fetchFn(path, { ...fetchOptions, headers,
+        ...(trace.actual && !this.isHttp ? { actualTraceWire: trace.actual.wire } : {}),
+        ...(actualTraceOpening ? { actualTraceOpening } : {}) }).then(response => {
         trace.end({ outcome: "response", status: response.status, bodyComplete: !this.isHttp });
         trace.actual?.end("success", response);
         return response;
@@ -249,12 +271,15 @@ export class ProxyTransport {
     const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
     return new ProxyTransport({
       baseUrl,
-      fetchFn: (path, { demand: _demand, ...options } = {}) => {
+      fetchFn: (path, { demand: _demand, actualTraceOpening, ...options } = {}) => {
         // `demand` is the page ledger's handle for a data channel; the browser's fetch has no use for it.
         const url = new URL(path.replace(/^\/+/, ""), base);
         // Per-call signal takes priority; fall back to transport-level signal.
         const effectiveSignal = options.signal !== undefined ? options.signal : signal;
-        return fetch(url.toString(), { ...options, signal: effectiveSignal });
+        const observingHandoff = actualTraceOpening && !effectiveSignal?.aborted;
+        const response = fetch(url.toString(), { ...options, signal: effectiveSignal });
+        if (observingHandoff) actualTraceOpening.dispatch("direct");
+        return response;
       }
     });
   }

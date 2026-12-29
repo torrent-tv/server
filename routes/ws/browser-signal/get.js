@@ -37,8 +37,8 @@
 export function handleWsBrowserSignal(socket, _req, { signalHub, tunnelServer }) {
   /** Ends this socket's wait for a proxy's tunnel; `null` when it waits for none. @type {(() => void) | null} */
   let stopWaiting = null;
-  signalHub.registerBrowser(socket, (sessionId, proxyId, signal) => {
-    if (tunnelServer.sendSignal(proxyId, sessionId, signal) || signal.type !== "offer") return;
+  signalHub.registerBrowser(socket, (sessionId, proxyId, signal, openingTrace) => {
+    if (tunnelServer.sendSignal(proxyId, sessionId, signal, openingTrace ? socket : undefined) || signal.type !== "offer") return;
     const { connectionId } = signal;
     const offeredAt = Date.now();
     stopWaiting?.();
@@ -52,5 +52,6 @@ export function handleWsBrowserSignal(socket, _req, { signalHub, tunnelServer })
   socket.on("close", () => {
     stopWaiting?.();
     stopWaiting = null;
+    tunnelServer.retireOpeningSignals?.(socket);
   });
 }

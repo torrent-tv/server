@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.0
+
+### Minor Changes
+
+- Add optional opening diagnostics that show what happened before playback, without changing how a film opens.
+
 ## 0.71.1
 
 ### Patch Changes

@@ -32,7 +32,7 @@ const PAGE_MESSAGES = new Map([
 
 /**
  * @typedef {Object} SignalHub
- * @property {(socket: import("ws").WebSocket, onSignal: (sessionId: string, proxyId: string, signal: object) => void) => string} registerBrowser
+ * @property {(socket: import("ws").WebSocket, onSignal: (sessionId: string, proxyId: string, signal: object, openingTrace?: boolean) => void) => string} registerBrowser
  * @property {(sessionId: string, signal: object) => void} forwardToBrowser
  * @property {() => number | null} latestOpenedAt
  *   When the newest open browser socket was opened (`Date.now()`), or null.
@@ -73,7 +73,14 @@ export function createSignalHub() {
       onCheckedMessage(socket, {
         name: `[signal] session ${JSON.stringify(sessionId.slice(0, 8))}`,
         types: PAGE_MESSAGES,
-        handle: (message) => onSignal(sessionId, message.proxyId, message)
+        handle: (message) => {
+          if (!Object.hasOwn(message, "openingTrace") && !Object.hasOwn(message, "openingTraceId")) {
+            onSignal(sessionId, message.proxyId, message);
+            return;
+          }
+          const { openingTrace, openingTraceId: _untrusted, ...signal } = message;
+          onSignal(sessionId, signal.proxyId, signal, signal.type === "offer" && openingTrace === true);
+        }
       });
 
       socket.on("close", () => {

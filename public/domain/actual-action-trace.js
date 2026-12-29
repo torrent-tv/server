@@ -1,14 +1,387 @@
-import { ACTUAL_TRACE_HEADER, createActualTrace, readActualContext } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
 import { actualSnapshotAge } from "./progress-snapshot-age.js";
 import { VIEWER_ID } from "./viewer-id.js";
+
+const OPENING_REQUEST_ROWS = new Set(["A4", "A6", "A11", "A12"]);
+
+function openingScope({ page, action, revision, consumer, generation }) {
+  return { page, action, revision, consumer, generation };
+}
+
+/** The opening observations share the existing stream, request IDs and monotonic clock.
+ * Operation handles belong to the physical owner; a captured demand belongs to a requester. */
+class OpeningTrace {
+  #stream;
+  #scope;
+  #attempt;
+  #live = new Set();
+  #owners = new Map();
+  #inputs = new WeakMap();
+  #picker;
+
+  constructor(stream, scope, now, response) {
+    this.#stream = stream;
+    this.#scope = scope;
+    this.now = now;
+    this.response = response;
+  }
+
+  // These short-lived owner handles are handed along the existing product
+  // boundaries. A resource from a different owner cannot reattach its work.
+  owner() {
+    if (this.#owners.size >= 64) {
+      this.write("loss", { reason: "overflow", count: 1 });
+      return null;
+    }
+    const resource = crypto.randomUUID();
+    const operations = new Set();
+    const placeholders = new Map();
+    let currentDemand;
+    const owner = {
+      resource,
+      track: operation => {
+        if (operations.size >= OPENING_MAX_OPERATIONS) {
+          this.write("loss", { reason: "overflow", count: 1 });
+          return;
+        }
+        // Real work supersedes an earlier diagnosis of missing owner work.
+        if (placeholders.has(operation.row)) {
+          placeholders.get(operation.row).end("superseded", "stale-result");
+          placeholders.delete(operation.row);
+        }
+        operations.add(operation);
+        if (this.isCurrent(currentDemand)) operation.associate(currentDemand);
+      },
+      adopt: demand => {
+        if (!demand) return;
+        currentDemand = demand;
+        for (const operation of operations) operation.associate(demand);
+      },
+      retain: demand => {
+        // A successful direct branch may use existing effects, but a prior
+        // preparation blocker does not become work required by that branch.
+        for (const operation of operations) {
+          if (operation.held || operation.available && ["optional", "competing"].includes(operation.role)) {
+            operation.associate(demand);
+          }
+        }
+      },
+      hasObserved: row => [...operations].some(operation => operation.row === row && placeholders.get(row) !== operation),
+      missing: (row, reason, demand) => {
+        if (!demand || [...operations].some(operation => operation.row === row && operation.available)) return;
+        const placeholder = this.blocked(row, reason, demand, resource);
+        if (placeholder) placeholders.set(row, placeholder);
+      },
+      retirePeer: (peer, control) => {
+        for (const operation of operations) {
+          if (operation.peer === peer || control && ["A2.J", "A2.3"].includes(operation.row)) {
+            operation.retire();
+            operations.delete(operation);
+            if (placeholders.get(operation.row) === operation) placeholders.delete(operation.row);
+          }
+        }
+      },
+      resetTransport: () => {
+        for (const operation of operations) {
+          if (operation.row === "A2.1" || operation.row.startsWith("A2.2") ||
+              operation.row === "A2.3" || operation.row === "A2.J") {
+            operation.retire();
+            operations.delete(operation);
+            if (placeholders.get(operation.row) === operation) placeholders.delete(operation.row);
+          }
+        }
+        currentDemand = undefined;
+      },
+      retire: () => {
+        for (const operation of operations) operation.retire();
+        operations.clear();
+        placeholders.clear();
+        this.#owners.delete(resource);
+      }
+    };
+    this.#owners.set(resource, owner);
+    return owner;
+  }
+
+  retirePeer(resource, peer, control = false) {
+    this.#owners.get(resource)?.retirePeer(peer, control);
+  }
+
+  beginPicker() {
+    this.#picker?.retire();
+    this.#picker = this.owner();
+    return this.#picker;
+  }
+
+  picker() { return this.#picker; }
+
+  acceptedInput(meta, owner) {
+    if (!owner || this.#picker !== owner) return;
+    this.#inputs.set(meta, owner);
+    this.#picker = null;
+  }
+
+  inputOwner(meta) { return this.#inputs.get(meta); }
+
+  blocked(row, reason, demand, resource, suspended = false) {
+    if (!demand) return null;
+    const operation = this.op(row, { resource, demand, phase: suspended ? "suspend" : "demand", reason });
+    if (operation) this.state(row, suspended ? "blocked" : "not-released", reason, demand, { op: operation.op, resource: operation.resource });
+    return operation;
+  }
+
+  branch(row, reason, demand, resource, state = "inapplicable") {
+    const operation = this.op(row, { resource, demand, phase: "milestone", reason });
+    if (!operation) return null;
+    operation.mark("milestone", { mark: "branch-selected", reason });
+    operation.branchReason = reason;
+    operation.branchState = state;
+    operation.end("success", reason);
+    if (demand) this.state(row, state, reason, demand, { op: operation.op, resource: operation.resource });
+    return operation;
+  }
+
+  intent(originAt) {
+    this.#attempt = { id: crypto.randomUUID(), originAt, cuts: new Set() };
+    this.cut("intent");
+  }
+
+  retry() {
+    if (!this.#attempt) return null;
+    const previous = this.#attempt.id;
+    this.#attempt = { id: crypto.randomUUID(), originAt: this.#attempt.originAt, cuts: new Set() };
+    return previous;
+  }
+
+  capture(scope = this.#scope()) {
+    if (!scope || !this.#attempt) return null;
+    const generation = scope.generation;
+    if (!(typeof generation === "string" || typeof generation === "number") ||
+        readOpeningGeneration(JSON.stringify(generation)) === null) return null;
+    const attempt = this.#attempt;
+    const { page, action, revision, consumer, seekId } = scope;
+    return Object.freeze({ scope: Object.freeze(openingScope(scope)),
+      legacyScope: Object.freeze({ page, action, revision, consumer, seekId }), attempt });
+  }
+
+  recapture(demand) {
+    return demand && this.#attempt ? Object.freeze({ ...demand, attempt: this.#attempt }) : null;
+  }
+
+  // Revisions may advance within one actual opening. They do not authorize a
+  // different viewer, input, physical attempt or local generation.
+  sameOpeningDemand(previous, current) {
+    return Boolean(previous && current && previous.attempt === current.attempt &&
+      ["page", "action", "consumer", "generation"].every(key => previous.scope[key] === current.scope[key]) &&
+      previous.legacyScope.seekId === current.legacyScope.seekId &&
+      previous.scope.revision <= current.scope.revision);
+  }
+
+  isCurrent(demand, { sameGeneration = true } = {}) {
+    const current = this.#scope();
+    const scope = demand?.scope;
+    return Boolean(current && scope && demand.attempt === this.#attempt &&
+      current.page === scope.page && current.action === scope.action && current.revision === scope.revision &&
+      current.consumer === scope.consumer && current.seekId === demand.legacyScope?.seekId &&
+      (!sameGeneration || current.generation === scope.generation));
+  }
+
+  write(event, fields, at) {
+    this.#stream.write(event, fields, at);
+  }
+
+  scoped(demand) {
+    return { scope: demand.scope, attempt: demand.attempt.id };
+  }
+
+  state(row, state, reason, demand = this.capture(), extra = {}) {
+    if (demand) this.write("opening-state", { row, ...this.scoped(demand), state, reason, ...extra });
+  }
+
+  #cutKey(kind, { scope }) {
+    return `${scope.action}:${scope.revision}:${scope.generation}:${kind}`;
+  }
+
+  hasCut(kind, demand) {
+    return demand.attempt.cuts.has(this.#cutKey(kind, demand));
+  }
+
+  cut(kind, demand = this.capture(), fields = {}) {
+    if (!demand) return;
+    const key = this.#cutKey(kind, demand);
+    const { cuts, originAt } = demand.attempt;
+    if (cuts.has(key)) return;
+    if (cuts.size >= 64) {
+      this.write("loss", { reason: "overflow", count: 1 });
+      return;
+    }
+    cuts.add(key);
+    this.write("opening-cut", { ...this.scoped(demand), kind, originAt, ...fields });
+  }
+
+  op(row, { resource = crypto.randomUUID(), phase = "start", demand = this.capture(),
+    reason, ...dimensions } = {}) {
+    if (this.#live.size >= OPENING_MAX_OPERATIONS) {
+      this.write("loss", { reason: "overflow", count: 1 });
+      return null;
+    }
+    const identity = { row, resource, op: crypto.randomUUID() };
+    const physical = { ...identity, ...dimensions };
+    const edges = new Map();
+    let active = true;
+    let terminal;
+    let retired = false;
+    let signal;
+    const signalAttempts = new Set();
+    const edgeKey = atDemand => JSON.stringify([atDemand.scope, atDemand.attempt.id]);
+    const mark = (phase, fields = {}) => {
+      if (!active) return;
+      this.write("opening-op", { ...physical, phase, ...fields });
+    };
+    const link = (phase, atDemand, edge = crypto.randomUUID(), fields = {}) => {
+      if (!atDemand) return null;
+      const { peer, role } = dimensions;
+      this.write("opening-link", { ...identity, edge, phase, ...this.scoped(atDemand),
+        ...(peer ? { peer } : {}), ...(role ? { role } : {}), ...fields });
+      return edge;
+    };
+    const settle = entry => {
+      const current = this.isCurrent(entry.demand) && !["cancelled", "superseded"].includes(terminal);
+      // A refused or pending result still belongs to this current requester.
+      // It neither satisfied that demand nor detached it as a different one.
+      if (current && terminal === "success") link("satisfy", entry.demand, entry.edge);
+      else if (!current) link("detach", entry.demand, entry.edge, { reason: "stale-result" });
+      entry.detached = !current;
+    };
+    const emitSignal = atDemand => {
+      if (!signal || !atDemand || signalAttempts.has(atDemand.attempt.id)) return;
+      signalAttempts.add(atDemand.attempt.id);
+      this.write("opening-witness", { row: "Signal", phase: "signal-accept",
+        link: signal, peer: dimensions.peer, op: identity.op, resource, attempt: atDemand.attempt.id });
+    };
+    const end = (outcome, reason, phase = "end") => {
+      if (!active) return;
+      mark(phase, { outcome, ...(reason ? { reason } : {}) });
+      terminal = outcome;
+      active = false;
+      this.#live.delete(end);
+      for (const entry of edges.values()) {
+        if (!entry.pending) continue;
+        settle(entry);
+        entry.pending = false;
+        if (outcome === "success" && this.isCurrent(entry.demand)) emitSignal(entry.demand);
+      }
+    };
+    const operation = {
+      ...identity, peer: dimensions.peer, role: dimensions.role, mark, end, link,
+      get available() { return !retired && (active || terminal === "success"); },
+      get held() { return !retired && terminal === "success"; },
+      associate: atDemand => {
+        if (!atDemand || !operation.available) return;
+        const key = edgeKey(atDemand);
+        if (edges.has(key)) return;
+        if (edges.size >= 64) {
+          this.write("loss", { reason: "overflow", count: 1 });
+          return;
+        }
+        const edge = link("attach", atDemand);
+        if (!active) link("retain", atDemand, edge);
+        edges.set(key, { edge, demand: atDemand, pending: active });
+        if (!active && operation.branchReason) {
+          this.state(row, operation.branchState, operation.branchReason, atDemand, { op: identity.op, resource });
+        }
+        if (!active) emitSignal(atDemand);
+      },
+      signal: nonce => {
+        signal = nonce;
+        const current = [...edges.values()].find(entry => this.isCurrent(entry.demand));
+        if (current) emitSignal(current.demand);
+        else this.write("opening-witness", { row: "Signal", phase: "signal-accept",
+          link: nonce, peer: dimensions.peer, op: identity.op, resource });
+      },
+      retire: () => {
+        if (retired) return;
+        retired = true;
+        if (active) end("cancelled", "stale-result");
+        for (const entry of edges.values()) {
+          if (!entry.detached) link("detach", entry.demand, entry.edge, { reason: "stale-result" });
+          entry.detached = true;
+        }
+      },
+      work: (unit, fields) => this.write("opening-work", { ...identity, unit, ...fields }),
+      retry: (phase, reason, fields = {}) =>
+        this.write("opening-retry", { ...identity, phase, reason, ...fields })
+    };
+    mark(phase, reason ? { reason } : {});
+    this.#live.add(end);
+    operation.associate(demand);
+    if (row !== "A2") this.#owners.get(resource)?.track(operation);
+    return operation;
+  }
+
+  close() {
+    for (const end of this.#live) end("cancelled", "stale-result");
+  }
+
+  request(row, context, captured) {
+    if (!OPENING_REQUEST_ROWS.has(row) || !captured) return null;
+    const demand = captured;
+    const op = this.op(row, { phase: "demand", demand: null, resource: context.request });
+    if (!op) return null;
+    const fields = { row, op: op.op, resource: op.resource,
+      link: context.request, request: context.request, ...this.scoped(demand) };
+    const edge = op.link("attach", demand, undefined, { request: context.request });
+    const waiting = row === "A12" ? this.op("PlanWait", { resource: context.request, phase: "suspend", demand: null }) : null;
+    const waitEdge = waiting?.link("attach", demand, undefined, { request: context.request });
+    let dispatched = false;
+    let settled = false;
+    return {
+      row, demand, request: context.request, operation: op,
+      dispatch: lane => {
+        if (settled || dispatched) return false;
+        dispatched = true;
+        op.mark("dispatch", { lane });
+        // For HTTP the observed boundary is a handoff to Fetch, not a wire send.
+        this.write("opening-witness", { ...fields, phase: "send", ...(lane === "direct" ? { reason: "not-observed" } : {}) });
+        this.cut("first-dispatch", demand, { request: context.request, link: context.request });
+        return this.isCurrent(demand);
+      },
+      bodyAccepted: row === "A4" ? (done, total) => {
+        if (dispatched && !settled) op.work("bytes", { provenance: "measured", total, done, remaining: total - done });
+      } : undefined,
+      finish: (outcome, reason, cut, { body = true } = {}) => {
+        if (settled) return;
+        settled = true;
+        if (dispatched && body) this.write("opening-witness", { ...fields, phase: "receipt" });
+        if (outcome !== "success" || dispatched) {
+          this.write("opening-witness", { ...fields, phase: outcome === "success" ? "adopt" : "reject", ...(reason ? { reason } : {}) });
+        }
+        op.end(outcome, reason);
+        waiting?.end(outcome, reason);
+        if (waitEdge) waiting.link(outcome === "success" ? "satisfy" : "detach", demand, waitEdge,
+          { request: context.request });
+        if (edge && (outcome === "success" || !this.isCurrent(demand) || outcome === "cancelled")) {
+          op.link(outcome === "success" ? "satisfy" : "detach", demand, edge, { request: context.request });
+        }
+        if (dispatched && cut === "plan") this.state("A15", "not-released", "not-reached", demand);
+        if (dispatched && cut) this.cut(cut, demand, { request: context.request, link: context.request });
+      }
+    };
+  }
+}
 
 /** Observation-only bridge between existing frame, wait and request owners. */
 export class ActualActionTrace {
   #enabled;
   #stream;
+  #opening;
   #now;
   #input = null;
+  #inputProductOrigin;
+  #actionProductOrigin;
+  #lastActionProductOrigin;
   #priorInput = null;
+  #sourceInput = null;
   #action = null;
   #overlay = null;
   #bound = new Map();
@@ -28,26 +401,38 @@ export class ActualActionTrace {
     this.#stream = createActualTrace({ producer: "browser", now, emit });
   }
 
+  get opening() {
+    if (!this.#enabled() || this.#closed) return null;
+    return this.#opening ??= new OpeningTrace(this.#stream, () => this.capture(), this.#now,
+      response => this.#responses.get(response)?.opening);
+  }
+
   setViewer(readViewer) {
     this.#viewer = readViewer;
   }
 
-  input(kind, originAt, { distinct = false } = {}) {
+  input(kind, originAt, { distinct = false, openingOriginAt = originAt } = {}) {
     if (!this.#enabled()) return;
-    if (!distinct && ((this.#input?.originAt === originAt && this.#input.kind === kind) ||
-        (this.#action?.originAt === originAt && this.#action.kind === kind))) return;
-    if (this.#input && kind === "playlist") this.#priorInput = this.#input.input;
+    if (!distinct && ((this.#input && this.#inputProductOrigin === originAt && this.#input.kind === kind) ||
+        (this.#action && this.#actionProductOrigin === originAt && this.#action.kind === kind))) return;
+    if (kind === "playlist") this.#priorInput = this.#sourceInput;
     else this.#priorInput = null;
     this.finishInput(kind === "playlist" ? "success" : "superseded");
     this.#bound.clear();
-    this.#input = { input: crypto.randomUUID(), originAt, kind };
+    // URL entry can precede the form submit by a measurable interval. Keep
+    // the viewer's original trace anchor without changing the product clock.
+    this.#inputProductOrigin = originAt;
+    this.#input = { input: crypto.randomUUID(), originAt: openingOriginAt, kind };
+    if (kind === "open") this.#sourceInput = this.#input.input;
     this.#stream.write("input", { page: this.#stream.incarnation, ...this.#input, phase: "begin" });
+    if (kind === "open" || kind === "playlist") this.opening?.intent(openingOriginAt);
   }
 
   finishInput(outcome, endedAt = this.#now()) {
     if (!this.#enabled() || !this.#input) return;
     this.#stream.write("input", { page: this.#stream.incarnation, ...this.#input, phase: "end", outcome, endedAt });
     this.#input = null;
+    this.#inputProductOrigin = undefined;
   }
 
   overlay(sequence) {
@@ -62,7 +447,7 @@ export class ActualActionTrace {
   manualRetry(frame) {
     if (!this.#enabled() || this.#action || !this.#lastAction ||
         this.#lastAction.action !== frame?.id || this.#lastAction.revision !== frame.revision ||
-        this.#lastAction.originAt !== frame.startedAt ||
+        this.#lastActionProductOrigin !== frame.startedAt ||
         !["failed", "timeout", "no-frame"].includes(this.#lastAction.outcome)) return;
     this.#manualRetry = this.#lastAction;
   }
@@ -70,16 +455,21 @@ export class ActualActionTrace {
   frame(frame, wait = null, kind = frame.kind) {
     if (!this.#enabled()) return;
     const previous = this.#action ?? this.#lastAction;
+    const previousProductOrigin = this.#action ? this.#actionProductOrigin : this.#lastActionProductOrigin;
     const sameAction = previous?.action === frame.id;
     const reopening = sameAction && !this.#action && this.#manualRetry === previous &&
-      frame.revision > previous.revision && frame.startedAt === previous.originAt;
+      frame.revision > previous.revision && frame.startedAt === previousProductOrigin;
     if (sameAction && (!this.#action && !reopening || frame.revision <= previous.revision)) return;
     const phase = sameAction ? "revise" : "begin";
     if (phase === "begin") this.finish("superseded");
     this.#manualRetry = null;
+    if (reopening) this.opening?.retry();
     const actionKind = reopening ? "retry" : phase === "revise" ? previous.kind : this.#input?.kind === "playlist" ? "playlist" : kind;
+    const traceOrigin = sameAction && frame.startedAt === previousProductOrigin ? previous.originAt
+      : this.#input && this.#inputProductOrigin === frame.startedAt ? this.#input.originAt : frame.startedAt;
+    this.#actionProductOrigin = frame.startedAt;
     this.#action = { page: this.#stream.incarnation, action: frame.id, revision: frame.revision,
-      originAt: frame.startedAt, kind: actionKind };
+      originAt: traceOrigin, kind: actionKind };
     this.#bound.clear();
     this.#stream.write("action", { ...this.#action, phase });
     const input = this.#input;
@@ -133,6 +523,8 @@ export class ActualActionTrace {
     const action = this.#action;
     this.#action = null;
     this.#lastAction = { ...action, outcome };
+    this.#lastActionProductOrigin = this.#actionProductOrigin;
+    this.#actionProductOrigin = undefined;
     this.#manualRetry = null;
     this.#stream.write("action", { ...action, phase: "end", outcome, endedAt }, endedAt);
   }
@@ -144,8 +536,11 @@ export class ActualActionTrace {
     return { ...scope, ...this.#viewer() };
   }
 
-  request(path, scope = this.capture(), process = "request") {
-    if (!this.#enabled() || this.#closed || !scope) return null;
+  request(path, scope, process = "request", captured) {
+    if (!this.#enabled() || this.#closed) return null;
+    if (scope === undefined) scope = captured?.legacyScope ?? this.capture();
+    if (!scope) return null;
+    if (captured === undefined) captured = this.opening?.capture(scope);
     let params;
     try {
       params = new URL(path, "http://request.invalid").searchParams;
@@ -176,16 +571,23 @@ export class ActualActionTrace {
       jobOwner: this.#stream.incarnation, job: context.request };
     this.#stream.write("job", { ...job, phase: "begin" });
     this.#stream.write("dependency", { ...dependency, phase: "attach" });
+    // The local generation has no authority over the product seek. Only an
+    // immutable demand whose original legacy request matches may bridge it.
+    const bridge = captured && ["page", "action", "revision", "consumer", "seekId"]
+      .every(key => captured.legacyScope[key] === context[key]) ? captured : null;
+    const opening = this.opening?.request(process, context, bridge);
     const sentAt = this.#now();
     const end = (outcome, response) => {
       if (!this.#pendingRequests.delete(end)) return;
       this.#stream.write("job", { ...job, phase: "end", outcome });
       this.#stream.write("dependency", { ...dependency, phase: outcome === "success" ? "satisfy" : "detach" });
-      if (response && typeof response === "object") this.#responses.set(response, { context, sentAt });
+      if (response && typeof response === "object") this.#responses.set(response, { context, sentAt, opening });
+      else opening?.finish(outcome, outcome === "cancelled" ? "stale-result" : "connect-failed", undefined, { body: false });
     };
     this.#pendingRequests.add(end);
     return {
-      context, header: { [ACTUAL_TRACE_HEADER]: JSON.stringify(context) },
+      context, opening, openingGeneration: bridge?.scope.generation,
+      header: { [ACTUAL_TRACE_HEADER]: JSON.stringify(context) },
       wire: transport => {
         if (!this.#closed) this.#stream.write("identity", { ...context, transport });
       },
@@ -240,6 +642,7 @@ export class ActualActionTrace {
     for (const end of this.#pendingRequests) end("cancelled");
     this.finishInput("cancelled");
     this.finish("cancelled");
+    this.#opening?.close();
     this.#stream.close();
   }
 }

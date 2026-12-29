@@ -22,6 +22,8 @@
  * or closes first.
  */
 
+import { isOpeningId } from "@torrent-tv/contract/envelope.js";
+
 export class SignallingSession {
   #options;
   #socket = null;
@@ -37,6 +39,27 @@ export class SignallingSession {
   #offlineAt = null;
   #sessionId = null;
   #resolveAnswered;
+  #opening;
+  #openingSession;
+  #openingExchange;
+  #openingOfferVersion = 0;
+  #openingAccepted = false;
+  #openingAnswers = 0;
+  #openingAmbiguous = false;
+  #openingCandidates;
+
+  #observe(row, options) {
+    return this.#opening?.op(row, {
+      resource: this.#options.openingResource, demand: null, peer: this.#options.openingPeer, ...options
+    });
+  }
+
+  #retireOpening(reason) {
+    this.#openingSession?.end("cancelled", reason);
+    this.#openingExchange?.end("cancelled", reason);
+    if (!this.#openingCandidates) return;
+    for (const candidate of this.#candidates) this.#openingCandidates.get(candidate)?.end("cancelled", reason);
+  }
   #answered = new Promise(resolve => { this.#resolveAnswered = resolve; });
 
   /**
@@ -58,6 +81,7 @@ export class SignallingSession {
    */
   constructor(options) {
     this.#options = options;
+    this.#opening = options.opening;
   }
 
   get sessionId() { return this.#sessionId; }
@@ -67,10 +91,14 @@ export class SignallingSession {
 
   /** Open the socket. Throws when the browser refuses to create it. */
   open() {
+    this.#openingSession = this.#observe("A2.2.1");
     const socket = new WebSocket(`${location.protocol.replace("http", "ws")}//${location.host}/ws/browser-signal`);
     this.#socket = socket;
     socket.addEventListener("message", event => { void this.#onMessage(event.data); });
-    socket.addEventListener("close", () => this.#options.onSocketClosed?.());
+    socket.addEventListener("close", () => {
+      this.#retireOpening("connect-failed");
+      this.#options.onSocketClosed?.();
+    });
     socket.addEventListener("error", () => this.#options.onSocketError?.());
   }
 
@@ -85,6 +113,7 @@ export class SignallingSession {
 
   close() {
     this.#closed = true;
+    this.#retireOpening("stale-result");
     this.#socket?.close();
     this.#socket = null;
   }
@@ -92,7 +121,13 @@ export class SignallingSession {
   #send(message) {
     if (this.#socket?.readyState !== WebSocket.OPEN) throw new Error("Signalling is not open.");
     const { connectionId, proxyId } = this.#options;
-    this.#socket.send(JSON.stringify({ ...message, ...(connectionId && { connectionId }), proxyId }));
+    if (this.#opening && message.type === "offer") {
+      this.#socket.send(JSON.stringify({ ...message, ...(connectionId && { connectionId }), proxyId, openingTrace: true }));
+      ++this.#openingOfferVersion;
+      this.#openingExchange?.mark("milestone", { mark: "offer-sent" });
+    } else {
+      this.#socket.send(JSON.stringify({ ...message, ...(connectionId && { connectionId }), proxyId }));
+    }
   }
 
   #fail(error) {
@@ -112,6 +147,8 @@ export class SignallingSession {
     if (message.type === "session") {
       if (this.#sessionId !== null) return;
       this.#sessionId = message.sessionId;
+      this.#openingSession?.end("success");
+      this.#openingExchange = this.#observe("A2.2", { role: "envelope" });
       try {
         this.#pc = this.#options.createPeer(message.sessionId);
         await this.#sendOffer(this.#pc);
@@ -151,14 +188,19 @@ export class SignallingSession {
 
   async #sendOffer(pc) {
     const end = this.#options.trace?.("offer");
+    const opening = this.#observe("A2.2.2");
     try {
       const offer = await pc.createOffer();
+      opening?.mark("milestone", { mark: "offer-created" });
       if (this.#closed) {
+        opening?.end("cancelled", "stale-result");
         end?.({ outcome: "closed" });
         return;
       }
       await pc.setLocalDescription(offer);
+      opening?.mark("milestone", { mark: "local-installed" });
       if (this.#closed) {
+        opening?.end("cancelled", "stale-result");
         end?.({ outcome: "closed" });
         return;
       }
@@ -170,9 +212,12 @@ export class SignallingSession {
       // description keeps it.
       const sent = offer.sdp.replace(/a=sctp-init:[^\r\n]*\r\n/g, "");
       this.#send({ type: "offer", sdp: sent });
+      opening?.mark("milestone", { mark: "offer-sent" });
+      opening?.end("success");
       this.#sentOffer = sent;
       end?.({ outcome: "sent" });
     } catch (error) {
+      opening?.end("failed", "connect-failed");
       end?.({ outcome: "error", error: String(error?.message ?? error) });
       throw error;
     }
@@ -181,29 +226,61 @@ export class SignallingSession {
   async #applyAnswer(message) {
     const pc = this.#pc;
     let end = this.#options.trace?.("answer");
+    const opening = this.#observe("A2.2.3");
+    opening?.mark("milestone", { mark: "answer-received" });
+    const version = this.#openingOfferVersion;
+    const link = message.openingTraceId;
+    if (this.#opening && ++this.#openingAnswers > 1) this.#openingAmbiguous = true;
     try {
       await pc.setRemoteDescription({ type: "answer", sdp: message.sdp });
       end?.({ outcome: "applied" });
       end = null;
-      if (this.#closed) return;
+      if (this.#closed) {
+        opening?.end("cancelled", "stale-result");
+        return;
+      }
+      opening?.mark("milestone", { mark: "remote-installed" });
+      if (this.#opening && !this.#openingAccepted && !this.#remoteSet) {
+        const { openingPeer: peer, openingResource: resource } = this.#options;
+        if (!this.#openingAmbiguous && version > 0 && version === this.#openingOfferVersion && isOpeningId(link)) {
+          this.#openingAccepted = true;
+          if (opening) opening.signal(link);
+          else this.#opening.write("opening-witness", { row: "Signal", phase: "signal-accept", link, peer, resource });
+        } else {
+          this.#opening.write("opening-witness", { row: "Signal", phase: "reject", link: peer, peer, resource,
+            reason: "ambiguous-signal" });
+        }
+      }
+      opening?.end("success");
       this.#remoteSet = true;
       this.#sentOffer = null;
       this.#sentCandidates = [];
       for (const candidate of this.#candidates) await this.#applyCandidate(candidate, "buffered");
       if (this.#closed) return;
       this.#candidates = [];
+      this.#openingExchange?.end("success");
       this.#resolveAnswered();
     } catch (error) {
+      opening?.end("failed", "invalid-result");
       end?.({ outcome: "error", error: String(error?.message ?? error) });
       // silent-ok: the failure goes to the peer's onFail hook.
       this.#fail(error);
+    } finally {
+      if (this.#opening) --this.#openingAnswers;
     }
   }
 
   async #onCandidate(message) {
     if (typeof message.candidate !== "string") return;
     const candidate = { candidate: message.candidate, sdpMid: message.mid ?? "0", sdpMLineIndex: 0 };
-    if (!this.#options.acceptCandidate(candidate, this.#remoteSet ? "apply" : "buffer")) return;
+    const opening = this.#observe("A2.2.4");
+    opening?.mark("milestone", { mark: "candidate-received" });
+    if (!this.#options.acceptCandidate(candidate, this.#remoteSet ? "apply" : "buffer")) {
+      opening?.mark("milestone", { mark: "candidate-filtered" });
+      opening?.end("skipped", "route-not-used");
+      return;
+    }
+    if (opening) (this.#openingCandidates ??= new WeakMap()).set(candidate, opening);
     if (this.#remoteSet) await this.#applyCandidate(candidate, "trickled");
     else this.#candidates.push(candidate);
   }
@@ -211,10 +288,15 @@ export class SignallingSession {
   async #applyCandidate(candidate, disposition) {
     if (this.#closed) return;
     const end = this.#options.trace?.("candidate", { disposition });
+    const opening = this.#openingCandidates?.get(candidate);
+    opening?.mark("dispatch");
     try {
       await this.#pc.addIceCandidate(candidate);
+      if (!this.#closed) opening?.mark("milestone", { mark: "candidate-applied" });
+      opening?.end(this.#closed ? "cancelled" : "success", this.#closed ? "stale-result" : undefined);
       end?.({ outcome: "applied" });
     } catch (error) {
+      opening?.end("failed", "invalid-result");
       end?.({ outcome: "rejected", error: String(error?.message ?? error) });
       // silent-ok: the peer's onCandidateRefused hook logs it; one refused candidate does not invalidate the other paths.
       this.#options.onCandidateRefused?.(error, candidate, disposition);

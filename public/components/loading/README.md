@@ -31,3 +31,7 @@ Visibility is derived from the application state, not commanded: see
 [`docs/app-state-machine.md`](../../../docs/app-state-machine.md) for the graph and the
 reasoning. A per-component state diagram would only duplicate it, and the two
 would drift.
+
+## Opening-work diagnostics
+
+`?waitTrace=1` adds [opening-work evidence](../../../docs/actual-action-evidence.md#opening-work-records) to the existing log stream. Loading observes the acquisition and its waiters, the existing file retry and permission callbacks, accepted metadata and plan replies, and the actual direct or fallback decision. The observer does not drive the player, add a request or change its timers or readiness rules.

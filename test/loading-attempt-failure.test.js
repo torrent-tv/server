@@ -18,7 +18,8 @@ function method(name) {
 
 const METHODS = ["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
   "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
-  "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint"].map(method).join("\n");
+  "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint", "#retireOpeningWaits", "#finishOpeningFilesRetry",
+  "#retireOpeningPrerequisites", "#clearOpeningPrerequisite"].map(method).join("\n");
 
 /** What the methods use of the page and `body` does not give. No part under test depends on it: it answers everything with nothing. */
 function otherParts(body) {
@@ -38,6 +39,8 @@ function loading(events, logged = []) {
     #frameTailSamples = []; #frameTailCandidate = null; #frameForecastRevision = 0;
     #frameAudioSwitchPending = false; #audioInventoryKnown = false; #audioInventoryPending = false;
     #frameReportRequired = false; #frameReportState = "not-scheduled"; #seekPosition;
+    #openingSource; #openingContents; #openingHolder; #openingHolderPending; #openingCapacity;
+    #openingFilesRetry; #openingPrerequisites; #openingPlanWait; #openingPlaylistChoice; #openingHolderMove; #openingPoolMove;
     #openingFileIndex; #browserBufferLimitSeconds; #hasPlayedOnce;
     #qualityPreparation; #audioPreparation;
     #audioMetadataRefreshSeq = 0;

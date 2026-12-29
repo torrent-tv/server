@@ -1,3 +1,4 @@
+import { waitTrace } from "../../domain/wait-trace.js";
 import { appendCues, parseVttCues, removeCues } from "../../domain/vtt-cues.js";
 import { ProviderSubtitles } from "./ProviderSubtitles.js";
 import { providerSubtitleLabel } from "../../domain/provider-subtitles.js";
@@ -450,7 +451,11 @@ export class SubtitlePlayback {
     if (last !== null && last.off === choice.off && last.fileIndex === choice.fileIndex && last.trackIndex === choice.trackIndex) return;
     this.#written = choice;
     this.#start = trackIndex === null ? { state: "none" } : { state: "chosen", fileIndex, trackIndex };
-    this.#viewing?.set("subtitles", choice);
+    const observed = this.#viewing ? waitTrace.opening?.op("A14", {
+      role: trackIndex !== null ? "required" : "optional", statement: "sidecar" }) : undefined;
+    const accepted = this.#viewing?.set("subtitles", choice);
+    // This is the locally accepted choice, not proof of proxy receipt.
+    observed?.end(accepted ? "success" : "skipped", accepted ? undefined : "not-required");
     this.#subtitleWaitMayEnd();
   }
 
@@ -535,6 +540,7 @@ export class SubtitlePlayback {
 
     const transport = this.#getTransport();
     if (!transport) {
+      waitTrace.opening?.state("A14", "inapplicable", "route-not-used");
       return; // webseed-only — no proxy to fetch subtitles from
     }
     if (!(this.#getVideoElement() instanceof HTMLVideoElement)) {
@@ -548,6 +554,9 @@ export class SubtitlePlayback {
       sidecars: this.#planTracks?.sidecarSubtitles,
       remembered: this.#rememberedSubtitle
     });
+    if (startIndex === null) {
+      waitTrace.opening?.state("A14", "off-path", "not-required");
+    }
     if (startIndex !== null) {
       this.#writeSubtitleChoice({ planIndex: startIndex, fileIndex });
       this.#logEvent(`subtitles: the file opens with embedded track ${startIndex}; the start waits for it`);
