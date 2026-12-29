@@ -482,6 +482,7 @@ export class Loading extends StateDerivedView {
    * @type {number | null}
    */
   #audioHoldPick = null;
+  #audioHoldFrameId = null;
   /**
    * Who holds the picture now: the audio pick being prepared and the latest
    * seek (`domain/picture-holds.js`).
@@ -513,6 +514,8 @@ export class Loading extends StateDerivedView {
   #coldStart = null;
   #coldStartStages = null;
   #pendingOriginalWaitStartedAt = null;
+  #pendingChoiceStartedAt = null;
+  #actualQualityPending = null;
   #currentPlaybackWaitStartedAt = null;
   /**
    * True once the player view is revealed and playback is live, so buffer-empty
@@ -666,12 +669,39 @@ export class Loading extends StateDerivedView {
   #openingFileIndex = null;
   #seekPosition = new SeekPosition();
   #seekEventPosition = null;
+  #seekGesture = null;
+  #lastSeekGesture = null;
+
+  #beginSeekGesture = event => {
+    const controller = document.getElementById("player__controller");
+    if (!event.composedPath().includes(controller) && !event.composedPath().includes(this.#videoElement)) return;
+    if (event.type === "keydown" && event.repeat && this.#seekGesture) return;
+    this.#seekGesture = Symbol("seek-gesture");
+  };
+
+  #endSeekGesture = () => {
+    const gesture = this.#seekGesture;
+    queueMicrotask(() => {
+      if (this.#seekGesture === gesture) this.#seekGesture = null;
+    });
+  };
 
   #beginSeekWaitTrace(startedAt, targetSeconds, input) {
     if (!this.#playbackLive || this.#activeFileIndex < 0) return;
-    this.#beginFrameAction("seek", startedAt, targetSeconds);
+    const explicit = input === "player-seek-request";
+    const previous = this.#frameAction;
+    const pendingSeek = previous?.kind === "seek" && !this.#frameComplete;
+    // The media controls emit many target updates inside a pointer or key gesture.
+    // Without a gesture boundary, distinct explicit requests for the very same
+    // target are commands, while changed targets can revise the still-pending seek.
+    const newGesture = !pendingSeek || (this.#seekGesture !== null
+      ? this.#lastSeekGesture !== this.#seekGesture
+      : explicit && previous.targetSeconds === targetSeconds);
+    this.#lastSeekGesture = this.#seekGesture;
+    if (newGesture) waitTrace.actual.input("seek", startedAt, { distinct: true });
+    this.#beginFrameAction("seek", startedAt, targetSeconds, this.#activeFileIndex, false, null, newGesture);
     if (!waitTrace.enabled) return;
-    if (waitTrace.current?.wait === this.#seekTraceWaitId) {
+    if (!newGesture && waitTrace.current?.wait === this.#seekTraceWaitId) {
       waitTrace.event("seek-input-update", { process: "S0", phase: "event", input, targetSeconds });
       return;
     }
@@ -680,6 +710,7 @@ export class Loading extends StateDerivedView {
     waitTrace.begin("seek", startedAt);
     waitTrace.attempt(this.#activeFileIndex, startedAt, true);
     this.#seekTraceWaitId = waitTrace.current?.wait ?? null;
+    waitTrace.actual.bind({ wait: this.#seekTraceWaitId, attempt: waitTrace.current.attempt });
     waitTrace.event("seek-input", { process: "S0", phase: "begin", input, targetSeconds });
   }
 
@@ -875,6 +906,7 @@ export class Loading extends StateDerivedView {
 
   /** @param {CustomEvent} event */
   #frameAction = null;
+  #retryFrame = null;
   #frameObserver = null;
   #frameSequence = 0;
   #frameGate = null;
@@ -909,15 +941,18 @@ export class Loading extends StateDerivedView {
       playbackEpoch: this.#playbackEpoch, transport: this.#transport, connection: this.#proxy };
   }
 
-  #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null) {
+  #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null, newGesture = false, actualKind = kind) {
     const previous = this.#frameAction;
-    const revise = previous && !this.#frameComplete && previous.kind === kind && this.#frameFile === fileIndex;
+    const revise = !newGesture && previous && !this.#frameComplete && previous.kind === kind && this.#frameFile === fileIndex;
     if (!forceRevision && revise && kind === "seek" && previous.targetSeconds === targetSeconds) return;
-    this.#cancelFrameAction();
+    this.#cancelFrameAction(revise ? null : "superseded");
     const action = { id: revise ? previous.id : `frame-${++this.#frameSequence}`,
       revision: revise ? previous.revision + 1 : 0, kind,
       startedAt: revise ? previous.startedAt : startedAt, targetSeconds };
     this.#frameAction = action;
+    waitTrace.actual.frame(action, kind === "seek" && newGesture ? null : waitTrace.current, actualKind);
+    waitTrace.actual.source(this.#activeSourceKey);
+    if (Number.isSafeInteger(fileIndex) && fileIndex >= 0) waitTrace.actual.bind({ file: fileIndex });
     this.#frameEpoch = this.#playbackEpoch;
     this.#frameAttemptSuspended = false;
     this.#frameRevisionStartedAt = performance.now();
@@ -941,7 +976,8 @@ export class Loading extends StateDerivedView {
     this.#refreshFrameEndpoint();
   }
 
-  #cancelFrameAction() {
+  #cancelFrameAction(outcome = "cancelled") {
+    if (outcome && this.#frameAction && !this.#frameComplete) waitTrace.actual.finish(outcome);
     this.#frameObserver?.cancel();
     this.#frameObserver = null;
     this.#frameTailCandidate = null;
@@ -1169,6 +1205,7 @@ export class Loading extends StateDerivedView {
     }
     this.#frameTailCandidate = null;
     this.#frameComplete = true;
+    waitTrace.actual.finish("success", frameAt);
     const playingAt = this.#framePlayingAt;
     const start = action.kind === "seek" ? action.startedAt : playingAt;
     if (Number.isFinite(start) && start <= frameAt) {
@@ -1242,7 +1279,7 @@ export class Loading extends StateDerivedView {
             scope: this.#frameAction, reason: "viewer-paused" };
         }
         if (name === "playing") this.#framePlayingAt = performance.now();
-        if (name === "ended") this.#cancelFrameAction();
+        if (name === "ended") this.#cancelFrameAction("no-frame");
         else this.#refreshFrameEndpoint(name === "playing");
         // Whether the picture is moving is a fact the proxy orders its work by:
         // a viewer who has stopped consumes nothing, so nothing in front of them
@@ -1616,6 +1653,7 @@ export class Loading extends StateDerivedView {
     const sampled = this.#sampleWaiting();
     if (sampled !== null) {
       this.#waitingSampledAt = sampled;
+      if (this.#actualQualityPending && !sampled.seeking) this.#actualQualityPending.stoppedAt ??= performance.now();
     }
     this.#bufferingTimer = window.setTimeout(() => {
       this.#bufferingTimer = null;
@@ -1637,7 +1675,17 @@ export class Loading extends StateDerivedView {
         return;
       }
       if (shouldReportWaiting(before, now)) {
+        if (this.#actualQualityPending?.stoppedAt != null && !now.seeking &&
+            (!this.#frameAction || this.#frameComplete)) {
+          const { stoppedAt } = this.#actualQualityPending;
+          this.#actualQualityPending = null;
+          waitTrace.actual.input("switch", stoppedAt, { distinct: true });
+          this.#beginFrameAction("open", stoppedAt, video.currentTime,
+            this.#activeFileIndex, false, null, true, "switch");
+        }
         void this.#showBuffering();
+      } else if (this.#actualQualityPending) {
+        this.#actualQualityPending.stoppedAt = null;
       }
     }, 250);
   }
@@ -1842,6 +1890,18 @@ export class Loading extends StateDerivedView {
    * @returns {void}
    */
   #holdForAudio(pick) {
+    const newWait = !this.#frameAction || this.#frameComplete || this.#audioHoldFrameId === this.#frameAction.id;
+    if (newWait) {
+      const stoppedAt = performance.now();
+      waitTrace.actual.input("switch", stoppedAt, { distinct: true });
+      this.#beginFrameAction("open", stoppedAt, this.#videoElement?.currentTime ?? 0,
+        this.#activeFileIndex, false, null, true, "switch");
+      this.#audioHoldFrameId = this.#frameAction?.id;
+    } else {
+      // The picture has not yet advanced for the action already on screen.
+      // The track changes its revision rather than starting a second wait.
+      this.#audioHoldFrameId = null;
+    }
     this.#audioHoldPick = pick;
     this.#holds.take("audio");
     this.setStatus(Loading.MESSAGES.audioPreparing);
@@ -1867,6 +1927,7 @@ export class Loading extends StateDerivedView {
       return;
     }
     this.#audioHoldPick = null;
+    this.#audioHoldFrameId = null;
     this.#holds.release("audio");
   }
 
@@ -2389,7 +2450,10 @@ export class Loading extends StateDerivedView {
     if (!this.#session.current) {
       return;
     }
-    this.#cancelFrameAction();
+    this.#retryFrame = null;
+    this.#cancelFrameAction("superseded");
+    this.#pendingChoiceStartedAt = performance.now();
+    waitTrace.actual.input("playlist", this.#pendingChoiceStartedAt);
     document.dispatchEvent(
       new CustomEvent(LOADING_EVENTS.SHOW, {
         detail: {
@@ -2412,6 +2476,7 @@ export class Loading extends StateDerivedView {
     const fileIndex = event instanceof CustomEvent ? (event.detail?.fileIndex ?? null) : null;
     const startedAt = event instanceof CustomEvent && Number.isFinite(event.detail?.startedAt)
       ? event.detail.startedAt : performance.now();
+    waitTrace.actual.input("open", startedAt);
     this.#sourceFlowCycles = 0;
     this.#startSourceFlow(() => this.#processMagnetPlayback(magnetUri, currentTime, fileIndex, startedAt));
   };
@@ -2586,13 +2651,17 @@ export class Loading extends StateDerivedView {
 
   /** Forget source preferences and publish empty source facts to their owners. */
   #resetSourceState() {
+    this.#retryFrame = null;
+    this.#pendingChoiceStartedAt = null;
     this.#cancelFrameAction();
     this.#frameAudioSwitchPending = false;
+    this.#actualQualityPending = null;
     this.#audioInventoryKnown = false;
     this.#audioInventoryPending = false;
     this.#audioMetadataRefreshSeq += 1;
     this.#activeFileIndex = -1;
     this.#activeSourceKey = "";
+    waitTrace.actual.source(null);
     this.#resumeState = null;
     this.#selectedAudioTrackIndex = 0;
     this.#rememberedAudio = null;
@@ -2608,6 +2677,8 @@ export class Loading extends StateDerivedView {
   }
 
   #stopPlayback(options = {}) {
+    this.#retryFrame = null;
+    this.#pendingChoiceStartedAt = null;
     this.#cancelFrameAction();
     if (this.#seekReportTimer !== null) clearTimeout(this.#seekReportTimer.id);
     this.#seekReportTimer = null;
@@ -2621,6 +2692,8 @@ export class Loading extends StateDerivedView {
     this.#playbackEpoch += 1;
     this.#seekPosition.reset();
     this.#seekEventPosition = null;
+    this.#seekGesture = null;
+    this.#lastSeekGesture = null;
     this.#audioMetadataRefreshSeq += 1;
     this.#isProcessing = false;
     this.#openingFileIndex = null;
@@ -2667,6 +2740,7 @@ export class Loading extends StateDerivedView {
     }
 
     this.#session = new TorrentSession((line) => this.#logEvt(line), () => this.#currentFrameScope(), this.#frameEvidenceForRead());
+    waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, generation: this.#session.viewGeneration }));
     // The page's own long frames, set against the calls timed inside them
     // (`domain/page-timings.js`, torrent-tv/meta#178).
     startPageTimings((line) => console.debug(line));
@@ -2731,6 +2805,8 @@ export class Loading extends StateDerivedView {
     document.addEventListener(PLAYER_EVENTS.FRAME_SAMPLE, this.#onFrameSample);
     document.addEventListener(PLAYER_EVENTS.PLAY_PERMISSION, this.#onFramePermission);
     document.addEventListener("mediaseekrequest", this.#onMediaSeekRequest, true);
+    for (const name of ["pointerdown", "keydown"]) document.addEventListener(name, this.#beginSeekGesture, true);
+    for (const name of ["pointerup", "pointercancel", "keyup"]) document.addEventListener(name, this.#endSeekGesture, true);
     document.addEventListener(ERROR_EVENTS.SHOW, this.#onErrorShow);
     document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onAppReset);
     document.addEventListener(PLAYER_EVENTS.BUFFER, (event) => {
@@ -2818,15 +2894,19 @@ export class Loading extends StateDerivedView {
   #failWith(epoch, error, { canRetry } = {}) {
     const failure = describeFailure(error, { canRetry, proxyRefusal: lastProxyRefusal() });
     if (failure.logDetail) this.#logEvt(`playback failure, not shown to the viewer: ${failure.logDetail}`);
-    this.#failPlayback(epoch, { description: failure.description, canRetry: failure.canRetry });
+    this.#failPlayback(epoch, { description: failure.description, canRetry: failure.canRetry },
+      error?.name === "TimeoutError" || error?.code === "ETIMEDOUT" ? "timeout" : "failed");
   }
 
-  #failPlayback(epoch, detail) {
+  #failPlayback(epoch, detail, outcome = "failed") {
     if (epoch !== this.#playbackEpoch) {
       this.#logEvt(`stale playback failure ignored (epoch ${epoch}≠${this.#playbackEpoch}): ${detail?.description ?? ""}`);
       return;
     }
-    this.#cancelFrameAction();
+    this.#retryFrame = detail?.canRetry && !this.#frameComplete && this.#frameAction
+      ? { action: this.#frameAction, fileIndex: this.#frameFile } : null;
+    waitTrace.actual.finishInput(outcome);
+    this.#cancelFrameAction(outcome);
     document.dispatchEvent(new CustomEvent(LOADING_EVENTS.PLAYBACK_FAILED, { detail }));
   }
 
@@ -2883,6 +2963,9 @@ export class Loading extends StateDerivedView {
   }
 
   #onCancelClick = () => {
+    this.#retryFrame = null;
+    waitTrace.actual.finishInput("cancelled");
+    waitTrace.actual.finish("cancelled");
     waitTrace.finish("cancelled-by-viewer");
     this.#qualityPreparation?.abort();
     this.#audioPreparation?.abort();
@@ -2927,7 +3010,9 @@ export class Loading extends StateDerivedView {
    */
   async #processPlayback(payload) {
     const openStartedAt = Number.isFinite(payload?.startedAt) ? payload.startedAt : performance.now();
+    waitTrace.actual.input("open", openStartedAt);
     this.#pendingOriginalWaitStartedAt = null;
+    this.#pendingChoiceStartedAt = null;
     this.#currentPlaybackWaitStartedAt = null;
     const file = payload?.file;
     const torrentBytes = payload?.torrentBytes;
@@ -2998,6 +3083,7 @@ export class Loading extends StateDerivedView {
       this.#throwIfCancelled();
       const { transport, sourceKey } = await waitTrace.run("A4.register", () => this.#registerTorrent());
       this.#activeSourceKey = sourceKey;
+      waitTrace.actual.source(sourceKey);
       const contents = await waitTrace.run("A6.files", () => this.#askWhatIsInTheTorrent(transport, sourceKey, () => {
         this.setStatus(Loading.MESSAGES.readingMetadata);
       }));
@@ -3382,6 +3468,7 @@ export class Loading extends StateDerivedView {
               responsePreparedAtProxy: timing?.responsePreparedAtProxyMs,
               requestClockEpoch: timing.clockEpoch, snapshotClockEpoch: timing.snapshotClockEpoch }) : null;
           const selected = body?.files?.find(file => file?.index === request.fileIndex);
+          waitTrace.actual.clock(response, timing, request, selected?.frameForecast);
           this.#frameForecastEvidence.receive(request, selected?.frameForecast, age,
             age ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
               completedAt: timing.snapshotCompletedAtProxyMs } : null);
@@ -3460,6 +3547,7 @@ export class Loading extends StateDerivedView {
   async #processMagnetPlayback(magnetUri, currentTime = null, fileIndex = null, startedAt = performance.now()) {
     const openStartedAt = Number.isFinite(startedAt) ? startedAt : performance.now();
     this.#pendingOriginalWaitStartedAt = null;
+    this.#pendingChoiceStartedAt = null;
     this.#currentPlaybackWaitStartedAt = null;
     if (typeof magnetUri !== "string" || magnetUri.trim().length === 0) {
       return;
@@ -3506,6 +3594,7 @@ export class Loading extends StateDerivedView {
 
       const { transport, sourceKey } = await this.#registerTorrent();
       this.#activeSourceKey = sourceKey;
+      waitTrace.actual.source(sourceKey);
       this.#throwIfCancelled();
 
       const contents = await this.#askWhatIsInTheTorrent(transport, sourceKey, () => {
@@ -4170,7 +4259,8 @@ export class Loading extends StateDerivedView {
     if (!file || file.isVideo !== true) {
       throw viewerError(Loading.MESSAGES.selectedFileNotFound);
     }
-    const waitStartedAt = this.#pendingOriginalWaitStartedAt ?? performance.now();
+    const waitStartedAt = this.#pendingOriginalWaitStartedAt ?? this.#pendingChoiceStartedAt ?? performance.now();
+    this.#pendingChoiceStartedAt = null;
     this.#playlistChoiceEnd?.({ outcome: "chosen", fileIndex });
     this.#playlistChoiceEnd = null;
     waitTrace.attempt(fileIndex, waitStartedAt, this.#pendingOriginalWaitStartedAt !== null);
@@ -4226,6 +4316,7 @@ export class Loading extends StateDerivedView {
         this.setStatus(Loading.MESSAGES.fallingBackToTranscode);
         try {
           this.#activeSourceKey = proxySourceKey;
+          waitTrace.actual.source(proxySourceKey);
           await this.#playWithProxyTranscode(fileIndex, { transcodeAudio: false });
           this.#setActiveMediaFile(fileIndex);
         } catch (transcodeError) {
@@ -4234,6 +4325,7 @@ export class Loading extends StateDerivedView {
           }
           this.setStatus(Loading.MESSAGES.fallingBackToVideoTranscode);
           this.#activeSourceKey = proxySourceKey;
+          waitTrace.actual.source(proxySourceKey);
           await this.#playWithProxyTranscode(fileIndex, { transcodeVideo: true, transcodeAudio: false });
           this.#setActiveMediaFile(fileIndex);
         }
@@ -4274,6 +4366,7 @@ export class Loading extends StateDerivedView {
       this.#activeSourceKey = earlySourceKey;
       // Said again: a refused registration may have connected to another proxy.
       this.setStatus(Loading.MESSAGES.fetchingMetadata);
+      waitTrace.actual.source(earlySourceKey);
     } catch (registerError) {
       // See #isTransportClosedError: a transport death here must not become a
       // dead-end fatal error either — same treatment as the plan-poll loop
@@ -5586,7 +5679,9 @@ export class Loading extends StateDerivedView {
       return;
     }
     this.#logEvt(`quality: ${height}p is ready, switching${urgent ? " at once — the buffer would run dry first" : ""}`);
+    this.#actualQualityPending = { stoppedAt: null };
     if (!this.#hlsPlayer.switchLevel(level.index)) {
+      this.#actualQualityPending = null;
       this.#logEvt(`quality: the player refused the switch to ${height}p`);
     }
     } finally {
@@ -5698,6 +5793,7 @@ export class Loading extends StateDerivedView {
       // and it is what takes the picture out of the hold the earlier pick put
       // it in.
       if (trackIndex === this.#selectedAudioTrackIndex) {
+        if (this.#audioHoldFrameId && this.#frameAction?.id === this.#audioHoldFrameId) this.#cancelFrameAction("cancelled");
         return;
       }
       if (this.#isProcessing || this.#activeFileIndex < 0 || !this.#session.current) {
@@ -5795,6 +5891,11 @@ export class Loading extends StateDerivedView {
         this.#videoElement instanceof HTMLVideoElement && Number.isFinite(this.#videoElement.currentTime)
           ? this.#videoElement.currentTime
           : 0;
+      if (!this.#frameAction || this.#frameComplete) {
+        const stoppedAt = performance.now();
+        waitTrace.actual.input("switch", stoppedAt, { distinct: true });
+        this.#beginFrameAction("open", stoppedAt, position, fileIndex, false, null, true, "switch");
+      }
       this.#selectedAudioTrackIndex = trackIndex;
       this.#rememberAudioChoice();
       document.dispatchEvent(
@@ -6577,6 +6678,14 @@ export class Loading extends StateDerivedView {
     if (!resume || !resume.sessionCurrent) {
       return;
     }
+    if (this.#retryFrame?.fileIndex === resume.fileIndex) {
+      waitTrace.actual.manualRetry(this.#retryFrame.action);
+      this.#frameAction = this.#retryFrame.action;
+      this.#frameFile = this.#retryFrame.fileIndex;
+      this.#frameComplete = false;
+      this.#frameAttemptSuspended = true;
+    }
+    this.#retryFrame = null;
     document.dispatchEvent(
       new CustomEvent(LOADING_EVENTS.SHOW, {
         detail: { status: Loading.MESSAGES.reconnecting }
@@ -7504,6 +7613,8 @@ export class Loading extends StateDerivedView {
                 fileIndex, minimumAgeMs: ageRange.minimumAgeMs, maximumAgeMs: ageRange.maximumAgeMs }, sourceWaitContext);
             }
             const current = !stopped && epoch === this.#playbackEpoch && generation === this.#session.viewGeneration;
+            waitTrace.actual.clock(resp, timing, request, stats.frameForecast,
+              { current: current && (!request || this.#frameForecastEvidence.current(request)) });
             if (current && (!request || this.#frameForecastEvidence.current(request))) {
               const frame = request ? this.#frameForecastEvidence.receive(request, stats.frameForecast, ageRange,
                 ageRange ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
@@ -7777,6 +7888,7 @@ export class Loading extends StateDerivedView {
 
   #onHlsLevelSwitched(height) {
     if (height > 0) {
+      if (this.#actualQualityPending?.stoppedAt == null) this.#actualQualityPending = null;
       if (height !== this.#playingHeight) {
         this.#frameTailSamples = [];
         this.#frameTailCandidate = null;

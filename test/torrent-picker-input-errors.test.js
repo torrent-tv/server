@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ERROR_EVENTS, TORRENT_EVENTS } from "../public/shared/events.js";
+import { waitTrace } from "../public/domain/wait-trace.js";
 
 /**
  * torrent-tv/meta#290: the picker reports a bad input the way the magnet field
@@ -25,8 +26,9 @@ function validTorrentBytes() {
 
 let runs = 0;
 
-async function mountPicker({ search = "" } = {}) {
-  const keys = ["document", "window", "location", "history", "navigator", "HTMLInputElement"];
+async function mountPicker({ search = "", clock = null, onTrace = null } = {}) {
+  const keys = ["document", "window", "location", "history", "navigator", "HTMLInputElement", "performance"];
+  const savedTrace = { ...waitTrace };
   const saved = Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const define = (key, value) => Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
 
@@ -86,6 +88,12 @@ async function mountPicker({ search = "" } = {}) {
   define("history", { replaceState() {} });
   define("navigator", { userAgent: "node" });
   define("HTMLInputElement", Input);
+  if (clock) define("performance", { now: () => clock.now });
+  if (onTrace) {
+    let id = 0;
+    Object.assign(waitTrace, { enabled: true, now: () => clock.now, id: () => `picker-${++id}`,
+      emit: onTrace, current: null, hlsObservers: new Map(), manifestParseEnds: new Map() });
+  }
 
   const seen = { errors: [], files: [], magnets: [] };
   document.addEventListener(ERROR_EVENTS.SHOW, event => seen.errors.push(event.detail));
@@ -114,6 +122,7 @@ async function mountPicker({ search = "" } = {}) {
     }
   };
   const restore = () => {
+    if (onTrace) Object.assign(waitTrace, savedTrace);
     for (const key of keys) {
       if (saved[key]) Object.defineProperty(globalThis, key, saved[key]);
       else delete globalThis[key];
@@ -376,3 +385,47 @@ test("only torrent-tv.js dispatches ERROR:SHOW from a component; the picker name
     .map(path => relative(publicDir, path));
   assert.deepEqual(dispatchers, ["components/torrent-tv/torrent-tv.js"]);
 });
+
+test("actual evidence records the picker input before deferred file reading or hashing reveals identity",
+  { timeout: 10000 }, async () => {
+    const clock = { now: 30 };
+    const records = [];
+    const picker = await mountPicker({ clock, onTrace: row => records.push(row) });
+    try {
+      let releaseRead, observedRead;
+      const started = new Promise(resolve => { observedRead = resolve; });
+      const bytes = validTorrentBytes();
+      const file = new File([bytes], "private-picker-file.torrent", { type: "application/x-bittorrent" });
+      file.arrayBuffer = () => {
+        observedRead();
+        return new Promise(resolve => { releaseRead = resolve; });
+      };
+      const dropped = picker.drop([file]);
+      await started;
+      const beforeRead = records.slice();
+      assert.equal(picker.seen.files.length, 0, "the picker has not parsed or hashed the file yet");
+      clock.now = 90;
+      releaseRead(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      await dropped;
+      assert.equal(picker.seen.files.length, 1);
+      assert.equal(picker.seen.files[0].startedAt, 30);
+      const mark = beforeRead.find(row => row.version === 2 && row.input && row.at === 30);
+      assert.ok(mark, "the original input has a trace identity before any source or file details exist");
+      assert.equal(typeof mark.input, "string");
+      assert.ok(!JSON.stringify(records).includes(file.name));
+    } finally { picker.restore(); }
+  });
+
+test("actual evidence retires a malformed embedded torrent input as failed without a frame",
+  { timeout: 10000 }, async () => {
+    const records = [];
+    const picker = await mountPicker({ search: "?torrent=%25%25not-base64%25%25", clock: { now: 100 }, onTrace: row => records.push(row) });
+    try {
+      assertReportedInline(picker, "Could not decode torrent from URL.");
+      const input = records.filter(row => row.version === 2 && row.event === "input");
+      assert.deepEqual(input.map(row => row.phase), ["begin", "end"], "real picker failure retires the original input");
+      assert.equal(input[1].input, input[0].input);
+      assert.equal(input[1].outcome, "failed");
+      assert.ok(!records.some(row => row.version === 2 && row.event === "action" && row.outcome === "success"));
+    } finally { picker.restore(); }
+  });

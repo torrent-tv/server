@@ -143,6 +143,7 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
     waitTrace: {
       current: null, event() {}, finish() {}, attempt() {}, contextForOperation: () => null, open: () => () => {},
       run: (_name, action) => action(),
+      actual: { input() {}, finishInput() {}, finish() {}, source() {}, manualRetry() {} },
       fetch: async (path) => { env.canServe.push(path); return { ok: true, json: async () => ({ clients: [] }) }; }
     }
   };

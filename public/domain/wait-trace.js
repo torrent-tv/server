@@ -1,5 +1,18 @@
+import { ActualActionTrace } from "./actual-action-trace.js";
+
 /** Actual operation boundaries, enabled only by ?waitTrace=1 (#ttv-185). */
 export class WaitTrace {
+  #actual;
+  #actualNow;
+
+  get actual() {
+    if (!this.#actual || this.#actualNow !== this.now) {
+      this.#actualNow = this.now;
+      this.#actual = new ActualActionTrace({ enabled: () => this.enabled, now: () => this.now(), emit: value => this.emit(value) });
+    }
+    return this.#actual;
+  }
+
   constructor({ enabled = false, now = () => performance.now(), id = () => crypto.randomUUID(),
     emit = value => {
       if (typeof window === "object" && typeof window.__ttvClientLogger?.recordWaitTrace === "function") {
@@ -17,6 +30,9 @@ export class WaitTrace {
     if (this.current) this.finish("superseded");
     this.current = { wait: this.id(), attempt: 0, startedAt, fileIndex: null };
     this.emitMs = 0;
+    if (["magnet", "torrent-address", "torrent-file", "file-choice"].includes(kind)) {
+      this.actual.input(kind === "file-choice" ? "playlist" : "open", startedAt);
+    }
     this.event("action", { kind, process: "A0", phase: "begin", startedAt });
   }
 
@@ -34,6 +50,7 @@ export class WaitTrace {
     this.current.fileIndex = fileIndex;
     this.current.attempt++;
     this.event("attempt", { fileIndex });
+    this.actual.bind({ wait: this.current.wait, attempt: this.current.attempt });
   }
 
   event(name, fields = {}, context = this.current) {
@@ -127,12 +144,13 @@ export class WaitTrace {
     for (const closePending of this.hlsObservers.values()) closePending(result);
   }
 
-  request(path, method, processOverride = null) {
+  request(path, method, processOverride = null, actualScope = undefined) {
     const process = processOverride ?? processForRequest(path);
     const end = this.open("proxy-response", { path, method, process });
-    return { end, headers: end.context ? { "x-ttv-wait-trace": end.context.wait,
+    const actual = this.actual.request(path, actualScope, process ?? "request");
+    return { end, actual, headers: { ...(actual?.header ?? {}), ...(end.context ? { "x-ttv-wait-trace": end.context.wait,
       "x-ttv-wait-attempt": String(end.context.attempt), "x-ttv-wait-operation": end.operation,
-      "x-ttv-wait-process": process ?? "" } : {} };
+      "x-ttv-wait-process": process ?? "" } : {}) } };
   }
 
   async fetch(path, options = {}, process = null) {
@@ -142,8 +160,10 @@ export class WaitTrace {
       for (const [name, value] of Object.entries(request.headers)) headers.set(name, value);
       const response = await fetch(path, { ...options, headers });
       request.end({ outcome: "response", status: response.status, bodyComplete: false });
+      request.actual?.end("success", response);
       return response;
     } catch (error) {
+      request.actual?.end(error?.name === "AbortError" ? "cancelled" : "failed");
       request.end({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
         error: String(error?.message ?? error) });
       throw error;
@@ -152,6 +172,8 @@ export class WaitTrace {
 
   finish(outcome, fields = {}) {
     if (!this.current) return;
+    if (outcome === "error") this.actual.finishInput("failed");
+    if (outcome === "cancelled-by-viewer") this.actual.finishInput("cancelled");
     this.closeHlsObservers({ outcome: outcome === "advancing-with-decoded-audio"
       ? "active-at-wait-end" : outcome, reason: "wait-ended" });
     const firstAdvancingFrameElapsedMs = Number.isFinite(fields.firstAdvancingFrameAt)
@@ -165,6 +187,13 @@ export class WaitTrace {
 
 export const waitTrace = new WaitTrace({ enabled: typeof location !== "undefined" &&
   new URLSearchParams(location.search).get("waitTrace") === "1" });
+
+if (waitTrace.enabled && typeof window === "object") window.addEventListener("pagehide", event => {
+  if (!event.persisted) {
+    waitTrace.actual.close();
+    window.__ttvClientLogger?.flushWaitTrace?.();
+  }
+});
 
 if (waitTrace.enabled && typeof PerformanceObserver === "function") {
   try {

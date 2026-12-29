@@ -1,0 +1,7 @@
+# Design
+
+The existing frame endpoint owns observed completion. The page emitter does not declare a frame ready; it subscribes at that endpoint. A separate input mark names work before a file has an identity and is joined to the frame scope. A playlist selection establishes a new origin; a retry/rebuild revises the same frame scope. Pointer and key boundaries identify explicit media-control gestures; target revisions within them retain the original origin. With no such boundary, a new explicit same-target command starts another action, while changed native targets under the same unresolved gesture revise it. A confirmed quality stall is identified by the waiting classifier, while holding the picture to prepare an audio choice is already an explicit stop.
+
+The browser request wrapper captures context at dispatch and stores response associations weakly; later code calculates age using the original request and the matching proxy epoch and frame revision. HLS reissues use the captured original scope, not the next action current at an asynchronous reply. The logging queue retains only complete contract-validated version 2 records; a dedicated logger stream declares loss. The JSON of the same record is replayed without renumbering.
+
+The actual stream is opt-in under the existing `waitTrace=1`. It supplements legacy diagnostic lines, and neither the request state machine nor the playback readiness verdict consumes the diagnostic stream.

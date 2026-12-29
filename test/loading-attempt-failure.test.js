@@ -22,6 +22,7 @@ function loading(events, logged = []) {
     #playbackTasks = new PlaybackTasks();
     #cancelRequested = false;
     #frameAction = null; #frameObserver = null; #frameComplete = false; #frameAttemptSuspended = false;
+    #retryFrame = null; #pendingChoiceStartedAt = null; #frameFile = null; #actualQualityPending = null;
     #frameTailSamples = []; #frameTailCandidate = null; #frameForecastRevision = 0;
     #frameAudioSwitchPending = false; #audioInventoryKnown = false; #audioInventoryPending = false;
     #frameReportRequired = false; #frameReportState = "not-scheduled"; #seekPosition;

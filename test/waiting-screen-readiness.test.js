@@ -44,7 +44,7 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
   const clock = { now: 100 };
   const performance = { now: () => clock.now };
   const Overlay = new Function("CustomEvent", "WaitingModel", "readinessVerdict", "carriesForecast", "hasReasonText",
-    "UNCONFIRMED_TEXT", "isWaiting", "APP_STATE", "console", "performance", "setTimeout", "clearTimeout", "shown", `
+    "UNCONFIRMED_TEXT", "isWaiting", "APP_STATE", "console", "performance", "setTimeout", "clearTimeout", "shown", "waitTrace", `
     return class {
       #awaitingFirstPresentedFrame = ${awaitingFirstPresentedFrame};
       #waitSequence = ${waitSequence};
@@ -71,7 +71,7 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
       changeState(event) { this.#onStateChanged(event); }
     };
   `)(FakeCustomEvent, WaitingModel, readinessVerdict, carriesForecast, hasReasonText, UNCONFIRMED_TEXT, isWaiting,
-    APP_STATE, console, performance, () => 1, () => {}, shown);
+    APP_STATE, console, performance, () => 1, () => {}, shown, { actual: { overlay() {} } });
   const instance = new Overlay();
   return {
     shown,

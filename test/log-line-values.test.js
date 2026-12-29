@@ -237,3 +237,94 @@ test("the lines of a key that is not proved hold the proxy id escaped and cut", 
     assert.ok(lines[1].startsWith(`[tunnel] No identity proof from ${written} within `), lines[1]);
   }
 });
+
+const TRACE_OWNER = "browser-fallback";
+const validActualTrace = { version: 2, producer: "browser", incarnation: TRACE_OWNER, sequence: 2, at: 10,
+  event: "action", phase: "begin", page: TRACE_OWNER, action: "frame-1", revision: 0, originAt: 10 };
+const asTraceLine = value => `[wait-trace] ${JSON.stringify(value)}`;
+
+test("actual evidence preserves a valid browser trace whole at the fallback server route", BOUND, async t => {
+  const msg = asTraceLine(validActualTrace);
+  const lines = await pageLines(t, {}, { msg });
+  assert.deepEqual(lines, [pageLine({ ...PAGE, ...ENTRY, msg })]);
+});
+
+for (const [description, trace, forbidden] of [
+  ["a foreign producer", asTraceLine({ ...validActualTrace, producer: "proxy", action: "foreign-action" }), "foreign-action"],
+  ["a mismatched page", asTraceLine({ ...validActualTrace, page: "wrong-page", action: "mismatched-action" }), "mismatched-action"],
+  ["an unapproved private identity", asTraceLine({ ...validActualTrace, action: "https://private-test-token@10.0.0.2/private-film.mkv" }), "private-test-token"],
+  ["malformed trace JSON", '[wait-trace] {"version":2,"secret":"malformed-test-token"', "malformed-test-token"],
+  ["an unknown trace property", asTraceLine({ ...validActualTrace, secret: "unknown-property-token" }), "unknown-property-token"]
+]) {
+  test(`actual evidence rejects ${description} at the fallback server route without logging the raw value`, BOUND, async t => {
+    const lines = await pageLines(t, {}, { msg: trace });
+    assert.ok(!lines.some(line => line.includes(forbidden)), "invalid trace payload must never be echoed to the server log");
+    assert.ok(lines.some(line => /(?:loss|invalid|dropped|reject)/i.test(line)), "discarding malformed actual evidence is visible");
+  });
+}
+
+test("actual evidence reports an oversized fallback trace as loss rather than clipping private content",
+  BOUND, async t => {
+    const msg = asTraceLine({ ...validActualTrace, action: `private-oversize-token-${"x".repeat(2200)}` });
+    const lines = await pageLines(t, {}, { msg });
+    assert.ok(!lines.some(line => line.includes("private-oversize-token")));
+    assert.ok(lines.some(line => /loss.*size/i.test(line)), "the real receiver marks its size limit instead of writing clipped JSON");
+  });
+
+test("legacy wait trace lines remain readable at the fallback server route", BOUND, async t => {
+  const msg = asTraceLine({ version: 1, event: "action", wait: "legacy", phase: "begin", process: "A0" });
+  assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
+});
+
+const validClockTrace = { version: 2, producer: "browser", incarnation: TRACE_OWNER, sequence: 3, at: 200,
+  event: "clock", page: TRACE_OWNER, action: "frame-1", revision: 0, generation: 7, request: "request-1", epoch: "7", owner: "proxy",
+  receivedAt: 1000, captureStart: 1010, captureEnd: 1020, preparedAt: 1030, sentAt: 100, receiptAt: 200,
+  ageMinMs: 10, ageMaxMs: 90 };
+
+test("actual evidence forwards a valid complete captured clock record without altering its brackets", BOUND, async t => {
+  const msg = asTraceLine(validClockTrace);
+  assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
+});
+
+for (const [description, changes] of [
+  ["negative monotonic capture", { receivedAt: -1000, captureStart: -990, captureEnd: -980, preparedAt: -970 }],
+  ["forged numeric age", { ageMinMs: 11 }],
+  ["unknown clock with numeric age", { epoch: "unknown" }],
+  ["numeric age beside an unavailable reason", { reason: "clock-epoch" }],
+  ["missing complete clock scope", { revision: undefined, generation: undefined }],
+  ["missing frame revision", { revision: undefined }],
+  ["missing viewer generation", { generation: undefined }]
+]) {
+  test(`actual evidence rejects ${description} at the registry fallback instead of accepting a false clock record`,
+    BOUND, async t => {
+      const msg = asTraceLine({ ...validClockTrace, ...changes, action: "invalid-clock-test" });
+      const lines = await pageLines(t, {}, { msg });
+      assert.ok(!lines.some(line => line.includes("invalid-clock-test")), "a malformed actual clock record never reaches the log raw");
+      assert.ok(lines.some(line => /loss.*invalid/i.test(line)), "a rejected clock record leaves explicit evidence loss");
+    });
+}
+
+test("actual evidence preserves a valid fractional monotonic epoch at the registry fallback", BOUND, async t => {
+  const msg = asTraceLine({ ...validClockTrace, epoch: "7.125" });
+  assert.deepEqual(await pageLines(t, {}, { msg }), [pageLine({ ...PAGE, ...ENTRY, msg })]);
+});
+
+test("actual evidence rejects a forged embedded marker in an ordinary registry log line", BOUND, async t => {
+  const injected = `[torrent-tv] unrelated ordinary message [wait-trace] ${JSON.stringify({
+    ...validActualTrace, action: "forged-embedded-action", secret: "embedded-private-token"
+  })}`;
+  const lines = await pageLines(t, {}, { msg: injected });
+  assert.ok(!lines.some(line => /forged-embedded-action|embedded-private-token/.test(line)),
+    "a wait-trace marker embedded in an ordinary log line cannot inject a trace or raw payload");
+  assert.ok(lines.some(line => /loss|invalid|reject|dropped/i.test(line)), "the registry marks lost embedded evidence");
+});
+
+test("actual evidence rejects a second wait-trace marker embedded in an otherwise ordinary legacy trace",
+  BOUND, async t => {
+    const msg = asTraceLine({ version: 1, event: "end", process: "A0",
+      error: "ordinary failure [wait-trace] forged-second-marker-private-token" });
+    const lines = await pageLines(t, {}, { msg });
+    assert.ok(!lines.some(line => line.includes("forged-second-marker-private-token")),
+      "a valid leading legacy marker cannot smuggle a second marker or raw payload through the registry");
+    assert.ok(lines.some(line => /loss|invalid|reject|dropped/i.test(line)));
+  });

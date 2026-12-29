@@ -113,7 +113,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
      * @param {object} _config  - HLS.js loader config (unused).
      * @param {{ onSuccess: Function, onError: Function, onTimeout: Function }} callbacks
      */
-    load(context, _config, callbacks) {
+    load(context, _config, callbacks, actualTraceScope = waitTrace.actual.capture()) {
       this._traceEnd?.({ outcome: "cancelled", reason: "replaced" });
       this._abortController?.abort();
       const controller = new AbortController();
@@ -147,7 +147,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
       // the exception escaping the loader and causing an internalException.
       let fetchPromise;
       try {
-        fetchPromise = transport.fetch(path, { signal: controller.signal });
+        fetchPromise = transport.fetch(path, { signal: controller.signal, actualTraceScope });
       } catch (syncErr) {
         this._traceEnd?.({ outcome: "error", error: String(syncErr?.message ?? syncErr) });
         this._traceEnd = null;
@@ -328,7 +328,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", generationOf =
             this._traceEnd?.({ outcome: "cancelled", reason: "transport-replaced" });
             this._traceEnd = null;
             console.debug(`[torrent-tv][hls-loader] ${path} asked again on the replacement connection`);
-            this.load(context, _config, callbacks);
+            this.load(context, _config, callbacks, actualTraceScope);
             return;
           }
           this._traceEnd?.({ outcome: error?.name === "AbortError" ? "cancelled" : "error",

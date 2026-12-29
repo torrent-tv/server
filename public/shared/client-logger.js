@@ -20,6 +20,7 @@
  * (`log-queue.js`).
  */
 
+import { createActualTrace, validateActualTrace } from "@torrent-tv/contract/envelope.js";
 import { LogQueue, MAX_BATCH_BYTES } from "./log-queue.js";
 
 const ENDPOINT = "/api/client-logs";
@@ -130,11 +131,43 @@ let proxySink = null;
 let proxySinkOpen = false;
 /** Wait events emitted before the proxy becomes available, replayed to its log. */
 const pendingWaitTrace = [];
+let pendingActualLoss = 0;
+let pendingLossOwner = null;
+let replayingWaitTrace = false;
+let lossStream;
+
+function recordTraceLoss(reason, count, owner = null) {
+  lossStream ??= createActualTrace({ producer: "browser", emit: value => appendWaitTrace(value) });
+  lossStream.write("loss", { reason, count, ...(owner ? { owner } : {}) });
+}
+
+function appendWaitTrace(value) {
+  const line = `[wait-trace] ${JSON.stringify(value)}`;
+  if (!proxySinkOpen && !replayingWaitTrace) {
+    if (pendingWaitTrace.length >= MAX_PENDING_WAIT_TRACE) {
+      const lost = pendingWaitTrace.shift().owner;
+      if (lost) {
+        pendingLossOwner = pendingActualLoss === 0 || pendingLossOwner === lost ? lost : null;
+        pendingActualLoss++;
+      }
+    }
+    pendingWaitTrace.push({ line, owner: value.version === 2 ? value.incarnation : null });
+    return;
+  }
+  record("debug", [line]);
+}
 
 /** Replay browser wait events recorded before the proxy connection opened. */
 function replayPendingWaitTrace() {
-  for (const line of pendingWaitTrace) record("debug", [line]);
+  for (const { line } of pendingWaitTrace) record("debug", [line]);
   pendingWaitTrace.length = 0;
+  if (pendingActualLoss > 0) {
+    replayingWaitTrace = true;
+    recordTraceLoss("pre-sink-overflow", pendingActualLoss, pendingLossOwner);
+    replayingWaitTrace = false;
+    pendingActualLoss = 0;
+    pendingLossOwner = null;
+  }
 }
 
 /**
@@ -379,14 +412,21 @@ function install() {
       currentSignalSession = id.slice(0, 36);
       record("info", [`[client-logger] signal-session=${currentSignalSession}`]);
     },
+    /** Last chance to deliver pre-connection traces if no proxy ever opened. */
+    flushWaitTrace() {
+      replayPendingWaitTrace();
+      replayingWaitTrace = true;
+      lossStream?.close();
+      replayingWaitTrace = false;
+      flush(true);
+    },
     recordWaitTrace(value) {
-      const line = `[wait-trace] ${JSON.stringify(value)}`;
-      if (!proxySinkOpen) {
-        if (pendingWaitTrace.length >= MAX_PENDING_WAIT_TRACE) pendingWaitTrace.shift();
-        pendingWaitTrace.push(line);
+      if (value?.version === 2 && (validateActualTrace(value) || value.producer !== "browser" ||
+          value.page !== undefined && value.page !== value.incarnation)) {
+        recordTraceLoss("invalid-context", 1);
         return;
       }
-      record("debug", [line]);
+      appendWaitTrace(value);
     }
   };
 
