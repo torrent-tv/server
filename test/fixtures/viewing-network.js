@@ -227,9 +227,13 @@ export class ProxyProcess {
   #probing = new Map();
   #sequence = 0;
 
-  /** @param {{ answers?: boolean }} [options] - `answers`: whether it adopts each seek as it arrives. */
-  constructor({ answers = true } = {}) {
-    this.viewing = new ViewingProcess({ id: PROXY_ID, answers, onChange: (facts) => { this.journal.push(...facts); } });
+  /**
+   * @param {{ answers?: boolean, id?: string }} [options] - `answers`: whether it adopts each seek as it arrives; `id`: the id
+   *   the server names it by.
+   */
+  constructor({ answers = true, id = PROXY_ID } = {}) {
+    this.id = id;
+    this.viewing = new ViewingProcess({ id, answers, onChange: (facts) => { this.journal.push(...facts); } });
   }
 
   /** Requests whose method and path, without the query, match. */
@@ -346,5 +350,5 @@ export class ProxyProcess {
     else answer();
   }
 
-  #send(channel, type, data, about) { channel.deliver(JSON.stringify(eventFrom(proxySource(PROXY_ID), type, data, about))); }
+  #send(channel, type, data, about) { channel.deliver(JSON.stringify(eventFrom(proxySource(this.id), type, data, about))); }
 }

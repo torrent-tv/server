@@ -384,6 +384,17 @@ export class ViewingPage {
   starts = [];
   states = [];
   isBufferFull = false;
+  /**
+   * The proxies of the server's pool, the preferred one first. Null: whichever process is on the network is the only one.
+   * @type {import("./viewing-network.js").ProxyProcess[] | null}
+   */
+  pool = null;
+  /** The bodies of the questions which proxies can serve a file. */
+  canServeAsked = [];
+  /** The ids of proxies of the pool that have gone: named as able to serve a file, and no longer there to be chosen. */
+  gone = new Set();
+  /** The server's answer to which proxies can serve a file waits for this. */
+  #canServeHeld = null;
   /** By how much the first frame of the film's first fragment comes after the position asked for. */
   firstFrameAfterSeconds = 0;
   #controller = new FakeElement();
@@ -440,7 +451,7 @@ export class ViewingPage {
       history: { state: null, pushState: address, replaceState: address },
       HTMLVideoElement: PageVideo, HTMLMediaElement: PageVideo, Hls: hlsClass(this),
       RTCPeerConnection: network.RTCPeerConnection, WebSocket: network.WebSocket,
-      fetch: async (url) => this.#serverAnswer(String(url)),
+      fetch: async (url, options) => this.#serverAnswer(String(url), options),
       ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
       VTTCue: class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } }
     };
@@ -466,7 +477,18 @@ export class ViewingPage {
     });
   }
 
-  async #serverAnswer(url) {
+  /** Holds the answers to which proxies can serve a file, until what this returns is called. */
+  holdCanServe() {
+    let release;
+    this.#canServeHeld = new Promise((resolve) => { release = resolve; });
+    return async () => {
+      release();
+      await settled();
+    };
+  }
+
+  async #serverAnswer(url, options) {
+    if (this.pool !== null && url.includes("/api/proxy-clients/")) return this.#poolAnswer(url, JSON.parse(options.body));
     if (url.includes("/api/proxy-clients/choose")) {
       const until = Date.now() + CHOICE_HELD_MS;
       while (this.network.process === null) {
@@ -477,6 +499,20 @@ export class ViewingPage {
     }
     if (url.includes("/api/proxy-clients/can-serve")) return Response.json({ clients: [{ id: PROXY_ID }] });
     return Response.json({});
+  }
+
+  /** As the server of a pool: it chooses none that was tried or is outside `onlyIds`, and the one chosen is on the network. */
+  async #poolAnswer(url, body) {
+    const { tried = [], onlyIds = null, exclude } = body;
+    if (url.includes("/can-serve")) {
+      this.canServeAsked.push(body);
+      await this.#canServeHeld;
+      return Response.json({ clients: this.pool.filter(({ id }) => id !== exclude).map(({ id }) => ({ id })) });
+    }
+    const process = this.pool.find(({ id }) => !this.gone.has(id) && !tried.some((one) => one.id === id) && (onlyIds === null || onlyIds.includes(id)));
+    if (process === undefined) return Response.json({ chosen: null });
+    this.network.process = process;
+    return Response.json({ chosen: { id: process.id, baseUrl: "http://192.0.2.1:8080" } });
   }
 
   #listen() {
