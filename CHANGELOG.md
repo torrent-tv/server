@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.70.13
+
+### Patch Changes
+
+- Retire outstanding browser request observations before closing the actual evidence stream.
+
 ## 0.70.12
 
 ### Patch Changes

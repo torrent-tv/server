@@ -15,6 +15,8 @@ export class ActualActionTrace {
   #lastAction = null;
   #manualRetry = null;
   #requestSequence = 0;
+  #pendingRequests = new Set();
+  #closed = false;
   #sourceKey = null;
   #sourceAlias = null;
   #responses = new WeakMap();
@@ -143,7 +145,7 @@ export class ActualActionTrace {
   }
 
   request(path, scope = this.capture(), process = "request") {
-    if (!this.#enabled() || !scope) return null;
+    if (!this.#enabled() || this.#closed || !scope) return null;
     let params;
     try {
       params = new URL(path, "http://request.invalid").searchParams;
@@ -177,17 +179,19 @@ export class ActualActionTrace {
     this.#stream.write("job", { ...job, phase: "begin" });
     this.#stream.write("dependency", { ...dependency, phase: "attach" });
     const sentAt = this.#now();
-    let ended = false;
+    const end = (outcome, response) => {
+      if (!this.#pendingRequests.delete(end)) return;
+      this.#stream.write("job", { ...job, phase: "end", outcome });
+      this.#stream.write("dependency", { ...dependency, phase: outcome === "success" ? "satisfy" : "detach" });
+      if (response && typeof response === "object") this.#responses.set(response, { context, sentAt });
+    };
+    this.#pendingRequests.add(end);
     return {
       context, header: { [ACTUAL_TRACE_HEADER]: JSON.stringify(context) },
-      wire: transport => this.#stream.write("identity", { ...context, transport }),
-      end: (outcome, response) => {
-        if (ended) return;
-        ended = true;
-        this.#stream.write("job", { ...job, phase: "end", outcome });
-        this.#stream.write("dependency", { ...dependency, phase: outcome === "success" ? "satisfy" : "detach" });
-        if (response && typeof response === "object") this.#responses.set(response, { context, sentAt });
-      }
+      wire: transport => {
+        if (!this.#closed) this.#stream.write("identity", { ...context, transport });
+      },
+      end
     };
   }
 
@@ -232,7 +236,10 @@ export class ActualActionTrace {
   }
 
   close() {
-    if (!this.#enabled()) return;
+    if (!this.#enabled() || this.#closed) return;
+    this.#closed = true;
+    // The browser is leaving: retire its outstanding observations, not the proxy work.
+    for (const end of this.#pendingRequests) end("cancelled");
     this.finishInput("cancelled");
     this.finish("cancelled");
     this.#stream.close();

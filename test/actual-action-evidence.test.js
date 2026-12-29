@@ -439,3 +439,74 @@ test("actual evidence rejects stale or wrong-origin presentations after a manual
       assert.deepEqual(s.rows("action", "end").map(row => row.outcome), [outcome, "success"]);
     }
   });
+
+test("actual evidence page closure retires outstanding requests before the stream ends",
+  { timeout: 10000 }, async t => {
+    const s = scene(t, true);
+    const requests = [];
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: (_path, options) => new Promise((resolve, reject) => {
+      requests.push({ context: JSON.parse(new Headers(options.headers).get("x-ttv-actual-context")), wire: options.actualTraceWire, resolve, reject });
+    }) });
+    const captured = s.trace.actual.capture();
+    const completed = transport.fetch("/api/completed");
+    requests[0].resolve({ ok: true, status: 200 });
+    await completed;
+    const pending = ["/api/late", "/api/cancelled", "/api/failed"].map(path => transport.fetch(path));
+    assert.equal(requests.length, 4);
+    s.clock.now = 200;
+    // The existing non-persisted pagehide listener calls this close boundary.
+    s.trace.actual.close();
+    const recordsAtClose = s.records.filter(row => row.version === 2);
+    const [done, ...open] = requests.map(request => request.context.request);
+    const terminals = recordsAtClose.filter(row => row.event === "job" && row.phase === "end");
+    assert.deepEqual(terminals.map(row => [row.job, row.outcome]),
+      [[done, "success"], ...open.map(id => [id, "cancelled"])],
+      "the closing page retires each pending observation without rewriting completed work");
+    for (const id of open) {
+      assert.deepEqual(recordsAtClose.filter(row => row.event === "dependency" && row.job === id).map(row => row.phase),
+        ["attach", "detach"]);
+    }
+    assert.deepEqual(recordsAtClose.filter(row => row.event === "dependency" && row.job === done).map(row => row.phase),
+      ["attach", "satisfy"]);
+    assert.equal(recordsAtClose.at(-1).event, "stream");
+    assert.equal(recordsAtClose.at(-1).phase, "end");
+    assert.equal(recordsAtClose.at(-1).highWater, recordsAtClose.at(-1).sequence);
+
+    s.clock.now = 250;
+    requests[1].wire("late-wire");
+    const response = { ok: true, status: 200 };
+    requests[1].resolve(response);
+    requests[2].reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    requests[3].reject(new Error("failed"));
+    const settled = await Promise.allSettled(pending);
+    assert.deepEqual(settled.map(row => row.status), ["fulfilled", "rejected", "rejected"]);
+    assert.equal(settled[0].value, response, "closing diagnostic evidence cannot change transport results");
+    s.trace.actual.close();
+    // A reissued operation may still carry an old captured scope. The close
+    // must not attach a new actual context header to its real transport.
+    let postCloseHeaders;
+    const postClose = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+      postCloseHeaders = new Headers(options.headers);
+      return response;
+    } });
+    assert.equal(await postClose.fetch("/api/reissued", { actualTraceScope: captured }), response);
+    assert.equal(postCloseHeaders.get("x-ttv-actual-context"), null,
+      "a captured scope cannot start new evidence after the page closes");
+    const finalRows = s.records.filter(row => row.version === 2);
+    assert.deepEqual(finalRows, recordsAtClose, "late callbacks and repeated close cannot resurrect the closed stream");
+    const { reconstructActualTrace } = await import("@torrent-tv/contract/envelope.js");
+    const replay = reconstructActualTrace(JSON.parse(JSON.stringify(finalRows)));
+    assert.equal(replay.complete, true, JSON.stringify(replay.reasons));
+  });
+
+test("actual evidence page closure does not open a disabled trace", async t => {
+  const saved = { ...waitTrace };
+  const records = [];
+  Object.assign(waitTrace, { enabled: false, now: () => 100, current: null, emit: row => records.push(row) });
+  t.after(() => Object.assign(waitTrace, saved));
+  const response = { ok: true, status: 200 };
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => response });
+  assert.equal(await transport.fetch("/api/untraced"), response);
+  waitTrace.actual.close();
+  assert.deepEqual(records, []);
+});

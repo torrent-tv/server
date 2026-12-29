@@ -81,3 +81,28 @@ Review-two mutation supplement: an actual transport response and forecast matchi
 The real manual Retry fixture now also retains an outstanding presentation callback from the timed-out attempt and delivers it after the retry opens; it cannot finish the reopened action. The real emitter closes via its published normal close boundary and every emitted v2 row passes through JSON serialization and shared reconstruction without filtering action, identity or job rows. The same action ID has one original origin, an explicit higher-revision retry transition, timeout and success terminal outcomes preserved on their revisions, no conflicting terminal, and a complete stream. The prior base fails on actual timeout evidence; exact browser b43f1751 with contract 6983d427 reproduces the integration defect precisely: reconstruction returns only `["conflicting-terminal"]` for the real retry. The scope and all prior playback assertions are unchanged.
 
 The emitter-level negative controls independently reject a missing manual Retry, foreign action ID, foreign revision, wrong origin, and non-retryable terminal outcomes (success, cancelled, superseded); even an authorized retry does not allow a stale revision or a changed origin. For each retryable terminal outcome, a subsequent exact higher revision opens the same origin and retains both terminal outcomes. These controls do not alter the real manual-Retry fixture or its replay assertion.
+
+### Field closure correction (AC-1, AC-4)
+
+The installed page ends its diagnostic stream on a non-persisted page hide.
+Three transport jobs in the HA field trace remained attached after that
+boundary. Test the actual request producer, captured action and stream-close
+boundary in `test/actual-action-evidence.test.js`. Observation lifecycle is high
+risk because a late response must not complete a retired job or create a new
+stream, while the actual request promises remain unchanged. Playback, proxy,
+network and media delivery are out of scope; the fake transport never opens a
+socket or torrent.
+
+Focused command:
+`node --test --test-name-pattern='page closure' test/actual-action-evidence.test.js`.
+Use a deterministic clock; exercise one completed request and three pending
+requests, including a late fulfilled response, AbortError and failed response,
+then a repeated close. Check one terminal per job, one satisfaction for the
+completed request, cancellation and detach for each pending job before stream
+end, no late records, and round-trip replay of the serialized stream. The
+positive collection and empty disabled collection cover the page closure
+boundary; the disabled transport request must retain its actual result. The
+field correction must not alter playback decisions. Existing separate fake
+boundary tests cover ordinary failure and success; no real media/torrent is
+needed. The old implementation should fail the cancellation and detach
+assertions on page closure. Full Required checks: `npm test`.
