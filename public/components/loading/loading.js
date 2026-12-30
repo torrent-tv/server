@@ -2428,9 +2428,10 @@ export class Loading extends StateDerivedView {
       const requiredFileIndexes = sourceFileIndexesForOperations(operations);
       const fileIndexes = new Set([fileIndex, ...(requiredFileIndexes ?? [])]);
       const entries = await Promise.all([...fileIndexes].map(async fileIndex => {
+        // These are source-only reads, not the viewer's owned statistics.
         const response = await this.#transport.fetch(
           `/api/sources/${encodeURIComponent(sourceKey)}/stats?fileIndex=${fileIndex}${anchorParam}`,
-          { cache: "no-store" }
+          { cache: "no-store", actualTraceScope: null }
         );
         return response.ok ? { fileIndex, stats: await response.json() } : { fileIndex, stats: null };
       }));

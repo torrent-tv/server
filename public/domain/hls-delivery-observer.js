@@ -479,6 +479,7 @@ export function createHlsDeliveryObserver(trace) {
         if (entry.relations?.length && !entry.init) {
           membership.set(buffer.native, { entry, relations: entry.relations });
         }
+        if (!entry.init) readInventory();
         cut(op, "buffer-observed", coords);
       } else op.edge("observe", { buffer: buffer.id, attempt, reason: "missing-bound" });
     }
@@ -501,7 +502,10 @@ export function createHlsDeliveryObserver(trace) {
         const ranges = sample(buffer, op, { player, selection, item, track, trackType }, "retained", undefined,
           knownTarget ? targetPosition : undefined);
         if (!ranges || !knownTarget) op.edge("observe", { reason: "missing-bound" });
-        else if (ranges.some(([start, end]) => targetPosition >= start && targetPosition < end)) cut(op, "buffer-observed", coords);
+        else if (ranges.some(([start, end]) => targetPosition >= start && targetPosition < end)) {
+          readInventory();
+          cut(op, "buffer-observed", coords);
+        }
       }
     }
   };

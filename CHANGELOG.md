@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.76.4
+
+### Patch Changes
+
+- Correct the diagnostic record of video delivery across playback and seeks.
+
 ## 0.76.3
 
 ### Patch Changes

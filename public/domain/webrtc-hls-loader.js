@@ -384,8 +384,12 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
             const admission = transfer.accept(sizeBytes, response.status);
             const accepted = transfer.edge("end", { outcome: "success", sizeBytes,
               ...(!coordinates.player && !playlist && !init ? { reason: "missing-identity" } : {}) }, "body-validated");
-            if (admission && accepted) transfer.cut("body-accepted", { item: coordinates.item,
-              ...(coordinates.player ? { player: coordinates.player, selection: coordinates.selection } : {}), request: transfer.request });
+            // Late receipts still name their request, but cannot locate a cut
+            // in the action that has already replaced their captured scope.
+            if (admission && accepted && sameDeliveryScope(transfer.captured, recorder.capture())) {
+              transfer.cut("body-accepted", { item: coordinates.item,
+                ...(coordinates.player ? { player: coordinates.player, selection: coordinates.selection } : {}), request: transfer.request });
+            }
             owner?.accept(context, stats, transfer, accepted, coordinates);
           }
           callbacks.onSuccess({ data, url: context.url }, stats, context, null);

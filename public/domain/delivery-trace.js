@@ -10,9 +10,6 @@ export function observeDelivery(callback) {
 }
 
 export const deliveryId = () => crypto.randomUUID();
-// Diagnostic resolution, chosen to keep a large SSE/RTC response from
-// filling the existing log queue with one record for every native frame.
-const RECEIVE_SAMPLE_BYTES = 256 * 1024;
 export const sameDeliveryScope = (left, right) => Boolean(left && right &&
   ["page", "action", "revision", "consumer", "seekId", "generation"].every(key => left.scope[key] === right.scope[key]));
 export const ordinal = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -122,7 +119,7 @@ export function observeDeliveryRequest(trace, actual, captured, describe, afterD
   const operation = trace.op(row, kind, captured, { request, ...coordinates });
   const transfer = row === "Drain" ? operation : { edge: (phase, fields, as = "request-dispatch") => operation.edge(phase, fields, as, "Drain") };
   let native, received = 0, accepted = false, cancelled = false, done = false;
-  let receiveCounter, nativeCounter, applicationBytes = 0, lastSample = 0, firstLate = true;
+  let receiveCounter, nativeCounter, applicationBytes = 0, bodyFrames = 0, firstLate = true;
   let outboundCounter, outbound = 0, outboundFinished = false;
   let headerStatus, headerCount = 0;
   const upstream = (mark, bytes, fields = {}) => trace.write("delivery-counter", {
@@ -179,23 +176,26 @@ export function observeDeliveryRequest(trace, actual, captured, describe, afterD
         nativeCounter = deliveryId();
         recordWatermark("application-received", "first", nativeCounter, 0, extra);
       }
-      const firstFrame = !receiveCounter;
-      if (firstFrame) {
+      if (!receiveCounter) {
         receiveCounter = deliveryId();
         recordWatermark("body-received", "first", receiveCounter, 0, extra);
       }
       received += size;
       applicationBytes += frameBytes;
-      if (firstFrame || final || (cancelled && firstLate) || received - lastSample >= RECEIVE_SAMPLE_BYTES) {
-        if (cancelled) firstLate = false;
-        lastSample = received;
-        const mark = final ? "terminal" : "sample";
+      // Match the proxy's ordinary body-frame checkpoints, not a byte
+      // threshold. A local post-cancel payload sample is not a paired frame.
+      const sampled = final || Number.isInteger(Math.log2(++bodyFrames));
+      const mark = final ? "terminal" : "sample";
+      if (sampled) {
         recordWatermark("application-received", mark, nativeCounter, applicationBytes,
           { ...extra, ...(final ? { totalBytes: applicationBytes } : {}) });
-        recordWatermark("body-received", mark, receiveCounter, received, { ...extra, ...(final ? { totalBytes: received } : {}) });
-        if (!final) transfer.edge("receive", { ...native, direction: "down", traffic, frameKind: "body",
-          sizeBytes: frameBytes, ...extra }, "response-receive");
       }
+      if (sampled || cancelled && firstLate) {
+        if (cancelled) firstLate = false;
+        recordWatermark("body-received", mark, receiveCounter, received, { ...extra, ...(final ? { totalBytes: received } : {}) });
+      }
+      if (sampled && !final) transfer.edge("receive", { ...native, direction: "down", traffic, frameKind: "body",
+        sizeBytes: frameBytes, ...extra }, "response-receive");
       if (final) {
         done = true;
         transfer.edge("receive", { ...native, direction: "down", traffic, sizeBytes: received, ...extra }, "done-marker");
