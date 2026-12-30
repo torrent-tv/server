@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.1
+
+### Patch Changes
+
+- When a film has several soundtracks in one language, the one you choose now plays also when the film has to be opened again for it.
+
 ## 0.72.0
 
 ### Minor Changes

@@ -102,7 +102,7 @@ const RECONNECT_CONNECT_TIMEOUT_MS = 10_000;
 const RECONNECT_STABLE_RESET_MS = 30_000; // healthy playback resets the cycle count
 const RECONNECT_MAX_CYCLES = 3; // consecutive loss→recover cycles before giving up
 
-import { trackIdentity, findTrackByIdentity } from "../../domain/track-memory.js";
+import { trackIdentity, findTrackByIdentity, sameTrackIdentity } from "../../domain/track-memory.js";
 
 /**
  * What a soundtrack IS, in the terms a choice survives an episode switch in:
@@ -9289,10 +9289,13 @@ export class Loading extends StateDerivedView {
       return;
     }
     const tracks = this.#audioTracks;
-    const position = findTrackByIdentity(
-      tracks.map((track) => audioTrackIdentity(track)),
-      this.#rememberedAudio
-    );
+    const identities = tracks.map((track) => audioTrackIdentity(track));
+    // Several tracks can carry one identity, as two of a language with no releaser: the selected one is then kept.
+    const selected = tracks.findIndex((track) => track?.index === this.#selectedAudioTrackIndex);
+    if (sameTrackIdentity(identities[selected], this.#rememberedAudio)) {
+      return;
+    }
+    const position = findTrackByIdentity(identities, this.#rememberedAudio);
     if (position < 0) {
       this.#logEvt(
         "the soundtrack chosen earlier is not in this file — playing the one it names itself"
