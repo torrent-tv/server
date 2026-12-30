@@ -24,6 +24,8 @@
  * one that is its own (`outcomeBelongsTo`).
  */
 
+import { problemName } from "./http-problem.js";
+
 /**
  * @typedef {object} ProxyOutcome
  * @property {string} outcome - `output-unavailable` or `assignment-lost`.
@@ -63,23 +65,23 @@ export function viewingOfPath(path) {
 }
 
 /**
- * Parse a proxy answer body into an outcome, or null when it names none.
+ * The outcome a refused request was answered with, or null when its problem names none.
  *
- * @param {unknown} parsed - The JSON body of a refused request.
+ * @param {Awaited<ReturnType<import("./http-problem.js").readHttpProblem>> | null} problem
  * @param {string} path - What was asked for, as it was sent.
  * @param {string | null} [seekId] - The seek it was sent under.
  * @returns {ProxyOutcome | null}
  */
-export function outcomeOf(parsed, path, seekId = null) {
-  const outcome = typeof parsed?.outcome === "string" ? parsed.outcome : "";
+export function outcomeOf(problem, path, seekId = null) {
+  const outcome = problemName(problem);
   if (outcome !== "output-unavailable" && outcome !== "assignment-lost") {
     return null;
   }
   const sent = typeof path === "string" ? path : "";
   return {
     outcome,
-    reason: typeof parsed?.reason === "string" ? parsed.reason : "",
-    figures: parsed?.figures && typeof parsed.figures === "object" ? parsed.figures : null,
+    reason: problem.reason ?? "",
+    figures: problem.figures ?? null,
     path: sent,
     ...viewingOfPath(sent),
     seekId
@@ -142,7 +144,7 @@ export function onProxyOutcome(listener) {
 }
 
 /**
- * A request the proxy answered with `output-unavailable`, as an error the
+ * A request the proxy answered with the problem `output-unavailable`, as an error the
  * loading flow can recognise and explain.
  */
 export class OutputUnavailableError extends Error {
@@ -170,7 +172,7 @@ export class OutputUnavailableError extends Error {
 }
 
 /**
- * A request the proxy answered with `no-capacity`: THIS MACHINE cannot take the
+ * A request the proxy answered with the problem `no-capacity`: THIS MACHINE cannot take the
  * video now — no place for another output beside what it already runs, or no
  * encoding mode it has shown it can hold for this picture (roadmap item 97,
  * step 14). The loading flow can ask the rest of the pool before anything

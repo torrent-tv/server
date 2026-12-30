@@ -18,6 +18,7 @@ import { observeHlsFragmentService } from "./fragment-service.js";
 import { inFlightStreamsOf } from "./request-demand.js";
 import { PLAYER_EVENTS } from "../shared/events.js";
 import { describeEndedSource, describeMediaFailure, ELEMENT_RECOVERY_STEP, elementRecoveryStep } from "./media-failure.js";
+import { nextAskMs } from "./torrent-session.js";
 import { constrainOutputLevel, fixedOutputErrorController } from "./hls-load-control.js";
 
 /**
@@ -848,6 +849,23 @@ export function createHlsPlayer(onLog) {
   let ownMove = null;
   // Stops watching the element of the current hls.js instance.
   let stopWatchingElement = null;
+  /**
+   * Ends the start of the current hls.js instance, while it waits for its manifest: with an error, or without one when
+   * the manifest is there.
+   *
+   * @type {((error?: Error) => void) | null}
+   */
+  let endStart = null;
+  /** Where loading starts once a stream that is read again (`reloadAt`) has its manifest, in seconds. */
+  let readAgainFrom = -1;
+  /** The wait before a refused manifest is asked for again: a timer, or null. It ends with the player. */
+  let manifestWait = null;
+  const endManifestWait = () => {
+    clearTimeout(manifestWait);
+    manifestWait = null;
+  };
+  /** Whether an hls.js instance has read its manifest; without one `startLoad` asks for nothing. */
+  const knowsLevels = (instance) => (instance?.levels?.length ?? 0) > 0;
 
   return {
     getBufferedRanges(videoElement) {
@@ -1040,6 +1058,9 @@ export function createHlsPlayer(onLog) {
     deliverySelection(stream, index) { return deliveryOwner?.selection(stream, index); },
     /** Destroy any active HLS.js instance and release its resources. */
     clear() {
+      // Before the instance goes: with it go the events that would settle the start.
+      endStart?.(new DOMException("The start of the player was cancelled.", "AbortError"));
+      endManifestWait();
       stopCushionSampler();
       stopWatchingElement?.();
       stopWatchingElement = null;
@@ -1059,14 +1080,23 @@ export function createHlsPlayer(onLog) {
     },
     /**
      * `true` when an hls.js instance is currently active (i.e. NOT the native
-     * HLS fallback and not cleared). Seamless reconnect — stopLoad/swap/
-     * startLoad — only works with an hls.js instance, so the caller gates on
-     * this.
+     * HLS fallback and not cleared). Whether a reconnect can keep it is
+     * `hasManifest`.
      *
      * @returns {boolean}
      */
     isActive() {
       return hlsInstance !== null;
+    },
+    /**
+     * Whether the current hls.js instance has read its manifest. It has none
+     * before its start has ended and while `reloadAt` reads the stream again,
+     * so a reconnect cannot keep it.
+     *
+     * @returns {boolean}
+     */
+    hasManifest() {
+      return knowsLevels(hlsInstance);
     },
     /**
      * Freeze manifest/segment fetching while keeping the current buffer and
@@ -1154,6 +1184,8 @@ export function createHlsPlayer(onLog) {
       }
       const url = instance.url;
       const level = instance.currentLevel;
+      endManifestWait();
+      readAgainFrom = position;
       instance.stopLoad();
       const onParsed = () => {
         instance.off(HlsClass.Events.MANIFEST_PARSED, onParsed);
@@ -1165,7 +1197,7 @@ export function createHlsPlayer(onLog) {
         if (Number.isInteger(level) && level >= 0) {
           instance.currentLevel = level;
         }
-        instance.startLoad(position);
+        instance.startLoad(readAgainFrom);
       };
       instance.on(HlsClass.Events.MANIFEST_PARSED, onParsed);
       instance.loadSource(url);
@@ -1666,6 +1698,32 @@ export function createHlsPlayer(onLog) {
             instance.on(event, forgetAnnouncedRemovals);
           }
         }
+        /** The viewer's place: the element's, or, while the element is empty, the one the viewer chose last. */
+        const placeToLoad = () => {
+          const selectedAt = options.getStartPositionSeconds?.();
+          return videoElement.readyState === 0 && Number.isFinite(selectedAt)
+            ? selectedAt : Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : -1;
+        };
+        // How often the manifest was refused since the last one that was answered.
+        let manifestRefusals = 0;
+        instance.on(HlsClass.Events.MANIFEST_PARSED, () => { manifestRefusals = 0; });
+        /**
+         * hls.js asks for a manifest once, so one refused for now is asked for again here, after the wait of the page's
+         * other playlists. `reloadAt` still waits for it, and starts the loading then.
+         */
+        const askForManifestAgain = (data) => {
+          if (manifestWait !== null) return;
+          manifestRefusals += 1;
+          const waitMs = nextAskMs(data.networkDetails.retryAfter ?? null, manifestRefusals);
+          console.warn(`[torrent-tv][hls] ${data.details}: asking for the manifest again in ${waitMs}ms (refusal ${manifestRefusals})`);
+          options.onManifestWait?.();
+          manifestWait = setTimeout(() => {
+            manifestWait = null;
+            // A seek during the wait has changed the place.
+            readAgainFrom = placeToLoad();
+            instance.loadSource(instance.url);
+          }, waitMs);
+        };
         const recoverFatal = (data) => {
           const retry = data?.type === HlsClass.ErrorTypes.NETWORK_ERROR &&
             data?.networkDetails?.canRetry === true && !data?.outputTerminal;
@@ -1677,14 +1735,15 @@ export function createHlsPlayer(onLog) {
             return;
           }
           if (recovering || !manifestReady) return;
+          if (!knowsLevels(instance)) {
+            askForManifestAgain(data);
+            return;
+          }
           recovering = true;
           queueMicrotask(() => {
             recovering = false;
             if (hlsInstance !== instance) return;
-            const selectedAt = options.getStartPositionSeconds?.();
-            const resumeAt = videoElement.readyState === 0 && Number.isFinite(selectedAt)
-              ? selectedAt : Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : -1;
-            try { instance.startLoad(resumeAt); }
+            try { instance.startLoad(placeToLoad()); }
             catch (error) {
               console.warn("[torrent-tv][hls] recoverable request could not restart", error);
               if (!unrecoverableAnnounced) {
@@ -1695,18 +1754,24 @@ export function createHlsPlayer(onLog) {
           });
         };
 
-        await new Promise((resolve, reject) => {
+        const started = new Promise((resolve, reject) => {
           // Loading completes on a manifest or a terminal error, without a deadline.
           const noteStage = (stage) => {
             console.debug(`[torrent-tv][hls] start-up: ${stage}`);
           };
 
-          const onManifestParsed = () => {
-            noteStage("manifest parsed");
+          endStart = (error) => {
+            endStart = null;
             stopWatchingTasks();
-            manifestReady = true;
             instance.off(HlsClass.Events.MANIFEST_PARSED, onManifestParsed);
             instance.off(HlsClass.Events.ERROR, onError);
+            noteStage(error ? `ended before the manifest: ${error.message}` : "manifest parsed");
+            if (error) reject(error);
+            else resolve();
+          };
+          const onManifestParsed = () => {
+            endStart();
+            manifestReady = true;
             desiredLevel = pinStartLevel(instance, options.preferredHeight);
             // Now that a level is chosen, its declared bitrate says how many
             // bytes the cushion above costs. Before this the byte budget was
@@ -1724,19 +1789,21 @@ export function createHlsPlayer(onLog) {
               };
             }
             instance.startLoad(startAt);
-            resolve();
           };
           const onError = (_event, data) => {
+            // Not fatal for a player that has media and waits for the next connection. Before the manifest there is
+            // nothing to keep, and nothing asks for it again: the start ends with the connection.
+            if (data?.networkDetails?.waitingTransport) {
+              endStart(Object.assign(new Error("Proxy connection lost."), { code: "TRANSPORT_LOST" }));
+              return;
+            }
             if (!data?.fatal) {
               console.debug("[torrent-tv][hls] non-fatal error", data?.details, data);
               return;
             }
             console.error("[torrent-tv][hls] fatal error", data?.details, data);
-            stopWatchingTasks();
-            instance.off(HlsClass.Events.MANIFEST_PARSED, onManifestParsed);
-            instance.off(HlsClass.Events.ERROR, onError);
             const details = typeof data?.details === "string" ? data.details : "unknown";
-            reject(new Error(`Fatal HLS error: ${details}`));
+            endStart(new Error(`Fatal HLS error: ${details}`));
           };
 
           // Register ALL listeners before attachMedia() so we never miss events
@@ -2252,6 +2319,13 @@ export function createHlsPlayer(onLog) {
           attachedMedia = videoElement;
           instance.attachMedia(videoElement);
         });
+        try {
+          await started;
+        } catch (error) {
+          // A player without a manifest is not left active: a reconnect would keep it and wait for its media for good.
+          if (hlsInstance === instance) this.clear();
+          throw error;
+        }
 
         // Do NOT start playback here. hls.js keeps filling the buffer while the
         // element is paused; playback is started when the player view is

@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { stopNetReporter } from "../public/domain/net-report.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { settled, ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -183,7 +184,7 @@ test("a proxy that refuses to make the session again gets a rebuild where the vi
 /** Refuses one session start, the first or a later one, and answers the others as a proxy with the film does. */
 function refuseStart(process, number) {
   process.answerWith(START, (request) => (process.sessionStarts.length === number
-    ? { status: 503, body: JSON.stringify({ error: "the encoder could not start" }) }
+    ? problemAnswer(503, null, { detail: "the encoder could not start" })
     : sessionAnswer(process, request)));
 }
 /** The answer to a session start, its addresses free of what the id holds. */

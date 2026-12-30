@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { stopNetReporter } from "../public/domain/net-report.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -121,7 +122,7 @@ test("a player that settles on another track than the chosen one has that track 
 
 test("a soundtrack the proxy refuses to prepare is never written", async (t) => {
   const { page, proxy } = await playingWith(t, [PLAYED, NOT_PLAYED]);
-  proxy.answerWith(PREPARATION, () => ({ status: 500, body: JSON.stringify({ error: "no such encoder" }) }));
+  proxy.answerWith(PREPARATION, () => problemAnswer(500, null, { detail: "no such encoder" }));
   await page.selectAudioTrack(1);
   await page.until(() => page.linesOf(/audio preparation ended/).length === 1, "the choice fails");
   await page.pass(1_000);

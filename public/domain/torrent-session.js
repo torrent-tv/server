@@ -6,6 +6,7 @@ import { pauseWithoutIntent, viewerHasStopped } from "./playback-intent.js";
 import { pickWebSeedUrl, probeWebSeed } from "./webseed.js";
 import { bufferedAheadSeconds as measureBufferedAheadSeconds } from "./buffer-metrics.js";
 import { startNetReporter } from "./net-report.js";
+import { problemName, readHttpProblem } from "./http-problem.js";
 import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
 import { FrameForecastEvidence } from "./frame-forecast-evidence.js";
@@ -212,15 +213,13 @@ export class TorrentSession {
       signal: signal ? AbortSignal.any([signal, this.abortController.signal]) : this.abortController.signal
     });
     if (response.status === 204) return { ready: true, unavailable: null };
-    let body;
-    try { body = await response.json(); }
-    catch { /* silent-ok: an invalid body still produces the explicit HTTP error below. */ }
-    if (response.status === 409 && body?.outcome === "output-unavailable") {
-      return { ready: false, unavailable: new OutputUnavailableError(body) };
+    const problem = await readHttpProblem(response);
+    if (response.status === 409 && problemName(problem) === "output-unavailable") {
+      return { ready: false, unavailable: new OutputUnavailableError(problem) };
     }
-    const error = new Error(body?.error || `Quality preparation failed (${response.status}).`);
-    error.code = body?.reason ?? "quality-preparation-failed";
-    error.canRetry = body?.canRetry === true;
+    const error = new Error(problem.detail || `Quality preparation failed (${response.status}).`);
+    error.code = problem.reason ?? "quality-preparation-failed";
+    error.canRetry = problem.canRetry === true;
     throw error;
   }
 
@@ -257,10 +256,9 @@ export class TorrentSession {
     const response = await transport.fetch(path, { signal: signal ? AbortSignal.any([signal, this.abortController.signal]) : this.abortController.signal });
     if (response.status === 204) return "ready";
     if (response.status === 404) return "unsupported";
-    let details;
-    try { details = await response.json(); } catch { /* silent-ok: the HTTP status below still produces an explicit preparation error. */ }
-    const error = new Error(details?.error || `Audio preparation failed (${response.status}).`);
-    error.canRetry = details?.canRetry === true;
+    const problem = await readHttpProblem(response);
+    const error = new Error(problem.detail || `Audio preparation failed (${response.status}).`);
+    error.canRetry = problem.canRetry === true;
     throw error;
   }
 
@@ -630,23 +628,9 @@ export class TorrentSession {
 
     const observed = opening?.response(response);
     if (!response.ok) {
-      let details = "";
-      let canRetry = true;
-      let code;
-      try {
-        const payload = await response.json();
-        details = typeof payload?.error === "string" ? payload.error : "";
-        canRetry = payload?.canRetry !== false;
-        code = payload?.code;
-      } catch (_error) {
-        // silent-ok: the body is optional detail on top of a status the caller
-        // already acts on and already reports. A proxy that answers without
-        // JSON has still answered.
-      }
-      const suffix = details ? `: ${details}` : "";
-      const error = new Error(`Proxy playback plan request failed (${response.status})${suffix}`);
-      error.canRetry = canRetry;
-      error.code = code;
+      const problem = await readHttpProblem(response);
+      const error = new Error(`Proxy playback plan request failed (${response.status})${detailSuffix(problem)}`);
+      error.canRetry = problem.canRetry !== false;
       observed?.finish("failed", "invalid-result");
       throw error;
     }
@@ -828,119 +812,81 @@ export class TorrentSession {
     // has the soundtrack too. At an opening, and at a later start, that answer may be older than this write, so the start
     // carries the track and its mode itself.
     this.writeSoundtrack(audioTrackIndex, transcodeAudio);
-    let attempt = 0;
-    let response = null, allocation, retry;
-    const recordAllocationRefusal = canRetry => {
-      const refused = allocation?.edge("end", { outcome: "refused", reason: canRetry ? "retryable-response" : "terminal-response" });
-      if (refused && !canRetry) allocation.cut("terminal", { request: allocation.request });
-      return refused;
-    };
-    while (true) {
-      this.abortController.signal.throwIfAborted();
-      await this.#viewing?.whenAnswered(this.abortController.signal);
-      allocation = undefined;
-      const recorder = waitTrace.delivery;
-      const captured = recorder?.capture();
-      const adopted = this.#viewing && recorder?.op("B4.alloc", "allocation-seek", captured);
-      const seek = adopted?.edge("end", { outcome: "success", reason: "seek-answer" });
-      const deliveryRequest = captured ? { captured,
-        describe: { row: "B1", kind: "allocation", traffic: "control", ...(seek ? { predecessor: reference(seek) } : {}) },
-        observe: value => { allocation = value; },
-        dispatch: value => {
-          if (retry) recorder.op("SessionRetry", "retry-dispatch", captured)?.edge("dispatch",
-            { predecessor: reference(retry), request: value.request });
-        }
-      } : undefined;
-      response = await transport.fetch("/api/transcode-sessions", {
-        deliveryRequest,
-        method: "POST",
-        timeoutMs: 0,
-        headers: {
-          "Content-Type": "application/json"
-        },
-        signal: this.abortController.signal,
-        body: JSON.stringify({
-          sourceKey,
-          fileIndex,
-          transcodeVideo,
-          transcodeAudio,
-          // The picture as the viewer sees it, in physical pixels. The proxy
-          // bounds a re-encoded output's height by it: the smallest rung whose
-          // frame is not smaller than this (roadmap item 98).
-          visiblePicture: pictureSizeOf(options.visiblePicture) ?? undefined,
-          // This browser takes its audio from the master playlist's rendition
-          // group, so the picture is encoded without it and each track is
-          // encoded once for the file rather than once per quality rung. The
-          // proxy has to be told: publishing renditions AND muxing the same
-          // audio would play it twice, and a browser that did not know about
-          // them would get no sound at all.
-          audioRenditions: true,
-          consumerId: this.consumerId,
-          fileName: this.#getFileLogName(fileIndex),
-          bufferedAheadSec: 0,
-          ...(Number.isFinite(initialBufferLimit) && initialBufferLimit > 0
-            ? { bufferLimitSeconds: initialBufferLimit }
-            : {}),
-          audioTrackIndex: audioTrackIndex || undefined,
-          // Only sent when this browser needs a specific container to decode
-          // what it asked to be copied; otherwise the proxy's own setting
-          // decides. See #requiredSegmentFormat in loading.js.
-          segmentFormat:
-            typeof options.segmentFormat === "string" && options.segmentFormat.length > 0
-              ? options.segmentFormat
-              : undefined
-        })
-      });
+    let allocation;
+    this.abortController.signal.throwIfAborted();
+    await this.#viewing?.whenAnswered(this.abortController.signal);
+    const recorder = waitTrace.delivery;
+    const captured = recorder?.capture();
+    const adopted = this.#viewing && recorder?.op("B4.alloc", "allocation-seek", captured);
+    const seek = adopted?.edge("end", { outcome: "success", reason: "seek-answer" });
+    const deliveryRequest = captured ? { captured,
+      describe: { row: "B1", kind: "allocation", traffic: "control", ...(seek ? { predecessor: reference(seek) } : {}) },
+      observe: value => { allocation = value; }
+    } : undefined;
+    const response = await transport.fetch("/api/transcode-sessions", {
+      deliveryRequest,
+      method: "POST",
+      timeoutMs: 0,
+      headers: {
+        "Content-Type": "application/json"
+      },
+      signal: this.abortController.signal,
+      body: JSON.stringify({
+        sourceKey,
+        fileIndex,
+        transcodeVideo,
+        transcodeAudio,
+        // The picture as the viewer sees it, in physical pixels. The proxy
+        // bounds a re-encoded output's height by it: the smallest rung whose
+        // frame is not smaller than this (roadmap item 98).
+        visiblePicture: pictureSizeOf(options.visiblePicture) ?? undefined,
+        // This browser takes its audio from the master playlist's rendition
+        // group, so the picture is encoded without it and each track is
+        // encoded once for the file rather than once per quality rung. The
+        // proxy has to be told: publishing renditions AND muxing the same
+        // audio would play it twice, and a browser that did not know about
+        // them would get no sound at all.
+        audioRenditions: true,
+        consumerId: this.consumerId,
+        fileName: this.#getFileLogName(fileIndex),
+        bufferedAheadSec: 0,
+        ...(Number.isFinite(initialBufferLimit) && initialBufferLimit > 0
+          ? { bufferLimitSeconds: initialBufferLimit }
+          : {}),
+        audioTrackIndex: audioTrackIndex || undefined,
+        // Only sent when this browser needs a specific container to decode
+        // what it asked to be copied; otherwise the proxy's own setting
+        // decides. See #requiredSegmentFormat in loading.js.
+        segmentFormat:
+          typeof options.segmentFormat === "string" && options.segmentFormat.length > 0
+            ? options.segmentFormat
+            : undefined
+      })
+    });
 
-      allocation?.edge("receive");
-      if (response.ok) {
-        break;
-      }
-
-      let details = "";
-      let unavailable = null;
-      let terminal = false;
-      try {
-        const payload = await response.json();
-        details = typeof payload?.error === "string" ? payload.error : "";
-        terminal = payload?.retryable === false || payload?.terminal === true;
+    allocation?.edge("receive");
+    if (!response.ok) {
+      const problem = await readHttpProblem(response);
+      const name = response.status === 409 ? problemName(problem) : "";
+      let refusal;
+      if (name === "output-unavailable") {
         // Nothing this proxy holds or could make suits this viewer's link. Not
         // a failure to retry against the same link: the loading flow explains
         // it in terms of their connection.
-        if (response.status === 409 && payload?.outcome === "output-unavailable") {
-          unavailable = new OutputUnavailableError(payload);
-        }
+        refusal = new OutputUnavailableError(problem);
+      } else if (name === "no-capacity") {
         // This proxy has no place for this video right now, or has not shown
         // it can encode it at all. Not about the viewer's link: another proxy
         // may serve it, and the loading flow asks the pool before anything
         // plays (roadmap item 97, step 14).
-        if (response.status === 409 && payload?.outcome === "no-capacity") {
-          unavailable = new NoCapacityError(payload);
-        }
-      } catch (_error) {
-        // silent-ok: the body is optional detail on top of a status the caller
-        // already acts on and already reports. A proxy that answers without
-        // JSON has still answered.
+        refusal = new NoCapacityError(problem);
+      } else {
+        refusal = new Error(`Transcode session request failed (${response.status})${detailSuffix(problem)}`);
+        refusal.canRetry = response.status === 503 && problem.canRetry !== false;
       }
-      if (unavailable) {
-        recordAllocationRefusal(false);
-        throw unavailable;
-      }
-
-      const isWarmupError =
-        response.status === 500 && /HLS playlist is still warming up/i.test(details);
-      if (isWarmupError && !terminal) {
-        attempt += 1;
-        const refused = recordAllocationRefusal(true);
-        retry = await delay(nextAskMs(null, attempt), this.abortController.signal,
-          retryTimer("SessionRetry", "retryable-response", refused));
-        continue;
-      }
-
-      const suffix = details ? `: ${details}` : "";
-      const refusal = new Error(`Transcode session request failed (${response.status})${suffix}`);
-      refusal.canRetry = !terminal && response.status === 503;
-      recordAllocationRefusal(refusal.canRetry);
+      const isAskedAgain = name === "" && refusal.canRetry;
+      const refused = allocation?.edge("end", { outcome: "refused", reason: isAskedAgain ? "retryable-response" : "terminal-response" });
+      if (refused && !isAskedAgain) allocation.cut("terminal", { request: allocation.request });
       throw refusal;
     }
 
@@ -1175,9 +1121,10 @@ export class TorrentSession {
     });
     const observed = opening?.response(response);
     if (!response.ok) {
-      const refusal = response.status === 409 ? await response.json().catch(() => null) : null;
-      observed?.finish("failed", refusal?.outcome === "no-capacity" ? "capacity-refused" : "invalid-result");
-      if (refusal?.outcome === "no-capacity") throw new NoCapacityError(refusal);
+      const problem = response.status === 409 ? await readHttpProblem(response) : null;
+      const isWithoutCapacity = problemName(problem) === "no-capacity";
+      observed?.finish("failed", isWithoutCapacity ? "capacity-refused" : "invalid-result");
+      if (isWithoutCapacity) throw new NoCapacityError(problem);
       throw new Error(`Proxy source registration failed (${response.status}).`);
     }
 
@@ -1238,6 +1185,9 @@ export class TorrentSession {
   }
 }
 
+/** What a problem says, as the end of an error's message. */
+const detailSuffix = (problem) => (problem.detail ? `: ${problem.detail}` : "");
+
 function bytesToBase64(bytes) {
   let binary = "";
   for (const byte of bytes) {
@@ -1278,7 +1228,7 @@ function readOfferedHeights(value) {
  * @param {number} attempt
  * @returns {number} Milliseconds, at most {@link LONGEST_ASK_WAIT_MS} whatever the answer states.
  */
-function nextAskMs(retryAfter, attempt) {
+export function nextAskMs(retryAfter, attempt) {
   const seconds = retryAfter ? Number(retryAfter) : NaN;
   const wait = seconds >= 0 ? Math.max(250, seconds * 1000) : 500 + attempt * 250;
   return Math.min(LONGEST_ASK_WAIT_MS, wait);
@@ -1372,24 +1322,15 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
         retry = await again(nextAskMs(null, attempt), "incomplete-playlist");
         continue;
       } else if (response.status >= 400) {
-        let details = "";
-        // Older proxies used 404 while a playlist was not produced yet.
-        let retryable = response.status === 503 || response.status === 404;
-        try {
-          const payload = await response.json();
-          details = typeof payload?.error === "string" ? payload.error : "";
-          if (payload?.retryable === false || payload?.terminal === true) retryable = false;
-        } catch (_error) {
-          // silent-ok: the body is optional detail on top of a status that is
-          // reported and raised immediately below.
-        }
-        if (retryable) {
+        const problem = await readHttpProblem(response);
+        // 404 while a playlist is not produced yet.
+        if ((response.status === 503 || response.status === 404) && problem.canRetry !== false) {
           attempt += 1;
           retry = await again(nextAskMs(response.headers.get("Retry-After"), attempt), "retryable-response");
           continue;
         }
         poll?.edge("end", { outcome: "refused", reason: "terminal-response" });
-        const suffix = details ? `: ${details}` : "";
+        const suffix = detailSuffix(problem);
         // The wait ENDS here, so the line says that rather than "still
         // waiting": a 500 on this route means the session is in its failed
         // state, and nothing a further poll does moves it out — the way back is
@@ -1448,12 +1389,12 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       // This proxy cannot take the wait the page is in: the same answer the
       // opening raises, so the page can move the viewer. Any other 409 is
       // dropped, and said when the seek of the request is still the present one.
-      const body = await response.json().catch(() => null);
+      const problem = await readHttpProblem(response);
       const isSuperseded = Boolean(frameRequest) && !frameEvidence.current(frameRequest);
       if (frameRequest && !isSuperseded) frameEvidence.receive(frameRequest, null, null);
-      if (body?.outcome === "no-capacity") {
+      if (problemName(problem) === "no-capacity") {
         if (isLeftBehind?.()) return null;
-        throw new NoCapacityError(body);
+        throw new NoCapacityError(problem);
       }
       if (!isSuperseded && presentSeekId() === askedUnder) onRefused?.(askedUnder);
       return null;

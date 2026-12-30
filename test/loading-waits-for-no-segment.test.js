@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { bufferedAheadSeconds } from "../public/domain/buffer-metrics.js";
 import { stopNetReporter } from "../public/domain/net-report.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -372,7 +373,7 @@ test("the end of a wait has its length and the seconds held then", async (t) => 
   assert.ok(ms >= 3_000 && Number(wait.buffered) > Number(held), "the film has played on from its buffer meanwhile");
 });
 
-const failsWith = (pattern, status) => (next) => { next.answerWith(pattern, () => ({ status, body: JSON.stringify({ error: "not now" }) })); };
+const failsWith = (pattern, status) => (next) => { next.answerWith(pattern, () => problemAnswer(status, null, { detail: "not now" })); };
 const FAILURES = [
   { ...RECONNECT, what: "progress", how: "its connection is lost", hold: PROGRESS_READ.hold, end: async (page, next) => {
     await page.until(() => PROGRESS_READ.isOpen(next), "the progress is asked for");
@@ -416,7 +417,7 @@ for (const { what, pattern } of [{ what: "source", pattern: SOURCE }, { what: "s
       const next = nextProxy(page, RESTART);
       next.answerWith(pattern, () => {
         connects(page, next);
-        return { status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) };
+        return problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null });
       });
       await RESTART.begin(page, next);
       await page.until(() => next.asked(pattern).length === 1, "the refusal");
@@ -436,14 +437,13 @@ for (const { what, pattern } of [{ what: "source", pattern: SOURCE }, { what: "s
   }
 }
 
-const json = (status, body) => () => ({ status, body: JSON.stringify(body) });
 const PROGRESS_ENDS = [
-  { what: "404", answer: json(404, { error: "no such session" }), ended: "no-session" },
-  { what: "500", answer: json(500, { error: "not now" }), ended: "failed" },
-  { what: "a refusal for want of capacity", answer: json(409, { outcome: "no-capacity", reason: "start-needs-more-room", figures: null }), ended: "failed" },
-  { what: "409 without an outcome", answer: json(409, { error: "superseded" }), ended: "failed" },
+  { what: "404", answer: () => problemAnswer(404, null, { detail: "no such session" }), ended: "no-session" },
+  { what: "500", answer: () => problemAnswer(500, null, { detail: "not now" }), ended: "failed" },
+  { what: "a refusal for want of capacity", answer: () => problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null }), ended: "failed" },
+  { what: "409 without a name", answer: () => problemAnswer(409, null, { detail: "superseded" }), ended: "failed" },
   { what: "a body that cannot be read", answer: () => ({ status: 200, body: "{" }), ended: "failed" },
-  { what: "a body that is not an object", answer: json(200, "running"), ended: "failed" }
+  { what: "a body that is not an object", answer: () => ({ status: 200, body: JSON.stringify("running") }), ended: "failed" }
 ];
 for (const { name, path, hasSession, begin } of [RECONNECT, SECOND]) {
   for (const { what, answer, ended } of PROGRESS_ENDS) {

@@ -2,6 +2,11 @@ import { CONNECT_TIMEOUT_MS } from "../connect-deadline.js";
 import { PAGE_PARTS, SignallingSession } from "./signalling-session.js";
 import { silenceVerdict } from "./delivery-deadline.js";
 
+/** An attempt that did not succeed: to a request that waited for it, the connection is lost. */
+function attemptFailed(message) {
+  return Object.assign(new Error(message), { code: "TRANSPORT_LOST" });
+}
+
 /** A control-only SCTP association with independently renewable signalling. */
 export class ControlConnection {
   #current = null;
@@ -49,6 +54,14 @@ export class ControlConnection {
     if (this.#current) return this.#current.ready;
     this.#attemptStartedAt = performance.now();
     this.#attempts += 1;
+    // The first attempt is part of the connect, whose caller reads the error's own code (`PROXY_FULL`).
+    const isRebuild = this.#attempts > 1;
+    const failure = error => isRebuild ? attemptFailed(error.message) : error;
+    const openFailed = error => {
+      const failed = failure(error);
+      this.#options.onOpenFailed(failed);
+      return Promise.reject(failed);
+    };
     let pc;
     let channel;
     try {
@@ -56,10 +69,10 @@ export class ControlConnection {
       channel = pc.createDataChannel("proxy-control", { ordered: true });
       channel.binaryType = "arraybuffer";
     } catch (error) {
+      console.warn(`[ice-control] the peer connection could not be made: ${error.message}`);
       channel?.close();
       pc?.close();
-      this.#options.onOpenFailed(error);
-      return Promise.reject(error);
+      return openFailed(error);
     }
     let resolve;
     let rejectReady;
@@ -90,19 +103,19 @@ export class ControlConnection {
         // Cap the diagnostic and omit the candidate's private address.
         if (++current.candidateRefusals <= 3) console.debug(`[ice-control] candidate refused (${error.name})`);
       },
-      onFail: reject
+      onFail: error => reject(failure(error))
     });
     try {
       current.signalling.open();
     } catch (error) {
+      console.warn(`[ice-control] the signalling could not be opened: ${error.message}`);
       current.opening?.end("failed", "connect-failed");
       channel.close();
       pc.close();
-      this.#options.onOpenFailed(error);
-      return Promise.reject(error);
+      return openFailed(error);
     }
     this.#current = current;
-    current.timer = setTimeout(() => reject(new Error("Control connection timed out.")), CONNECT_TIMEOUT_MS);
+    current.timer = setTimeout(() => reject(attemptFailed("Control connection timed out.")), CONNECT_TIMEOUT_MS);
     channel.addEventListener("open", () => {
       if (this.#current !== current) return;
       clearTimeout(current.timer);
@@ -123,11 +136,11 @@ export class ControlConnection {
       this.#options.onMessage(event.data, channel);
       this.#armDeliveryCheck(current);
     });
-    channel.addEventListener("close", () => reject(new Error("Control data channel closed.")));
-    channel.addEventListener("error", () => reject(new Error("Control data channel failed.")));
+    channel.addEventListener("close", () => reject(attemptFailed("Control data channel closed.")));
+    channel.addEventListener("error", () => reject(attemptFailed("Control data channel failed.")));
     pc.addEventListener("connectionstatechange", () => {
       console.debug(`[ice-control] ${current.signalling.offerId} state=${pc.connectionState}`);
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") reject(new Error("Control peer connection failed."));
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") reject(attemptFailed("Control peer connection failed."));
     });
     pc.addEventListener("icecandidate", event => {
       if (this.#current !== current) return;

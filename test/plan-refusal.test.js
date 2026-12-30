@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { PROXY_ID, ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -87,12 +88,12 @@ test("a file the only proxy's plan refuses shows the text for no capacity with R
   assert.deepEqual(page.canServeAsked, [{ mediaInfo: DESCRIPTION, exclude: PROXY_ID, torrent: null }]);
 });
 
-test("a proxy that refuses during playback is left for one that can serve the file, at the viewer's place", { ...PAGE_BOUND }, async (t) => {
+test("a proxy that refuses during playback is left for one that can serve the file, at the viewer's place", PAGE_BOUND, async (t) => {
   const first = planning({ mediaInfoForOffer: DESCRIPTION });
   const second = new ProxyProcess({ id: "second-proxy" });
   const page = await pageOver(t, first, second);
   await page.play({ currentTime: 100 });
-  first.answerWith(PROGRESS, () => ({ status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) }));
+  first.answerWith(PROGRESS, () => (problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null })));
   await page.seek(900);
   await page.until(() => page.linesOf(/proxy has no place for this video/).length > 0, "the page acts on the refusal", 60_000);
   await page.pass(1_000);
@@ -128,14 +129,14 @@ const RUNS = [
     await page.play({ currentTime: 100 });
     first.answerWith(PROGRESS, () => (first.asked(PLAN).length > PLANS_THAT_REFUSE
       ? { status: 200, body: JSON.stringify({ state: "running", ...first.progress, seekId: first.viewing.seek.id }) }
-      : { status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) }));
+      : problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null })));
     await page.seek(900);
   } }
 ];
 
 for (const { when, refuses, act } of RUNS) {
   test(`a file whose name states a resolution opens on another proxy when the first refuses ${when}`,
-    { ...PAGE_BOUND }, async (t) => {
+    PAGE_BOUND, async (t) => {
       const first = named({ refuses });
       const second = named({ id: "second-proxy" });
       const page = await pageOver(t, first, second);
@@ -148,7 +149,7 @@ for (const { when, refuses, act } of RUNS) {
     });
 
   test(`a file whose name states a resolution shows the text for no capacity when the second proxy refuses too, the first ${when}`,
-    { ...PAGE_BOUND }, async (t) => {
+    PAGE_BOUND, async (t) => {
       const first = named({ refuses });
       const second = named({ refuses: true, id: "second-proxy" });
       const page = await pageOver(t, first, second);
@@ -185,10 +186,10 @@ test("a file name that states a resolution does not widen the choice a refusal h
   assert.equal(second.sessionStarts.length, 1);
 });
 
-test("a file name that states a resolution does not bring back a proxy that refused the torrent", { ...PAGE_BOUND }, async (t) => {
+test("a file name that states a resolution does not bring back a proxy that refused the torrent", PAGE_BOUND, async (t) => {
   const first = named();
-  first.answerWith(/^POST \/api\/sources$/, () => ({ status: 409, body: JSON.stringify({ outcome: "no-capacity",
-    reason: "torrent-needs-more-room", figures: null }) }));
+  first.answerWith(/^POST \/api\/sources$/, () => (problemAnswer(409, "no-capacity",
+    { reason: "torrent-needs-more-room", figures: null })));
   const second = named({ id: "second-proxy" });
   const page = await pageOver(t, first, second);
   // For the file name the server names the proxy that refused and no other.
@@ -344,8 +345,7 @@ const LOSSES = {
   } }
 };
 
-const REFUSED_REGISTRATION = { status: 409, body: JSON.stringify({ outcome: "no-capacity",
-  reason: "torrent-needs-more-room", figures: null }) };
+const REFUSED_REGISTRATION = problemAnswer(409, "no-capacity", { reason: "torrent-needs-more-room", figures: null });
 
 /**
  * What the proxies of the reconnect refuse: `arrange` returns the pool and, as `asked`, what each proxy that refuses was
@@ -372,7 +372,7 @@ for (const [loss, refusal] of [["opening", "alone"], ["rebuild", "alone"], ["reb
   const { when, lose } = LOSSES[loss];
   const { how, arrange } = REFUSALS[refusal];
   test(`a proxy refuses after a connection lost ${when} ${how}: the reconnect ends with no capacity and Retry`,
-    { ...PAGE_BOUND }, async (t) => {
+    PAGE_BOUND, async (t) => {
       const first = new ProxyProcess();
       const after = refusal === "registration" ? new ProxyProcess()
         : planning({ cannotServe: REFUSAL, mediaInfoForOffer: DESCRIPTION });
@@ -398,7 +398,7 @@ for (const [loss, refusal] of [["opening", "alone"], ["rebuild", "alone"], ["reb
 // --- a session start refused while the page reconnects -------------------------------------------------------------------
 
 const STARTS = /^POST \/api\/transcode-sessions$/;
-const REFUSED_START = { status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) };
+const REFUSED_START = problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null });
 
 /** What a proxy answers a session start it accepts. */
 function sessionOf(proxy, { body }) {
@@ -421,7 +421,7 @@ async function refusedStart(t, { second } = {}) {
 }
 
 test("a proxy that refuses to start the session again under the kept player is left for another, which plays the film",
-  { ...PAGE_BOUND }, async (t) => {
+  PAGE_BOUND, async (t) => {
     const second = new ProxyProcess({ id: "second-proxy" });
     const { page, after } = await refusedStart(t, { second });
     await page.lose(after);
@@ -435,7 +435,7 @@ test("a proxy that refuses to start the session again under the kept player is l
 for (const { how, isNamed } of [{ how: "and the pool names no other", isNamed: false },
   { how: "and the other the pool names cannot be connected", isNamed: true }]) {
   test(`a proxy refuses to start the session again under the kept player ${how}: the reconnect ends with no capacity and Retry`,
-    { ...PAGE_BOUND }, async (t) => {
+    PAGE_BOUND, async (t) => {
       const second = isNamed ? new ProxyProcess({ id: "second-proxy" }) : undefined;
       const { page, after } = await refusedStart(t, { second });
       if (second) page.gone.add(second.id);
@@ -451,7 +451,7 @@ for (const { how, isNamed } of [{ how: "and the pool names no other", isNamed: f
     });
 }
 
-test("a viewer who leaves while the next proxy is being connected after a refused start gets no error", { ...PAGE_BOUND },
+test("a viewer who leaves while the next proxy is being connected after a refused start gets no error", PAGE_BOUND,
   async (t) => {
     const second = new ProxyProcess({ id: "second-proxy" });
     const { page, after } = await refusedStart(t, { second });
@@ -476,7 +476,7 @@ test("a viewer who leaves while the next proxy is being connected after a refuse
   });
 
 test("a viewer who picks another file while the next proxy is being connected after a refused start does not have the file left opened",
-  { ...PAGE_BOUND }, async (t) => {
+  PAGE_BOUND, async (t) => {
     const second = new ProxyProcess({ id: "second-proxy" });
     const { page, after } = await refusedStart(t, { second });
     let isHeld = false;
@@ -499,7 +499,7 @@ test("a session start that fails with no refusal does not leave the proxy", { ..
   const second = new ProxyProcess({ id: "second-proxy" });
   const { page, after } = await refusedStart(t, { second });
   let failures = 1;
-  after.answerWith(STARTS, (request) => (failures-- > 0 ? { status: 500, body: "{}" } : sessionOf(after, request)));
+  after.answerWith(STARTS, (request) => (failures-- > 0 ? problemAnswer(500) : sessionOf(after, request)));
   await page.lose(after);
   await page.until(() => after.sessionStarts.length > 1 && page.state === "ADVANCING", "the film is rebuilt on the same proxy", 60_000);
   await page.pass(5_000);
@@ -508,7 +508,7 @@ test("a session start that fails with no refusal does not leave the proxy", { ..
 });
 
 test("a proxy that refuses the session of a file opened again after a lost connection ends the reconnect with no capacity and Retry",
-  { ...PAGE_BOUND }, async (t) => {
+  PAGE_BOUND, async (t) => {
     const first = new ProxyProcess();
     const after = new ProxyProcess();
     after.answerWith(STARTS, () => REFUSED_START);
@@ -574,7 +574,7 @@ test("a viewer who picks another file while a lost connection under a kept playe
   });
 
 test("a viewer who picks another file while the proxy after a refused start is being connected, at the third attempt, gets only that file",
-  { ...PAGE_BOUND }, async (t) => {
+  PAGE_BOUND, async (t) => {
     const page = await atThirdAttempt(t);
     const next = new ProxyProcess();
     const second = new ProxyProcess({ id: "second-proxy" });

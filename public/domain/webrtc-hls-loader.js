@@ -21,6 +21,7 @@
 import { recordNetSample } from "./net-report.js";
 import { clearProxyRefusal, noteProxyRefusal } from "./proxy-refusal.js";
 import { fragmentRefusal } from "./proxy-fragment.js";
+import { readHttpProblem } from "./http-problem.js";
 import { noteProxyOutcome, outcomeOf } from "./proxy-outcome.js";
 import { playlistRefusal } from "./proxy-playlist.js";
 import { deliveryId, fragmentCoordinates, reference, sameDeliveryScope } from "./delivery-trace.js";
@@ -247,24 +248,14 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
             // the viewer it did not know why and pointed at a log they cannot
             // read, while the proxy had answered the question sixty seconds
             // earlier.
-            let said = "";
-            let outcome = null;
-            let refusal = null;
-            try {
-              const body = await response.text();
-              const parsed = JSON.parse(body);
-              refusal = parsed;
-              said = typeof parsed?.reason === "string" ? parsed.reason : "";
-              outcome = outcomeOf(parsed, path, seekId);
-            } catch {
-              // silent-ok: a body that is not our own JSON says nothing, and
-              // the status alone still reaches the player.
-            }
+            const problem = await readHttpProblem(response);
+            const said = problem.reason ?? "";
+            const outcome = outcomeOf(problem, path, seekId);
             if (cancelled()) return;
             finished = true;
-            const retryable = typeof refusal?.canRetry === "boolean" ? refusal.canRetry : response.status === 503;
+            const canRetry = problem.canRetry ?? response.status === 503;
             transfer?.edge("end", { outcome: "refused", status: response.status,
-              reason: retryable ? "retryable-response" : "terminal-response" }, "loader-refusal", "HlsCancel");
+              reason: canRetry ? "retryable-response" : "terminal-response" }, "loader-refusal", "HlsCancel");
             this._traceEnd?.({ outcome: "http-error", status: response.status });
             this._traceEnd = null;
             if (said) {
@@ -280,8 +271,8 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
             callbacks.onError(
               { code: response.status, text: said || `HTTP ${response.status}` },
               context,
-              { canRetry: typeof refusal?.canRetry === "boolean" ? refusal.canRetry : response.status === 503,
-                reason: said || `HTTP ${response.status}`, status: response.status }
+              { canRetry, reason: said || `HTTP ${response.status}`, status: response.status,
+                retryAfter: response.headers?.get("Retry-After") ?? null }
             );
             return;
           }

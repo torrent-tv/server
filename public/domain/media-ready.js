@@ -1,5 +1,8 @@
 import { observeDelivery } from "./delivery-trace.js";
 
+/** The `code` of the error of a file the browser cannot play; no error made from an answer of a proxy has it. */
+export const MEDIA_UNSUPPORTED = "MEDIA_UNSUPPORTED";
+
 /**
  * The caller's statement that the browser cannot play this file, written for
  * the viewer (torrent-tv/meta#73).
@@ -8,7 +11,7 @@ import { observeDelivery } from "./delivery-trace.js";
  * @returns {Error}
  */
 function unsupported(message) {
-  return Object.assign(new Error(message), { viewerFacing: true });
+  return Object.assign(new Error(message), { viewerFacing: true, code: MEDIA_UNSUPPORTED });
 }
 
 /** Observe loaded media without starting playback or assigning a time limit. */

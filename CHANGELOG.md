@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.78.0
+
+### Minor Changes
+
+- When a video source refuses something, the player recognises the reason in one reliable way and takes the right next step.
+
 ## 0.77.0
 
 ### Minor Changes

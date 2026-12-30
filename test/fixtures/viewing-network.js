@@ -5,6 +5,7 @@
 
 import { bodyFrame, eventFrames, eventFrom, proxySource, readFrame } from "./contract-events.js";
 import { pageSocketClass } from "./page-socket.js";
+import { problemAnswer } from "./problems.js";
 import { later } from "./turns.js";
 import { ViewingProcess } from "./viewing-proxy.js";
 
@@ -122,7 +123,7 @@ function socketClass(network) {
       });
     };
     if (network.process) answer(network.process);
-    else network.waiting.push(answer);
+    else network.waiting.push(Object.assign(answer, { give, refuse }));
   };
   return class Socket extends pageSocketClass([], { onOffer: (socket, { id, proxyId, role, description }) => {
     if (taken.has(id)) return;
@@ -130,7 +131,7 @@ function socketClass(network) {
     socket.says({ proxyConnected: network.process !== null });
     offered({
       isControl: role === "control", proxyId, sdp: description.sdp,
-      give: () => { if (socket.readyState === 1) socket.answers("answer", [], id); },
+      give: (sdp = "answer") => { if (socket.readyState === 1) socket.answers(sdp, [], id); },
       refuse: (code, reason) => { socket.drops(code, reason); }
     });
   } }) {};
@@ -149,7 +150,7 @@ export class Network {
   offeredTo = [];
   /** When each control connection was asked for. */
   controlAttempts = [];
-  /** The offers no process has answered yet. */
+  /** The offers no process has answered yet: each is called with a process that answers it, and has `give(sdp)` and `refuse(code, reason)`. */
   waiting = [];
   isAsleep = false;
   RTCPeerConnection = peerClass(this);
@@ -178,7 +179,7 @@ export class Network {
 
 /** The answers a proxy with one prepared film gives; a test replaces or holds single ones. */
 function filmAnswers(process) {
-  const json = (body, status = 200) => ({ status, body: JSON.stringify(body) });
+  const json = (body) => ({ status: 200, body: JSON.stringify(body) });
   return [
     [/^POST \/api\/sources$/, () => json({ playbackMapVersion: 1, sourceKey: "torrent:abc" })],
     [/^GET \/api\/sources\/[^/]+\/files$/, () => json({ name: "Film", infoHash: "a".repeat(40), files: process.film.files,
@@ -201,13 +202,13 @@ function filmAnswers(process) {
     }],
     [/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ path, seekId }) => (process.sessions.has(path.split("/")[3])
       ? json({ state: "running", playlistReady: true, ...process.progress, ...(process.namesSeek && { seekId }) })
-      : json({ error: "no such session" }, 404))],
+      : problemAnswer(404, null, { detail: "no such session" }))],
     [/^GET \/api\/link-probe$/, () => ({ status: 200, body: "0".repeat(1_000) })],
     [/^GET \/transcode\/.*\/warm$/, () => ({ status: 204, body: "" })],
     [/^GET \/transcode\/.*\.m3u8$/, () => ({ status: 200, body: "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:4,\nsegment-0.m4s\n" })],
     [/^GET \/transcode\//, () => ({ status: 200, body: "media" })],
     [/^POST /, () => json({ ok: true })],
-    [/^GET /, () => json({ error: "nothing here" }, 404)]
+    [/^GET /, () => problemAnswer(404, null, { detail: "nothing here" })]
   ];
 }
 
@@ -285,7 +286,7 @@ export class ProxyProcess {
   }
   /** Leaves requests like this without an answer for ever, also after `release`. */
   neverAnswers(pattern) { this.#unanswered.push(pattern); }
-  /** Gives requests like this another answer: `({ method, path, body }) => ({ status, body, takesMs })`. */
+  /** Gives requests like this another answer: `({ method, path, body }) => ({ status, headers, body, takesMs })`. */
   answerWith(pattern, answer) { this.#overrides.unshift([pattern, answer]); }
 
   /** Answers each question for bytes to measure with a transfer of that many bytes in `takesMs`. */
@@ -366,8 +367,8 @@ export class ProxyProcess {
     if (this.#unanswered.some((pattern) => pattern.test(name))) return;
     const answer = () => {
       const [, make] = [...this.#overrides, ...this.#answers].find(([pattern]) => pattern.test(name));
-      const { status, body, takesMs = 0 } = make(request);
-      this.#send(channel, "http.response", { status, headers: {} }, { causationid: id });
+      const { status, headers = {}, body, takesMs = 0 } = make(request);
+      this.#send(channel, "http.response", { status, headers }, { causationid: id });
       if (takesMs === 0) {
         channel.deliver(bodyFrame(1, id, body));
         return;

@@ -320,7 +320,7 @@ player: no `clear()`, no `switch-file` release, no overlay; it SHALL start the l
 SHALL release the new session, log `reconnect: new session <id2> differs from the player's <id1>; rebuilding from <t>s` with
 `<t>` the live playhead, and rebuild from the live playhead with the overlay. A failed recreate SHALL rebuild the same way, except that a loss of the connection SHALL fail the attempt with the
 player kept and its buffer untouched, and a refused seek SHALL end the reconnect;
-when the proxy refuses the registration or the start for want of capacity (`outcome: "no-capacity"`), the page SHALL leave that proxy, not ask it again, and rebuild from the live playhead on another one, or, when none can be connected, end the reconnect with the text for no capacity and Retry; an
+when the proxy refuses the registration or the start for want of capacity (the problem `no-capacity`), the page SHALL leave that proxy, not ask it again, and rebuild from the live playhead on another one, or, when none can be connected, end the reconnect with the text for no capacity and Retry; an
 abort SHALL end the reconnect as it does today. Without a kept player the rebuild step SHALL be unchanged. A session id in
 these lines is the proxy's answer and SHALL be written escaped for a log line (AGENTS.md "Security" rule 5): an id holding a
 line break gives one line.
@@ -335,7 +335,7 @@ line break gives one line.
   track and mode of the store's `soundtrack`, no `/warm` is sent, and the page logs `recreated under the kept player`
 
 #### Scenario: The session's start is refused under the kept player (AC 3.4)
-- **GIVEN** the playback of the first scenario, and a proxy that answers the new session's start with `409` and `outcome: "no-capacity"`
+- **GIVEN** the playback of the first scenario, and a proxy that answers the new session's start with `409` and the problem `no-capacity`
 - **WHEN** another proxy can be connected; in a second run none can
 - **THEN** the film is opened on the other proxy at the live playhead and the first one is asked for no further start; in the second run the text for no capacity is shown with Retry and the reconnect makes no further attempt
 

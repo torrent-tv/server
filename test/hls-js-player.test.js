@@ -79,6 +79,60 @@ function overHole(text, pieceAt, last, most = Infinity) {
 }
 const pieceOf = (start, duration) => ({ start, end: start + duration, duration, gap: false, type: "main" });
 
+test("a film asked for again has no levels until its playlist is there, and loading it asks for nothing", BOUND, async () => {
+  const asked = [];
+  let isThere = true;
+  const loader = answeringLoader(url => {
+    asked.push(url.split("/").at(-1));
+    if (url.endsWith("master.m3u8")) return isThere ? "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nindex.m3u8\n" : null;
+    return url.endsWith(".m3u8") ? "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nsegment-0.ts\n#EXT-X-ENDLIST\n" : null;
+  }, () => 0);
+  const Hls = hlsModule(TEXTS.served);
+  const hls = new Hls({ enableWorker: false, autoStartLoad: false, loader });
+  try {
+    hls.loadSource("http://webrtc-proxy/a/master.m3u8");
+    await settled();
+    hls.startLoad(0);
+    await settled();
+    assert.equal(hls.levels.length, 1);
+    assert.ok(asked.includes("index.m3u8"));
+    asked.length = 0;
+    isThere = false;
+    hls.loadSource("http://webrtc-proxy/a/master.m3u8");
+    hls.startLoad(-1);
+    await settled();
+    assert.equal(hls.levels.length, 0);
+    assert.deepEqual(asked, ["master.m3u8"]);
+  } finally {
+    hls.destroy();
+  }
+});
+
+test("a refused first playlist is asked for once: its error is fatal at once, has no action, and loading asks for nothing", BOUND, async () => {
+  const asked = [];
+  const Hls = hlsModule(TEXTS.served);
+  const loader = class extends answeringLoader(() => null, () => 0) {
+    load(context, _config, callbacks) {
+      asked.push(context.url);
+      setImmediate(() => { callbacks.onError({ code: 503, text: "" }, context, { canRetry: true }, this.stats); });
+    }
+  };
+  const hls = new Hls({ enableWorker: false, autoStartLoad: false, loader });
+  const errors = [];
+  hls.on(Hls.Events.ERROR, (_event, { details, fatal, errorAction }) => { errors.push([details, fatal, errorAction]); });
+  try {
+    hls.loadSource(ADDRESS);
+    await settled();
+    await settled();
+    hls.startLoad(100);
+    await settled();
+    assert.deepEqual(errors, [["manifestLoadError", true, undefined]]);
+    assert.deepEqual(asked, [ADDRESS]);
+  } finally {
+    hls.destroy();
+  }
+});
+
 test("a hole of 2 s after a piece of 0.000001 s is walked in at most 5 steps", BOUND, () => {
   const last = pieceOf(10, 1e-6);
   assert.throws(() => overHole(TEXTS.unchanged, () => last, last, 10_000), /does not end/);

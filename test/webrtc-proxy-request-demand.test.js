@@ -16,6 +16,7 @@ import { waitTrace } from "../public/domain/wait-trace.js";
 import { fragment } from "./fixtures/mp4-fragment.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { settled } from "./fixtures/turns.js";
 import { delivery, globals, openViewing, witnessed } from "./fixtures/delivery-observation.js";
 import { Network, ProxyProcess } from "./fixtures/viewing-network.js";
@@ -328,9 +329,9 @@ test("a complete retryable audio error body closes the attempt without validated
     frag: { sn: 0, type: "audio", cc: 2, level: 0 } }, {},
   { onSuccess: () => failed.reject(new Error("retryable error reached the success callback")), onError: (_err, _context, response) => failed.resolve(response) });
   const { id: wire } = media.lastRequest;
-  const answer = '{"canRetry":true}';
+  const { headers, body: answer } = problemAnswer(503, null, { canRetry: true });
   trace.at(30);
-  media.receive(eventFrom(PROXY, "http.response", { status: 503, headers: {} }, { causationid: wire }));
+  media.receive(eventFrom(PROXY, "http.response", { status: 503, headers }, { causationid: wire }));
   media.receiveFrame(1, wire, answer);
   assert.equal((await failed.promise).canRetry, true);
   const counters = trace.tape("delivery-counter");
@@ -993,8 +994,8 @@ test("R5 browser replay joins the current loader item to its exact independent l
         onError: error => result.resolve({ code: error.code }) });
       return { loader, wire: media.lastRequest.id, result: result.promise };
     };
-    const answer = ({ wire }, status, body) => {
-      media.receive(eventFrom(PROXY, "http.response", { status, headers: {} }, { causationid: wire }));
+    const answer = ({ wire }, status, body, headers = {}) => {
+      media.receive(eventFrom(PROXY, "http.response", { status, headers }, { causationid: wire }));
       media.receiveFrame(1, wire, body);
     };
     const emittedCut = async (context, at) => {
@@ -1018,7 +1019,8 @@ test("R5 browser replay joins the current loader item to its exact independent l
     assert.ok(eventsOf(media.sent, "http.cancel").some(e => e.causationid === old.wire));
     trace.at(50);
     const other = await start(unrelated);
-    answer(other, 503, '{"canRetry":false}');
+    const refusal = problemAnswer(503, null, { canRetry: false });
+    answer(other, 503, refusal.body, refusal.headers);
     assert.equal((await other.result).code, 503, "the real loader refused the other request");
 
     const pendingCut = await emittedCut(marker, 60);

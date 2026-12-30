@@ -212,6 +212,7 @@ Pure ES Modules — no build step, no bundler.
 | `bencode.js` | Bencode encoder / decoder |
 | `torrent-parser.js` | Parses `.torrent` binary into structured metadata |
 | `webseed.js` | Builds playback URLs from webseed entries |
+| `http-problem.js` | Reads every error answer of a proxy or the server as a problem of RFC 9457 |
 | `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, starts a session once the proxy has answered the present seek |
 | `viewing-store.js` | What the viewer wants of the open file, in one store the proxy reads, the wait for its answer to a seek, and its advice and ended sessions |
 | `material-replicas.js` | Reads the proxy's stores of the open file (its chapters, the lines of each subtitle track) and says which are shown |

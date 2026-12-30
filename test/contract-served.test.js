@@ -123,7 +123,7 @@ test("the page's own modules find every import and load exactly the expected con
   assert.deepEqual(asked.filter((path) => path.startsWith("/vendor/contract/")).sort(),
     ["/vendor/contract/actual-trace.js", "/vendor/contract/bounds.js", "/vendor/contract/delivery-trace-replay.js",
       "/vendor/contract/delivery-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
-      "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
+      "/vendor/contract/problem.js", "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
 });
 
 test("the trace and opening replay modules are served from the pinned contract package", BOUND, async () => {
