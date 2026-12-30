@@ -28,6 +28,20 @@ export async function settled(turns = 24) {
   for (let turn = 0; turn < turns; turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
 }
 
+/** A request to the server ends at once when its caller aborts it, as `fetch` does. */
+async function untilAborted(answer, signal) {
+  if (!signal) return answer;
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers();
+  const abort = () => { aborted.reject(signal.reason); };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([answer, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 class FakeElement extends EventTarget {
   style = {};
   dataset = {};
@@ -285,7 +299,8 @@ function hlsClass(page) {
       this.#soundLoader = null;
     }
     get audioTrack() { return this.#track; }
-    set audioTrack(index) {
+    set audioTrack(asked) {
+      const index = page.settlesOnTrack ?? asked;
       this.#track = index;
       this.emit(Hls.Events.AUDIO_TRACK_SWITCHING, { id: index });
       this.emit(Hls.Events.AUDIO_TRACK_SWITCHED, { id: index });
@@ -375,6 +390,8 @@ export class ViewingPage {
   heights = [720];
   /** Whether the player loads the sound of each segment beside its picture. */
   loadsSound = false;
+  /** Set by a test: the soundtrack the player settles on, whichever it is asked for. */
+  settlesOnTrack = null;
   /** Every line of the console. */
   lines = [];
   /** What the viewer was told, in order: `{ kind: "notice" | "overlay" | "failure" | "error screen", … }`. */
@@ -451,7 +468,7 @@ export class ViewingPage {
       history: { state: null, pushState: address, replaceState: address },
       HTMLVideoElement: PageVideo, HTMLMediaElement: PageVideo, Hls: hlsClass(this),
       RTCPeerConnection: network.RTCPeerConnection, WebSocket: network.WebSocket,
-      fetch: async (url, options) => this.#serverAnswer(String(url), options),
+      fetch: (url, options) => untilAborted(this.#serverAnswer(String(url), options), options?.signal),
       ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
       VTTCue: class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } }
     };

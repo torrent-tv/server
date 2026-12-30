@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.2
+
+### Patch Changes
+
+- After a lost connection to the proxy the film goes on loading as soon as the proxy is back, without first waiting for a piece of the film that may never be ready.
+
 ## 0.72.1
 
 ### Patch Changes

@@ -636,14 +636,12 @@ test("the connection lost while an attempt asks for the progress keeps the playe
   assert.deepEqual(page.shown.filter(({ kind }) => kind !== "notice"), []);
 });
 
-test("the connection lost while an attempt states the soundtrack of its new session keeps the player", async (t) => {
+test("the connection lost while an attempt starts the session again keeps the player, and the next attempt goes on", async (t) => {
   const { page } = await playing(t);
-  await page.selectAudioTrack(1);
-  await page.pass(3_000);
   const first = new ProxyProcess();
-  first.hold(/\/warm$/);
+  first.hold(/^POST \/api\/transcode-sessions$/);
   await page.lose(first);
-  await page.until(() => first.sessionStarts.length === 1 && first.held.length > 0, "attempt 1 states the soundtrack");
+  await page.until(() => first.held.length > 0, "attempt 1 starts the session again");
   await page.lose(sameOutput(new ProxyProcess()));
   await page.until(() => page.linesOf(/seamless resume/).length === 1, "attempt 2 resumes");
   assert.deepEqual(attempts(page), ["1/3", "2/3"]);

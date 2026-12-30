@@ -315,7 +315,7 @@ position: the proxy places the viewer by the last report, which the page writes 
 the transport object the player's loader holds and connect a new connection into it, never one adopted by a failed
 same-proxy attempt. Whether the player is kept SHALL be read again at each attempt: once a rebuild has cleared the player, a
 later attempt SHALL rebuild over a new transport. When the new session's id equals the player's, the page SHALL keep the
-player: no `clear()`, no `switch-file` release, no overlay; it SHALL restate the soundtrack, start the loading once (by `startLoad()`, or by the start of a seek that has not loaded yet, at its position and after its answer) and log
+player: no `clear()`, no `switch-file` release, no overlay; it SHALL start the loading once (by `startLoad()`, or by the start of a seek that has not loaded yet, at its position and after its answer) and log
 `reconnect: session <id> recreated under the kept player from <t>s, <ahead>s still buffered`. When the id differs, the page
 SHALL release the new session, log `reconnect: new session <id2> differs from the player's <id1>; rebuilding from <t>s` with
 `<t>` the live playhead, and rebuild from the live playhead with the overlay. A failed recreate SHALL rebuild the same way, except that a loss of the connection SHALL fail the attempt with the
@@ -331,8 +331,8 @@ line break gives one line.
 - **WHEN** the element reaches 43 s while attempt 1 reconnects to the same proxy, restarted without the session, which makes
   the same output with the same id
 - **THEN** the player is not cleared, no `switch-file` release is sent, no overlay is shown, `startLoad()` is called once, the
-  one `POST /api/transcode-sessions` follows the answer to the seek and carries neither position nor generation, the report says 43 s, the soundtrack of
-  `e79bbd3ac3a5bcba` is restated, and the page logs `recreated under the kept player`
+  one `POST /api/transcode-sessions` follows the answer to the seek and carries neither position nor generation, the report says 43 s, the start names the
+  track and mode of the store's `soundtrack`, no `/warm` is sent, and the page logs `recreated under the kept player`
 
 #### Scenario: The session's start is refused under the kept player (AC 3.4)
 - **GIVEN** the playback of the first scenario, and a proxy that answers the new session's start with `409` and `outcome: "no-capacity"`
@@ -401,7 +401,7 @@ proxy-pushed loss, SHALL write it escaped for a log line: an id holding a line b
 
 ### Requirement: A reconnect that keeps the player restates the file and the subtitle choice
 
-After each reconnect that keeps the player, file, place and subtitle choice, off included, SHALL reach the proxy with the synchronization of `viewer.sync`, and by no request of their
+After each reconnect that keeps the player, file, place, soundtrack and subtitle choice, off included, SHALL reach the proxy with the synchronization of `viewer.sync`, and by no request of their
 own. No seek SHALL be written for a reconnect. A reconnect SHALL NOT leave a gate waiting.
 
 #### Scenario: An embedded track after a seamless reconnect (AC5, AC 3.2)
@@ -432,6 +432,11 @@ own. No seek SHALL be written for a reconnect. A reconnect SHALL NOT leave a gat
 - **GIVEN** a seek without an answer when the connection was lost
 - **WHEN** the reconnect keeps the player
 - **THEN** the same seek is answered on the new connection, and its id is the only one the proxy got
+
+#### Scenario: The soundtrack after a reconnect (AC 3.6)
+- **GIVEN** a viewer at 600 s who switched to track 1 in place
+- **WHEN** the connection is lost and the reconnect keeps the player
+- **THEN** the proxy's replica has track 1 when it answers the seek, and the page sent no request that names a soundtrack before the player's own
 
 ### Requirement: A connection is judged by its silence from its opening
 

@@ -176,7 +176,7 @@ function filmAnswers(process) {
     [/^GET \/api\/sources\/[^/]+\/files$/, () => json({ name: "Film", infoHash: "a".repeat(40), files: process.film.files,
       items: process.film.files.map(({ fileIndex }) => ({ fileIndex })) })],
     [/^GET \/api\/sources\/[^/]+\/stats$/, () => json({})],
-    [/^POST \/api\/playback-plan$/, () => json({ mode: "hls", audioCodec: "aac", videoCodec: "h264", container: "matroska",
+    [/^POST \/api\/playback-plan$/, () => json({ mode: "hls", audioCodec: process.film.audioTracks[0].codec, videoCodec: "h264", container: "matroska",
       durationSeconds: process.film.durationSeconds, videoWidth: 1280, videoHeight: 720, audioTracks: process.film.audioTracks,
       subtitleTracks: process.film.subtitleTracks, sidecarSubtitles: [] })],
     [/^POST \/api\/transcode-sessions$/, ({ body }) => {
@@ -186,8 +186,8 @@ function filmAnswers(process) {
       return json({ sessionId: process.sessionId, playlistPath: `${root}/v/720/index.m3u8`, masterPath: `${root}/master.m3u8`,
         variantHeight: 720, offeredHeights: [720], lookaheadSeconds: 30, fileIndex, tracks: { video: true, audio: true } });
     }],
-    [/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ path }) => (process.sessions.has(path.split("/")[3])
-      ? json({ state: "running", playlistReady: true, ...process.progress, ...(process.namesSeek && { seekId: process.viewing.facts.seek?.id ?? null }) })
+    [/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ path, seekId }) => (process.sessions.has(path.split("/")[3])
+      ? json({ state: "running", playlistReady: true, ...process.progress, ...(process.namesSeek && { seekId }) })
       : json({ error: "no such session" }, 404))],
     [/^GET \/api\/link-probe$/, () => ({ status: 200, body: "0".repeat(1_000) })],
     [/^GET \/transcode\/.*\/warm$/, () => ({ status: 204, body: "" })],
@@ -200,7 +200,7 @@ function filmAnswers(process) {
 
 /** One proxy process on the network. A restarted proxy is a new one. */
 export class ProxyProcess {
-  /** Every request, in the order of arrival: `{ method, path, query, body, channel, at }`. */
+  /** Every request, in the order of arrival: `{ method, path, query, body, channel, seekId, at }`. */
   requests = [];
   /** Every request and every change of the viewer's facts, as their names in the order of arrival. */
   journal = [];
@@ -212,6 +212,7 @@ export class ProxyProcess {
   sessionId = "e79bbd3ac3a5bcba";
   progress = { playbackReadiness: { version: 1, ready: true, reason: "trajectory-safe-now", delaySeconds: 0, reserveSeconds: 6,
     preparedSegments: 10, subtitles: null } };
+  /** Whether a progress answer names a seek: the one this process had when the request came. */
   namesSeek = true;
   /** Whether it sends probes. */
   probes = true;
@@ -222,6 +223,7 @@ export class ProxyProcess {
     subtitleTracks: []
   };
   #holds = [];
+  #unanswered = [];
   #overrides = [];
   #answers = filmAnswers(this);
   #probing = new Map();
@@ -262,6 +264,8 @@ export class ProxyProcess {
     this.#holds = [];
     for (const answer of this.held.splice(0)) answer();
   }
+  /** Leaves requests like this without an answer for ever, also after `release`. */
+  neverAnswers(pattern) { this.#unanswered.push(pattern); }
   /** Gives requests like this another answer: `({ method, path, body }) => ({ status, body, takesMs })`. */
   answerWith(pattern, answer) { this.#overrides.unshift([pattern, answer]); }
 
@@ -332,9 +336,11 @@ export class ProxyProcess {
     const request = { method: data.method, path, query: data.query, body: this.#bodies.get(id) ?? "", at: Date.now() };
     // Not listed when a failed assertion prints the request: a channel knows the whole network.
     Object.defineProperty(request, "channel", { value: channel });
+    Object.defineProperty(request, "seekId", { value: this.viewing.facts.seek?.id ?? null });
     this.requests.push(request);
     const name = `${request.method} ${path}`;
     this.journal.push(name);
+    if (this.#unanswered.some((pattern) => pattern.test(name))) return;
     const answer = () => {
       const [, make] = [...this.#overrides, ...this.#answers].find(([pattern]) => pattern.test(name));
       const { status, body, takesMs = 0 } = make(request);

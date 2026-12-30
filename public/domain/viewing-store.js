@@ -285,6 +285,15 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       return { id, positionSeconds, state };
     },
 
+    /**
+     * The soundtrack the viewer listens to in the open file, and whether this browser plays it as it is.
+     *
+     * @returns {{ trackIndex: number, browserPlays: boolean } | null} Null until it is written.
+     */
+    get soundtrack() {
+      return file?.writer.store.getValue("soundtrack") ?? null;
+    },
+
     /** Where the viewer is in this file: the last report's place once it names the present seek, that seek's until then. */
     place(fileIndex) {
       if (!file || file.fileIndex !== fileIndex) return null;
@@ -298,10 +307,9 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
      * `AbortError` when `signal` aborts or the file is closed.
      *
      * @param {AbortSignal} [signal]
-     * @param {{ connection?: ViewingConnection | null, onWait?: () => void }} [options] - Null names a connection that has
-     *   ended. `onWait` is called when the answer is not there yet.
+     * @param {{ connection?: ViewingConnection | null }} [options] - Null names a connection that has ended.
      */
-    whenAnswered(signal, { connection, onWait } = {}) {
+    whenAnswered(signal, { connection } = {}) {
       const asked = file;
       const verdict = () => {
         if (!asked) return true;
@@ -313,7 +321,6 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
         if (connection === undefined) return seek.state === "answered" ? true : null;
         return link.refusal ?? (link.answeredId === seek.id ? true : null);
       };
-      if (!signal?.aborted && verdict() === null) onWait?.();
       return untilVerdict(verdict, signal);
     },
 

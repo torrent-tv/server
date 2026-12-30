@@ -208,7 +208,7 @@ test("the age of what the page itself measured counts to the arrival of the answ
 
 /** The page's session and the one reader of its forecasts, over a viewer whose present seek the test sets. */
 function readingUnder(seekId, answer) {
-  const viewing = { present: seekId === null ? null : { id: seekId }, whenAnswered: async () => {} };
+  const viewing = { present: seekId === null ? null : { id: seekId }, whenAnswered: async () => {}, set: () => true };
   const evidence = new FrameForecastEvidence(() => SCOPE);
   const session = new TorrentSession(() => {}, { viewing, frameEvidence: evidence });
   const read = () => {
