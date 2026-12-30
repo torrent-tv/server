@@ -1,9 +1,8 @@
 /**
  * @file Every message the server receives on a WebSocket, the proxy tunnel and
  * the page's signalling socket, is checked before its use
- * (torrent-tv/meta#574, criterion 2.5; `openspec/specs/websocket-messages`). An
- * event is checked by the contract, any other message of the tunnel by its
- * table.
+ * (torrent-tv/meta#574, criterion 2.5; `openspec/specs/websocket-messages`):
+ * the contract takes its own events, and any other text is dropped.
  * The unit cases use the real tunnel server and its route with fake sockets; the last cases run `server.js` as a child process with `ws` clients
  * on 127.0.0.1. What a proxy writes in its store has its own files
  * (`test/proxy-stores.test.js`, `test/proxy-endpoint-check*.test.js`).
@@ -46,23 +45,6 @@ const STATE = { metrics: METRICS, holds: [HOLD] };
 
 const ping = (id = "proxy-1") => eventFrom(proxySource(id), "link.ping", {});
 const echo = (sentAt, id = "proxy-1") => eventFrom(proxySource(id), "link.echo", { sentAt }, { causationid: randomUUID() });
-
-/**
- * Each field of a tunnel message without `specversion`: the message's type, the
- * field as the log names it, the values of `WRONG` it accepts, and the message
- * with a value in it.
- */
-const TUNNEL_FIELDS = [
-  ["can-serve-response", "requestId", ["text"], (requestId) => ({ requestId, offer: { copy: [720], transcode: [] } })],
-  ["can-serve-response", "offer", ["absent", "null", "object"], (offer, requestId) => ({ requestId, offer })],
-  ["can-serve-response", "offer.copy", [], (copy, requestId) => ({ requestId, offer: { copy, transcode: [] } })],
-  ["can-serve-response", "offer.transcode", [], (transcode, requestId) => ({ requestId, offer: { copy: [], transcode } })]
-];
-
-/** The messages of a row, one for each value the field does not accept. */
-const wrongMessages = ([type, , accepted, make], requestId = "request-1") => Object.entries(WRONG)
-  .filter(([kind]) => !accepted.includes(kind))
-  .map(([, value]) => ({ ...make(value, requestId), type }));
 
 /** Texts that are no JSON object. */
 const NO_OBJECT = ["", "not json", "null", "7", "true", '"link.ping"', "[]", '[{"type":"link.ping"}]'];
@@ -107,9 +89,6 @@ async function says(socket, state, id = "proxy-1") {
   return proxy;
 }
 
-/** The last question the server asked on this tunnel. */
-const questionOf = (socket) => socket.sent.findLast(({ type }) => type === "can-serve-request");
-
 /** The tunnel server, every console line kept but those of the stores. */
 function world(t) {
   const lines = [];
@@ -137,8 +116,8 @@ const refused = (type, reason, path, id = "proxy-1") => `[contract] dropped type
 
 /**
  * Give the message to a proxy's tunnel that has said its state, has a round
- * trip of 40 ms and a question open, and check that none of them changes, that
- * nothing is sent and that the tunnel stays open.
+ * trip of 40 ms, and check that neither changes, that nothing is sent and that
+ * the tunnel stays open.
  */
 async function assertNoEffect(t, message) {
   const w = world(t);
@@ -148,37 +127,15 @@ async function assertNoEffect(t, message) {
   const before = structuredClone(w.tunnelServer.stateOf("proxy-1"));
   assert.equal(before?.rttMs, 40, "the state and the round trip are on the server");
   w.lines.length = 0;
-  const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-  const { requestId } = questionOf(socket);
   const sentBefore = socket.sent.length;
-  socket.receive(message.requestId === "request-1" ? { ...message, requestId } : message);
-  // The question is still open: only this answer ends it.
-  socket.receive({ type: "can-serve-response", requestId, offer: { copy: [480], transcode: [] } });
+  socket.receive(message);
+  await arrived();
   const said = JSON.stringify(message).slice(0, 300);
-  assert.deepEqual((await answered).offer, { copy: [480], transcode: [] }, said);
   assert.deepEqual(w.tunnelServer.stateOf("proxy-1"), before, said);
   assert.equal(socket.sent.length, sentBefore, said);
   assert.deepEqual({ thrown: socket.thrown, closes: socket.closes }, { thrown: [], closes: [] }, said);
   // What the drop itself is: a line, which also tells it from a message that was taken without effect.
   assert.equal(w.lines.length, 1, said);
-}
-
-for (const row of TUNNEL_FIELDS) {
-  const [type, field] = row;
-  const which = row[2].includes("absent") && field === "holds" ? "an entry of holds" : field;
-
-  test(`a ${type} message with a wrong type in ${which} is dropped whole and the tunnel stays open`, { ...BOUND }, async (t) => {
-    t.mock.method(Date, "now", () => 1_000_000);
-    for (const message of wrongMessages(row)) await assertNoEffect(t, message);
-  });
-
-  test(`a dropped ${type} message with a wrong type in ${which} writes one line that names ${field} and not the value`, { ...BOUND }, (t) => {
-    for (const message of wrongMessages(row)) {
-      const w = world(t);
-      w.connectProxy().receive(message);
-      assert.deepEqual(w.lines, [`[tunnel] "proxy-1": message dropped ("${type}": ${field})`]);
-    }
-  });
 }
 
 test("a link.echo with a wrong type in sentAt is dropped whole and the tunnel stays open", { ...BOUND }, async (t) => {
@@ -195,16 +152,10 @@ test("a dropped link.echo with a wrong type in sentAt writes one line that names
 });
 
 test("a number that is not finite is a wrong type in a tunnel message", { ...BOUND }, (t) => {
-  for (const [text, line] of [
-    [JSON.stringify(echo(0)).replace('"sentAt":0', '"sentAt":-1e999'), refused("link.echo", "schema", "/data/sentAt")],
-    ['{"type":"can-serve-response","requestId":"r","offer":{"copy":[1e999],"transcode":[]}}',
-      '[tunnel] "proxy-1": message dropped ("can-serve-response": offer.copy)']
-  ]) {
-    const w = world(t);
-    w.connectProxy().receive(text);
-    assert.equal(w.tunnelServer.stateOf("proxy-1"), null);
-    assert.deepEqual(w.lines, [line]);
-  }
+  const w = world(t);
+  w.connectProxy().receive(JSON.stringify(echo(0)).replace('"sentAt":0', '"sentAt":-1e999'));
+  assert.equal(w.tunnelServer.stateOf("proxy-1"), null);
+  assert.deepEqual(w.lines, [refused("link.echo", "schema", "/data/sentAt")]);
 });
 
 test("a state with no metrics of the encoder, or with encodeSpeedX null, is on the server as the proxy wrote it", { ...BOUND }, async (t) => {
@@ -218,32 +169,11 @@ test("a state with no metrics of the encoder, or with encodeSpeedX null, is on t
   }
 });
 
-test("a valid can-serve-response is given on with copy and transcode only", { ...BOUND }, async (t) => {
-  const w = world(t);
-  const socket = w.connectProxy();
-  const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-  const { requestId } = questionOf(socket);
-  socket.receive({ type: "can-serve-response", requestId, offer: { copy: [720], transcode: [480], note: "x" } });
-  assert.deepEqual((await answered).offer, { copy: [720], transcode: [480] });
-});
-
-test("a can-serve-response with no offer or null answers that the proxy cannot serve", { ...BOUND }, async (t) => {
-  for (const offer of [undefined, null]) {
-    const w = world(t);
-    const socket = w.connectProxy();
-    const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-    socket.receive({ type: "can-serve-response", requestId: questionOf(socket).requestId, offer });
-    assert.equal((await answered).offer, null);
-    assert.deepEqual(w.lines, []);
-  }
-});
-
-test("messages that come late or for nobody are ignored without a line", { ...BOUND }, (t) => {
+test("a link.echo of a time to come is ignored without a line", { ...BOUND }, (t) => {
   const w = world(t);
   const socket = w.connectProxy();
   socket.receive(ping());
   socket.receive(echo(Date.now() + 60_000));
-  socket.receive({ type: "can-serve-response", requestId: "x".repeat(100_000), offer: null });
   assert.deepEqual({ thrown: socket.thrown, closes: socket.closes, lines: w.lines }, { thrown: [], closes: [], lines: [] });
 });
 
@@ -254,6 +184,7 @@ const UNKNOWN_TYPES = [
   ["__proto__", "__proto__"],
   ["toString", "toString"],
   ["signal", "signal"],
+  ["can-serve-response", "can-serve-response"],
   ["courses.webauth.link.probe", "courses.webauth.link.probe"],
   ["x".repeat(64), "x".repeat(64)],
   [`${"x".repeat(64)}y`, "x".repeat(64)],
@@ -282,45 +213,14 @@ test("a type the tunnel does not know is dropped, and its line holds 64 characte
   }
 });
 
-/** A tunnel message without `specversion` that lacks its `requestId`, and its line. */
-const WRONG_ANSWER = { type: "can-serve-response", offer: null };
-const WRONG_ANSWER_LINE = '[tunnel] "proxy-1": message dropped ("can-serve-response": requestId)';
-
-test("only the first message with a wrong field in a kind without specversion writes a line on the tunnel", { ...BOUND }, (t) => {
-  const w = world(t);
-  const first = w.connectProxy();
-  first.receive(WRONG_ANSWER);
-  first.receive({ type: "can-serve-response", requestId: "r", offer: [] });
-  first.receive(ping());
-  first.receive(WRONG_ANSWER);
-  assert.deepEqual(w.lines, [WRONG_ANSWER_LINE]);
-  w.connectProxy().receive({ type: "can-serve-response", requestId: "r", offer: [] });
-  assert.deepEqual(w.lines.filter((line) => line.includes("dropped")),
-    [WRONG_ANSWER_LINE, '[tunnel] "proxy-1": message dropped ("can-serve-response": offer)']);
-});
-
-test("a text the contract refuses and a message with a wrong field are counted apart on the tunnel", { ...BOUND }, (t) => {
-  const w = world(t);
-  const socket = w.connectProxy();
-  for (const message of ["null", WRONG_ANSWER, "null", WRONG_ANSWER]) socket.receive(message);
-  assert.deepEqual(w.lines, [refused("-", "json", "-"), WRONG_ANSWER_LINE, refused("-", "json", "-")]);
-});
-
-test("the line of a dropped message writes the proxy id escaped", { ...BOUND }, (t) => {
-  const w = world(t);
-  const id = "proxy\n[tunnel] \"other\"";
-  w.connectProxy(id).receive(WRONG_ANSWER);
-  assert.deepEqual(w.lines, [`[tunnel] ${JSON.stringify(id)}: message dropped ("can-serve-response": requestId)`]);
-});
-
 test("a refused address and a dropped message each write their own first line", { ...BOUND }, async (t) => {
   const w = world(t);
   const socket = w.connectProxy();
   const proxy = await says(socket, STATE);
   proxy.write({ endpoint: { externalIp: "no-address", externalPort: 9090, protocol: "TCP" } });
   await arrived();
-  socket.receive(WRONG_ANSWER);
-  assert.deepEqual(w.lines, ['[reachability] "proxy-1": endpoint refused (externalIp)', WRONG_ANSWER_LINE]);
+  socket.receive({ type: "can-serve-response", offer: null });
+  assert.deepEqual(w.lines, ['[reachability] "proxy-1": endpoint refused (externalIp)', refused("can-serve-response", "type", "/type")]);
 });
 
 test("a handler of a proxy's address that throws leaves the tunnel open, and its next state is taken", { ...BOUND }, async (t) => {
@@ -334,14 +234,18 @@ test("a handler of a proxy's address that throws leaves the tunnel open, and its
   const proxy = await says(socket, STATE);
   proxy.write({ endpoint: { externalIp: null, externalPort: 9090, protocol: "TCP" } });
   await arrived();
-  assert.equal(calls, 1);
+  proxy.write({ endpoint: { externalIp: null, externalPort: 9091, protocol: "TCP" } });
+  await arrived();
+  assert.equal(calls, 2);
+  assert.deepEqual(w.lines.filter((line) => line.includes("message failed")), ['[tunnel] "proxy-1": message failed ("proxy.sync": "fake\\nfailure")'],
+    "one line names the first failure, escaped");
   assert.deepEqual({ thrown: socket.thrown, closes: socket.closes }, { thrown: [], closes: [] });
   proxy.write({ state: { ...STATE, metrics: { cpuLoad: 0.75 } } });
   await arrived();
   assert.deepEqual(w.tunnelServer.stateOf("proxy-1")?.metrics, { cpuLoad: 0.75 });
 });
 
-test("before the proof of its key a proxy's other messages are discarded, only what the contract refuses with a line, and the tunnel stays open", { ...BOUND }, (t) => {
+test("before the proof of its key each of a proxy's other messages is dropped with a line, and the tunnel stays open", { ...BOUND }, (t) => {
   const w = world(t);
   const socket = fakeSocket();
   const id = `k1-${"0".repeat(64)}`;
@@ -349,8 +253,8 @@ test("before the proof of its key a proxy's other messages are discarded, only w
     tunnelServer: w.tunnelServer, clientsStore: createProxyClientsStore(), serverToken: "", publicHost: "server.example"
   });
   t.after(() => socket.emit("close", 1000, Buffer.from("")));
-  for (const message of TUNNEL_FIELDS.flatMap((row) => wrongMessages(row))) socket.receive(message);
-  assert.deepEqual(w.lines, []);
+  socket.receive({ type: "can-serve-response", requestId: "r", offer: null });
+  assert.deepEqual(w.lines.splice(0), [refused("can-serve-response", "type", "/type", id)]);
   for (const text of NO_TYPE) socket.receive(text);
   assert.deepEqual(w.lines, NO_TYPE.map((text) => (NO_OBJECT.includes(text) ? refused("-", "json", "-", id) : refused("-", "type", "/type", id))));
   assert.deepEqual({ thrown: socket.thrown, closes: socket.closes }, { thrown: [], closes: [] });
@@ -475,8 +379,9 @@ test("the server works on after a proxy sent every message with every wrong type
   for (const text of NO_TYPE) other.say(text);
   other.say({ type: "x".repeat(100_000) });
   other.say(ping("proxy-good"));
-  for (const row of TUNNEL_FIELDS) {
-    for (const message of wrongMessages(row)) other.say(message);
+  for (const value of Object.values(WRONG)) {
+    other.say({ type: "can-serve-response", requestId: value, offer: null });
+    other.say({ type: "can-serve-response", requestId: "r", offer: value });
   }
   other.say({ type: "signal", sessionId: server.offerId, signal: { type: "answer", sdp: "of-another" } });
   for (const value of Object.values(WRONG)) {

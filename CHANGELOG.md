@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.75.1
+
+### Patch Changes
+
+- A video source that can play the film is no longer passed over because it renewed its connection while it was being asked.
+
 ## 0.75.0
 
 ### Minor Changes

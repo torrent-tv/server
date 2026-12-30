@@ -43,10 +43,29 @@ export function tunnelSocket() {
 }
 
 export class TunnelProxy extends StoreEnd {
-  /** @param {{ id?: string, now?: () => number, onChange?: (facts: string[]) => void }} [options] */
-  constructor({ id = "proxy-1", ...options } = {}) {
-    super({ source: proxySource(id), writes: "proxy.sync", reads: "server.sync", waits: true, ...options });
+  /**
+   * @param {{ id?: string, now?: () => number, onChange?: (facts: string[]) => void, verdict?: object | null }} [options] -
+   *   `verdict`: what it says of each question as soon as it has it; without it a question waits for `answers`.
+   */
+  constructor({ id = "proxy-1", verdict, onChange = () => {}, ...options } = {}) {
+    super({ source: proxySource(id), writes: "proxy.sync", reads: "server.sync", waits: true, ...options,
+      onChange: (facts) => {
+        onChange(facts);
+        if (verdict !== undefined) this.answers(verdict);
+      } });
     this.id = id;
+  }
+
+  /** The ids of the questions the server has open with it. */
+  get questions() { return Object.keys(this.facts.questions ?? {}); }
+
+  /** How many questions it was asked in its life. */
+  get timesAsked() { return new Set(this.seen.flatMap(({ questions }) => Object.keys(questions ?? {}))).size; }
+
+  /** Writes its verdict on each open question, and takes out the verdicts on those that have left. */
+  answers(verdict) {
+    const verdicts = Object.fromEntries(this.questions.map((id) => [id, verdict]));
+    if (this.questions.length > 0 || Object.keys(this.own("verdicts") ?? {}).length > 0) this.write({ verdicts });
   }
 
   /** Use a fake socket of `tunnelSocket` as a tunnel: each message of the server arrives in a turn of its own. */

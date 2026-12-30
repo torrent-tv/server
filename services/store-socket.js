@@ -19,7 +19,7 @@ function terminate(socket) {
  * `limit` bytes queued: that socket is ended without a close frame, which would wait behind them.
  *
  * THE STORES OF THE SOCKET END WITH ITS `close` EVENT, never in here. An event is sent from the middle of a store's
- * write, and TinyBase ignores a write to the same store until that one is over: what is written here would not be in it.
+ * write, and TinyBase ignores a write to the same store until that one is over: a question taken back here would stay in it.
  *
  * @param {{ socket: import("ws").WebSocket, limit: number, name: string, log: (line: string) => void }} options -
  *   `name`: how the line of this socket begins.

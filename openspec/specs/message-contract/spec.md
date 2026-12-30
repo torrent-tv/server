@@ -8,8 +8,8 @@ What the server and the page send and accept. Types, data and reasons: the proxy
 
 ### Requirement: Each kind has one form
 
-Server and page SHALL send and accept every kind only as an event, except `can-serve-request` and `can-serve-response`, whose check and line `websocket-messages` states. Every text of a tunnel, a page's socket and a data channel SHALL go
-through `read` first. A dropped one SHALL change nothing, close nothing and write `[contract] dropped type= reason= path= from=`, `from` escaped. One socket or peer connection SHALL write at most 20 such lines, and at its end `[contract] dropped more=<n> from=<who>`.
+Server and page SHALL send and accept every kind only as an event of the contract. Every text message of a tunnel, of a page's socket and of a data channel SHALL go through `read` before any use. A dropped message SHALL change
+nothing, close nothing and write one `[contract] dropped type= reason= path= from=` line with `console.warn`, `from` escaped. One socket or one peer connection SHALL write at most 20 such lines, and at its end `[contract] dropped more=<n> from=<who>` when there were more.
 
 #### Scenario: Each bad message on a tunnel (AC 2.2)
 - **WHEN** broken JSON, an unknown type, a message whose `source` is another proxy, or an event with one wrong field arrives
@@ -20,8 +20,8 @@ through `read` first. A dropped one SHALL change nothing, close nothing and writ
 - **THEN** one line is written, no request is settled, no probe is counted on either connection, and the next valid message is handled
 
 #### Scenario: A wrong field in today's form
-- **WHEN** a registered proxy sends a `can-serve-response` without its `requestId`, and broken JSON before and after it
-- **THEN** the `can-serve-response` has the one line of `websocket-messages`, and each broken text a `[contract]` line
+- **WHEN** a registered proxy sends a `signal`, and broken JSON before and after it
+- **THEN** each of the three has a `[contract]` line, the `signal` with `reason=type` (AC 5.5)
 
 #### Scenario: Before the proof
 - **WHEN** a `k1-` proxy sends a `proxy.sync` before its `identity.proof`

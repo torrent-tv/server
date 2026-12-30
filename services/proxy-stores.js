@@ -3,9 +3,9 @@
  * store of its own (`openspec/specs/proxy-stores`).
  *
  * The proxy is the only writer of `proxy.sync`: its `state`, the `endpoint` it opened on its router and its `answers` to
- * the offers of the pages. This server process is the only writer of `server.sync`, one store for each proxy: `leaving`,
- * and `offers`, the open offers of the pages that connect to it. A proxy may be here on two tunnels at once, while it
- * renews one: both carry the same two stores.
+ * the offers of the pages and its `verdicts` on the questions. This server process is the only writer of `server.sync`,
+ * one store for each proxy: `leaving`, `offers`, the open offers of the pages that connect to it, and `questions`, the
+ * files it is asked about. A proxy may be here on two tunnels at once, while it renews one: both carry the same two stores.
  *
  * ONE TUNNEL HAS ONE `proxy.sync`: its first event fixes the `subject`, and an event with another one ends the tunnel
  * before the replica sees it. A proxy that restarts opens another tunnel.
@@ -20,10 +20,21 @@
  * contract by the replica; `endpoint` alone needs a check more, because a text of the right form may be no address.
  */
 
+import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import { MAX_OPEN } from "@torrent-tv/contract/bounds.js";
+import { MAX_OPEN, MAX_SIGNAL_BYTES } from "@torrent-tv/contract/bounds.js";
+import { bytesOf } from "@torrent-tv/contract/envelope.js";
 import { loggedProxyId, shortProxyId } from "../utils/proxy-id.js";
+import { withFailureLogged } from "./websocket-messages.js";
+
+/** What a question says of a file: all that a prediction of the heights reads. What else a page sent stays here. */
+const QUESTION_FIELDS = ["width", "height", "fps", "bitrateKbps", "codec", "bitDepth", "sourceKey", "fileIndex"];
+/** How long a question waits for its verdict. Chosen: the answer is arithmetic on the proxy, and a viewer waits for it. */
+const QUESTION_MS = 2_000;
+
+/** A question that was not asked. `isFull`: the proxy has as many open as it may have. */
+const notAsked = (message, isFull = false) => Object.assign(new Error(message), { isAsked: false, isFull });
 
 /**
  * Whether the server may use what a proxy names as its external address. `isIP` accepts an IPv6 zone (`%en0`), which
@@ -71,6 +82,8 @@ export function createProxyStores({ createReader, createWriter, log, debug, now,
    *   proxy's store it stood in: another store is another process, whose address is checked anew.
    * @property {boolean} isRefusalLogged - A refused address of the newest connection has its line.
    * @property {boolean} isWriteDue - An offer has changed in this turn of the event loop.
+   * @property {Map<string, { question: object, end: (settle: () => void) => void, resolve: (verdict: object | null) => void,
+   *   reject: (error: Error) => void }>} questions - The open ones, by id.
    */
   /** @type {Map<string, Pair>} */
   const proxies = new Map();
@@ -78,11 +91,16 @@ export function createProxyStores({ createReader, createWriter, log, debug, now,
   let isLeaving = false;
 
   function begin(proxyId) {
+    // The library would catch an error too, and write its message as it is.
+    const take = withFailureLogged({
+      name: `[tunnel] ${loggedProxyId(proxyId)}`,
+      handle: ({ facts }) => { changed(pair, facts); }
+    });
     /** @type {Pair} */
     const pair = {
-      id: proxyId, connections: new Map(), accepted: null, isRefusalLogged: false, isWriteDue: false,
+      id: proxyId, connections: new Map(), accepted: null, isRefusalLogged: false, isWriteDue: false, questions: new Map(),
       writer: createWriter({ type: "server.sync", log, now }),
-      reader: createReader({ type: "proxy.sync", log, now, onChange: (facts) => { changed(pair, facts); } })
+      reader: createReader({ type: "proxy.sync", log, now, onChange: (facts) => { take({ type: "proxy.sync", facts }); } })
     };
     pair.writer.set("leaving", isLeaving);
     proxies.set(proxyId, pair);
@@ -94,6 +112,48 @@ export function createProxyStores({ createReader, createWriter, log, debug, now,
   function changed(pair, facts) {
     if (facts.includes("endpoint")) takeEndpoint(pair, pair.reader.replica.getValue("endpoint"));
     if (facts.includes("answers")) giveAnswers(pair);
+    if (facts.includes("verdicts")) takeVerdicts(pair, pair.reader.replica.getValue("verdicts"));
+  }
+
+  const writeQuestions = ({ writer, questions }) =>
+    writer.set("questions", Object.fromEntries([...questions].map(([id, { question }]) => [id, question])));
+
+  function takeVerdicts({ questions }, verdicts) {
+    for (const [id, { end, resolve }] of [...questions]) {
+      if (Object.hasOwn(verdicts, id)) end(() => { resolve(verdicts[id]); });
+    }
+  }
+
+  /** Put a question to the proxy; it ends by its verdict, with the proxy's last tunnel or after its time. */
+  function ask(proxyId, mediaInfo) {
+    const pair = proxies.get(proxyId);
+    if (!pair || pair.connections.size === 0) return Promise.reject(notAsked("The proxy has no tunnel."));
+    const { questions } = pair;
+    if (questions.size >= MAX_OPEN) {
+      log(`[sync] question refused proxy=${shortProxyId(proxyId)} open=${questions.size} limit=${MAX_OPEN}`);
+      return Promise.reject(notAsked("The proxy has too many open questions.", true));
+    }
+    const question = Object.fromEntries(QUESTION_FIELDS.filter((name) => mediaInfo[name] !== undefined).map((name) => [name, mediaInfo[name]]));
+    if (bytesOf(JSON.stringify(question)) > MAX_SIGNAL_BYTES) return Promise.reject(notAsked("The question is too large."));
+    const id = randomUUID();
+    const { promise, resolve, reject } = Promise.withResolvers();
+    let timer = null;
+    const end = (settle) => {
+      clearTimeout(timer);
+      questions.delete(id);
+      writeQuestions(pair);
+      settle();
+    };
+    questions.set(id, { question, end, resolve, reject });
+    if (!writeQuestions(pair)) {
+      questions.delete(id);
+      return Promise.reject(notAsked("The question could not be written."));
+    }
+    timer = setTimeout(() => {
+      log(`[sync] question unanswered proxy=${shortProxyId(proxyId)} ms=${QUESTION_MS}`);
+      end(() => { reject(new Error("The proxy did not answer in time.")); });
+    }, QUESTION_MS);
+    return promise;
   }
 
   /** Give the pages the answers that stand in the store read now, if an open tunnel carries it. */
@@ -160,6 +220,9 @@ export function createProxyStores({ createReader, createWriter, log, debug, now,
     if (!pair?.connections.delete(connection)) return;
     pair.writer.detach(connection);
     pair.reader.disconnected(connection);
+    if (pair.connections.size === 0) {
+      for (const { end, reject } of [...pair.questions.values()]) end(() => { reject(new Error("The proxy's last tunnel closed.")); });
+    }
     dropWhenOver(pair);
   }
 
@@ -216,6 +279,24 @@ export function createProxyStores({ createReader, createWriter, log, debug, now,
 
     /** Of how many proxies there are stores. */
     count: () => proxies.size,
+
+    /** How many questions are open, of all proxies. */
+    questionCount: () => [...proxies.values()].reduce((sum, { questions }) => sum + questions.size, 0),
+
+    /**
+     * Ask a proxy whether it could sustain a file it is only told about.
+     *
+     * The description comes from the proxy that already probed the file, so nobody else adds the torrent, fetches a byte
+     * or runs ffmpeg: the answer is arithmetic against that host's own startup benchmarks. That is what makes it
+     * affordable to ask everyone.
+     *
+     * @param {string} proxyId
+     * @param {object} mediaInfo - Only `QUESTION_FIELDS` of it go to the proxy.
+     * @returns {Promise<{ copy: number[], transcode: number[] } | null>} The heights it could serve, or null when it
+     *   cannot say. Rejects when it was not asked (`isAsked` false, `isFull` when it has too many open questions), when
+     *   its last tunnel closes and when the time is over.
+     */
+    ask,
 
     /** What the proxy says now, or null before its first message and after a bad fact. */
     valuesOf: (proxyId) => proxies.get(proxyId)?.reader.replica?.getValues() ?? null,

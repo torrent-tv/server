@@ -128,9 +128,10 @@ const BAD_MESSAGES = [
   ["the old address", () => ({ type: "proxy-endpoint", endpoint: { externalIp: null, externalPort: 9090, protocol: "TCP" } }),
     "type=proxy-endpoint reason=type path=/type"],
   ["the old signal", () => ({ type: "signal", sessionId: "s1", signal: { type: "answer", sdp: "v=0" } }), "type=signal reason=type path=/type"],
-  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "can-serve-response", { requestId: "r", offer: null }),
+  ["the old answer to a question", () => ({ type: "can-serve-response", requestId: "r", offer: null }), "type=can-serve-response reason=type path=/type"],
+  ["the old answer to a question, sent as an event", () => eventFrom(PROXY, "can-serve-response", { requestId: "r", offer: null }),
     "type=courses.webauth.can-serve-response reason=type path=/type"],
-  ["a kind still in today's form with a specversion", () => ({ specversion: "1.0", type: "can-serve-response", requestId: "r", offer: null }),
+  ["the old answer to a question with a specversion", () => ({ specversion: "1.0", type: "can-serve-response", requestId: "r", offer: null }),
     "type=can-serve-response reason=type path=/type"],
   ["a proxy.sync of another proxy", () => eventFrom("/proxies/legacy-2", "proxy.sync", ["~a", 2, [0, 1]], { subject: randomUUID() }),
     "type=proxy.sync reason=source path=/source"],
@@ -198,16 +199,6 @@ test("a link.echo on a connection that was replaced does not change the round tr
   socket.receive(echo({ sentAt: Date.now() - 25 }));
   replaced.receive(echo({ sentAt: Date.now() - 7 }));
   assert.equal(tunnelServer.stateOf(ID).rttMs, 25);
-});
-
-test("an answer to a question, the kind still in today's form, is handled in it without a line", BOUND, async (t) => {
-  const { tunnelServer, connect, contractLines } = setup(t);
-  const socket = connect();
-  const answer = tunnelServer.requestCanServe(ID, {});
-  const offer = { copy: [720], transcode: [] };
-  socket.receive({ type: "can-serve-response", requestId: socket.sent.find(({ type }) => type === "can-serve-request").requestId, offer });
-  assert.deepEqual((await answer).offer, offer);
-  assert.deepEqual(contractLines(), []);
 });
 
 test("a proxy whose id has characters a URL escapes is known by its escaped id only", BOUND, (t) => {
@@ -313,12 +304,12 @@ test("the challenge and the probes of every connection have one sender, and anot
   assert.notEqual(sourceOfProbe(other), challenge.source);
 });
 
-test("the kind still in today's form is discarded without a line before the proof, and the proof registers the proxy", BOUND, (t) => {
+test("a message of the old form is dropped with one line before the proof, and the proof registers the proxy", { ...BOUND }, (t) => {
   const { tunnelServer, endpoints, connect, contractLines } = setup(t);
   const identity = makeIdentity();
   const socket = connect(identity.id);
   socket.receive({ type: "can-serve-response", requestId: "r1", offer: null });
-  assert.deepEqual(contractLines(), []);
+  assert.deepEqual(contractLines(), [`[contract] dropped type=can-serve-response reason=type path=/type from="${identity.id}"`]);
   assert.equal(tunnelServer.isConnected(identity.id), false);
   socket.receive(identity.proofFor(socket));
   assert.equal(tunnelServer.isConnected(identity.id), true);

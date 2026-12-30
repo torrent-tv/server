@@ -152,9 +152,9 @@ async function canServe(env, body) {
     tunnelServer: {
       isConnected: () => true,
       stateOf: (id) => ({ metrics: metricsOf(env, id), holds: [] }),
-      requestCanServe: async (id, mediaInfo) => {
+      ask: async (id, mediaInfo) => {
         const serves = mediaInfo.height === DESCRIBED.height ? env.describedFor : env.namedFor;
-        return { offer: { copy: serves.includes(id) ? [mediaInfo.height] : [], transcode: [] }, rttMs: 10 };
+        return { copy: serves.includes(id) ? [mediaInfo.height] : [], transcode: [] };
       }
     }
   });
@@ -218,7 +218,7 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
 }
 
 /** What a plan found a file to be; its height is not the one its name states. */
-const DESCRIBED = { height: 720 };
+const DESCRIBED = { width: 1280, height: 720 };
 
 /** What ends a flow here once it has shown which proxy it goes on with: the page is silent about an abort. */
 const stop = () => Object.assign(new Error("the test ends the flow here"), { name: "AbortError" });

@@ -5,33 +5,15 @@ import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { loggedProxyId } from "../utils/proxy-id.js";
 import { createProxyStores } from "./proxy-stores.js";
 import { closeSocket, createSender } from "./store-socket.js";
-import { createMessageHandling, isObject, isText, optional } from "./websocket-messages.js";
+import { withFailureLogged } from "./websocket-messages.js";
 
-const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
-
-/** The events a registered proxy sends; the contract checks them whole. */
+/** The events a registered proxy sends. */
 const TUNNEL_EVENTS = ["link.ping", "link.echo", "server.sync", "proxy.sync"];
 /**
  * The most bytes a tunnel may have queued when the server sends to it. Chosen: one message of the largest size may still
  * be on its way when the next one is made, and a proxy that has two of them waiting does not take them in time.
  */
 const MAX_QUEUED_BYTES = 2 * MAX_MESSAGE_BYTES;
-
-/**
- * The messages a proxy still sends in the form without `specversion`, with the
- * check of each field the server uses (`openspec/specs/websocket-messages`):
- * the contract has no schema for them.
- *
- * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
- */
-const TUNNEL_MESSAGES = new Map([
-  ["can-serve-response", [
-    ["requestId", ({ requestId }) => isText(requestId)],
-    ["offer", ({ offer }) => offer === null || optional(isObject)(offer)],
-    ["offer.copy", ({ offer }) => !offer || isNumbers(offer.copy)],
-    ["offer.transcode", ({ offer }) => !offer || isNumbers(offer.transcode)]
-  ]]
-]);
 
 /** Before the pages are known, and for a caller that has none. */
 const NO_PAGES = {
@@ -60,9 +42,7 @@ function isProxyOwnStop(code, reason) {
 }
 
 /**
- * Read a message of a proxy's tunnel. An event is then checked whole; of a kind
- * in the form without `specversion` only the type is known, and its fields are
- * checked by `TUNNEL_MESSAGES`.
+ * Read a message of a proxy's tunnel, which the contract checks whole.
  *
  * @param {Buffer | string} rawData
  * @param {string} proxyId - The proxy the tunnel belongs to, and so the only accepted sender.
@@ -70,7 +50,7 @@ function isProxyOwnStop(code, reason) {
  * @returns {ReturnType<typeof read>}
  */
 export function readFromProxy(rawData, proxyId, types) {
-  return read(rawData.toString(), { source: sourceOf("proxies", proxyId), types, legacy: [...TUNNEL_MESSAGES.keys()] });
+  return read(rawData.toString(), { source: sourceOf("proxies", proxyId), types });
 }
 
 /**
@@ -139,9 +119,9 @@ export function createTunnelDropLog(proxyId) {
  * @property {(proxyId: string) => ProxyState | null} stateOf
  *   What a proxy says about itself now (the fact `state` of its store), with
  *   the tunnel round trip last measured; `null` before it has said anything.
- * @property {(proxyId: string, mediaInfo: object, timeoutMs?: number) => Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>} requestCanServe
- *   Ask a proxy whether it could sustain a file it is only told about. Rejects
- *   when the time runs out or the connection it was asked on closes.
+ * @property {(proxyId: string, mediaInfo: object) => Promise<{ copy: number[], transcode: number[] } | null>} ask
+ *   Ask a proxy whether it could sustain a file it is only told about
+ *   (`proxy-stores.js`, `ask`).
  */
 
 /**
@@ -158,8 +138,7 @@ export function createTunnelDropLog(proxyId) {
  * Create the server-side WebSocket tunnel manager.
  *
  * Maintains one persistent WebSocket connection per proxy client, which
- * carries the stores of the proxy and this server (`proxy-stores.js`) and the
- * can-serve questions.
+ * carries the stores of the proxy and this server (`proxy-stores.js`).
  *
  * @returns {ProxyTunnelServer}
  */
@@ -206,26 +185,6 @@ export function createProxyTunnelServer() {
   const firstConnectionWaiters = new Set();
 
   /**
-   * @typedef {Object} PendingHealthRequest
-   * @property {(result: { offer: object | null, rttMs: number }) => void} resolve
-   * @property {(error: Error) => void} reject
-   * @property {number} sentAt - `Date.now()` at the time the request was sent.
-   * @property {import("ws").WebSocket} socket - The connection it was asked on; its close ends the request.
-   */
-
-  /**
-   * In-flight "could you serve this file" questions, by request id.
-   *
-   * Separate from the health ones because they answer a different question:
-   * health is about the machine, this is about the machine AND one file. A
-   * proxy can be idle and still unable to sustain a 4K HEVC source, and busy
-   * yet perfectly able to copy a 480p one.
-   *
-   * @type {Map<string, PendingHealthRequest>}
-   */
-  const pendingCanServeRequests = new Map();
-
-  /**
    * Called when a proxy has written an address that can be used.
    * Set from the outside (server.js) to trigger the dial-back probe.
    *
@@ -239,7 +198,7 @@ export function createProxyTunnelServer() {
   /** The measurement of the chosen bounds of the stores. */
   function noteStores() {
     const { sockets, offers } = pages.count();
-    console.debug(`[sync] stores proxies=${stores.count()} sockets=${sockets} questions=${pendingCanServeRequests.size} ` +
+    console.debug(`[sync] stores proxies=${stores.count()} sockets=${sockets} questions=${stores.questionCount()} ` +
       `offers=${offers} heap=${process.memoryUsage().heapUsed}`);
   }
 
@@ -258,12 +217,9 @@ export function createProxyTunnelServer() {
 
   /**
    * Process a single message received from a proxy, already checked by the
-   * contract or against `TUNNEL_MESSAGES`.
-   * Gives an event of a store to the stores and an answer to the pending request
-   * of its requestId.
-   * A replaced connection gives on messages until it has closed. Its stores and
-   * answers are taken: the stores are the proxy's and not the connection's, and
-   * a proxy answers on the connection a request came in on.
+   * contract.
+   * A replaced connection gives on messages until it has closed. Those of the
+   * stores are taken: they are the proxy's and not the connection's.
    * The round trip is that of the current connection (`proxy-pool`).
    *
    * @param {any} message
@@ -279,7 +235,7 @@ export function createProxyTunnelServer() {
       return;
     }
 
-    if (message.type !== "can-serve-response" && connections.get(proxyId) !== socket) return;
+    if (connections.get(proxyId) !== socket) return;
 
     // Keepalive ping from the proxy, answered with a probe the proxy echoes at
     // once: the echo measures the tunnel round trip on this server's own clock,
@@ -295,18 +251,6 @@ export function createProxyTunnelServer() {
       const { sentAt } = message.data;
       if (sentAt !== undefined && sentAt <= Date.now()) {
         roundTrips.set(proxyId, Date.now() - sentAt);
-      }
-      return;
-    }
-
-    // Answer to "could you sustain this file", asked of every proxy when the
-    // one a viewer landed on has refused it.
-    if (message.type === "can-serve-response") {
-      const pending = pendingCanServeRequests.get(message.requestId);
-      if (pending) {
-        pendingCanServeRequests.delete(message.requestId);
-        const offer = message.offer ? { copy: message.offer.copy, transcode: message.offer.transcode } : null;
-        pending.resolve({ offer, rttMs: Date.now() - pending.sentAt });
       }
     }
   }
@@ -354,29 +298,18 @@ export function createProxyTunnelServer() {
       };
       const dropLog = drops ?? createTunnelDropLog(proxyId);
       if (!drops) socket.on("close", () => dropLog.close());
-      const { take } = createMessageHandling({
+      const take = withFailureLogged({
         name: `[tunnel] ${loggedProxyId(proxyId)}`,
         handle: (message) => onMessage(message, proxyId, socket, connection, send)
       });
       socket.on("message", (rawData) => {
         const result = readFromProxy(rawData, proxyId, TUNNEL_EVENTS);
-        if (result.reason) {
-          dropLog.dropped(result);
-        } else if (result.event) {
-          take(result.event, []);
-        } else {
-          take(result.legacy, TUNNEL_MESSAGES.get(result.legacy.type));
-        }
+        if (result.event) take(result.event);
+        else dropLog.dropped(result);
       });
       stores.registered(proxyId, connection);
       socket.on("close", (code, reason) => {
         stores.closed(proxyId, connection);
-        for (const [requestId, pending] of pendingCanServeRequests) {
-          if (pending.socket === socket) {
-            pendingCanServeRequests.delete(requestId);
-            pending.reject(new Error("Proxy tunnel closed."));
-          }
-        }
         if (connections.get(proxyId) === socket) {
           connections.delete(proxyId);
           roundTrips.delete(proxyId);
@@ -492,43 +425,6 @@ export function createProxyTunnelServer() {
       return state ? { ...state, rttMs: roundTrips.get(proxyId) ?? null } : null;
     },
 
-    /**
-     * Ask a proxy whether it could sustain a file it is only told ABOUT.
-     *
-     * The description comes from the proxy that already probed the file, so
-     * nobody else adds the torrent, fetches a byte or runs ffmpeg: the answer
-     * is arithmetic against that host's own startup benchmarks and comes back
-     * in milliseconds. That is what makes it affordable to ask everyone.
-     *
-     * @param {string} proxyId
-     * @param {object} mediaInfo - Height, width, rate, bitrate, codec.
-     * @param {number} [timeoutMs]
-     * @returns {Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>}
-     */
-    requestCanServe(proxyId, mediaInfo, timeoutMs = 2_000) {
-      const socket = connections.get(proxyId);
-      if (!socket || socket.readyState !== 1 /* OPEN */) {
-        return Promise.reject(new Error("Proxy tunnel is not connected."));
-      }
-
-      const requestId = randomUUID();
-      const sentAt = Date.now();
-
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingCanServeRequests.delete(requestId);
-          reject(new Error("Capability request timed out."));
-        }, timeoutMs);
-
-        pendingCanServeRequests.set(requestId, {
-          resolve: (result) => { clearTimeout(timer); resolve(result); },
-          reject: (err) => { clearTimeout(timer); reject(err); },
-          sentAt,
-          socket
-        });
-
-        socket.send(JSON.stringify({ type: "can-serve-request", requestId, mediaInfo }));
-      });
-    }
+    ask: (proxyId, mediaInfo) => stores.ask(proxyId, mediaInfo)
   };
 }

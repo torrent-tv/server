@@ -4,8 +4,7 @@
  * handed on (`openspec/specs/websocket-messages`). The handover between two
  * instances (`instance-role.js`) holds its own tables. The page's signalling
  * socket (`page-stores.js`) and the proxy tunnel (`proxy-tunnel-server.js`)
- * read by the contract, and the tunnel has a table only for the kind the
- * contract has no schema for.
+ * read by the contract and share only what happens when a handler fails.
  */
 
 /** How much of an unknown type a log line holds (`openspec/specs/websocket-messages`). */
@@ -21,9 +20,6 @@ const LOGGED_TYPE_LENGTH = 64;
 
 /** @param {unknown} value */
 export const isText = (value) => typeof value === "string";
-
-/** @param {unknown} value */
-export const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * The same check for a field that may be absent.
@@ -64,19 +60,41 @@ function readMessage(rawData) {
 }
 
 /**
+ * A handler whose error ends with its message, so that no message ends the
+ * process. The first one that fails writes a line, later ones nothing.
+ *
+ * @param {object} options
+ * @param {string} options.name - How the log lines of this socket begin.
+ * @param {(message: any) => void} options.handle
+ * @returns {(message: { type: string }) => void}
+ */
+export function withFailureLogged({ name, handle }) {
+  let isLogged = false;
+  return (message) => {
+    try {
+      handle(message);
+    } catch (error) {
+      if (isLogged) return;
+      isLogged = true;
+      const reason = error instanceof Error ? error.message : String(error);
+      console.log(`${name}: message failed (${loggedType(message)}: ${JSON.stringify(reason)})`);
+    }
+  };
+}
+
+/**
  * How the messages of one socket end. `take` hands a message that passes the
- * checks to `handle`; any other is dropped whole, and an error of `handle` ends
- * with its message. The first message dropped and the first one failed each
- * write one line, later ones nothing.
+ * checks to `handle`; any other is dropped whole. The first message dropped
+ * writes one line, later ones nothing.
  *
  * @param {object} options
  * @param {string} options.name - How the log lines of this socket begin.
  * @param {(message: any) => void} options.handle
  * @returns {{ drop: (reason: string) => void, take: (message: { type: string }, checks: FieldCheck[]) => void }}
  */
-export function createMessageHandling({ name, handle }) {
+function createMessageHandling({ name, handle }) {
+  const give = withFailureLogged({ name, handle });
   let dropLogged = false;
-  let failureLogged = false;
 
   const drop = (reason) => {
     if (dropLogged) return;
@@ -85,20 +103,9 @@ export function createMessageHandling({ name, handle }) {
   };
 
   const take = (message, checks) => {
-    const type = loggedType(message);
     const field = wrongField(checks, message);
-    if (field !== null) {
-      drop(`${type}: ${field}`);
-      return;
-    }
-    try {
-      handle(message);
-    } catch (error) {
-      if (failureLogged) return;
-      failureLogged = true;
-      const reason = error instanceof Error ? error.message : String(error);
-      console.log(`${name}: message failed (${type}: ${JSON.stringify(reason)})`);
-    }
+    if (field === null) give(message);
+    else drop(`${loggedType(message)}: ${field}`);
   };
 
   return { drop, take };

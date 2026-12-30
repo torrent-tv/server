@@ -8,7 +8,6 @@
  */
 
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import test from "node:test";
 import Fastify from "fastify";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
@@ -19,26 +18,12 @@ import { handleApiProxyClientsRegisterPost } from "../routes/api/proxy-clients/r
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const BASE_URL = "http://192.168.1.7:9090";
 const MEDIA_INFO = { width: 1280, height: 720, fps: 25, bitrateKbps: 2000 };
-
-/** A fake proxy socket that answers a can-serve question as a proxy that can serve 720p. */
-function fakeSocket() {
-  const socket = new EventEmitter();
-  socket.readyState = 1;
-  socket.close = () => {};
-  socket.send = (data) => {
-    const message = JSON.parse(data);
-    if (message.type === "can-serve-request") {
-      queueMicrotask(() => socket.emit("message", Buffer.from(JSON.stringify({
-        type: "can-serve-response", requestId: message.requestId, offer: { copy: [720], transcode: [] }
-      })), false));
-    }
-  };
-  return socket;
-}
 
 /** The store, the tunnel server and the routes, and a way to open a legacy-id tunnel as a proxy would. */
 function setup(t) {
@@ -53,8 +38,9 @@ function setup(t) {
   app.post("/api/proxy-clients/register", async (req, reply) => handleApiProxyClientsRegisterPost(req, reply));
   t.after(() => app.close());
   const connect = (id, extraHeaders = {}) => {
-    const socket = fakeSocket();
+    const socket = tunnelSocket();
     handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": BASE_URL, ...extraHeaders } }, { tunnelServer, clientsStore, serverToken: "" });
+    new TunnelProxy({ id, verdict: { copy: [720], transcode: [] } }).joins(socket);
     return socket;
   };
   const ask = async (method, url, payload) => (await app.inject({ method, url, ...(payload ? { payload } : {}) })).json();
@@ -68,6 +54,7 @@ function fixClock(t) {
 
 /** Every answer of the proxy routes for the proxies connected now. */
 async function answersOf({ ask }) {
+  await settled();
   return {
     list: await ask("GET", "/api/proxy-clients"),
     health: await ask("GET", "/api/proxy-clients/health"),
@@ -150,6 +137,7 @@ test("chosen and every candidate of the choose answer carry no name", { ...BOUND
 test("each proxy of the can-serve answer carries no name", { ...BOUND }, async (t) => {
   const { connect, ask } = setup(t);
   connect("legacy-1", { "x-proxy-name": "Kitchen" });
+  await settled();
   const answer = await ask("POST", "/api/proxy-clients/can-serve", { mediaInfo: MEDIA_INFO });
   assert.equal(answer.asked, 1);
   assert.deepEqual(answer.clients.map(({ id }) => id), ["legacy-1"]);

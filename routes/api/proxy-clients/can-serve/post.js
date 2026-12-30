@@ -31,7 +31,9 @@
  *   current?: string, torrent?: { bodyBytes: number, values: number } }
  *
  * Answers `{ asked, clients: [{ id }] }`: the proxies that can serve the file.
- * What each offers and measured stays on this server.
+ * What each offers and measured stays on this server. Answers 400 without a
+ * numeric width and height, of which no proxy can say anything, and 503 when it
+ * could ask nobody and at least one proxy had as many open questions as it may.
  */
 
 import { isTorrentSize, refusesTorrent } from "../../../../services/proxy-choice.js";
@@ -45,8 +47,8 @@ import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
  */
 export async function handleApiProxyClientsCanServePost(req, reply, { clientsStore, tunnelServer }) {
   const mediaInfo = req.body?.mediaInfo;
-  if (!mediaInfo || typeof mediaInfo !== "object") {
-    return reply.code(400).send({ error: "mediaInfo is required." });
+  if (!Number.isFinite(mediaInfo?.width) || !Number.isFinite(mediaInfo?.height)) {
+    return reply.code(400).send({ error: "mediaInfo is required, with a numeric width and height." });
   }
   const torrent = req.body?.torrent ?? null;
   if (torrent !== null && !isTorrentSize(torrent)) {
@@ -74,22 +76,28 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
   const clients = await Promise.all(
     takers.map(async (client) => {
       try {
-        const { offer } = await tunnelServer.requestCanServe(client.id, mediaInfo);
-        const heights = [...(offer?.copy ?? []), ...(offer?.transcode ?? [])];
+        const verdict = await tunnelServer.ask(client.id, mediaInfo);
+        const heights = [...(verdict?.copy ?? []), ...(verdict?.transcode ?? [])];
         return {
           id: client.id,
+          isAsked: true,
           // Both lists empty is the same answer the refusing proxy gave about
           // itself: no height works here either.
           canServe: heights.length > 0
         };
-      } catch {
-        // A proxy that did not answer in time, or before its connection closed,
-        // is not a proxy to send a viewer to. Reported rather than dropped, so the browser can say how many
-        // were asked.
-        return { id: client.id, canServe: false };
+      } catch (error) {
+        // A proxy that did not answer in time, before its last tunnel closed, or
+        // that could not be asked is not a proxy to send a viewer to. Reported
+        // rather than dropped, so the browser can say how many were asked.
+        return { id: client.id, isAsked: error.isAsked !== false, isFull: error.isFull === true, canServe: false };
       }
     })
   );
+
+  // Nobody has said anything of the file, and a moment later somebody might.
+  if (clients.every((client) => !client.isAsked) && clients.some((client) => client.isFull)) {
+    return reply.code(503).send({ error: "Every proxy has too many open questions." });
+  }
 
   return reply.send({
     asked: clients.length,

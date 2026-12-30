@@ -241,21 +241,6 @@ when its tunnel is open.
 - **THEN** the id is also in the `clients` of `GET /api/proxy-clients` whenever the store holds
   a record of that proxy (a proxy without a record is connected and not listed)
 
-### Requirement: A question ends when its connection closes
-
-A can-serve question that is open when the connection it was asked on closes SHALL end at once without an answer, whether that
-connection was replaced or not: the proxy answers a question only on the connection it came in on. A question asked on another
-connection of the proxy SHALL stay open.
-
-#### Scenario: The earlier connection closes unanswered (AC-2.6)
-- **GIVEN** one question asked on the earlier connection and one on the newer
-- **WHEN** the earlier connection closes
-- **THEN** the first question ends without an answer at once, and the second stays open
-
-#### Scenario: The only connection closes (AC-2.6)
-- **WHEN** a proxy's connection closes with a question open
-- **THEN** the question ends without an answer at once
-
 ### Requirement: An answer about proxies carries only their contact data
 
 `chosen` and each entry of `candidates` of `POST /api/proxy-clients/choose`, and each entry of `clients` of
