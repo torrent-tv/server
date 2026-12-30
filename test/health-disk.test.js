@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { handleHealthGet } from "../routes/health/get.js";
+import { plainReply as reply } from "./fixtures/problem-answers.js";
 
-const reply = () => ({ status: 200, body: null, code(status) { this.status = status; return this; }, send(body) { this.body = body; return this; } });
 const running = { isShuttingDown: false };
 
 test("health states the free space of the cache filesystem and the cache reserve", async () => {
@@ -31,6 +31,6 @@ test("health states no disk without a cache directory or when the filesystem can
 
 test("health during shutdown still answers 503 without reading the disk", async () => {
   const answer = await handleHealthGet({}, reply(), { shutdownState: { isShuttingDown: true }, version: "1.2.3", diskDirectory: tmpdir() });
-  assert.equal(answer.status, 503);
+  assert.equal(answer.statusCode, 503);
   assert.equal(answer.body.disk, undefined);
 });

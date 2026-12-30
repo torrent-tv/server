@@ -12,6 +12,7 @@
  */
 
 import { fileOf } from "../../../../services/metadata/ContainerRecords.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /** Largest body, in bytes: what a container states, as `/api/metadata/identify` bounds it. */
 export const CONTAINER_BODY_LIMIT = 64 * 1024;
@@ -25,10 +26,10 @@ export const CONTAINER_BODY_LIMIT = 64 * 1024;
 export async function handleApiMetadataContainerPost(req, reply, { containerRecords }) {
   const body = req.body ?? {};
   const file = fileOf(body.source);
-  if (!file) return reply.code(400).send({ error: "source must be { infoHash: 40 or 64 hex digits, fileIndex }." });
+  if (!file) return replyProblem(reply, 400, { detail: "source must be { infoHash: 40 or 64 hex digits, fileIndex }." });
   const container = body.container;
   if (!container || typeof container !== "object" || Array.isArray(container)) {
-    return reply.code(400).send({ error: "container must be an object." });
+    return replyProblem(reply, 400, { detail: "container must be an object." });
   }
   await containerRecords.set(file, container);
   return reply.code(204).send();

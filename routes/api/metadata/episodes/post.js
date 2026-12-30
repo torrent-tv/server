@@ -15,6 +15,7 @@
  */
 
 import { LANGUAGE, signalOfRequest } from "../request-signal.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /** Most files in one season. */
 const MAX_SEASON_FILES = 1000;
@@ -68,22 +69,20 @@ function validFile(file) {
 export async function handleApiMetadataEpisodesPost(req, reply, { metadata }) {
   const body = req.body ?? {};
   if (!Number.isInteger(body.tmdbId) || body.tmdbId <= 0) {
-    return reply.code(400).send({ error: "tmdbId must be a positive integer." });
+    return replyProblem(reply, 400, { detail: "tmdbId must be a positive integer." });
   }
   if (!Number.isInteger(body.season) || body.season < 0 || body.season > 999) {
-    return reply.code(400).send({ error: "season must be an integer from 0 to 999." });
+    return replyProblem(reply, 400, { detail: "season must be an integer from 0 to 999." });
   }
   if (typeof body.language !== "string" || !LANGUAGE.test(body.language)) {
-    return reply.code(400).send({ error: "language must be a tag such as en-US." });
+    return replyProblem(reply, 400, { detail: "language must be a tag such as en-US." });
   }
   const files = Array.isArray(body.files) ? body.files : null;
   if (!files || files.length === 0 || files.length > MAX_SEASON_FILES) {
-    return reply
-      .code(413)
-      .send({ error: `files must hold 1 to ${MAX_SEASON_FILES} entries; the season is left unmatched.` });
+    return replyProblem(reply, 413, { detail: `files must hold 1 to ${MAX_SEASON_FILES} entries; the season is left unmatched.` });
   }
   if (!files.every(validFile) || new Set(files.map((file) => file.key)).size !== files.length) {
-    return reply.code(400).send({ error: "every file needs a unique key, episode numbers and valid optional fields." });
+    return replyProblem(reply, 400, { detail: "every file needs a unique key, episode numbers and valid optional fields." });
   }
   const started = Date.now();
   const answer = await metadata.episodes({

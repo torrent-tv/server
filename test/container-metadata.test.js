@@ -19,6 +19,7 @@ import { ContainerRecords, fileOf } from "../services/metadata/ContainerRecords.
 import { handleApiMetadataIdentifyPost } from "../routes/api/metadata/identify/post.js";
 import { handleApiMetadataContainerPost } from "../routes/api/metadata/container/post.js";
 import { artFor, containerEpisode, containerEvidence, playerArt, systemArtwork, workFor } from "../public/domain/media-info.js";
+import { plainReply } from "./fixtures/problem-answers.js";
 
 // The component starts one controller of its own when it is first loaded; it is
 // loaded here, over a document no check uses, so each check's controller is the only one listening.
@@ -98,19 +99,19 @@ test("the route keeps what a file states and gives it to the next request for th
   const seen = [];
   const metadata = { identify: async (request) => { seen.push(request); return { status: "not-found" }; } };
   const ask = async (body) => {
-    const reply = { raw: { once() {} }, code(status) { reply.status = status; return reply; }, send(payload) { reply.body = payload; return reply; } };
+    const reply = plainReply();
     await handleApiMetadataIdentifyPost({ body, id: "r" }, reply, { metadata, containerRecords: records });
     return reply;
   };
   const source = { infoHash: INFO_HASH, fileIndex: 1 };
   const first = await ask({ names: ["Avatar 1 - LostFilm.TV"], kindHint: null, language: "en-US", source, container: { seriesTitle: "Аватар", season: 1, episode: 1, episodeTitle: "Аанг" } });
-  assert.equal(first.status, undefined);
+  assert.equal(first.statusCode, 200);
   assert.equal(seen[0].container.episodeTitle, "Аанг");
   const second = await ask({ names: ["Avatar 1 - LostFilm.TV"], kindHint: null, language: "en-US", source });
   assert.equal(seen[1].container.episodeTitle, "Аанг", "the next viewer of the file is identified with what was kept");
   assert.equal(second.body.container.seriesTitle, "Аватар");
-  assert.equal((await ask({ names: ["x"], kindHint: null, language: "en-US", source: { infoHash: "nope", fileIndex: 1 } })).status, 400);
-  assert.equal((await ask({ names: ["x"], kindHint: null, language: "en-US", container: [] })).status, 400);
+  assert.equal((await ask({ names: ["x"], kindHint: null, language: "en-US", source: { infoHash: "nope", fileIndex: 1 } })).statusCode, 400);
+  assert.equal((await ask({ names: ["x"], kindHint: null, language: "en-US", container: [] })).statusCode, 400);
 });
 
 test("a direct record lookup accepts no release names", async () => {
@@ -320,14 +321,14 @@ test("a record that cannot be kept or read costs only the record", async () => {
 test("what a file states is kept even when the work was established without it", async () => {
   const records = new ContainerRecords({ cache: new MetadataCache({ budgetBytes: 1 << 20, maxEntryBytes: 1 << 14 }) });
   const ask = async (body) => {
-    const reply = { code(status) { reply.status = status; return reply; }, send(payload) { reply.body = payload; return reply; } };
+    const reply = plainReply();
     await handleApiMetadataContainerPost({ body }, reply, { containerRecords: records });
     return reply;
   };
-  assert.equal((await ask({ source: { infoHash: INFO_HASH, fileIndex: 0 }, container: { segmentTitle: "Mortal.Kombat.2021.BDRip-1080p" } })).status, 204);
+  assert.equal((await ask({ source: { infoHash: INFO_HASH, fileIndex: 0 }, container: { segmentTitle: "Mortal.Kombat.2021.BDRip-1080p" } })).statusCode, 204);
   assert.equal((await records.get({ infoHash: INFO_HASH, fileIndex: 0 })).segmentTitle, "Mortal.Kombat.2021.BDRip-1080p");
-  assert.equal((await ask({ container: { title: "A" } })).status, 400);
-  assert.equal((await ask({ source: { infoHash: INFO_HASH, fileIndex: 0 }, container: "x" })).status, 400);
+  assert.equal((await ask({ container: { title: "A" } })).statusCode, 400);
+  assert.equal((await ask({ source: { infoHash: INFO_HASH, fileIndex: 0 }, container: "x" })).statusCode, 400);
 });
 
 test("new container evidence re-identifies the work and keeps the source facts", async () => {

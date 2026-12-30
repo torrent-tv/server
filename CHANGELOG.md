@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.77.0
+
+### Minor Changes
+
+- When the site cannot answer a request, it says so in one standard way and does not show its inner details.
+
 ## 0.76.5
 
 ### Patch Changes

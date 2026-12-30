@@ -1,3 +1,5 @@
+import { replyProblem } from "../../utils/reply-problem.js";
+
 /**
  * Docker / Kubernetes readiness probe endpoint.
  * Returns 503 during graceful shutdown so the container is marked unhealthy
@@ -12,11 +14,7 @@
  */
 export async function handleHealthzGet(_req, reply, { shutdownState, version, role }) {
   if (shutdownState.isShuttingDown) {
-    return reply.code(503).send({
-      ok: false,
-      status: "shutting_down",
-      version
-    });
+    return replyProblem(reply, 503, { detail: "This server is shutting down.", ok: false, version });
   }
 
   return reply.send({

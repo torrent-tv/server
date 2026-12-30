@@ -9,13 +9,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import Fastify from "fastify";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
 
@@ -28,11 +28,10 @@ function setup(t) {
   t.mock.method(console, "log", () => {});
   const clientsStore = createProxyClientsStore();
   const tunnelServer = createProxyTunnelServer();
-  const app = Fastify();
+  const app = routeApp(t);
   app.get("/api/proxy-clients/health", async (req, reply) => handleApiProxyClientsHealthGet(req, reply, { clientsStore, tunnelServer }));
   app.post("/api/proxy-clients/choose", async (req, reply) => handleApiProxyClientsChoosePost(req, reply, { clientsStore, tunnelServer }));
   app.post("/api/proxy-clients/can-serve", async (req, reply) => handleApiProxyClientsCanServePost(req, reply, { clientsStore, tunnelServer }));
-  t.after(() => app.close());
   const connect = (id, extraHeaders = {}) => {
     const socket = tunnelSocket();
     handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": BASE_URL, ...extraHeaders } }, { tunnelServer, clientsStore, serverToken: "" });

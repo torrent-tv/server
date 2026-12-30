@@ -32,6 +32,7 @@ import { MAX_NAME_LENGTH } from "../../../../services/metadata/title.js";
 import { fileOf } from "../../../../services/metadata/ContainerRecords.js";
 import { readContainerFacts } from "../../../../services/metadata/ContainerMetadata.js";
 import { withProviderContext, providerOutcome } from "../../../../services/metadata/provider-diagnostics.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /** Most names one request may carry. */
 const MAX_NAMES = 24;
@@ -99,27 +100,27 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   const body = req.body ?? {};
   const record = recordIds(body.record);
   if (body.record != null && !record) {
-    return reply.code(400).send({ error: "record must be { type: tmdb | imdb | anilist, id, kind?: movie | tv }; a tmdb record needs its kind." });
+    return replyProblem(reply, 400, { detail: "record must be { type: tmdb | imdb | anilist, id, kind?: movie | tv }; a tmdb record needs its kind." });
   }
   if (body.hashIdentity !== undefined && typeof body.hashIdentity !== "boolean") {
-    return reply.code(400).send({ error: "hashIdentity must be a boolean." });
+    return replyProblem(reply, 400, { detail: "hashIdentity must be a boolean." });
   }
   if (body.hashIdentity === true && !record) {
-    return reply.code(400).send({ error: "hashIdentity requires a record ID." });
+    return replyProblem(reply, 400, { detail: "hashIdentity requires a record ID." });
   }
   const names = body.names === undefined && record ? [] : Array.isArray(body.names) ? body.names : null;
   if (!names || names.length > MAX_NAMES || (names.length === 0 && !record)) {
-    return reply.code(400).send({ error: `names must hold 1 to ${MAX_NAMES} strings unless record is supplied.` });
+    return replyProblem(reply, 400, { detail: `names must hold 1 to ${MAX_NAMES} strings unless record is supplied.` });
   }
   if (names.some((name) => typeof name !== "string" || name.length > MAX_NAME_LENGTH)) {
-    return reply.code(400).send({ error: `every name must be a string of at most ${MAX_NAME_LENGTH} characters.` });
+    return replyProblem(reply, 400, { detail: `every name must be a string of at most ${MAX_NAME_LENGTH} characters.` });
   }
   const kindHint = body.kindHint ?? null;
   if (kindHint !== null && kindHint !== "tv" && kindHint !== "movie") {
-    return reply.code(400).send({ error: "kindHint must be tv, movie or null." });
+    return replyProblem(reply, 400, { detail: "kindHint must be tv, movie or null." });
   }
   if (body.requireYear !== undefined && typeof body.requireYear !== "boolean") {
-    return reply.code(400).send({ error: "requireYear must be a boolean." });
+    return replyProblem(reply, 400, { detail: "requireYear must be a boolean." });
   }
   const evidence = body.episodeEvidence ?? null;
   if (
@@ -133,34 +134,34 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
       evidence.titles.every((title) => typeof title === "string" && title.length <= MAX_EVIDENCE_TITLE_LENGTH)
     )
   ) {
-    return reply.code(400).send({ error: `episodeEvidence must be { season, titles } with at most ${MAX_EVIDENCE_TITLES} titles.` });
+    return replyProblem(reply, 400, { detail: `episodeEvidence must be { season, titles } with at most ${MAX_EVIDENCE_TITLES} titles.` });
   }
   if (typeof body.language !== "string" || !LANGUAGE.test(body.language)) {
-    return reply.code(400).send({ error: "language must be a tag such as en-US." });
+    return replyProblem(reply, 400, { detail: "language must be a tag such as en-US." });
   }
   const subtitleEvidence = body.subtitleEvidence ?? null;
   if (subtitleEvidence !== null && !(Array.isArray(subtitleEvidence.titles) && subtitleEvidence.titles.length <= 4 &&
       subtitleEvidence.titles.every(title => typeof title === "string" && title.length <= 160) &&
       Array.isArray(subtitleEvidence.years) && subtitleEvidence.years.length <= 4 &&
       subtitleEvidence.years.every(year => Number.isInteger(year) && year >= 1888 && year <= 2100))) {
-    return reply.code(400).send({ error: "subtitleEvidence must contain at most four titles and years." });
+    return replyProblem(reply, 400, { detail: "subtitleEvidence must contain at most four titles and years." });
   }
   const category = body.category ?? null;
   if (category !== null && category !== "adult") {
-    return reply.code(400).send({ error: "category must be adult or null." });
+    return replyProblem(reply, 400, { detail: "category must be adult or null." });
   }
   const fingerprint = body.fingerprint ?? null;
   if (fingerprint !== null && !(typeof fingerprint?.hash === "string" && /^[0-9a-f]{16}$/u.test(fingerprint.hash) &&
       Number.isInteger(fingerprint.size) && fingerprint.size > 0)) {
-    return reply.code(400).send({ error: "fingerprint must be { hash: 16 hex digits, size: bytes }." });
+    return replyProblem(reply, 400, { detail: "fingerprint must be { hash: 16 hex digits, size: bytes }." });
   }
   const statedContainer = body.container ?? null;
   if (statedContainer !== null && (typeof statedContainer !== "object" || Array.isArray(statedContainer))) {
-    return reply.code(400).send({ error: "container must be an object or null." });
+    return replyProblem(reply, 400, { detail: "container must be an object or null." });
   }
   const file = fileOf(body.source);
   if (body.source != null && !file) {
-    return reply.code(400).send({ error: "source must be { infoHash: 40 or 64 hex digits, fileIndex }." });
+    return replyProblem(reply, 400, { detail: "source must be { infoHash: 40 or 64 hex digits, fileIndex }." });
   }
   let container = statedContainer;
   if (file && containerRecords) {
@@ -170,21 +171,21 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   const started = Date.now();
   const durationSeconds = body.durationSeconds ?? null;
   if (durationSeconds !== null && !(typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0 && durationSeconds <= 86_400)) {
-    return reply.code(400).send({ error: "durationSeconds must be a positive number of at most 86400 seconds." });
+    return replyProblem(reply, 400, { detail: "durationSeconds must be a positive number of at most 86400 seconds." });
   }
   const torrentCreatedAt = body.torrentCreatedAt ?? null;
   if (torrentCreatedAt !== null && !(Number.isInteger(torrentCreatedAt) && torrentCreatedAt > 0 && torrentCreatedAt <= 4_102_444_800)) {
-    return reply.code(400).send({ error: "torrentCreatedAt must be the torrent's creation date in whole seconds since 1970." });
+    return replyProblem(reply, 400, { detail: "torrentCreatedAt must be the torrent's creation date in whole seconds since 1970." });
   }
   const episodeNumbers = body.episodeNumbers ?? [];
   if (!(Array.isArray(episodeNumbers) && episodeNumbers.length <= MAX_EPISODE_NUMBERS &&
       episodeNumbers.every((one) => (one?.season === null || (Number.isInteger(one?.season) && one.season >= 0 && one.season <= 999)) &&
         Number.isInteger(one?.episode) && one.episode >= 1 && one.episode <= 9999))) {
-    return reply.code(400).send({ error: `episodeNumbers must hold at most ${MAX_EPISODE_NUMBERS} { season, episode } pairs.` });
+    return replyProblem(reply, 400, { detail: `episodeNumbers must hold at most ${MAX_EPISODE_NUMBERS} { season, episode } pairs.` });
   }
   const audioLanguages = body.audioLanguages ?? [];
   if (!(Array.isArray(audioLanguages) && audioLanguages.length <= 16 && audioLanguages.every((code) => typeof code === "string" && /^[a-z]{2,3}$/u.test(code)))) {
-    return reply.code(400).send({ error: "audioLanguages must hold at most 16 ISO 639 codes." });
+    return replyProblem(reply, 400, { detail: "audioLanguages must hold at most 16 ISO 639 codes." });
   }
   let answer = await withProviderContext(req, () => metadata.identify({
     names: names.map((name) => name.trim()).filter((name) => name.length > 0),

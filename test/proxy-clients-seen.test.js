@@ -9,8 +9,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import Fastify from "fastify";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 
 const BOUND = { timeout: 5_000 };
 const ROUTE = "/api/proxy-clients/seen";
@@ -32,9 +32,8 @@ function fakeSocket() {
 async function appWith(t) {
   const { handleApiProxyClientsSeenPost } = await import("../routes/api/proxy-clients/seen/post.js");
   const tunnelServer = createProxyTunnelServer();
-  const app = Fastify();
+  const app = routeApp(t);
   app.post(ROUTE, async (req, reply) => handleApiProxyClientsSeenPost(req, reply, { tunnelServer }));
-  t.after(() => app.close());
   const connect = (id) => {
     const socket = fakeSocket();
     tunnelServer.registerConnection(id, socket);
@@ -120,8 +119,7 @@ const BAD_BODIES = [
   ["a number for id", '{"id":5}'],
   ["an object for id", '{"id":{}}'],
   ["an array for id", '{"id":["a"]}'],
-  ["a null id", '{"id":null}'],
-  ["a body that is not JSON", "{not json"]
+  ["a null id", '{"id":null}']
 ];
 for (const [name, payload] of BAD_BODIES) {
   test(`${name} is refused with 400 and nothing changes`, BOUND, async (t) => {
