@@ -830,9 +830,15 @@ export class TorrentSession {
     this.writeSoundtrack(audioTrackIndex, transcodeAudio);
     let attempt = 0;
     let response = null, allocation, retry;
+    const recordAllocationRefusal = canRetry => {
+      const refused = allocation?.edge("end", { outcome: "refused", reason: canRetry ? "retryable-response" : "terminal-response" });
+      if (refused && !canRetry) allocation.cut("terminal", { request: allocation.request });
+      return refused;
+    };
     while (true) {
       this.abortController.signal.throwIfAborted();
       await this.#viewing?.whenAnswered(this.abortController.signal);
+      allocation = undefined;
       const recorder = waitTrace.delivery;
       const captured = recorder?.capture();
       const adopted = this.#viewing && recorder?.op("B4.alloc", "allocation-seek", captured);
@@ -917,7 +923,7 @@ export class TorrentSession {
         // JSON has still answered.
       }
       if (unavailable) {
-        allocation?.edge("end", { outcome: "refused", reason: "terminal-response" });
+        recordAllocationRefusal(false);
         throw unavailable;
       }
 
@@ -925,16 +931,16 @@ export class TorrentSession {
         response.status === 500 && /HLS playlist is still warming up/i.test(details);
       if (isWarmupError && !terminal) {
         attempt += 1;
-        const refused = allocation?.edge("end", { outcome: "refused", reason: "retryable-response" });
+        const refused = recordAllocationRefusal(true);
         retry = await delay(nextAskMs(null, attempt), this.abortController.signal,
           retryTimer("SessionRetry", "retryable-response", refused));
         continue;
       }
 
-      allocation?.edge("end", { outcome: "refused", reason: "terminal-response" });
       const suffix = details ? `: ${details}` : "";
       const refusal = new Error(`Transcode session request failed (${response.status})${suffix}`);
       refusal.canRetry = !terminal && response.status === 503;
+      recordAllocationRefusal(refusal.canRetry);
       throw refusal;
     }
 
