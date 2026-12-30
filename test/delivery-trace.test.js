@@ -9,6 +9,7 @@ import { VIEWER_ID } from "../public/domain/viewer-id.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
 import { delivery, globals, openViewing, references, settled, witnessed } from "./fixtures/delivery-observation.js";
+import { PROBLEM_TYPE, problemOf } from "./fixtures/problems.js";
 
 const BOUND = { timeout: 4_000 };
 const SOURCE = "fixture-source";
@@ -18,7 +19,7 @@ const PLAYLIST = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nsegment.m4s\n#EX
 const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AVERAGE-BANDWIDTH=900,RESOLUTION=640x360\nlevel.m3u8\n';
 const MP4 = () => Uint8Array.of(0, 0, 0, 8, 102, 114, 101, 101);
 const reply = (status, value, after) => new Response(typeof value === "object" ? JSON.stringify(value) : value, {
-  status, headers: after ? { "retry-after": String(after) } : {}
+  status, headers: { ...(status >= 400 && { "content-type": PROBLEM_TYPE }), ...(after && { "retry-after": String(after) }) }
 });
 
 test("allocation uses the adopted seek at dispatch and consumes the newer place without another POST", { ...BOUND }, async t => {
@@ -96,7 +97,7 @@ test("allocation uses the adopted seek at dispatch and consumes the newer place 
 });
 
 for (const [status, payload, after, expectedReason] of [
-  [202, {}, 1, "producer-pending"], [503, { retryable: true }, 1, "retryable-response"],
+  [202, {}, 1, "producer-pending"], [503, problemOf(503, null, { canRetry: true }), 1, "retryable-response"],
   [200, "#EXTM3U\n", null, "incomplete-playlist"]
 ]) {
   test(`a ${status} playlist retry wakes only when the host actually runs its callback`, { ...BOUND }, async t => {
@@ -311,47 +312,6 @@ test("a captured report neither dispatches an HTTP request nor claims replica ad
     assert.equal(trace.edges("C2", "report-adopted").length, 0, "local set is not a remote ack");
   });
 
-test("session allocation warmup retries only after its actual timer, retaining the original input", { ...BOUND }, async t => {
-  const trace = delivery(t, { installTimers: true });
-  t.mock.method(console, "debug", () => {});
-  const allocations = [];
-  const transport = new ProxyTransport({ baseUrl: "http://proxy.invalid/", fetchFn: async (path, options) => {
-    if (path !== ALLOCATE) {
-      assert.equal(path, PLAYLIST_PATH);
-      return reply(200, PLAYLIST);
-    }
-    allocations.push({ at: trace.host.now(), context: JSON.parse(new Headers(options.headers).get("x-ttv-actual-context")) });
-    return allocations.length === 1 ? reply(500, { error: "HLS playlist is still warming up" }) : reply(200, { playlistPath: PLAYLIST_PATH });
-  } });
-  const session = new TorrentSession(() => {});
-  const run = session.tryCreateTranscodeSession(transport, SOURCE, 1, null);
-  void run.catch(() => {});
-  await settled();
-  assert.deepEqual(allocations.map(e => e.at), [10]);
-  assert.ok([...trace.pending.values()].some(e => e.due === 760));
-  trace.at(760);
-  await settled();
-  assert.equal(allocations.length, 1);
-  const due = trace.records.slice();
-  trace.at(777);
-  trace.run(750);
-  assert.equal((await run).playlistUrl, transport.url(PLAYLIST_PATH));
-  assert.deepEqual(allocations.map(e => e.at), [10, 777]);
-  assert.notEqual(allocations[0].context.request, allocations[1].context.request);
-  assert.equal(allocations[0].context.action, allocations[1].context.action);
-
-  const arm = witnessed(due, e => e.event === "delivery-edge" && e.row === "SessionRetry" && e.kind === "retry-timer" && e.phase === "queue",
-    "the actual warmup response arms a session allocation retry, not a playlist poll");
-  assert.equal(arm.dueAt, 760);
-  assert.ok(trace.edges("B1").some(e => e.request === allocations[0].context.request && e.outcome !== "success" &&
-    e.sequence < arm.sequence && references(arm.predecessor, e)), "a session retry cites the actual refused allocation");
-  assert.ok(!due.some(e => e.row === "SessionRetry" && e.phase === "release"));
-  const wake = witnessed(trace.edges("SessionRetry", "retry-timer"), e => e.phase === "release" && e.op === arm.op && e.at === 777,
-    "the session timer fires at the actual host callback");
-  assert.ok(trace.edges("SessionRetry", "retry-dispatch").some(e => references(e.predecessor, wake) && e.request === allocations[1].context.request));
-  assert.ok(trace.tape("delivery-cut").some(e => e.kind === "allocation-ready" && e.originAt === 6));
-});
-
 function terminalAllocationFixture(t, fetchReply) {
   const trace = delivery(t, { installTimers: true });
   t.mock.method(console, "debug", () => {});
@@ -399,9 +359,9 @@ function assertTerminalAllocation({ trace, action, requests }, at) {
 
 for (const [outcome, ErrorType] of [["no-capacity", NoCapacityError], ["output-unavailable", OutputUnavailableError]]) {
   test(`a ${outcome} answer marks the exact allocation terminal without changing its rejection`,
-    { ...BOUND }, async t => {
+    BOUND, async t => {
       const held = Promise.withResolvers();
-      const fixture = terminalAllocationFixture(t, n => n === 1 ? reply(409, { outcome }) : held.promise);
+      const fixture = terminalAllocationFixture(t, n => n === 1 ? reply(409, problemOf(409, outcome)) : held.promise);
       const { trace, requests, allocate } = fixture;
       const beforeOff = trace.records.slice();
       waitTrace.enabled = false;
@@ -415,15 +375,15 @@ for (const [outcome, ErrorType] of [["no-capacity", NoCapacityError], ["output-u
       assert.deepEqual(requests[0].data, requests[1].data, "tracing does not change the allocation body");
       assert.ok(!trace.tape("delivery-cut").some(e => e.kind === "terminal"), "a pending reply has no terminal witness");
       trace.at(40);
-      held.resolve(reply(409, { outcome }));
+      held.resolve(reply(409, problemOf(409, outcome)));
       await rejected;
       assertTerminalAllocation(fixture, 40);
     });
 }
 
 test("a generic 503 allocation marks terminal only when the actual answer forbids another try",
-  { ...BOUND }, async t => {
-    const fixture = terminalAllocationFixture(t, n => reply(503, n === 1 ? { retryable: true } : { retryable: false }));
+  BOUND, async t => {
+    const fixture = terminalAllocationFixture(t, n => reply(503, problemOf(503, null, { canRetry: n === 1 })));
     const { trace, requests, allocate } = fixture;
     await assert.rejects(allocate(), error => error.message === "Transcode session request failed (503)" && error.canRetry === true);
     assert.equal(requests.length, 1);
@@ -435,22 +395,20 @@ test("a generic 503 allocation marks terminal only when the actual answer forbid
     assertTerminalAllocation(fixture, 50);
   });
 
-test("the warmup callback's final rejection marks its new exact allocation, not the warming attempt",
-  { ...BOUND }, async t => {
-    const fixture = terminalAllocationFixture(t, n => n === 1 ? reply(500, { error: "HLS playlist is still warming up" }) :
-      reply(500, { error: "refused fixture" }));
+test("a 500 allocation is terminal at once, whatever its text says",
+  BOUND, async t => {
+    const text = "HLS playlist is still warming up";
+    const fixture = terminalAllocationFixture(t, () => reply(500, { ...problemOf(500, null, { detail: text }), error: text }));
     const { trace, requests, allocate } = fixture;
-    const rejected = assert.rejects(allocate(), error => error.message === "Transcode session request failed (500): refused fixture" &&
-      error.canRetry === false);
+    // A start that asks again waits for a timer, and is seen here as one that has not ended.
+    let failure = null;
+    allocate().catch(error => { failure = error; });
     await settled();
+    assert.equal(failure?.message, `Transcode session request failed (500): ${text}`);
+    assert.equal(failure.canRetry, false);
     assert.equal(requests.length, 1);
-    assert.ok(!trace.tape("delivery-cut").some(e => e.kind === "terminal"), "the warming response only queues the retry");
-    trace.at(770);
-    trace.run(750);
-    await rejected;
-    assert.equal(requests.length, 2);
-    assert.notEqual(requests[0].context.request, requests[1].context.request);
-    assertTerminalAllocation(fixture, 770);
+    assert.equal(trace.pending.size, 0);
+    assertTerminalAllocation(fixture, 20);
   });
 
 test("aborting a loader while its current seek waits closes the intent without inventing a wire dispatch",

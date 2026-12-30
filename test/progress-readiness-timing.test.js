@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { TorrentSession } from "../public/domain/torrent-session.js";
 import { FrameForecastEvidence } from "../public/domain/frame-forecast-evidence.js";
+import { problemResponse } from "./fixtures/problems.js";
 
 // The timing a progress answer carries for the readiness observation (torrent-tv/meta#261): the request's two moments on
 // the page's clock, its time at the proxy, and the age bounds of the stated delay. The production `TorrentSession` asks a
@@ -364,7 +365,7 @@ test("a 409 to a request of an attempt since replaced, under the same seek, is n
   const session = sessionOver(() => scope);
   session.activeProgressPoll = { progressUrl, fetchFn: async () => {
     scope = { ...SCOPE, playbackEpoch: 2 };
-    return { ok: false, status: 409, json: async () => ({}) };
+    return problemResponse(409);
   } };
   assert.equal(await session.fetchActiveTranscodeProgress(), null);
   assert.equal(warned.mock.callCount(), 0);

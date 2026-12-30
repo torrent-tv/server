@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { APP_EVENTS } from "../public/shared/events.js";
+import { problemAnswer } from "./fixtures/problems.js";
 import { PROXY_ID, ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -73,7 +74,7 @@ for (const [when, refused] of [
   ["a proxy had no memory for the torrent", /^POST \/api\/sources$/],
   ["a proxy had no memory to convert the film", /^POST \/api\/transcode-sessions$/]
 ]) {
-  test(`when the server is full after ${when}, the viewer reads that the server is full`, { ...BOUND }, async (t) => {
+  test(`when the server is full after ${when}, the viewer reads that the server is full`, BOUND, async (t) => {
     const first = new ProxyProcess();
     const page = await ViewingPage.load(t, first, { pool: [first, new ProxyProcess({ id: "second-proxy" })] });
     // The plan says what another proxy judges the film by, so that the page can ask which one may serve it.
@@ -83,7 +84,7 @@ for (const [when, refused] of [
       mediaInfoForOffer: { container: "matroska" } }) }));
     first.answerWith(refused, () => {
       page.network.isServerFull = true;
-      return { status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) };
+      return problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null });
     });
     await page.open();
     await page.until(() => page.errors.length > 0, "the error screen");

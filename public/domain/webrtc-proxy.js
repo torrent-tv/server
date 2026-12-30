@@ -382,6 +382,11 @@ export class WebRtcProxy {
     return Object.assign(new Error("Proxy connection lost."), { code: "TRANSPORT_LOST" });
   }
 
+  /** What a request or a ping over a connection that is no longer open rejects with. */
+  static #notOpenError() {
+    return Object.assign(new Error("Data channel is not open."), { code: "TRANSPORT_LOST" });
+  }
+
   /**
    * @param {string} proxyId
    * @param {number | null} [proxyLocalPort] - HTTP port of the proxy's LAN
@@ -1490,12 +1495,12 @@ export class WebRtcProxy {
     const demand = options.demand ?? null;
     if (demand) demand.link = isMedia ? "media" : "control";
     if (!this.isOpen) {
-      return Promise.reject(new Error("Data channel is not open."));
+      return Promise.reject(WebRtcProxy.#notOpenError());
     }
     if (!isMedia && this.#controlLink) {
       await this.#waitForControl(signal).catch(error => { throw this.#lostFired && !signal?.aborted ? WebRtcProxy.#lostError() : error; });
     }
-    if (!this.isOpen) throw new Error("Data channel is not open.");
+    if (!this.isOpen) throw WebRtcProxy.#notOpenError();
     const channel = isMedia ? this.#channel : this.#controlChannelFor();
 
     // Keep settlement available if channel.send() throws.
@@ -1718,14 +1723,14 @@ export class WebRtcProxy {
     const opening = this.#observeOpening("A2.3");
     const endTrace = waitTrace.open("A2.3.ping", {}, this.#traceContext);
     if (!this.isOpen) {
-      const error = new Error("Data channel is not open.");
+      const error = WebRtcProxy.#notOpenError();
       endTrace({ outcome: "error", error: error.message });
       opening?.end("failed", "liveness-failed");
       throw error;
     }
     try {
       if (this.#controlLink) await this.#waitForControl();
-      if (!this.isOpen) throw new Error("Data channel is not open.");
+      if (!this.isOpen) throw WebRtcProxy.#notOpenError();
       const channel = this.#controlChannelFor();
 
     const { id, text } = write("link.ping", SOURCE, {});

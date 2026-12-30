@@ -270,7 +270,17 @@ function hlsClass(page) {
       this.#position = this.media.currentTime;
       this.#next();
     };
+    /**
+     * As hls.js 1.7.5 does (`loadSource`, `onManifestLoading`): a film asked for again is unknown until its playlist is there. Its
+     * levels and its place are dropped, and a media source that held media is made anew, which empties the element.
+     */
     loadSource(url) {
+      this.stopLoad();
+      if (this.media.ranges.length > 0) this.recoverMediaError();
+      this.levels = [];
+      this.currentLevel = -1;
+      this.#hasStarted = false;
+      this.#lastCurrentTime = 0;
       this.url = url;
       this.#ask({ url, type: "manifest", responseType: "text" }, () => {
         this.levels = page.heights.map((height) => ({ height, bitrate: 1e6, details: { fragments: [], totalduration: page.durationSeconds } }));
@@ -374,9 +384,19 @@ function hlsClass(page) {
       };
       loader.load(context, {}, {
         onSuccess: () => { if (end()) onSuccess(); },
-        onError: () => { end(); },
+        onError: (_error, _context, networkDetails) => { if (end() && (networkDetails?.waitingTransport || context.type === "manifest")) this.#failFor(context, networkDetails); },
         onTimeout: () => { end(); }
       });
+    }
+    /**
+     * A request without a connection, or a refused first playlist: the page's own error controller decides before anyone hears of the
+     * error, as in hls.js. The first playlist is not asked for again by hls.js 1.7.5: its error is fatal at once and has no action.
+     */
+    #failFor({ type, frag }, networkDetails) {
+      const data = { type: Hls.ErrorTypes.NETWORK_ERROR, details: frag ? "fragLoadError" : `${type}LoadError`, frag, networkDetails,
+        ...(type === "manifest" ? { fatal: true } : { fatal: false, errorAction: { action: 2 } }) };
+      this.config.errorController.prototype.onErrorOut.call({ hls: this }, Hls.Events.ERROR, data);
+      this.emit(Hls.Events.ERROR, data);
     }
   };
 }

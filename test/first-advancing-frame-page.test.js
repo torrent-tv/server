@@ -5,6 +5,7 @@ import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS
 import { WaitingModel } from "../public/domain/waiting-model.js";
 import { forecastFirstAdvancingFrame } from "../public/domain/first-advancing-frame.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
+import { problemResponse } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -291,6 +292,7 @@ async function loadingOver(p, edge = {}) {
       getBufferedRanges: () => ranges,
       wasOwnMove: () => edge.ownMove ?? null,
       isActive: () => true,
+      hasManifest: () => true,
       audioTracks: () => [{ index: 0 }, { index: 1 }],
       switchAudioTrack: index => { edge.requestedAudio = index; return true; },
       currentAudioTrack: () => edge.appliedAudio ?? 0,
@@ -1571,7 +1573,7 @@ test("actual evidence binds a real transport request to its current viewer actio
       isOpen: true, fetch: async (path, options) => {
         headers.push(new Headers(options.headers));
         if (path.includes("/files?")) return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true }], items: [{ fileIndex: 0 }] }) };
-        return { ok: false, status: 503 };
+        return problemResponse(503);
       }
     });
     waitTrace.begin("torrent-file", 80);

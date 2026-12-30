@@ -32,15 +32,20 @@ class LevelController {
 const stopped = { state: "STOPPED", frag: { sn: 4, stats: { loading: { start: 900 } } } };
 
 async function playerWithInstance(t) {
-  const previous = { Hls: globalThis.Hls, document: globalThis.document };
-  t.after(() => { globalThis.Hls = previous.Hls; globalThis.document = previous.document; });
+  const previous = { Hls: globalThis.Hls, document: globalThis.document, window: globalThis.window };
+  t.after(() => { Object.assign(globalThis, previous); });
+  globalThis.window = { getComputedStyle: () => ({ display: "block", visibility: "visible" }) };
   globalThis.document = new Proxy({}, { get: () => () => false });
   globalThis.Hls = fakeHlsClass({ levelController: new LevelController(), maxBufferLength: 30, inFlightFragments: { main: stopped, audio: stopped } });
-  const video = { addEventListener() {}, removeEventListener() {}, pause() {}, load() {}, removeAttribute() {} };
+  const video = { addEventListener() {}, removeEventListener() {}, pause() {}, load() {}, removeAttribute() {},
+    getBoundingClientRect: () => ({ width: 1280, height: 720 }) };
   const player = createHlsPlayer(() => {});
-  player.play(video, "/playlist.m3u8", {}).catch(() => {});
+  // The start waits for a manifest that never comes, and ends when the test clears the player.
+  let failure = null;
+  player.play(video, "/playlist.m3u8", {}).catch((error) => { failure = error; });
   await new Promise((resolve) => setImmediate(resolve));
   t.after(() => player.clear());
+  assert.equal(failure, null, "the start is under way");
   return player;
 }
 

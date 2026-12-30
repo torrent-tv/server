@@ -184,6 +184,161 @@ test("a request that waits for a control connection fails as a loss when the med
   await refused;
 });
 
+for (const [name, ask] of [["a request", proxy => proxy.fetch("/healthz")], ["a ping", proxy => proxy.ping()]]) {
+  test(`${name} over a media channel that is closing fails with the code of a lost connection`, { timeout: 5_000 }, async t => {
+    const { proxy, media, control } = await connect(t);
+    media.readyState = "closing";
+    await assert.rejects(ask(proxy), { code: "TRANSPORT_LOST" });
+    assert.deepEqual(control.requests, []);
+  });
+
+  test(`${name} whose media channel is closing when its wait for a control connection ends fails with that code too`, { timeout: 5_000 },
+    async t => {
+      const { proxy, peers, media, control } = await connect(t);
+      t.mock.method(console, "warn", () => {});
+      control.close();
+      await flush();
+      const refused = held(assert.rejects(ask(proxy), { code: "TRANSPORT_LOST" }));
+      media.readyState = "closing";
+      const replacement = peers[2].channels[0];
+      replacement.open();
+      await refused;
+      assert.deepEqual(replacement.requests, []);
+    });
+}
+
+const REFUSALS = [
+  ["ended by the server", socket => { socket.drops(1008, "attempt over"); }, undefined],
+  ["refused by a proxy without a place", socket => { socket.drops(1013, "proxy full"); }, "PROXY_FULL"],
+  ["refused by a full server", socket => { socket.drops(1013, "server full"); }, "SERVER_FULL"],
+  ["answered by two processes of the proxy", async socket => {
+    socket.answers("the answer of the process before");
+    await settled();
+    socket.answers("the answer of the process after");
+  }, undefined]
+];
+
+for (const [how, refuse, code] of REFUSALS) {
+  test(`a first control connection ${how} fails the connect with its own code`, { timeout: 5_000 }, async t => {
+    t.mock.method(console, "warn", () => {});
+    const { proxy, peers, sockets } = setup(t);
+    const failed = held(proxy.connect().then(() => assert.fail("the page connected"), error => error));
+    await settled();
+    sockets[0].answers("media-answer");
+    await settled();
+    peers[0].connected();
+    peers[0].channels.find(channel => channel.label === "proxy").open();
+    await refuse(sockets[1]);
+    assert.equal((await failed).code, code);
+  });
+
+  test(`a request that waits for a rebuilt control connection ${how} fails with the code of a lost connection`, { timeout: 5_000 }, async t => {
+    t.mock.method(console, "warn", () => {});
+    const { proxy, sockets, media, control } = await connect(t);
+    control.close();
+    await settled();
+    const refused = held(assert.rejects(proxy.fetch("/healthz"), { code: "TRANSPORT_LOST" }));
+    await refuse(sockets[2]);
+    await refused;
+    assert.equal(media.readyState, "open");
+  });
+}
+
+for (const [how, end] of [
+  ["closes", peer => { peer.channels[0].close(); }],
+  ["fails on its channel", peer => { peer.channels[0].dispatchEvent(new Event("error")); }],
+  ["loses its peer", peer => {
+    peer.connectionState = "failed";
+    peer.dispatchEvent(new Event("connectionstatechange"));
+  }],
+  ["closes with its peer", peer => {
+    peer.connectionState = "closed";
+    peer.dispatchEvent(new Event("connectionstatechange"));
+  }],
+  ["runs out of time", (_peer, t) => { t.mock.timers.tick(30_000); }]
+]) {
+  test(`a request that waits for a rebuilt control connection that ${how} fails with the code of a lost connection`, { timeout: 5_000 },
+    async t => {
+      t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+      t.mock.method(console, "warn", () => {});
+      const { proxy, peers, media, control } = await connect(t);
+      control.close();
+      await flush();
+      const refused = held(assert.rejects(proxy.fetch("/healthz"), { code: "TRANSPORT_LOST" }));
+      await flush();
+      end(peers[2], t);
+      await refused;
+      assert.equal(media.readyState, "open");
+    });
+}
+
+/** What the browser may refuse while a control connection is made: `(error, spared)`, the first `spared` of them it makes. */
+const MAKING = [
+  ["the peer connection", (error, spared) => {
+    const Peer = globalThis.RTCPeerConnection;
+    globalThis.RTCPeerConnection = class extends Peer {
+      constructor() {
+        if (spared-- <= 0) throw error;
+        super();
+      }
+    };
+  }],
+  ["the channel", error => {
+    const Peer = globalThis.RTCPeerConnection;
+    globalThis.RTCPeerConnection = class extends Peer {
+      createDataChannel(label, options) {
+        if (label === "proxy-control") throw error;
+        return super.createDataChannel(label, options);
+      }
+    };
+  }],
+  ["the signalling", (error, spared) => {
+    const Socket = globalThis.WebSocket;
+    globalThis.WebSocket = class extends Socket {
+      constructor(url) {
+        if (spared-- <= 0) throw error;
+        super(url);
+      }
+    };
+  }]
+];
+
+for (const [what, refuse] of MAKING) {
+  test(`${what} of a rebuilt control connection cannot be made: a request fails with the code of a lost connection, and attempts go on`,
+    { timeout: 5_000 }, async t => {
+      let now = 0;
+      t.mock.method(performance, "now", () => now);
+      t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+      const { mock: said } = t.mock.method(console, "warn", () => {});
+      const { proxy, peers, media, control } = await connect(t);
+      const makes = { RTCPeerConnection: globalThis.RTCPeerConnection, WebSocket: globalThis.WebSocket };
+      refuse(new Error("the browser makes no more of them"), 0);
+      control.close();
+      await flush();
+      await assert.rejects(proxy.fetch("/healthz"), { code: "TRANSPORT_LOST", message: "the browser makes no more of them" });
+      assert.ok(said.calls.some(({ arguments: [line] }) => /^\[ice-control\] .*the browser makes no more of them$/.test(line)), "the reason is in the console");
+      assert.equal(media.readyState, "open");
+      assert.ok(peers.slice(1).every(peer => peer.closed > 0), "a peer of a failed attempt is left open");
+      Object.assign(globalThis, makes);
+      const { length } = peers;
+      now += 2_000;
+      t.mock.timers.tick(2_000);
+      assert.equal(peers.length, length + 1, "the next attempt starts 2 s after the last one");
+    });
+
+  test(`${what} of the first control connection cannot be made: the connect fails with that error`, { timeout: 5_000 }, async t => {
+    t.mock.method(console, "warn", () => {});
+    const { proxy, sockets } = setup(t);
+    const error = new Error("the browser makes no more of them");
+    // The media connection is made first, and the control one after its answer.
+    refuse(error, 1);
+    const failed = proxy.connect().then(() => assert.fail("the page connected"), reason => reason);
+    await settled();
+    sockets[0].answers("media-answer");
+    assert.equal(await failed, error);
+  });
+}
+
 test("a control request after a rebuilt association closed at once starts the next one, whose end is no loss", async t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);

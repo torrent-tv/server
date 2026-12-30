@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { onProxyOutcome } from "../public/domain/proxy-outcome.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
+import { problemResponse } from "./fixtures/problems.js";
 
 /** The viewer's store with an answered seek. */
 const answered = { present: { id: "seek-1" }, untilAnswered: async () => {} };
@@ -24,6 +25,23 @@ test("aborting a fragment cancels its transport and suppresses a late response",
   loader.abort();
   assert.equal(signal.aborted, true);
   reply({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) });
+  await settled();
+  assert.deepEqual(calls, []);
+});
+
+test("aborting a load while its refusal is read tells neither the player nor the page", async t => {
+  const calls = [];
+  t.after(onProxyOutcome(({ outcome }) => { calls.push(outcome); }));
+  const refusal = problemResponse(409, "assignment-lost");
+  const reading = Promise.withResolvers();
+  const body = Promise.withResolvers();
+  const Loader = createWebRtcHlsLoader({ fetch: async () => ({ ok: false, status: 409, headers: refusal.headers,
+    text: () => { reading.resolve(); return body.promise; } }) }, "viewer", answered);
+  const loader = new Loader();
+  loader.load({ url: "http://webrtc-proxy/transcode/a/segment.mp4", responseType: "arraybuffer" }, {}, { onError: () => calls.push("error") });
+  await reading.promise;
+  loader.abort();
+  body.resolve(await refusal.text());
   await settled();
   assert.deepEqual(calls, []);
 });
@@ -73,7 +91,7 @@ test("an outcome names the seek its request was sent under, not the one present 
   new Loader().load({ url: "http://webrtc-proxy/transcode/a/segment.mp4", responseType: "arraybuffer" }, {}, { onError: () => {} });
   await settled();
   viewing.present = { id: "seek-2" };
-  resolve({ ok: false, status: 409, text: async () => JSON.stringify({ outcome: "assignment-lost", reason: "gone" }) });
+  resolve(problemResponse(409, "assignment-lost", { reason: "gone" }));
   await settled();
   assert.deepEqual(outcomes, ["seek-1"]);
 });
@@ -138,7 +156,7 @@ test("any other failure still reaches the player once", async () => {
 test("proxy retry decisions and connection loss reach the HLS error controller", async () => {
   for (const [status, body, expected] of [[500, { reason: "damaged source", canRetry: false }, false],
     [503, {}, true], [503, { canRetry: true }, true], [503, { canRetry: false }, false]]) {
-    const Loader = createWebRtcHlsLoader({ fetch: async () => ({ ok: false, status, text: async () => JSON.stringify(body) }) });
+    const Loader = createWebRtcHlsLoader({ fetch: async () => problemResponse(status, null, body) });
     const details = await new Promise(resolve => new Loader().load({ url: "http://webrtc-proxy/segment.mp4" }, {}, {
       onError: (_error, _context, details) => resolve(details)
     }));

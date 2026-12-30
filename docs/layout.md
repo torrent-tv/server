@@ -56,7 +56,20 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   is started once the present seek is answered. It alone writes the store's
   `soundtrack`: before that wait, with what the start asks for, and when the
   player has switched to another track in place (`writeSoundtrack`).
-- `domain/hls-player.js` — the hls.js wrapper.
+- `domain/http-problem.js` — the one reader of an error answer (`readHttpProblem`),
+  a problem of RFC 9457 for every body, and its name (`problemName`). The page
+  decides by that name, by `canRetry` or by the status, never by a text.
+- `domain/hls-player.js` — the hls.js wrapper. A start always ends: with the
+  manifest, with a fatal error, with `TRANSPORT_LOST` when its connection is lost,
+  or with an `AbortError` when the player is cleared. One that ends with an error
+  removes its player, so a reconnect builds a new one. A reconnect keeps a player
+  only if it has its manifest (`hasManifest`). A film read again whose manifest is
+  refused with an answer that may be asked again asks for it again, at the
+  viewer's place, after the wait of the page's other playlists (`nextAskMs` of
+  `domain/torrent-session.js`); the wait ends with the player. The next playback task
+  (`domain/playback-tasks.js`) begins only after the one before has ended. A
+  failure with the code `TRANSPORT_LOST` is shown by `components/loading/loading.js`
+  (`#failWith`) as a lost connection with Retry, whichever request met it.
 - `domain/webrtc-hls-loader.js` — the loader hls.js gets every playlist and
   fragment through. It asks `domain/proxy-playlist.js` or
   `domain/proxy-fragment.js` about each body first. A refused body is not asked
@@ -156,7 +169,7 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   proxy reads the demand of the new place before any request of it, and another
   once the proxy has adopted the seek, before `startLoad` (`restated`).
 - `components/loading/loading.js` moves the viewer to another proxy when the
-  proxy answers a progress request `409` with `outcome: "no-capacity"` during
+  proxy answers a progress request `409` with the problem `no-capacity` during
   the start wait, a seek hold or a stall (`#moveToAnotherProxy`): the file is
   opened again at the position it stands at, with every proxy that refused
   left out. A refusal of a progress request made before the present seek is

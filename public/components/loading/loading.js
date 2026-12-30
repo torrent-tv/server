@@ -1,6 +1,6 @@
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame } from "../../domain/first-advancing-frame.js";
-import { waitForMediaReady } from "../../domain/media-ready.js";
+import { MEDIA_UNSUPPORTED, waitForMediaReady } from "../../domain/media-ready.js";
 import { deliveryId, sameDeliveryScope } from "../../domain/delivery-trace.js";
 import { waitTrace } from "../../domain/wait-trace.js";
 import { createHlsPlayer } from "../../domain/hls-player.js";
@@ -3080,7 +3080,8 @@ export class Loading extends StateDerivedView {
   /**
    * Fail playback with an error: the viewer is shown what is written for them,
    * and everything else about the failure goes to the log
-   * (`describeFailure`, torrent-tv/meta#73).
+   * (`describeFailure`, torrent-tv/meta#73). A lost connection, whichever request met it, is shown as one, with
+   * Retry.
    *
    * @param {number} epoch
    * @param {unknown} error
@@ -3089,7 +3090,13 @@ export class Loading extends StateDerivedView {
    * @returns {void}
    */
   #failWith(epoch, error, { canRetry } = {}) {
-    const failure = describeFailure(error, { canRetry, proxyRefusal: lastProxyRefusal() });
+    let shown = error;
+    if (epoch === this.#playbackEpoch && this.#isTransportClosedError(error)) {
+      this.#logEvt(`connection lost, offering Retry: ${error.message}`);
+      this.#armRetryOfConnection();
+      shown = viewerError(Loading.MESSAGES.connectionLost, { canRetry: true });
+    }
+    const failure = describeFailure(shown, { canRetry: shown === error ? canRetry : undefined, proxyRefusal: lastProxyRefusal() });
     if (failure.logDetail) this.#logEvt(`playback failure, not shown to the viewer: ${failure.logDetail}`);
     this.#failPlayback(epoch, { description: failure.description, canRetry: failure.canRetry },
       error?.name === "TimeoutError" || error?.code === "ETIMEDOUT" ? "timeout" : "failed");
@@ -4477,43 +4484,28 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * A data-channel request that timed out (as opposed to a closed channel or a
-   * genuine protocol error). Transient: the request can be retried while the
-   * connection stays up — used to keep waiting on a slow torrent instead of
-   * failing.
-   *
-   * @param {unknown} error
-   * @returns {boolean}
-   */
-  #isTransientRequestTimeout(error) {
-    return error instanceof Error && /request timed out/i.test(error.message);
-  }
-
-  /**
    * A transport-level failure — the WebRTC data channel closed while a
    * loading request was in flight — as opposed to a content/logic error.
    * Field-diagnosed: ICE connects, then the channel dies ~6s later while
    * source registration or the playback-plan request is still in flight.
-   * Both callers run with the file already chosen (`#openingFileIndex` is set).
+   * Decided in one place, `#failWith`, for every request of a flow: the registration, the plan, the playlists.
    * For the same loss `#onTransportLost` starts the reconnect of that opening,
    * which replaces this flow's task (epoch bump): the failure raised from this
-   * error is then dropped as stale (`#failPlayback`). Not permanent: a retry acquires a FRESH proxy (`#acquireTransport` never
-   * reuses a dead one), so callers should treat it like the data-starvation
-   * stall (retryable), not a dead end.
+   * error is then dropped as stale (`#failPlayback`). Not permanent: a retry acquires a FRESH proxy (`#acquireTransport`
+   * never reuses a dead one), so it is retryable, not a dead end.
    *
    * @param {unknown} error
    * @returns {boolean}
    */
   #isTransportClosedError(error) {
-    return error instanceof Error && /channel closed|channel is not open/i.test(error.message);
+    return error?.code === "TRANSPORT_LOST";
   }
 
   /**
    * Build a retryable loading-stage error and arm a resume so the error
    * screen offers a Retry that resumes this file at the viewer's place. Used
-   * for failure modes that are not permanent — data starvation (few peers)
-   * and a mid-loading transport loss (see #isTransportClosedError) — so
-   * neither dead-ends the viewer.
+   * for failure modes that are not permanent, as data starvation (few peers),
+   * so none dead-ends the viewer.
    *
    * @param {number} fileIndex
    * @param {string} [message] - Defaults to the data-starvation stall message.
@@ -4562,7 +4554,7 @@ export class Loading extends StateDerivedView {
     return true;
   }
 
-  /** Arm Retry after a connection that had no place: for the file being opened or, before one is chosen, for the source. */
+  /** Arm Retry after a connection that was lost or had no place: for the file being opened or, before one is chosen, for the source. */
   #armRetryOfConnection() {
     if (!this.#armRetryOfOpenFile()) this.#resumeState = { restartSource: this.#sourceFlow };
   }
@@ -4803,12 +4795,6 @@ export class Loading extends StateDerivedView {
       waitTrace.actual.source(earlySourceKey);
     } catch (registerError) {
       register?.end(this.#isAbortError(registerError) ? "cancelled" : "failed");
-      // See #isTransportClosedError: a transport death here must not become a
-      // dead-end fatal error either — same treatment as the plan-poll loop
-      // below.
-      if (this.#isTransportClosedError(registerError)) {
-        throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.connectionLost);
-      }
       if (registerError?.outcome === "no-capacity") {
         throw this.#armRetryAfterRefusal(fileIndex);
       }
@@ -4829,18 +4815,10 @@ export class Loading extends StateDerivedView {
     this.#warmSourceInBackground(fileIndex, this.#resumePositionFor(fileIndex).position ?? 0);
     try {
       this.#throwIfCancelled();
-      try {
-        this.#openingPlanWait?.operation.end("superseded", "stale-result");
-        this.#openingPlanWait = undefined;
-        prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport,
-          waitTrace.opening ? { openingCurrent: () => !this.#cancelRequested && this.#playbackEpoch === openingEpoch } : undefined));
-      } catch (planError) {
-        if (this.#isTransportClosedError(planError)) {
-          this.#logEvt("transport closed while preparing source declarations");
-          throw this.#armRetryableStall(fileIndex, Loading.MESSAGES.connectionLost);
-        }
-        throw planError;
-      }
+      this.#openingPlanWait?.operation.end("superseded", "stale-result");
+      this.#openingPlanWait = undefined;
+      prepared = await waitTrace.run("A12.plan", () => this.#session.prepareProxyPlaybackPlan(fileIndex, transport,
+        waitTrace.opening ? { openingCurrent: () => !this.#cancelRequested && this.#playbackEpoch === openingEpoch } : undefined));
     } finally {
       stopStatsPoll();
     }
@@ -7022,7 +7000,8 @@ export class Loading extends StateDerivedView {
         if (this.#reconnectKeepsPlayerIn === epoch) this.#reconnectKeepsPlayerIn = null;
         this.#releasePlayerNotKept();
       }
-    }, { preservePlayer: true, keepSeek: !opening });
+      // The player of an opening is not kept: cleared now, its start ends, and with it the task this one waits for.
+    }, { preservePlayer: !opening, keepSeek: !opening });
   }
 
   /**
@@ -7160,6 +7139,8 @@ export class Loading extends StateDerivedView {
       );
     }
 
+    // A player that reads its film again has nothing to keep: cleared now, it asks for nothing more.
+    if (this.#hlsPlayer.isActive() && !this.#hlsPlayer.hasManifest()) this.#hlsPlayer.clear();
     // A kept player's transport holds the closed connection until a new one is
     // adopted in its place, so `#acquireTransport` connects anew instead of
     // handing back the transport of the dead one.
@@ -7430,7 +7411,7 @@ export class Loading extends StateDerivedView {
       !resume.opening &&
       !!this.#transport &&
       !this.#transport.isHttp &&
-      this.#hlsPlayer.isActive()
+      this.#hlsPlayer.hasManifest()
     );
   }
 
@@ -7665,7 +7646,7 @@ export class Loading extends StateDerivedView {
    *
    * @param {{ fileIndex: number, positionSeconds: number, opening?: boolean }} resume
    * @returns {Promise<boolean>} Whether the player was kept. False when there
-   *   is no playing element and session to keep, the id differs, the start
+   *   is no playing element, player with its manifest and session to keep, the id differs, the start
    *   failed on an open connection, or the proxy refused it and another one is
    *   connected in its place. Rejects with that refusal when none can be. Rejects with an abort, with the refusal of
    *   the seek, and with `code` `TRANSPORT_LOST` when the connection was lost:
@@ -7677,7 +7658,7 @@ export class Loading extends StateDerivedView {
     if (
       resume.opening ||
       !playerSession ||
-      !this.#hlsPlayer.isActive() ||
+      !this.#hlsPlayer.hasManifest() ||
       !(video instanceof HTMLVideoElement) ||
       !(video.readyState > 0)
     ) {
@@ -8034,6 +8015,7 @@ export class Loading extends StateDerivedView {
             onUnrecoverable: (details) => this.#onPlayerUnrecoverable(details, playerEpoch, () =>
               playerEnded.abort(this.#armRetryableStall(fileIndex, Loading.MESSAGES.playerCannotContinue))),
             onMediaRebuild: (position) => this.#onMediaRebuild(playerEpoch, position),
+            onManifestWait: () => this.#onManifestWait(playerEpoch),
             ...playOptions,
             attemptId: playerEpoch
           }),
@@ -8641,12 +8623,15 @@ export class Loading extends StateDerivedView {
       } } : {})
     });
   }
+
   /**
+   * Whether this is the page's own error of a file the browser cannot play.
+   *
    * @param {unknown} error
    * @returns {boolean}
    */
   #isUnsupportedError(error) {
-    return error instanceof Error && error.message === Loading.MESSAGES.selectedFileUnsupported;
+    return error?.code === MEDIA_UNSUPPORTED;
   }
 
   /**
@@ -9075,6 +9060,8 @@ export class Loading extends StateDerivedView {
         `starting a new viewing at ${at.toFixed(1)}s`
       );
       const { sessionId } = this.#currentViewing();
+      // The player empties the element when it reads the film again, and then goes on from here, not from the last seek.
+      this.#seekPosition.reset(at);
       const { ended } = this.#writeSeek(at);
       reportNow();
       if (await ended !== "adopted") {
@@ -9224,6 +9211,18 @@ export class Loading extends StateDerivedView {
     void this.#showBuffering();
     // The player empties the element and starts the loading in this same step, after this call.
     this.#reportedPlace.loadingStarted();
+  }
+
+  /**
+   * The player waits to ask for the manifest of a film it reads again, which the proxy refused for now. The element is
+   * empty: the waiting notice is shown, with what the proxy prepares, unless it is up already.
+   *
+   * @param {number} epoch
+   * @returns {void}
+   */
+  #onManifestWait(epoch) {
+    if (epoch !== this.#playbackEpoch || !this.#playbackLive || this.#bufferingShown) return;
+    void this.#showBuffering();
   }
 
   /**

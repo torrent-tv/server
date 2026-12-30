@@ -1,15 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { TorrentSession, waitForHlsPlaylist } from "../public/domain/torrent-session.js";
+import { problemResponse } from "./fixtures/problems.js";
 
-test("allocation has no production deadline and a terminal warmup refusal is not retried", async () => {
+test("allocation has no production deadline and a terminal refusal is not retried", async () => {
   const session = new TorrentSession();
   let requests = 0;
   await assert.rejects(session.tryCreateTranscodeSession({ fetch: async (_path, options) => {
     requests++;
     assert.equal(options.timeoutMs, 0);
     assert.equal(options.signal, session.abortController.signal);
-    return Response.json({ error: "HLS playlist is still warming up", retryable: false }, { status: 500 });
+    return problemResponse(500, null, { canRetry: false });
   } }, "source", 0), error => error.canRetry === false);
   assert.equal(requests, 1);
 });
@@ -24,7 +25,9 @@ test("terminal playlist failures cannot automatically restart the output", async
     let requests = 0;
     await assert.rejects(waitForHlsPlaylist("/playlist", { fetchFn: async () => {
       requests++;
-      return Response.json({ error: "Unavailable sample", retryable: false }, { status });
+      // A second request is one too many, and ends the wait.
+      if (requests > 1) return new Response("#EXTM3U\n#EXTINF:4,\nsegment.m4s", { status: 200 });
+      return problemResponse(status, null, { detail: "Unavailable sample", canRetry: false });
     } }), error => error.isProxyRefusal === true && error.canRetry === false);
     assert.equal(requests, 1);
   }
@@ -55,16 +58,14 @@ const waitForPlaylist = (signal, fetchFn) => waitForHlsPlaylist("/playlist", { s
 
 /**
  * The moments, in ms from the first, at which the page asks while `answer` gives every answer.
- *
- * @param {(signal: AbortSignal, fetchFn: () => Promise<Response>) => Promise<unknown>} [wait] - What asks.
  */
-async function askedWhile(t, answer, untilMs, wait = waitForPlaylist) {
+async function askedWhile(t, answer, untilMs) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
   const mocked = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (run, ms, ...args) => mocked(run, ms > LONGEST_DELAY_MS ? 1 : ms, ...args));
   const cancellation = new AbortController();
   const asked = [];
-  const waiting = wait(cancellation.signal, async () => {
+  const waiting = waitForPlaylist(cancellation.signal, async () => {
     asked.push(Date.now());
     return answer();
   });
@@ -115,17 +116,11 @@ for (const [name, answer] of [
   });
 }
 
-test("a session whose playlist is still warming up is asked for again after waits that grow by 250 ms to 3000 ms",
-  { timeout: 30_000 }, async t => {
-    const session = new TorrentSession();
-    const asked = await askedWhile(t, () => Response.json({ error: "HLS playlist is still warming up" }, { status: 500 }), 22_250,
-      (signal, fetchFn) => {
-        signal.addEventListener("abort", () => session.abortController.abort());
-        return session.tryCreateTranscodeSession({ fetch: fetchFn }, "source", 0);
-      });
-    assert.deepEqual(asked.slice(1).map((at, index) => at - asked[index]),
-      [750, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3000]);
-  });
+test("a playlist that is not there yet is asked for again after waits that grow by 250 ms to 3000 ms", { timeout: 30_000 }, async t => {
+  const asked = await askedWhile(t, () => problemResponse(503), 22_250);
+  assert.deepEqual(asked.slice(1).map((at, index) => at - asked[index]),
+    [750, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3000]);
+});
 
 test("a lost connection ends the wait for the playlist", async () => {
   const lost = Object.assign(new Error("Proxy connection lost."), { code: "TRANSPORT_LOST" });

@@ -1,0 +1,155 @@
+## MODIFIED Requirements
+
+### Requirement: The page moves the viewer when the proxy refuses a wait
+
+A `409` progress answer that is the problem `no-capacity` (`page-http-problems`) SHALL be raised as `NoCapacityError`. The poll of the session on screen SHALL drop one that answers a request made before the present seek or for a session since replaced: it speaks of a place the viewer has left, and the next poll answers for the present one. Every other `409` SHALL be
+dropped, with one line `[progress] proxy refused a progress request (409)` for each seek. The start wait, the seek hold and the stall wait SHALL answer it by moving the viewer: the refusing proxy is excluded for the viewing, the
+server is asked which proxies can serve (once per wait), the pool is restricted to them, and the file is opened again there at the captured position by the
+page's recovery path, with the old session released. The reconnect probes SHALL read it as an answer. No poll and no request SHALL be added, and no Retry SHALL be shown.
+
+#### Scenario: The seek hold is refused and another proxy can serve
+
+- **GIVEN** a seek hold on a proxy that answers `409` with the problem `no-capacity` and a pool with another proxy that can serve the file
+- **WHEN** the answer arrives
+- **THEN** the hold ends, the viewer is moved by a re-open at the position, no further progress request goes to the refusing proxy and no Retry is shown
+
+#### Scenario: The start wait is refused and another proxy can serve
+
+- **WHEN** the start's progress answer is the refusal
+- **THEN** the file is opened again on another proxy that can serve it, from the start position, as for the opening's refusal
+
+#### Scenario: Two proxies refuse in turn
+
+- **GIVEN** a viewer moved once because proxy A refused
+- **WHEN** proxy B refuses too and the pool holds only A and B
+- **THEN** A is not tried again in this viewing, and the page keeps waiting on B
+
+#### Scenario: No other proxy can serve
+
+- **WHEN** the server names no proxy that is not already refused
+- **THEN** the wait goes on at its own cadence, the server is not asked again in that wait, and no Retry is shown
+
+#### Scenario: A refusal of a place the viewer has left (AC 3.2)
+
+- **GIVEN** a progress request of the session on screen, during which the viewer seeks
+- **WHEN** it is answered `409` with the problem `no-capacity`
+- **THEN** the viewer is not moved, and the answer of the next request, made under the new seek, decides
+
+#### Scenario: A `409` without a name (AC-35, AC 3.2)
+
+- **WHEN** two progress requests of one seek are answered `409` with a problem without a name
+- **THEN** both answers are dropped, the wait goes on, and one line is logged
+
+#### Scenario: A reconnect probe is refused
+
+- **WHEN** the probe after a reconnect is answered with the refusal
+- **THEN** it counts as an answer (the session exists) and the reconnect resumes
+
+### Requirement: The page takes a torrent to the next proxy when one refuses it
+
+A `409` answer to `POST /api/sources` that is the problem `no-capacity` SHALL be raised as `NoCapacityError`. An
+opening SHALL then note the refuser for this viewing, leave it, ask the server for a proxy with every refuser named
+as tried, and register the torrent with that one, until one takes it or none is left. With none left the viewer SHALL see the
+existing text for no capacity, with a Retry that opens the same again.
+
+#### Scenario: Another proxy takes it
+- **GIVEN** two proxies, the first of which answers the registration `409` with the problem `no-capacity` and the reason `memory`
+- **WHEN** a `.torrent` file or a magnet link is opened
+- **THEN** the torrent is registered with the second, its files are asked there, the first connection is closed and no error is shown
+
+#### Scenario: No other proxy
+- **WHEN** every proxy of the pool refuses the registration
+- **THEN** each was asked once, the viewer sees that the proxy has not enough capacity now, and Retry reads the torrent again
+
+#### Scenario: A chosen file moves to a proxy that has not seen the torrent
+- **WHEN** that proxy refuses the registration
+- **THEN** the next one is asked in the same way, and with none left Retry opens the same file at its position
+
+#### Scenario: The viewer leaves meanwhile
+- **WHEN** the opening is cancelled while the server is asked for another proxy
+- **THEN** no further proxy is asked and no error is shown
+
+#### Scenario: A newer opening
+- **WHEN** another opening replaces this one while it connects, registers or asks for another proxy
+- **THEN** it ends with no error shown, and the proxies, the restriction and the Retry of the newer one are unchanged
+
+#### Scenario: No other proxy can be connected to
+- **WHEN** a proxy refuses the registration and none of the others can be connected to
+- **THEN** the viewer sees that there is not enough capacity now, with Retry
+- **AND** the same connection failure with no refusal before it is shown as before
+
+#### Scenario: The next proxy cannot be connected to
+- **GIVEN** three proxies, of which the server prefers the second for this film, and the second not on the viewer's own network
+- **WHEN** the first refuses the registration and the second cannot be connected to
+- **THEN** the torrent is registered with the third
+
+#### Scenario: A restriction to proxies that can serve a described file
+- **WHEN** a registration is refused while the page is restricted to them
+- **THEN** no proxy outside them is asked
+- **AND** the restriction holds for this viewing only: a later film or a Retry does not inherit it, while a move to another proxy keeps it
+
+#### Scenario: A chosen file that moved
+- **WHEN** its registration moved to another proxy
+- **THEN** the status after it says that the file's metadata is fetched, not that a proxy is being connected to
+
+#### Scenario: Another failure
+- **WHEN** a registration fails in any other way
+- **THEN** no other proxy is asked, and the failure is handled as before
+
+### Requirement: The page acts on a playback plan that refuses the file
+
+The page SHALL keep from the playback plan `cannotServe`, when it is a text that is not empty, and `mediaInfoForOffer`, when it is an object;
+any other value of either SHALL count as absent. When the plan has `cannotServe`, the page SHALL start no session on that proxy, SHALL exclude it
+for the viewing, and SHALL ask the server once which proxies can serve the file, with that `mediaInfoForOffer`. It SHALL open the file on one of them that has not refused;
+with none, or when none of those can be connected, it SHALL show the text for no capacity, with Retry. A refusal is an answer of the proxy and no lost connection: this SHALL hold also when the file is opened again by a reconnect, which SHALL then end
+without a further attempt, and for a torrent that no proxy takes there. The requirement "A proxy that refused a film is not chosen for it again" holds for a refusal in a plan too. When the viewer has left the file before the server has answered, the refusal SHALL have no further effect: the connection stays and nothing is opened or shown. The same SHALL hold when the viewer leaves while the next proxy is being connected, after a refusal or by a reconnect after a lost connection. The `mediaInfoForOffer` of a plan that serves SHALL be what the page asks the pool with when the
+proxy refuses later.
+
+#### Scenario: Another proxy can serve the file (AC 3.4)
+- **GIVEN** two proxies, and a plan of the first with `cannotServe` and `mediaInfoForOffer`
+- **WHEN** the viewer opens the file
+- **THEN** `POST /api/proxy-clients/can-serve` is sent once with that description, no session starts on the first proxy, and the file opens on the second
+
+#### Scenario: No other proxy can serve it (AC 3.4)
+- **GIVEN** the same plan and a pool that names no other proxy
+- **WHEN** the viewer opens the file
+- **THEN** the text for no capacity is shown with Retry, and no session starts
+
+#### Scenario: A refusal during playback (AC 3.4)
+- **GIVEN** a plan that serves the file, with `mediaInfoForOffer`, and a second proxy that can serve it
+- **WHEN** a progress answer is `409` with the problem `no-capacity`
+- **THEN** the pool is asked with that description and the viewer is moved to the second proxy at their place
+
+#### Scenario: A file name that states a resolution (AC 3.4)
+- **GIVEN** two proxies that the server names for the resolution in the file name, and a first one that refuses in its plan, or in a second run during playback
+- **WHEN** the viewer opens the file
+- **THEN** the first proxy is asked for one plan and the file opens on the second; when that one refuses too, the text for no capacity is shown with Retry
+
+#### Scenario: The other proxy cannot be connected (AC 3.4)
+- **GIVEN** a first proxy that refuses in its plan, and a second that the pool names and that has gone when the page connects
+- **WHEN** the viewer opens the file
+- **THEN** the text for no capacity is shown with Retry
+
+#### Scenario: The viewer leaves while the pool is asked (AC 3.4)
+- **GIVEN** a plan with `cannotServe`, and the question to the pool without an answer
+- **WHEN** the viewer leaves the film, or in a second run picks another file, and the answer then names the second proxy
+- **THEN** the connection to the first proxy is not closed for that answer, the file that was left is not opened, and no error is shown
+
+#### Scenario: The viewer leaves while the next proxy is being connected (AC 3.4)
+- **GIVEN** a first proxy that has refused, and a connection to the second under way
+- **WHEN** the viewer leaves the film, and that connection then fails
+- **THEN** no error is shown, and no Retry is armed for the file that was left
+
+#### Scenario: Another file while the page reconnects (AC 3.4)
+- **GIVEN** a connection lost while a file is opened, and the next connection under way
+- **WHEN** the viewer picks another file, and that connection is then made
+- **THEN** only the picked file is opened; no session of the one that was left is started
+
+#### Scenario: A refusal while the page reconnects (AC 3.4)
+- **GIVEN** a connection lost while a file is opened, or, in a second run, with a player that has to be rebuilt, and a proxy that then refuses in its plan
+- **WHEN** the pool names no other proxy; in a further run it names one that cannot be connected; in a further run every proxy refuses the registration
+- **THEN** the text for no capacity is shown with Retry, not the one for a lost connection; no proxy that has refused is asked again, and the reconnect makes no further attempt
+
+#### Scenario: Values that are none (AC 3.4)
+- **WHEN** the plan has `cannotServe: 5` or `""`, or `mediaInfoForOffer: "x"` or an array
+- **THEN** the file opens on that proxy as without them, and a later refusal asks the pool nothing

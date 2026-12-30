@@ -5,6 +5,7 @@ import { waitTrace } from "../public/domain/wait-trace.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, TORRENT_EVENTS } from "../public/shared/events.js";
 import { bodyFrame, eventFrom, isEvent, proxySource, readFrame } from "./fixtures/contract-events.js";
+import { problemResponse } from "./fixtures/problems.js";
 import { ViewingProcess } from "./fixtures/viewing-proxy.js";
 import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
 import { settled } from "./fixtures/turns.js";
@@ -208,7 +209,7 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
     const response = await network(data.path + (data.query ? `?${data.query}` : ""),
       { method: data.method, body, headers: data.headers }, channel.peer.proxyId);
     peerMessage(channel, eventFrom(proxySource(channel.peer.proxyId), "http.response",
-      { status: response.status, headers: {} }, { causationid: id }));
+      { status: response.status, headers: Object.fromEntries(response.headers ?? []) }, { causationid: id }));
     const raw = response.rawBody ? await response.rawBody() : JSON.stringify(await response.json());
     channel.dispatchEvent(new MessageEvent("message", { data: bodyFrame(1, id, raw) }));
   }
@@ -344,7 +345,7 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
     if (u.hostname === "seed.invalid" && item.method === "HEAD") {
       return { ok: true, headers: new Headers({ "Accept-Ranges": "bytes" }) };
     }
-    return json({}, 404);
+    return problemResponse(404);
   }
   const restoreGlobals = replaceGlobals(t, { document: doc, window: page, location: loc, history,
     HTMLInputElement: Node, HTMLVideoElement: Video, RTCPeerConnection: Peer, WebSocket: Socket,
@@ -1309,11 +1310,11 @@ test("Webseed uses its separate native probe and the existing unsupported-media 
   });
 
 test("a real capacity refusal changes the attempt and route without changing the viewer's original input",
-  { ...BOUND }, async t => {
+  BOUND, async t => {
     const s = await scene(t, { autoConnect: true, wire: true,
       route: ({ body }) => body.tried?.length ? "proxy-b" : "proxy-a",
       request: (item, u) => u.pathname === "/api/sources" && item.proxy === "proxy-a"
-        ? json({ outcome: "no-capacity", reason: "capacity-refused" }, 409)
+        ? problemResponse(409, "no-capacity", { reason: "capacity-refused" })
         : u.pathname === FILES_PATH ? json(files(true)) : undefined });
     await sourceReady(s, 100, PACK);
     await s.event(LOADING_EVENTS.FILE_CHOICE_READY);
@@ -1321,6 +1322,9 @@ test("a real capacity refusal changes the attempt and route without changing the
     assert.deepEqual(acquisition.map(row => row.body.tried ?? []), [[], [{ id: "proxy-a", error: "no-capacity" }]]);
     const [refusal, adoption] = s.requests.filter(row => row.path === "/api/sources");
     assert.deepEqual([refusal.proxy, adoption.proxy], ["proxy-a", "proxy-b"]);
+    const { op } = s.opening("opening-witness", "A4").find(row => row.phase === "send" && row.request === refusal.scope?.request);
+    assert.deepEqual(s.records.filter(row => row.op === op && row.outcome).map(row => [row.outcome, row.reason]), [["failed", "capacity-refused"]],
+      "the refused registration ends with its reason");
 
     const retried = s.opening("opening-retry", "A16");
     const dispatch = retried.find(row => row.phase === "dispatch");
@@ -1442,7 +1446,7 @@ test("successful Webseed native readiness proves a no-plan cut, not an admitted 
 
 for (const cancel of [false, true]) {
   const meaning = cancel ? "cannot dispatch the cancelled replacement" : "dispatches only when the replacement really sends";
-  test(`an A16 refusal wakes the same retry that ${meaning}`, { ...BOUND }, async t => {
+  test(`an A16 refusal wakes the same retry that ${meaning}`, BOUND, async t => {
     const refusal = deferred();
     const s = await scene(t, { wire: true,
       route: ({ body }) => body.tried?.length ? "proxy-b" : "proxy-a",
@@ -1462,7 +1466,7 @@ for (const cancel of [false, true]) {
     assert.equal(original.proxy, "proxy-a");
 
     s.at(200);
-    refusal.resolve(json({ outcome: "no-capacity", reason: "capacity-refused" }, 409));
+    refusal.resolve(problemResponse(409, "no-capacity", { reason: "capacity-refused" }));
     const replacement = await openMedia(s);
     assert.notEqual(replacement.peer, first.peer);
     assert.equal(replacement.socket.offer?.proxyId, "proxy-b");

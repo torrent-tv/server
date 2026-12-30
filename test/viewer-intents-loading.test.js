@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { problemAnswer } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { settled, ViewingPage } from "./fixtures/viewing-page.js";
 
@@ -25,7 +26,7 @@ async function playing(t, { currentTime = 100, ...options } = {}) {
 function losesPart(proxy) {
   let isGone = true;
   proxy.answerWith(/^GET \/transcode\/.*segment/, () => (isGone
-    ? { status: 409, body: JSON.stringify({ outcome: "assignment-lost", reason: "gone" }) } : { status: 200, body: "media" }));
+    ? problemAnswer(409, "assignment-lost", { reason: "gone" }) : { status: 200, body: "media" }));
   return () => { isGone = false; };
 }
 
@@ -317,9 +318,9 @@ test("a progress answer that names an earlier seek releases no picture", async (
   await page.until(() => page.linesOf(/seek hold released/).length > before, "the present seek's answer releases the picture");
 });
 
-test("two progress answers 409 without an outcome are dropped with one line for the seek", async (t) => {
+test("two progress answers 409 without a name are dropped with one line for the seek", async (t) => {
   const { page, proxy } = await playing(t);
-  proxy.answerWith(/^GET .*\/progress$/, () => ({ status: 409, body: JSON.stringify({ error: "superseded" }) }));
+  proxy.answerWith(/^GET .*\/progress$/, () => problemAnswer(409, null, { detail: "superseded" }));
   await page.seek(900);
   proxy.viewing.answer();
   const asked = proxy.progressReads.length;
@@ -331,8 +332,7 @@ test("two progress answers 409 without an outcome are dropped with one line for 
 
 test("a progress answer 409 that says why the proxy has no capacity is not written as a refused request", async (t) => {
   const { page, proxy } = await playing(t);
-  proxy.answerWith(/^GET .*\/progress$/, () => ({ status: 409,
-    body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) }));
+  proxy.answerWith(/^GET .*\/progress$/, () => problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null }));
   await page.seek(900);
   proxy.viewing.answer();
   await page.until(() => page.linesOf(/proxy has no place for this video/).length > 0, "the page takes the refusal");
@@ -340,7 +340,7 @@ test("a progress answer 409 that says why the proxy has no capacity is not writt
 });
 
 const PROGRESS = /^GET .*\/progress$/;
-const refusal = { status: 409, body: JSON.stringify({ outcome: "no-capacity", reason: "start-needs-more-room", figures: null }) };
+const refusal = problemAnswer(409, "no-capacity", { reason: "start-needs-more-room", figures: null });
 /** Refuses the progress request with this number, and answers every other one for the seek the process has. */
 function refusesOne(process, number) {
   process.answerWith(PROGRESS, (request) => (request === process.progressReads[number] ? refusal

@@ -29,14 +29,14 @@ no wait text names the proxy's disk, storage or room or what it can hold, and no
 
 ### Requirement: The page moves the viewer when the proxy refuses a wait
 
-A `409` progress answer whose body says `outcome: "no-capacity"` SHALL be raised as `NoCapacityError`. The poll of the session on screen SHALL drop one that answers a request made before the present seek or for a session since replaced: it speaks of a place the viewer has left, and the next poll answers for the present one. Every other `409` SHALL be
+A `409` progress answer that is the problem `no-capacity` (`page-http-problems`) SHALL be raised as `NoCapacityError`. The poll of the session on screen SHALL drop one that answers a request made before the present seek or for a session since replaced: it speaks of a place the viewer has left, and the next poll answers for the present one. Every other `409` SHALL be
 dropped, with one line `[progress] proxy refused a progress request (409)` for each seek. The start wait, the seek hold and the stall wait SHALL answer it by moving the viewer: the refusing proxy is excluded for the viewing, the
 server is asked which proxies can serve (once per wait), the pool is restricted to them, and the file is opened again there at the captured position by the
 page's recovery path, with the old session released. The reconnect probes SHALL read it as an answer. No poll and no request SHALL be added, and no Retry SHALL be shown.
 
 #### Scenario: The seek hold is refused and another proxy can serve
 
-- **GIVEN** a seek hold on a proxy that answers `409` `{outcome: "no-capacity", figures: null}` and a pool with another proxy that can serve the file
+- **GIVEN** a seek hold on a proxy that answers `409` with the problem `no-capacity` and a pool with another proxy that can serve the file
 - **WHEN** the answer arrives
 - **THEN** the hold ends, the viewer is moved by a re-open at the position, no further progress request goes to the refusing proxy and no Retry is shown
 
@@ -59,12 +59,12 @@ page's recovery path, with the old session released. The reconnect probes SHALL 
 #### Scenario: A refusal of a place the viewer has left (AC 3.2)
 
 - **GIVEN** a progress request of the session on screen, during which the viewer seeks
-- **WHEN** it is answered `409` with `outcome: "no-capacity"`
+- **WHEN** it is answered `409` with the problem `no-capacity`
 - **THEN** the viewer is not moved, and the answer of the next request, made under the new seek, decides
 
-#### Scenario: A `409` without an outcome (AC-35, AC 3.2)
+#### Scenario: A `409` without a name (AC-35, AC 3.2)
 
-- **WHEN** two progress requests of one seek are answered `409` with no `outcome`
+- **WHEN** two progress requests of one seek are answered `409` with a problem without a name
 - **THEN** both answers are dropped, the wait goes on, and one line is logged
 
 #### Scenario: A reconnect probe is refused
@@ -74,13 +74,13 @@ page's recovery path, with the old session released. The reconnect probes SHALL 
 
 ### Requirement: The page takes a torrent to the next proxy when one refuses it
 
-A `409` answer to `POST /api/sources` whose body says `outcome: "no-capacity"` SHALL be raised as `NoCapacityError`. An
+A `409` answer to `POST /api/sources` that is the problem `no-capacity` SHALL be raised as `NoCapacityError`. An
 opening SHALL then note the refuser for this viewing, leave it, ask the server for a proxy with every refuser named
 as tried, and register the torrent with that one, until one takes it or none is left. With none left the viewer SHALL see the
 existing text for no capacity, with a Retry that opens the same again.
 
 #### Scenario: Another proxy takes it
-- **GIVEN** two proxies, the first of which answers the registration `409` `{outcome: "no-capacity", reason: "memory", figures: null}`
+- **GIVEN** two proxies, the first of which answers the registration `409` with the problem `no-capacity` and the reason `memory`
 - **WHEN** a `.torrent` file or a magnet link is opened
 - **THEN** the torrent is registered with the second, its files are asked there, the first connection is closed and no error is shown
 
@@ -166,7 +166,7 @@ proxy refuses later.
 
 #### Scenario: A refusal during playback (AC 3.4)
 - **GIVEN** a plan that serves the file, with `mediaInfoForOffer`, and a second proxy that can serve it
-- **WHEN** a progress answer is `409` with `outcome: "no-capacity"`
+- **WHEN** a progress answer is `409` with the problem `no-capacity`
 - **THEN** the pool is asked with that description and the viewer is moved to the second proxy at their place
 
 #### Scenario: A file name that states a resolution (AC 3.4)

@@ -8,25 +8,20 @@ import { TorrentSession } from "../public/domain/torrent-session.js";
 import { nextSeekHoldAsk, PictureHolds } from "../public/domain/picture-holds.js";
 import { readinessVerdict } from "../public/domain/readiness-gate.js";
 import { subtitleStartHold } from "../public/domain/subtitle-start.js";
+import { NO_PROBLEM, otherResponse, problemResponse } from "./fixtures/problems.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
 
 // A proxy that cannot take a wait the page is in refuses it with `409` and
-// `outcome: "no-capacity"` on the progress request (torrent-tv/meta#539). The
+// the name `no-capacity` on the progress request (torrent-tv/meta#539). The
 // page raises it as the opening's own refusal, and the start wait, the seek
 // hold and the stall wait move the viewer to another proxy. Every other `409`
 // is dropped.
 
-const REFUSAL_BODY = { outcome: "no-capacity", reason: "start-needs-more-room", figures: null };
-const refusal = () => new NoCapacityError(REFUSAL_BODY);
+const REFUSED = { reason: "start-needs-more-room", figures: null };
+const refusal = () => new NoCapacityError(REFUSED);
+const refusalAnswer = () => problemResponse(409, "no-capacity", REFUSED);
 
 // --- the answer, through the real TorrentSession ---------------------------
-
-function answered(status, body) {
-  return { ok: status >= 200 && status < 300, status, json: async () => {
-    if (body === undefined) throw new SyntaxError("no JSON body");
-    return body;
-  } };
-}
 
 function sessionAnswering(response) {
   const asked = [];
@@ -39,7 +34,7 @@ function sessionAnswering(response) {
 }
 
 test("a 409 progress answer that says no-capacity is raised as the opening's NoCapacityError", async () => {
-  const { session, asked } = sessionAnswering(answered(409, REFUSAL_BODY));
+  const { session, asked } = sessionAnswering(refusalAnswer());
   await assert.rejects(session.fetchActiveTranscodeProgress(), error =>
     error instanceof NoCapacityError && error.outcome === "no-capacity" && error.reason === "start-needs-more-room");
   assert.equal(asked.length, 1, "the refusal is read from the one answer, with no further request");
@@ -51,22 +46,26 @@ test("a no-capacity answer to a request for a session since replaced is dropped"
   session.activeProgressPoll.fetchFn = () => new Promise(resolve => { answer = resolve; });
   const read = session.fetchActiveTranscodeProgress().then(progress => ({ progress }), error => ({ error: error.name }));
   session.activeProgressPoll = { ...session.activeProgressPoll };
-  answer(answered(409, REFUSAL_BODY));
+  answer(refusalAnswer());
   assert.deepEqual(await read, { progress: null });
 });
 
 test("a 409 progress answer on a second connection that says no-capacity is raised the same way", async () => {
   const { session } = sessionAnswering(null);
   const requested = [];
-  const via = { fetch: async path => { requested.push(path); return answered(409, REFUSAL_BODY); } };
+  const via = { fetch: async path => { requested.push(path); return refusalAnswer(); } };
   await assert.rejects(session.fetchActiveTranscodeProgressVia(via), error => error instanceof NoCapacityError);
   assert.equal(requested.length, 1);
 });
 
 test("every other 409 progress answer is dropped and raises nothing", async () => {
-  for (const body of [undefined, {}, { outcome: "output-unavailable" }, { outcome: "no-capacity-yet" }, null, "no-capacity"]) {
-    const { session } = sessionAnswering(answered(409, body));
-    assert.equal(await session.fetchActiveTranscodeProgress(), null, `409 with body ${JSON.stringify(body)}`);
+  for (const [what, answer] of [
+    ["no name", problemResponse(409)], ["another name", problemResponse(409, "output-unavailable")],
+    ["a longer name", problemResponse(409, "no-capacity-yet")], ["the name as its detail", problemResponse(409, null, { detail: "no-capacity" })],
+    ...NO_PROBLEM.map(([body, type, text]) => [body, otherResponse(409, type, text)])
+  ]) {
+    const { session } = sessionAnswering(answer);
+    assert.equal(await session.fetchActiveTranscodeProgress(), null, `409 with ${what}`);
   }
 });
 

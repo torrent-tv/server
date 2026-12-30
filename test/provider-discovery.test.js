@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ProviderSubtitles } from "../public/components/loading/ProviderSubtitles.js";
 import { MEDIA_INFO_EVENTS } from "../public/shared/events.js";
+import { problemResponse } from "./fixtures/problems.js";
 
 test("late discovery is discarded after a file switch and discovery never downloads files", async () => {
   const originals = { document: globalThis.document, CustomEvent: globalThis.CustomEvent, fetch: globalThis.fetch };
@@ -39,7 +40,7 @@ test("a stale download permit refreshes the same file once without downloading a
     paths.push(path);
     if (path.endsWith("/search")) return new Response(JSON.stringify({ providers: [{ items: [{ provider: "fake", id: "1", token: "fresh" }] }] }));
     files++;
-    if (files === 1) return new Response("expired", { status: 410 });
+    if (files === 1) return problemResponse(410, null, { detail: "This subtitle is unavailable." });
     assert.equal(JSON.parse(options.body).token, "fresh");
     return new Response("WEBVTT\n\n");
   };

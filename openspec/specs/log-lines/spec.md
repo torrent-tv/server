@@ -121,7 +121,7 @@ delivery records.
 #### Scenario: The current allocation attempt receives a terminal refusal
 - **WHEN** the browser observes a terminal answer to the actual allocation POST
 - **THEN** the opt-in trace SHALL capture a terminal cut after the refusal, naming the same operation, request, scope and original input time
-- **AND** a retryable answer or warmup SHALL NOT emit a terminal cut, and the cut SHALL NOT establish allocation readiness or media work
+- **AND** a retryable answer SHALL NOT emit a terminal cut, and the cut SHALL NOT establish allocation readiness or media work
 - **AND** the ordinary rejection and any caller-level recovery policy SHALL remain unchanged.
 
 #### Scenario: Source-only statistics accompany an active viewer
