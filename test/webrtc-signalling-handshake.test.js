@@ -327,3 +327,17 @@ for (const [name, which] of [["media", MEDIA], ["control", CONTROL]]) {
     assert.ok(state.peers.every(({ isClosed }) => isClosed));
   });
 }
+
+for (const [name, which] of [["media", MEDIA], ["control", CONTROL]]) {
+  test(`a server that is full for the ${name} connection ends the attempt with that error and closes every peer`, { ...BOUND }, async (t) => {
+    const state = which === MEDIA ? await connecting(t) : await withControl(t);
+    assertOffered(state, which);
+    state.sockets[which].drops(1013, "server full");
+    await settled();
+    assert.equal(state.outcome.state, "failed");
+    const { code, message, canRetry } = state.outcome.error;
+    assert.deepEqual({ code, message, canRetry }, { code: "SERVER_FULL", message: "The server is full, try again.", canRetry: true });
+    state.proxy.close();
+    assert.ok(state.peers.every(({ isClosed }) => isClosed));
+  });
+}

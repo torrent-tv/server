@@ -211,6 +211,35 @@ test("a control request after a rebuilt association closed at once starts the ne
   assert.equal(losses, 0);
 });
 
+test("a server that is full when the control connection is built again is one failed attempt of it, and the film's connection stays", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(console, "warn", () => {});
+  const { proxy, peers, sockets, media, control } = await connect(t);
+  const calls = [];
+  proxy.onConnectionLost = () => { calls.push("lost"); };
+  now += 10_000;
+  t.mock.timers.tick(10_000);
+  control.close();
+  await settled();
+  assert.equal(sockets[2]?.offer?.role, "control");
+  sockets[2].drops(1013, "server full");
+  await settled();
+  assert.deepEqual([calls, proxy.isOpen, media.readyState, peers[0].closed], [[], true, "open", 0]);
+  now += 2_000;
+  t.mock.timers.tick(2_000);
+  await settled();
+  assert.equal(sockets[3]?.offer?.role, "control", "the next attempt is made after 2 s");
+  sockets[3].answers("control-answer");
+  await settled();
+  peers[3].channels[0].open();
+  const next = held(proxy.fetch("/healthz"));
+  await flush();
+  peers[3].channels[0].answer(peers[3].channels[0].lastRequest.id);
+  assert.equal(await (await next).text(), "ok");
+});
+
 /** The viewer's store as the connection uses it, which notes what it is told. */
 function notingViewing() {
   const told = [];

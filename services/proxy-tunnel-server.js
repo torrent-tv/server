@@ -4,7 +4,7 @@ import { createDropLog, MAX_MESSAGE_BYTES, read, sourceOf } from "@torrent-tv/co
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { loggedProxyId } from "../utils/proxy-id.js";
 import { createProxyStores } from "./proxy-stores.js";
-import { closeSocket, createSender } from "./store-socket.js";
+import { closeSocket, createSender, MAX_TUNNELS } from "./store-socket.js";
 import { withFailureLogged } from "./websocket-messages.js";
 
 /** The events a registered proxy sends. */
@@ -80,6 +80,15 @@ export function createTunnelDropLog(proxyId) {
  *   request on the connection it arrived on. `drops` is the socket's log of
  *   dropped messages, closed by whoever made it; without it the connection
  *   makes and closes its own.
+ * @property {(proxyId: string) => boolean} hasRoom
+ *   Whether this proxy may register a tunnel: it has one, or fewer than
+ *   `MAX_TUNNELS` proxies have. Another tunnel of a proxy takes no place. A
+ *   tunnel that is closing counts until its `close` event: it holds its socket.
+ * @property {(socket: import("ws").WebSocket) => void} refuseFull
+ *   Close the socket of a proxy there is no room for, with a line, and tell
+ *   the handler of `setRefusalHandler`.
+ * @property {(handler: () => void) => void} setRefusalHandler
+ *   Wire up the callback told of each such refusal.
  * @property {() => { proxyId: string, followsMoves: boolean }[]} connectedProxies
  *   Every proxy with an open tunnel connection now.
  * @property {(options?: { signal?: AbortSignal }) => Promise<void>} waitForFirstConnection
@@ -181,6 +190,9 @@ export function createProxyTunnelServer() {
    */
   let onConnectionChange = null;
 
+  /** Told of each refusal for want of a place. @type {(() => void) | null} */
+  let onRefusedFull = null;
+
   /** @type {Set<() => void>} */
   const firstConnectionWaiters = new Set();
 
@@ -214,6 +226,14 @@ export function createProxyTunnelServer() {
   });
 
   const isConnected = (proxyId) => connections.get(proxyId)?.readyState === 1 /* OPEN */;
+
+  const hasRoom = (proxyId) => connections.has(proxyId) || connections.size < MAX_TUNNELS;
+
+  function refuseFull(socket) {
+    console.log(`[tunnel] refused: full open=${connections.size} limit=${MAX_TUNNELS}`);
+    closeSocket(socket, 1013, "server full");
+    onRefusedFull?.();
+  }
 
   /**
    * Process a single message received from a proxy, already checked by the
@@ -257,11 +277,14 @@ export function createProxyTunnelServer() {
 
   return {
     source,
+    hasRoom,
+    refuseFull,
 
     /**
      * Register a WebSocket connection for the given proxy ID.
      * If a previous connection exists it is closed and replaced, unless it
-     * is verified and the new one is not: then the new one is closed.
+     * is verified and the new one is not: then the new one is closed. So is
+     * one of a proxy there is no room for.
      *
      * @param {string} proxyId
      * @param {import("ws").WebSocket} socket
@@ -273,6 +296,10 @@ export function createProxyTunnelServer() {
       const previousOpen = previousSocket && previousSocket.readyState < 2 /* CLOSING */;
       if (previousOpen && !verified && verifiedSockets.has(previousSocket)) {
         closeSocket(socket, 1008, "identity proof failed");
+        return;
+      }
+      if (!hasRoom(proxyId)) {
+        refuseFull(socket);
         return;
       }
       if (previousOpen) {
@@ -373,6 +400,10 @@ export function createProxyTunnelServer() {
 
     setConnectionHandler(handler) {
       onConnectionChange = handler;
+    },
+
+    setRefusalHandler(handler) {
+      onRefusedFull = handler;
     },
 
     /**

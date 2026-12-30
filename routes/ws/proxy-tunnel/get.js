@@ -81,6 +81,12 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     return;
   }
 
+  // Before the challenge: a full server asks for no proof.
+  if (!tunnelServer.hasRoom(trimmedProxyId)) {
+    tunnelServer.refuseFull(socket);
+    return;
+  }
+
   const followsMoves = headerOf(req, "x-proxy-follows-moves") === "1";
 
   // One log for the whole connection, so the proof does not start its limit again.
@@ -132,6 +138,11 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     if (failure !== null) {
       console.warn(`[tunnel] Identity proof failed for ${loggedProxyId(trimmedProxyId)}: ${failure}, ${expected}`);
       closeSocket(socket, 1008, "identity proof failed");
+      return;
+    }
+    // Another proxy may have taken the last place meanwhile.
+    if (!tunnelServer.hasRoom(trimmedProxyId)) {
+      tunnelServer.refuseFull(socket);
       return;
     }
     register(true);

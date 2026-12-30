@@ -434,11 +434,13 @@ export class ViewingPage {
    *
    * @param {import("node:test").TestContext} t
    * @param {import("./viewing-network.js").ProxyProcess} process
-   * @param {{ search?: string, pool?: object[] | null }} [options] - `pool`: the processes the server chooses from.
+   * @param {{ search?: string, pool?: object[] | null, isServerFull?: boolean }} [options] - `pool`: the processes the server chooses
+   *   from; `isServerFull`: it has no place for the page.
    */
-  static async load(t, process, { search = "", pool = null } = {}) {
+  static async load(t, process, { search = "", pool = null, isServerFull = false } = {}) {
     const page = new ViewingPage();
     page.pool = pool;
+    page.network.isServerFull = isServerFull;
     page.#t = t;
     page.network.process = process;
     page.#install(t, search);

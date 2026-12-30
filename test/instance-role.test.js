@@ -500,3 +500,56 @@ test("what the peer says of itself stands on one line, escaped and cut", { ...BO
     assert.doesNotMatch(lines[0], /\n|x{65}/);
   }
 });
+
+// A new instance that has no place for a proxy (torrent-tv/meta#574, AC 5.1).
+
+const ONE_SERVE = [{ type: "serve" }];
+
+test("a full from the instance taking over ends the wait for the proxies once, and one from another connection does nothing", { ...BOUND }, async (t) => {
+  const { connect, state, lines } = await servingInstance(t, ["proxy-1"]);
+  const peer = connect();
+  peer.receive(TAKE_OVER);
+  const silent = connect();
+  const refused = connect();
+  refused.receive(TAKE_OVER);
+  for (const stranger of [silent, refused]) stranger.receive({ type: "full" });
+  await turn();
+  assert.deepEqual([peer.sent, silent.sent, refused.sent.map(({ type }) => type)], [[], [], ["refused"]]);
+  peer.receive({ type: "full" });
+  await turn();
+  assert.deepEqual(peer.sent, ONE_SERVE);
+  peer.receive({ type: "full" });
+  await turn();
+  assert.deepEqual(peer.sent, ONE_SERVE);
+  assert.equal(state(), InstanceState.HANDING_OVER);
+  assert.deepEqual(drops(lines), []);
+});
+
+test("a full while the instance does not hand over changes nothing and is not kept", { ...BOUND }, async (t) => {
+  const { connect, state, lines } = await servingInstance(t, ["proxy-1"]);
+  const gone = connect();
+  gone.receive({ type: "full" });
+  await turn();
+  assert.deepEqual([gone.sent, state()], [[], InstanceState.SERVING]);
+  gone.receive(TAKE_OVER);
+  await turn();
+  assert.deepEqual(gone.sent, [], "the earlier full is not kept");
+  gone.emit("close");
+  await turn();
+  gone.receive({ type: "full" });
+  await turn();
+  assert.deepEqual([gone.sent, state()], [[], InstanceState.SERVING]);
+
+  const peer = connect();
+  peer.receive(TAKE_OVER);
+  await turn();
+  assert.deepEqual(peer.sent, []);
+  peer.receive({ type: "full" });
+  await turn();
+  assert.deepEqual(peer.sent, ONE_SERVE);
+  peer.receive({ type: "serving" });
+  peer.receive({ type: "full" });
+  await turn();
+  assert.deepEqual([peer.sent, state()], [ONE_SERVE, InstanceState.DRAINING]);
+  assert.deepEqual(drops(lines), []);
+});

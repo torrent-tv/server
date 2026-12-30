@@ -734,9 +734,10 @@ const GIVEN_UP = "the proxies the file's name suggests cannot take it; choosing 
 
 /**
  * A page holding "b", which has the torrent, opens a file whose name suits "a"
- * only. Each proxy connected to from then on is noted.
+ * only. Each proxy connected to from then on is noted; `errors` are what the
+ * first connections that fail then fail with.
  */
-async function namedAway(t, options) {
+async function namedAway(t, options, errors = []) {
   t.mock.method(console, "error", () => {});
   const built = playingNamed({
     pool: ["a", "b"], namedFor: ["a"], torrent: { bodyBytes: 2000, values: 10 },
@@ -748,7 +749,10 @@ async function namedAway(t, options) {
   page.holding("b");
   await page.register();
   const connectedTo = [];
-  env.whileConnecting = (id) => { connectedTo.push(id); };
+  env.whileConnecting = (id) => {
+    env.unreached = errors[connectedTo.length] ?? env.unreached;
+    connectedTo.push(id);
+  };
   await page.play();
   await settled();
   return { ...built, connectedTo };
@@ -798,6 +802,34 @@ test("a refuser is not chosen again once a name is given up, and the proxy left 
     assert.deepEqual([env.registered, connectedTo, env.plansOf, env.failures], [["b"], ["c", "b"], ["b"], []]);
     assert.deepEqual(sortedById(env.asked.at(-1).tried), sortedById([...tried("a"), { id: "c", error: "ICE failed" }]));
   });
+
+/** What a connection fails with when the server has no place for the page. */
+const serverFull = () => Object.assign(viewerError("The server is full, try again.", { canRetry: true }), { code: "SERVER_FULL" });
+
+for (const [where, sameNetwork] of [["on the viewer's own network", ["a"]], ["on another network", []]]) {
+  test(`a server that is full for a proxy ${where} ends the connection at once, and a limit from a name stays`, { ...BOUND }, async () => {
+    const { page, env } = registering({ pool: ["a", "b"], unreachable: ["a"], sameNetwork });
+    env.unreached = serverFull();
+    page.limitTo(["a"]);
+    const connectedTo = [];
+    env.whileConnecting = (id) => { connectedTo.push(id); };
+    await assert.rejects(page.register(), (error) => error === env.unreached);
+    assert.deepEqual([connectedTo, env.asked, page.restriction], [["a"], [], ["a"]]);
+  });
+}
+
+for (const [when, errors, attempts] of [
+  ["for the first attempt", [serverFull()], ["a"]],
+  ["only for the attempt over the local network", [new Error("ICE failed"), serverFull()], ["a", "a"]]
+]) {
+  test(`a server that is full ${when} to the proxy a name suggests is what the viewer reads, and the name is not given up`,
+    { ...BOUND }, async (t) => {
+      const { page, env, connectedTo } = await namedAway(t, { unreachable: ["a"], sameNetwork: ["a"] }, errors);
+      assert.deepEqual([connectedTo, env.failures, page.restriction],
+        [attempts, [{ description: "The server is full, try again.", canRetry: true }], ["a"]]);
+      assert.ok(!env.logged.includes(GIVEN_UP), env.logged.join("\n"));
+    });
+}
 
 /** A registration over four proxies of which the second cannot be connected to and the first and third refuse. */
 async function pastAnUnreachable() {

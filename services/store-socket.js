@@ -6,6 +6,19 @@
 
 import { write } from "@torrent-tv/contract/envelope.js";
 
+/** How many proxies may have a tunnel to this server process. Chosen; the line `[sync] stores` measures what they cost. */
+export const MAX_TUNNELS = 100;
+/** How many page sockets one server process takes. Chosen; the line `[sync] stores` measures what they cost. */
+export const MAX_PAGE_SOCKETS = 300;
+/**
+ * How many sockets of this server process may wait for their client's close frame: as many as it takes. A server that hands
+ * over closes all of them in one turn, before any client can answer, and each client needs the code to know what to do next.
+ */
+export const MAX_CLOSING = MAX_PAGE_SOCKETS + MAX_TUNNELS;
+
+/** How many wait now. */
+let closing = 0;
+
 /** The sockets this module has closed or terminated. @type {WeakSet<import("ws").WebSocket>} */
 const ended = new WeakSet();
 
@@ -40,8 +53,9 @@ export function createSender({ socket, limit, name, log }) {
 
 /**
  * The one way to close such a socket. `ws` waits up to 30 s for the client's own close frame and keeps the socket and its
- * queue all that time. So one with bytes queued is ended without a close frame, and so is one that `ws` is closing by
- * itself (a close frame of the client, a protocol error, a message over the limit).
+ * queue all that time, though it counts towards no other limit any more. So one with bytes queued is ended without a close
+ * frame, and so is every one while `MAX_CLOSING` wait. One that `ws` is closing by itself (a close frame of the client, a
+ * protocol error, a message over the limit) is not among those counted, so it is ended too.
  *
  * @param {import("ws").WebSocket} socket - One that was closed here before is left to finish.
  * @param {number} code
@@ -49,10 +63,12 @@ export function createSender({ socket, limit, name, log }) {
  */
 export function closeSocket(socket, code, reason) {
   if (ended.has(socket) || socket.readyState === 3 /* CLOSED */) return;
-  if (socket.readyState === 2 /* CLOSING */ || socket.bufferedAmount > 0) {
+  if (socket.readyState === 2 /* CLOSING */ || socket.bufferedAmount > 0 || closing >= MAX_CLOSING) {
     terminate(socket);
     return;
   }
   ended.add(socket);
+  closing += 1;
+  socket.once("close", () => { closing -= 1; });
   socket.close(code, reason);
 }

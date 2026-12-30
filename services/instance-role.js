@@ -16,6 +16,8 @@
  *    refuses it. N tells O each proxy that has arrived.
  * 3. When every such proxy still connected to O has arrived at N, O tells N to
  *    serve. N serves; O stops accepting pages and new signalling sockets.
+ *    A full N has no place for some proxy: each time it refuses a tunnel for that
+ *    it says so to O, which then waits for no more proxies and tells N to serve.
  * 4. O keeps its existing signalling sockets until the newest of them is older
  *    than the page's connect deadline — a socket that old has finished its
  *    connection attempt — then closes them and its tunnels and stands by.
@@ -58,6 +60,7 @@ const ASKED_MESSAGES = new Map([
   ["hello", []],
   ["take-over", [["slot", ({ slot }) => optional(isText)(slot)]]],
   ["arrived", [["proxyId", ({ proxyId }) => isText(proxyId)]]],
+  ["full", []],
   ["serving", []]
 ]);
 
@@ -135,6 +138,7 @@ export function decideOnPeer(self, peer) {
  * @property {() => Promise<void>} start - Find out what the peer is doing and act on it. Call after listening.
  * @property {(socket: import("ws").WebSocket) => void} acceptPeer - Serve `/internal/hand-over`.
  * @property {(proxyId: string, connected: boolean) => void} onProxyConnection - A tunnel opened or closed.
+ * @property {() => void} onTunnelRefused - A tunnel was refused here for want of a place.
  * @property {() => boolean} acceptsPages - Pages and new signalling sockets are served here now.
  * @property {() => boolean} acceptsTunnels - New proxy tunnels are accepted here now.
  * @property {() => { state: string, slot: string }} describe
@@ -189,6 +193,8 @@ export function createInstanceRole({
    */
   let waitingFor = null;
   let serveSent = false;
+  /** How many proxies had not arrived when the new instance said that it is full. */
+  let notArrived = 0;
   let left = false;
 
   const say = (line) => log(`[instance ${slot}] ${line}`);
@@ -224,7 +230,9 @@ export function createInstanceRole({
     if (state !== InstanceState.HANDING_OVER) {
       return;
     }
-    say("every proxy that follows moves has arrived at the new instance; telling it to serve");
+    say(notArrived === 0
+      ? "every proxy that follows moves has arrived at the new instance; telling it to serve"
+      : `the new instance is full; not waiting for ${notArrived} proxy(ies) that had not arrived; telling it to serve`);
     send(handingOverTo, { type: "serve" });
   }
 
@@ -328,6 +336,7 @@ export function createInstanceRole({
             state = InstanceState.HANDING_OVER;
             handingOverTo = socket;
             serveSent = false;
+            notArrived = 0;
             const followers = tunnelServer.connectedProxies().filter((proxy) => proxy.followsMoves);
             waitingFor = new Set(followers.map((proxy) => proxy.proxyId));
             say(`handing over to slot ${message.slot === undefined ? "?" : quoted(message.slot)}; asking ${followers.length} proxy(ies) to move`);
@@ -337,6 +346,12 @@ export function createInstanceRole({
           }
           if (message.type === "arrived" && socket === handingOverTo && waitingFor) {
             waitingFor.delete(message.proxyId);
+            void checkHandedOver();
+            return;
+          }
+          if (message.type === "full" && socket === handingOverTo && waitingFor && !serveSent) {
+            notArrived = waitingFor.size;
+            waitingFor.clear();
             void checkHandedOver();
             return;
           }
@@ -363,6 +378,12 @@ export function createInstanceRole({
       if (!connected && state === InstanceState.HANDING_OVER && waitingFor) {
         waitingFor.delete(proxyId);
         void checkHandedOver();
+      }
+    },
+
+    onTunnelRefused() {
+      if (state === InstanceState.TAKING_OVER) {
+        send(takingOverFrom, { type: "full" });
       }
     },
 

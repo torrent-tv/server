@@ -145,7 +145,8 @@ export class ProxySelector {
    * addresses is not a reason to try another proxy, it is the cue for the
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
    * thrown as it was. A proxy that is full was reached, so another is asked for
-   * on every network.
+   * on every network. A server that is full (`SERVER_FULL`) takes the page to no
+   * proxy, so that error is thrown at once.
    *
    * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, tried?: TriedProxy[], onUnreachable?: (proxy: TriedProxy) => void, signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
@@ -191,7 +192,7 @@ export class ProxySelector {
         return await this.#connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting, openingResource });
       } catch (error) {
         const isFull = error?.code === PROXY_FULL;
-        if (chosen.sameNetwork && !isFull) {
+        if (error?.code === "SERVER_FULL" || (chosen.sameNetwork && !isFull)) {
           throw error;
         }
         tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error), ...(isFull && { code: PROXY_FULL }) });

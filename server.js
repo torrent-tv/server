@@ -137,6 +137,9 @@ const role = createInstanceRole({
 tunnelServer.setConnectionHandler((proxyId, connected) => {
   role.onProxyConnection(proxyId, connected);
 });
+tunnelServer.setRefusalHandler(() => {
+  role.onTunnelRefused();
+});
 
 // Dial-back reachability probe: when a proxy writes its UPnP-mapped endpoint,
 // connect to it from the droplet to verify it is reachable from the internet.

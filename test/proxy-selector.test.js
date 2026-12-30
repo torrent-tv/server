@@ -157,11 +157,14 @@ const FULL = "The proxy has no place for another connection.";
 const BUSY = { code: "NO_PROXY_AVAILABLE", message: "Every video source is busy right now. Try again.", canRetry: true };
 const NONE_THERE = { code: "NO_PROXY_AVAILABLE", message: "No video source is available right now. Try again later.", canRetry: false };
 
+const SERVER_FULL = { code: "SERVER_FULL", message: "The server is full, try again.", canRetry: true };
+
 /**
  * One `chooseBestProxy` over a server that names each of these proxies until it is tried, where no connection can be made:
  * `ends[id]` is the code of its error. Resolves with the error, the proxies asked and what the caller was told.
  */
 async function selectionOver(t, proxies, ends, options = {}) {
+  const errors = { PROXY_FULL: FULL, SERVER_FULL: SERVER_FULL.message };
   const asked = [], told = [];
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     const { tried = [] } = JSON.parse(body);
@@ -169,7 +172,8 @@ async function selectionOver(t, proxies, ends, options = {}) {
   });
   t.mock.method(WebRtcProxy.prototype, "connect", async function connect() {
     asked.push(this.proxyId);
-    throw ends[this.proxyId] === "PROXY_FULL" ? Object.assign(new Error(FULL), { code: "PROXY_FULL" }) : new Error("no route");
+    const code = ends[this.proxyId];
+    throw code ? Object.assign(new Error(errors[code]), { code, canRetry: code === "SERVER_FULL" }) : new Error("no route");
   });
   t.mock.method(WebRtcProxy.prototype, "close", () => {});
   t.mock.method(console, "warn", () => {});
@@ -208,3 +212,12 @@ test("proxies that could not be reached leave the text that none is available, w
   assert.deepEqual(asked, ["proxy-1"]);
   assert.deepEqual(error, NONE_THERE);
 });
+
+for (const sameNetwork of [true, false]) {
+  test(`a full server ends the selection of a proxy on ${sameNetwork ? "the viewer's own" : "another"} network with its error, and none is named as tried`, { ...BOUND }, async (t) => {
+    const proxies = [{ ...chosenProxy, sameNetwork }, { ...chosenProxy, id: "proxy-2" }];
+    const { error, asked, told } = await selectionOver(t, proxies, { "proxy-1": "SERVER_FULL" });
+    assert.deepEqual([asked, told], [["proxy-1"], []]);
+    assert.deepEqual(error, SERVER_FULL);
+  });
+}
