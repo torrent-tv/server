@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.76.3
+
+### Patch Changes
+
+- The site keeps working when someone opens thousands of connections while pretending to be a video source.
+
 ## 0.76.2
 
 ### Patch Changes

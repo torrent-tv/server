@@ -111,6 +111,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   // nothing is stored, nothing is relayed and no store of this server is on the
   // tunnel: messages other than the proof are discarded here and never reach
   // the tunnel server.
+  if (!tunnelServer.beginChallenge(socket)) return;
   const nonce = makeNonce();
   const judged = judgePublicHost(publicHost);
   const host = judged.state === "host" ? judged.host : "";
@@ -120,6 +121,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     if (timer !== null) clearTimeout(timer);
     timer = null;
     socket.off("message", onProofMessage);
+    tunnelServer.endChallenge(socket);
   };
   const onProofMessage = (rawData) => {
     const result = readFromProxy(rawData, trimmedProxyId, ["identity.proof"]);
@@ -150,9 +152,8 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   socket.on("message", onProofMessage);
   socket.on("close", stop);
   timer = setTimeout(() => {
-    timer = null;
+    stop();
     console.warn(`[tunnel] No identity proof from ${loggedProxyId(trimmedProxyId)} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, ${expected}`);
-    socket.off("message", onProofMessage);
     closeSocket(socket, 1008, "identity proof required");
   }, IDENTITY_PROOF_TIMEOUT_MS);
   socket.send(write("identity.challenge", tunnelServer.source, { nonce }).text);

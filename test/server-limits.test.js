@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { once } from "node:events";
 import test from "node:test";
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
@@ -14,8 +15,9 @@ import { createPageStores } from "../services/page-stores.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import * as storeSocket from "../services/store-socket.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
-import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { eventFrom, eventsOf, isEvent, proxySource } from "./fixtures/contract-events.js";
 import { ConnectingPage } from "./fixtures/connecting-page.js";
+import { CAUSES, libraryClosingServer } from "./fixtures/library-closing.js";
 import { clientOf, readBy, startSignalling } from "./fixtures/signalling-wire.js";
 import { tunnelSocket } from "./fixtures/tunnel-proxy.js";
 
@@ -48,18 +50,21 @@ function setup(t) {
   };
 }
 
-/** A proxy with a key; `proves` answers the challenge on this socket. */
+/** A proxy with a key; `proof` is its answer to a challenge and `proves` gives it on a fake socket, as this proxy or under `as`. */
 function keyed() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
   const id = `k1-${createHash("sha256").update(raw).digest("hex")}`;
-  return { id, proves(socket) {
+  const proof = (challenge, as = id) => {
+    const text = `torrent-tv proxy tunnel v1\n${challenge.data.nonce}\n${HOST}`;
+    return eventFrom(proxySource(as), "identity.proof", {
+      publicKey: raw.toString("base64url"), signature: sign(null, Buffer.from(text), privateKey).toString("base64url")
+    }, { causationid: challenge.id });
+  };
+  return { id, proof, proves(socket, as) {
     const [challenge] = eventsOf(socket.sent, "identity.challenge");
     assert.ok(challenge, "the server sent no identity.challenge");
-    const text = `torrent-tv proxy tunnel v1\n${challenge.data.nonce}\n${HOST}`;
-    socket.receive(eventFrom(proxySource(id), "identity.proof", {
-      publicKey: raw.toString("base64url"), signature: sign(null, Buffer.from(text), privateKey).toString("base64url")
-    }, { causationid: challenge.id }));
+    socket.receive(proof(challenge, as));
   } };
 }
 
@@ -230,4 +235,172 @@ test("the close of all tells each of 300 pages and 100 tunnels its code", { ...B
   // They are as many as may wait: the closing tunnels keep their places, and a proxy refused now is ended at once.
   const late = connect("one-more");
   assert.deepEqual([late.closes, late.terminations], [[], 1]);
+});
+
+// A tunnel in the identity challenge is none of the registered ones yet (AC 5.8).
+
+/** The fact of a refusal of the challenge: its line says the bound. */
+const REFUSED_IN_CHALLENGE = /^\[tunnel\] refused: .*limit=100$/;
+
+/** Whether the server asks this socket for its proof and waits for it. */
+const isAsked = (socket) => eventsOf(socket.sent, "identity.challenge").length === 1 && socket.closes.length === 0;
+/** This many proxies with a key, each with one tunnel that has its challenge. */
+const inChallenge = (connect, count) => Array.from({ length: count }, () => {
+  const proxy = keyed();
+  return { id: proxy.id, proxy, socket: connect(proxy.id) };
+});
+/** One more socket is asked for its proof, and the one after it is refused: one place was free. */
+function takesExactlyOne(connect) {
+  const one = connect(keyed().id);
+  const next = connect(keyed().id);
+  assert.ok(isAsked(one), "the free place is not taken");
+  assert.deepEqual([next.closes, next.sent], [FULL, []]);
+}
+
+test("while 100 tunnels wait for their proof the next one is closed with 1013 and one line, before any message", { ...BOUND }, (t) => {
+  const { tunnelServer, connect, refusals, isStored } = setup(t);
+  let told = 0;
+  tunnelServer.setRefusalHandler(() => { told += 1; });
+  const waiting = inChallenge(connect, MOST_PROXIES);
+  assert.ok(waiting.every(({ socket }) => isAsked(socket)));
+  assert.deepEqual(refusals(), []);
+  const late = keyed();
+  const socket = connect(late.id);
+  assert.deepEqual([socket.closes, socket.sent], [FULL, []]);
+  assert.equal(refusals().length, 1);
+  assert.match(refusals()[0], REFUSED_IN_CHALLENGE);
+  // Not the number of registered tunnels: none is, and the line would say the server is empty.
+  assert.match(refusals()[0], / challenged=100 /);
+  assert.equal(told, 1);
+  assert.deepEqual([tunnelServer.isConnected(late.id), isStored(late.id)], [false, false]);
+  assert.ok(waiting.every((one) => isAsked(one.socket)));
+});
+
+test("a second tunnel of a registered proxy waits for its proof like any other", { ...BOUND }, (t) => {
+  const { tunnelServer, connect } = setup(t);
+  const proxy = keyed();
+  const first = connect(proxy.id);
+  proxy.proves(first);
+  inChallenge(connect, MOST_PROXIES);
+  assert.deepEqual(connect(proxy.id).closes, FULL);
+  assert.deepEqual([tunnelServer.isConnected(proxy.id), first.closes], [true, []]);
+});
+
+test("a tunnel that is registered leaves its place in the challenge, once", { ...BOUND }, (t) => {
+  const { tunnelServer, connect } = setup(t);
+  const [first] = inChallenge(connect, MOST_PROXIES);
+  first.proxy.proves(first.socket);
+  assert.equal(tunnelServer.isConnected(first.id), true);
+  takesExactlyOne(connect);
+  first.socket.ends();
+  assert.deepEqual(connect(keyed().id).closes, FULL);
+});
+
+test("a tunnel refused for its proof leaves its place in the challenge, once", { ...BOUND }, (t) => {
+  const { connect } = setup(t);
+  const [first] = inChallenge(connect, MOST_PROXIES);
+  // The proof of another key under the id of this tunnel.
+  keyed().proves(first.socket, first.id);
+  assert.deepEqual(first.socket.closes, [{ code: 1008, reason: "identity proof failed" }]);
+  takesExactlyOne(connect);
+  first.socket.ends();
+  assert.deepEqual(connect(keyed().id).closes, FULL);
+});
+
+test("a tunnel that proved itself to a server that has filled meanwhile leaves its place in the challenge", { ...BOUND }, (t) => {
+  const { connect, connectMany } = setup(t);
+  const [first] = inChallenge(connect, MOST_PROXIES);
+  const [registered] = connectMany(MOST_PROXIES);
+  first.proxy.proves(first.socket);
+  assert.deepEqual(first.socket.closes, FULL);
+  registered.socket.ends();
+  takesExactlyOne(connect);
+});
+
+test("a tunnel without a proof for 10 s leaves its place in the challenge, once", { ...BOUND }, (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { connect } = setup(t);
+  const [first] = inChallenge(connect, 1);
+  t.mock.timers.tick(5_000);
+  inChallenge(connect, MOST_PROXIES - 1);
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(first.socket.closes, [{ code: 1008, reason: "identity proof required" }]);
+  takesExactlyOne(connect);
+  first.socket.ends();
+  assert.deepEqual(connect(keyed().id).closes, FULL);
+});
+
+test("a tunnel that its client closes leaves its place in the challenge", { ...BOUND }, (t) => {
+  const { connect } = setup(t);
+  const [first] = inChallenge(connect, MOST_PROXIES);
+  first.socket.ends(1000);
+  takesExactlyOne(connect);
+});
+
+test("100 proxies that come back at once are all registered", { ...BOUND }, (t) => {
+  const { tunnelServer, connect, refusals } = setup(t);
+  const back = inChallenge(connect, MOST_PROXIES);
+  for (const { proxy, socket } of back) proxy.proves(socket);
+  assert.ok(back.every(({ id, socket }) => tunnelServer.isConnected(id) && socket.closes.length === 0));
+  assert.deepEqual(refusals(), []);
+});
+
+test("a proxy without a key is registered while 100 tunnels wait for their proof", { ...BOUND }, (t) => {
+  const { tunnelServer, connect } = setup(t);
+  inChallenge(connect, MOST_PROXIES);
+  assert.deepEqual(connect("without-a-key").closes, []);
+  assert.equal(tunnelServer.isConnected("without-a-key"), true);
+});
+
+for (const [cause, bytes] of CAUSES) {
+  test(`a tunnel in the challenge that ws closes for ${cause} leaves its place at its close`, { ...BOUND }, async (t) => {
+    const { tunnelServer, clientsStore, connect } = setup(t);
+    const library = await libraryClosingServer(t);
+    inChallenge(connect, MOST_PROXIES - 1);
+    let client;
+    const socket = await library.closing(bytes, (accepted, its) => {
+      client = its;
+      handleWsProxyTunnel(accepted, { headers: { "x-proxy-id": keyed().id } }, { tunnelServer, clientsStore, serverToken: "", publicHost: HOST });
+    });
+    // It is closing and not closed: its place is held.
+    assert.deepEqual(connect(keyed().id).closes, FULL);
+    const closed = once(socket, "close");
+    client.destroy();
+    await closed;
+    takesExactlyOne(connect);
+  });
+}
+
+// The same on a running server.
+
+/** A tunnel to the running server: `challenged` resolves with the challenge, `registered` with the first message of its store. */
+async function tunnelTo(t, wire, proxy) {
+  const challenged = Promise.withResolvers();
+  const registered = Promise.withResolvers();
+  const client = await clientOf(t, `ws://127.0.0.1:${wire.port}/ws/proxy-tunnel`, {
+    headers: { "x-proxy-id": proxy.id },
+    stores: { uses: (socket) => { socket.on("message", (data) => {
+      const message = JSON.parse(String(data));
+      if (isEvent(message, "identity.challenge")) challenged.resolve(message);
+      if (isEvent(message, "server.sync")) registered.resolve("registered");
+    }); } }
+  });
+  return { proxy, client, challenged: challenged.promise, registered: registered.promise };
+}
+
+test("on a running server 100 proxies that come back at once are asked, the next is closed with 1013, and all 100 are registered", { ...WIRE_BOUND }, async (t) => {
+  const wire = await startSignalling(t, { env: { SERVER_PUBLIC_HOST: HOST } });
+  const back = await Promise.all(Array.from({ length: MOST_PROXIES }, () => tunnelTo(t, wire, keyed())));
+  const challenges = await Promise.all(back.map((one) => Promise.race([one.challenged, one.client.ended])));
+  assert.ok(challenges.every((challenge) => !Array.isArray(challenge)), "a proxy that came back was closed");
+
+  const late = await tunnelTo(t, wire, keyed());
+  assert.deepEqual(await late.client.ended, [1013, "server full"]);
+  await wire.until(() => wire.lines("[tunnel] refused").length === 1, "the line of the refusal");
+  assert.deepEqual(wire.lines("[tunnel] refused"), ["[tunnel] refused: full challenged=100 limit=100"]);
+
+  back.forEach(({ proxy, client }, n) => { client.send(JSON.stringify(proxy.proof(challenges[n]))); });
+  const ends = await Promise.all(back.map((one) => Promise.race([one.registered, one.client.ended])));
+  assert.deepEqual(ends.filter((end) => end !== "registered"), []);
+  await wire.until(() => wire.lines("[tunnel] Proxy connected:").length === MOST_PROXIES, "the lines of the registrations");
 });
