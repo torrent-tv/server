@@ -53,8 +53,10 @@ Task: [meta#103](https://github.com/torrent-tv/meta/issues/103).
    only after the viewer selects and downloads it. Discovery never downloads
    provider files to compute counts. Embedded subtitle index entries are not
    treated as cue counts. Provider file downloads still begin only after
-   selection. Embedded subtitle cues and paired torrent sidecars keep their
-   existing loading behavior.
+   selection. The lines of embedded tracks come from the proxy's stores, without
+   a request (`public/domain/material-replicas.js`); a track with more lines
+   than the proxy keeps is marked "incomplete". Paired torrent sidecars are
+   loaded as files.
 6. Only standalone text files are supported: SRT, ASS/SSA and WebVTT. Jimaku ZIP,
    7z and image subtitle files and OpenSubtitles multi-CD sets are not offered as
    whole tracks. ASS positioning, drawing and full styling are not reproduced by

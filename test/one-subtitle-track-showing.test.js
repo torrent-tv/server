@@ -61,7 +61,6 @@ async function openFile(t, files = [], providerFetch = {}) {
     getFiles: () => [{ name: "e1.mkv" }],
     registerSourceOnProxy: async () => "source-key",
     getAbortSignal: () => new AbortController().signal,
-    getConsumerId: () => "viewer-1",
     logEvent: message => { log.push(message); }
   });
   t.after(() => {

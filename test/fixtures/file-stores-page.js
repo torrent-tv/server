@@ -80,17 +80,23 @@ export class FileStoresPage {
 
   /**
    * One control channel over which nothing moves until the test says so: the proxy takes one question of the page or one event
-   * of a store in each turn, and answers a question from the store as it is then. With `beside` the page does not play over it.
+   * of a store in each turn, and answers a question from the store as it is then. What either side sends is `delay` turns on its
+   * way. With `beside` the page does not play over it.
    */
-  connectByTurns({ beside = false } = {}) {
+  connectByTurns({ beside = false, delay = 0 } = {}) {
     let isUp = true;
+    let turns = 0;
+    let overlaps = 0;
     const stores = new Map();
+    /** What is on its way, the oldest first, each with the turn at which it arrives. */
+    const up = [];
+    const down = [];
     /** What the proxy has still to take, the oldest first: `{ question }` of the page, or `{ event }` of a store. */
     const queue = [];
     /** What the store that is being asked sends in answer, or null outside a turn. */
     let answers = null;
     const connection = {
-      send: ({ type, subject, data }) => { queue.push({ question: structuredClone({ type, subject, data }) }); },
+      send: ({ type, subject, data }) => { up.push({ at: turns + delay, question: structuredClone({ type, subject, data }) }); },
       close: () => {},
       messagesWaiting: async () => false
     };
@@ -101,6 +107,16 @@ export class FileStoresPage {
         else queue.push({ event });
       },
       close: () => {}
+    };
+    /** The library's number of a question: 1 asks for the hashes of a store, 4 and above for what differs. */
+    const kindOf = ({ data: [, message] }) => (message === 1 ? "hashes" : message >= 4 ? "difference" : null);
+    const arrive = () => {
+      while (up.length > 0 && up[0].at <= turns) {
+        const { question } = up.shift();
+        const alike = (waiting) => waiting.question?.subject === question.subject && kindOf(waiting.question) === kindOf(question);
+        if (kindOf(question) && queue.some(alike)) overlaps += 1;
+        queue.push({ question });
+      }
     };
     const link = {
       connection,
@@ -113,8 +129,11 @@ export class FileStoresPage {
         this.replicas.named(connection, namesOf(named), !beside);
         await settled();
       },
-      get isIdle() { return queue.length === 0; },
+      get isIdle() { return up.length === 0 && queue.length === 0 && down.length === 0; },
+      /** How often a question reached the proxy while one of its kind for the same store was still waiting there. */
+      get overlaps() { return overlaps; },
       turn: async () => {
+        arrive();
         const next = queue.shift();
         let delivered = next?.event ? [next.event] : [];
         if (next?.question) {
@@ -125,7 +144,9 @@ export class FileStoresPage {
           delivered = answers;
           answers = null;
         }
-        for (const event of delivered) this.replicas.receive(connection, event);
+        for (const event of delivered) down.push({ at: turns + delay, event });
+        while (down.length > 0 && down[0].at <= turns) this.replicas.receive(connection, down.shift().event);
+        turns += 1;
         await settled();
       },
       /** Turns until the link has nothing left to carry. */
@@ -136,7 +157,9 @@ export class FileStoresPage {
       lose: () => {
         if (!isUp) return;
         isUp = false;
+        up.length = 0;
         queue.length = 0;
+        down.length = 0;
         for (const store of stores.values()) store.detach(proxyEnd);
         this.replicas.disconnected(connection);
       }

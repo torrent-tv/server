@@ -16,12 +16,12 @@ media-chrome migration — time to light it up.
   remux/transcode path with `-map 0:a:N`, preserving the playback position
   (direct play always carries the container default, so a non-default
   choice forces the proxy path).
-- **Embedded subtitles**: after playback starts, embedded TEXT subtitle
-  tracks are fetched sequentially from `GET /api/subtitles` (generous
-  per-request timeout — extraction reads to the last cue) and attached as
+- **Embedded subtitles**: embedded TEXT subtitle tracks are attached as
   `<track>` elements, joining the external subtitle files in the captions
-  menu. Image-based tracks are skipped. The container's default flag is
-  honoured unless an external subtitle already took the default slot.
+  menu, and get their lines from the proxy's store of each track
+  (`cues-from-stores`, torrent-tv/meta#574), without a request. Image-based
+  tracks are skipped. The container's default flag is honoured unless an
+  external subtitle already took the default slot.
 - Transport: per-request `timeoutMs` on the WebRTC fetch (extractions
   outlive the 60 s default).
 - Graceful degradation: against a pre-2.9.26 proxy the inventory is empty —

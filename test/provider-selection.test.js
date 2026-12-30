@@ -45,7 +45,7 @@ test("an offer has no track in the video until its text is loaded, and a late do
     const video = new Video();
     let menu;
     document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { menu = event.detail.items; });
-    playback = new SubtitlePlayback({ getVideoElement: () => video, getTransport: () => null, getFiles: () => [], registerSourceOnProxy: () => {}, getAbortSignal: () => new AbortController().signal, getConsumerId: () => "fake", logEvent: () => {} });
+    playback = new SubtitlePlayback({ getVideoElement: () => video, getTransport: () => null, getFiles: () => [], registerSourceOnProxy: () => {}, getAbortSignal: () => new AbortController().signal, logEvent: () => {} });
     document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 1 } } } } }));
     await playback.loadForVideo(0);
     await new Promise(resolve => setImmediate(resolve));

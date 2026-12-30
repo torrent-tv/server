@@ -22,7 +22,7 @@ This component renders processing progress while playback is being prepared and 
   - `LOADING:PLAYBACK_READY` when playback is ready,
   - `LOADING:PLAYBACK_FAILED` when preparation fails.
 
-`SubtitlePlayback` owns subtitle track elements, sidecar subtitle loading, embedded cue delivery, reconnect resubscription, the subtitle choice told to the proxy again after a reconnect, and the viewer's remembered subtitle choice. `Loading` supplies the active video element, session access, transport, subtitle plan, and primary audio language. Audio track selection remains in `Loading`.
+`SubtitlePlayback` owns subtitle track elements, sidecar subtitle loading, the lines of the embedded tracks as the proxy's stores have them (`public/domain/material-replicas.js`, `public/domain/track-cues.js`), the subtitle choice written into the viewer's store, and the viewer's remembered subtitle choice. `Loading` supplies the active video element, session access, transport, subtitle plan, and primary audio language. Audio track selection remains in `Loading`.
 
 Closing or replacing a source calls `Loading`'s source reset method: audio preferences and inventory are cleared, pending playback and audio metadata epochs are invalidated, and empty source facts are published. `SubtitlePlayback.reset()` additionally forgets the previous source's subtitle preference; ordinary episode changes use `clear()` to retain it. `Player.reset()` owns removal of source controls, menus, sharing feedback and artwork. These operations do not create application transitions or change state-derived visibility.
 

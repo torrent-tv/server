@@ -1,5 +1,6 @@
 import { waitTrace } from "../../domain/wait-trace.js";
-import { appendCues, parseVttCues, removeCues } from "../../domain/vtt-cues.js";
+import { parseVttCues } from "../../domain/vtt-cues.js";
+import { TrackCues } from "../../domain/track-cues.js";
 import { ProviderSubtitles } from "./ProviderSubtitles.js";
 import { providerSubtitleLabel } from "../../domain/provider-subtitles.js";
 import { subtitleMenuItems, subtitleToggleKey } from "../../domain/subtitle-menu.js";
@@ -21,7 +22,6 @@ import {
 
 import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../../shared/events.js";
 
-const SUBTITLE_POLL_INTERVAL_MS = 5_000;
 const TRACK_READY_STATE_LOADED = 2;
 const TRACK_READY_STATE_ERROR = 3;
 const TRACK_ARM_TIMEOUT_MS = 5_000;
@@ -41,20 +41,13 @@ function subtitlePath(sidecar) {
   return [...folders, name].filter((part) => part.length > 0).join("/");
 }
 
-function isAbortError(error) {
-  return error instanceof DOMException
-    ? error.name === "AbortError"
-    : error instanceof Error && error.name === "AbortError";
-}
-
-/** Owns subtitle tracks, fetched files, cue delivery, and the viewer's choice. */
+/** Owns subtitle tracks, fetched files, the lines of the embedded tracks, and the viewer's choice. */
 export class SubtitlePlayback {
   #getVideoElement;
   #getTransport;
   #getFiles;
   #registerSourceOnProxy;
   #getAbortSignal;
-  #getConsumerId;
   #logEvent;
   /** The viewer's store of the page (`viewing-store.js`), or null when nobody is to be told the choice. */
   #viewing;
@@ -95,13 +88,6 @@ export class SubtitlePlayback {
    * @type {TextTrack | null | undefined}
    */
   #chosenHere = undefined;
-  /**
-   * The cues each track holds, by the found-order number the proxy gave them,
-   * so a cue it takes back can be removed while the track is disabled.
-   *
-   * @type {Map<TextTrack, Map<string, VTTCue>>}
-   */
-  #cuesById = new Map();
   /** @type {string[]} Blob URLs created for active subtitle tracks; revoked on cleanup. */
   #subtitleBlobUrls = [];
   /**
@@ -133,28 +119,25 @@ export class SubtitlePlayback {
   #namedSubtitleTracks = new Set();
   /**
    * Which set of subtitle tracks is the current one. Incremented whenever the
-   * tracks are cleared — a new file, a new torrent — so that a seed fetch
+   * tracks are cleared — a new file, a new torrent — so that a fetch or a load
    * still in flight from the previous set can tell that everything it holds is
    * stale and leave the shared state alone.
    *
    * The `<video>` element survives a file switch, and so do its listeners and
-   * any pending timer; without this a seed for the previous episode wrote its
-   * read position over the current one's, under the same track index.
+   * any pending timer.
    *
    * @type {number}
    */
   #subtitleEpoch = 0;
   #subtitleCancellation = new AbortController();
   /**
-   * What the text-track listener needs to follow a track the viewer turns on:
-   * the transport, the source and the file being watched RIGHT NOW.
+   * The file being watched RIGHT NOW, for the text-track listener.
    *
    * Held as a field rather than captured by the listener, because the listener
    * outlives any one file — it belongs to the `<video>` element — and a
-   * captured `fileIndex` would have it asking for the previous episode's
-   * subtitles.
+   * captured `fileIndex` would have it write the previous episode's choice.
    *
-   * @type {{ transport: object, sourceKey: string, fileIndex: number } | null}
+   * @type {{ fileIndex: number } | null}
    */
   #subtitleContext = null;
   /**
@@ -185,15 +168,6 @@ export class SubtitlePlayback {
   /** @type {boolean} Whether the text-track `change` listener is registered. */
   #subtitleModesWatched = false;
   /**
-   * How far each embedded track has been read, in the proxy's found-order
-   * count, by the track's index in the source. Sent back as `?since=` when the
-   * page has to ask again — after a reconnect, which loses the subscription the
-   * pushes ride on — so the answer carries only what this page does not have.
-   *
-   * @type {Map<number, number>}
-   */
-  #subtitleCursors = new Map();
-  /**
    * When each track RAN OUT — the moment it was first seen holding nothing at
    * or after the position being played. That is the wait the viewer feels, and
    * it is not the same as how long the track has been switched on: a track
@@ -204,16 +178,6 @@ export class SubtitlePlayback {
    */
   #subtitleStarvedAt = new Map();
   /**
-   * The cues each track already holds, by what they are — see `appendCues`.
-   * `track.cues` cannot serve: it reads null while the mode is `disabled`,
-   * which is most of the time for most tracks.
-   *
-   * @type {Map<TextTrack, Set<string>>}
-   */
-  #subtitleCueKeys = new Map();
-  /** @type {boolean} Whether a re-subscription is already in flight. */
-  #subtitleResubscribing = false;
-  /**
    * The plan indices whose track element has finished its own load and can be
    * given cues without losing them — see `#armThenFeed`.
    *
@@ -221,13 +185,11 @@ export class SubtitlePlayback {
    */
   #subtitleArmed = new Set();
   /**
-   * Cues pushed for a track that is still being armed, by plan index. A push
-   * carries what the proxy has just READ and never repeats it, so dropping one
-   * would lose those lines for the session.
+   * What each embedded track holds of its lines, by the track's plan index.
    *
-   * @type {Map<number, object[][]>}
+   * @type {Map<number, TrackCues>}
    */
-  #pendingCues = new Map();
+  #trackCues = new Map();
   /**
    * The last coverage signature printed for each track, so a reading that says
    * nothing new is not printed again.
@@ -264,14 +226,13 @@ export class SubtitlePlayback {
   #providerAbort = null;
   #providerSelection = 0;
   #providerLoadingKey = null;
-  constructor({ getVideoElement, getTransport, getFiles, registerSourceOnProxy, getAbortSignal, getConsumerId, logEvent,
+  constructor({ getVideoElement, getTransport, getFiles, registerSourceOnProxy, getAbortSignal, logEvent,
     viewing = null, subtitleWaitMayEnd = () => {} }) {
     this.#getVideoElement = getVideoElement;
     this.#getTransport = getTransport;
     this.#getFiles = getFiles;
     this.#registerSourceOnProxy = registerSourceOnProxy;
     this.#getAbortSignal = getAbortSignal;
-    this.#getConsumerId = getConsumerId;
     this.#logEvent = logEvent;
     this.#viewing = viewing;
     this.#subtitleWaitMayEnd = subtitleWaitMayEnd;
@@ -304,11 +265,10 @@ export class SubtitlePlayback {
       URL.revokeObjectURL(url);
     }
     this.#subtitleBlobUrls = [];
-    // The tracks are going, so what was read of them goes with them. A seed
-    // fetch still in flight belongs to the epoch being left behind: it checks
+    // The tracks are going, so what was read of them goes with them. A fetch or
+    // a load still in flight belongs to the epoch being left behind: it checks
     // the epoch on its next step and leaves, touching none of the state the
-    // next set of tracks is already using. A push arriving late for it is
-    // dropped the same way, by `onCues`'s own fileIndex check.
+    // next set of tracks is already using.
     //
     // The listener on the text tracks is deliberately NOT removed: it belongs
     // to the `<video>` element, which survives a file switch, and it reads the
@@ -323,7 +283,6 @@ export class SubtitlePlayback {
     // Only now: a load ended while its track is the choice records off, and a
     // file being left is no choice of the viewer.
     this.#endProviderLoad();
-    this.#cuesById.clear();
     this.#embeddedTextTracks.clear();
     this.#embeddedTrackElements.clear();
     this.#namedSubtitleTracks.clear();
@@ -334,13 +293,10 @@ export class SubtitlePlayback {
     // that is the point of it.
     this.#subtitleShowingWeApplied = null;
     this.#subtitleContext = null;
-    this.#subtitleCursors.clear();
     this.#subtitleStarvedAt.clear();
-    this.#subtitleCueKeys.clear();
     this.#subtitleArmed.clear();
-    this.#pendingCues.clear();
+    this.#trackCues.clear();
     this.#subtitleReported.clear();
-    this.#subtitleResubscribing = false;
     this.#stopSubtitleCoverageWatch();
     if (this.#getVideoElement() instanceof HTMLVideoElement) {
       for (const track of Array.from(this.#getVideoElement().querySelectorAll("track"))) {
@@ -484,6 +440,7 @@ export class SubtitlePlayback {
       uploaderName: entry.menu?.uploaderName ?? "",
       uploadDate: entry.menu?.uploadDate ?? "",
       cueCount: Number.isSafeInteger(entry.menu?.cueCount) ? entry.menu.cueCount : null,
+      cut: entry.menu?.cut === true,
       downloads: Number.isSafeInteger(entry.menu?.downloads) ? entry.menu.downloads : null,
       aiTranslated: entry.menu?.aiTranslated === true,
       machineTranslated: entry.menu?.machineTranslated === true,
@@ -502,19 +459,6 @@ export class SubtitlePlayback {
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, {
       detail: { items: subtitleMenuItems(this.#menuEntriesNow(), this.#providerStatuses) }
     }));
-  }
-
-  /**
-   * @param {TextTrack} track
-   * @returns {Map<string, VTTCue>}
-   */
-  #cueIdsOf(track) {
-    let ids = this.#cuesById.get(track);
-    if (!ids) {
-      ids = new Map();
-      this.#cuesById.set(track, ids);
-    }
-    return ids;
   }
 
   /**
@@ -573,8 +517,8 @@ export class SubtitlePlayback {
     }
 
     if (epoch !== this.#subtitleEpoch) return;
-    this.#subtitleContext = { transport, sourceKey, fileIndex };
-    this.#loadEmbeddedSubtitles(fileIndex, transport, sourceKey);
+    this.#subtitleContext = { fileIndex };
+    this.#loadEmbeddedSubtitles(fileIndex);
     await this.#loadExternalSubtitles(fileIndex, transport, sourceKey);
   }
 
@@ -923,14 +867,11 @@ export class SubtitlePlayback {
    * immediately, in one pass — the container already says how many there are
    * and what language each claims, so none of that needs a round trip.
    *
-   * Cues come later and by three routes, all of them through `#deliverCues`
-   * and none of them before the element has been ARMED (`#armThenFeed`, which
-   * carries the reason): a one-off seed per track for whatever the proxy has
-   * already read; pushes as the proxy reads more (`onCues`),
-   * never polled for; and a re-subscription after a reconnect, which asks only
-   * for what this page missed.
+   * The lines are those of the track's store (`showTrack`), and none is put
+   * into a track before its element has been ARMED (`#armThenFeed`, which
+   * carries the reason).
    */
-  #loadEmbeddedSubtitles(fileIndex, transport, sourceKey) {
+  #loadEmbeddedSubtitles(fileIndex) {
     // `isEnabled` is FlagEnabled read from the container: "Set to 1 if the track
     // is usable." ffmpeg keeps such a track and numbers it, so it still holds
     // its place in `0:s:N` — it is simply never offered.
@@ -938,12 +879,10 @@ export class SubtitlePlayback {
     if (tracks.length === 0) {
       return;
     }
-    // The set of tracks this loader belongs to. A seed fetch below may still
-    // be in flight when a viewer picks another episode; without this it would
-    // resolve into the new file's `#embeddedTextTracks` under the old track
-    // index, or set `#subtitleContext` back to the file just left.
+    // The set of tracks this loader belongs to. An element below may still be
+    // loading when a viewer picks another episode.
     const epoch = this.#subtitleEpoch;
-    this.#subtitleContext = { transport, sourceKey, fileIndex };
+    this.#subtitleContext = { fileIndex };
     this.#watchSubtitleModes();
 
     for (const track of tracks) {
@@ -983,13 +922,13 @@ export class SubtitlePlayback {
         this.#namedSubtitleTracks.add(track.index);
       }
 
-      void this.#armThenFeed({ track, el, fileIndex, transport, sourceKey, epoch });
+      void this.#armThenFeed({ track, el, fileIndex, epoch });
     }
     this.#publishMenu();
   }
 
   /**
-   * Make a track element safe to add cues to, then start feeding it.
+   * Make a track element safe to add cues to, then give it its lines.
    *
    * **This is what made subtitles appear "some time later"**, measured
    * 2026-08-27 (`research/subtitle-delay-2026-08-26.md`). A `<track>` element
@@ -1018,10 +957,10 @@ export class SubtitlePlayback {
    * A `<track>` element is removable, and its label can still be corrected once
    * the language is detected; both matter here.
    *
-   * @param {{ track: object, el: HTMLTrackElement, fileIndex: number, transport: object, sourceKey: string, epoch: number }} params
+   * @param {{ track: object, el: HTMLTrackElement, fileIndex: number, epoch: number }} params
    * @returns {Promise<void>}
    */
-  async #armThenFeed({ track, el, fileIndex, transport, sourceKey, epoch }) {
+  async #armThenFeed({ track, el, fileIndex, epoch }) {
     await this.#armTrackElement(el);
     if (epoch !== this.#subtitleEpoch) {
       return;
@@ -1030,8 +969,7 @@ export class SubtitlePlayback {
     // Only now: `#applySubtitleMode` may put this track at `showing`, and until
     // the load has settled that is the very thing that empties it.
     this.#applySubtitleMode(el.track, { planIndex: track.index, fileIndex });
-    this.#flushPendingCues(track.index, el.track);
-    await this.#seedEmbeddedTrack({ track, el, fileIndex, transport, sourceKey, epoch });
+    this.#showLines(track.index);
   }
 
   /**
@@ -1070,161 +1008,53 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Add the cues that arrived while a track was still being armed.
+   * The store of a track has changed. A track that is not there, or whose
+   * element is still loading, is left: arming ends with the same call, so no
+   * line waits in a list of its own.
    *
-   * @param {number} planIndex
-   * @param {TextTrack} textTrack
+   * @param {number} trackIndex - Among the plan's subtitle tracks.
    * @returns {void}
    */
-  #flushPendingCues(planIndex, textTrack) {
-    const waiting = this.#pendingCues.get(planIndex);
-    if (!waiting || waiting.length === 0) {
-      return;
-    }
-    this.#pendingCues.delete(planIndex);
-    let added = 0;
-    for (const cues of waiting) {
-      added += appendCues(textTrack, cues, this.#cueKeysOf(textTrack), this.#cueIdsOf(textTrack)).added;
-    }
-    console.debug(
-      `[torrent-tv][subtitles] track ${planIndex}: +${added} cue(s) held while the track was being armed`
-    );
-    // This can be the largest batch of the session, and it lands at the moment
-    // the track becomes usable — which is exactly when the reading is worth
-    // taking.
-    this.#reportSubtitleCoverage(`armed track ${planIndex}`);
+  showTrack(trackIndex) {
+    if (this.#subtitleArmed.has(trackIndex)) this.#showLines(trackIndex);
   }
 
   /**
-   * Put cues into a track — or hold them if its element has not finished its
-   * own load, which would empty the list from under them.
+   * Make an armed track hold the lines of its store, whatever its mode is, so
+   * that a track turned on has them at once; and name and mark it as the store
+   * says.
    *
-   * Every route in goes through here: the seed, the push, and the
-   * re-subscription after a reconnect. The last one is why it exists as one
-   * function rather than a check inside the push handler — a reconnect landing
-   * inside the arm window would otherwise write straight into a track whose
-   * load is still in flight, and cues lost that way cannot be recovered: their
-   * keys stay in the record of what the track holds, so nothing would ever
-   * deliver them again.
-   *
-   * @param {number} planIndex
-   * @param {TextTrack} textTrack
-   * @param {object[]} cues
-   * @returns {{ added: number, held: boolean }}
-   */
-  #deliverCues(planIndex, textTrack, cues) {
-    if (!Array.isArray(cues) || cues.length === 0) {
-      return { added: 0, held: false };
-    }
-    if (!this.#subtitleArmed.has(planIndex)) {
-      const waiting = this.#pendingCues.get(planIndex) ?? [];
-      waiting.push(cues);
-      this.#pendingCues.set(planIndex, waiting);
-      return { added: 0, held: true };
-    }
-    return { ...appendCues(textTrack, cues, this.#cueKeysOf(textTrack), this.#cueIdsOf(textTrack)), held: false };
-  }
-
-  /**
-   * Keep the furthest found-order position this page has been told about. A
-   * seed's answer and a push can arrive in either order, and a cursor that went
-   * backwards would have the next re-subscription ask for cues already held.
-   *
-   * @param {number} planIndex
-   * @param {number} cursor
+   * @param {number} trackIndex
    * @returns {void}
    */
-  #rememberCursor(planIndex, cursor) {
-    const known = this.#subtitleCursors.get(planIndex);
-    if (!Number.isInteger(known) || cursor > known) {
-      this.#subtitleCursors.set(planIndex, cursor);
+  #showLines(trackIndex) {
+    const textTrack = this.#embeddedTextTracks.get(trackIndex);
+    const read = this.#viewing?.linesOf(trackIndex);
+    if (!textTrack || !read) return;
+    const held = this.#trackCues.get(trackIndex) ?? new TrackCues(textTrack);
+    this.#trackCues.set(trackIndex, held);
+    const { added, removed, changed } = held.show(read.lines);
+    this.#refineSubtitleLabel(trackIndex, read.detectedLanguage);
+    this.#markCut(textTrack, read.isCut);
+    if (added > 0 || removed > 0 || changed > 0) {
+      console.debug(`[material] track=${trackIndex} added=${added} removed=${removed} changed=${changed} ` +
+        `lines=${read.lines.length} clusters=${read.clusters}`);
     }
+    this.#reportSubtitleCoverage(`lines of track ${trackIndex}`);
   }
 
   /**
-   * Fetch whatever cues the proxy has already read for one track, once. Not
-   * followed up on: everything after this comes from `onCues`.
-   * Kept separate from `#loadEmbeddedSubtitles` so every track's element
-   * exists before any of these resolve, in whatever order they do.
+   * Say in the menu whether the proxy keeps only a part of a track's lines.
    *
-   * @param {{ track: object, el: HTMLElement, fileIndex: number, transport: object, sourceKey: string, epoch: number }} params
-   * @returns {Promise<void>}
+   * @param {TextTrack} textTrack
+   * @param {boolean} isCut
+   * @returns {void}
    */
-  async #seedEmbeddedTrack({ track, el, fileIndex, transport, sourceKey, epoch, since = null }) {
-    try {
-      // Map-driven proxies publish new cues to the registered viewer. Older
-      // proxies without that declaration still require a pull after 202.
-      // Everything this page does not already hold. `since` is HANDED IN, never
-      // read here: a push landing between the element being created and its
-      // load settling would otherwise move the cursor forward before the first
-      // seed had asked anything, and the seed would then skip every cue the
-      // proxy read before that push — the whole opening stretch of the track,
-      // silently. On a first seed it is null; on a re-subscription after a
-      // reconnect it is where this page left off, so only what arrived while
-      // the channel was gone comes back.
-      // The consumer id is what subscribes this VIEWER to pushed cues for this
-      // file. The proxy used to infer the subscriber from the channel the
-      // request arrived on, which meant a reconnect silently lost subtitles for
-      // the rest of the session; named here, the subscription outlives the
-      // channel.
-      const url = `/api/subtitles?sourceKey=${encodeURIComponent(sourceKey)}` +
-        `&fileIndex=${fileIndex}&trackIndex=${track.index}` +
-        `&consumerId=${encodeURIComponent(this.#getConsumerId())}` +
-        (Number.isInteger(since) ? `&since=${since}` : "");
-      let response = await transport.fetch(url, {
-        signal: this.#subtitleSignal(),
-        timeoutMs: 0
-      });
-      while (response.status === 202) {
-        if (response.headers.get("x-subtitle-delivery") === "push") return;
-        await new Promise((resolve) => { window.setTimeout(resolve, SUBTITLE_POLL_INTERVAL_MS); });
-        if (this.#getAbortSignal().aborted || epoch !== this.#subtitleEpoch) {
-          return;
-        }
-        response = await transport.fetch(url, {
-          signal: this.#subtitleSignal(),
-          timeoutMs: 0
-        });
-      }
-      if (epoch !== this.#subtitleEpoch) {
-        return;
-      }
-      if (!response.ok) {
-        console.warn(`[torrent-tv][subtitles] embedded track ${track.index} seed fetch failed (${response.status})`);
-        return;
-      }
-      const vtt = await response.text();
-      if (epoch !== this.#subtitleEpoch || !vtt || !vtt.startsWith("WEBVTT")) {
-        return;
-      }
-
-      // Refine the label if the container said nothing and the proxy's measured
-      // detector named the text's language. Nothing else is a source: see
-      // `#loadExternalSubtitles`. The same path as a push, so the identity the
-      // next episode is matched by moves with the label.
-      const detected = this.#languageFromHeader(response);
-      if (detected?.code && detected.code !== "und") {
-        this.#refineSubtitleLabel(track.index, detected);
-      }
-
-      const cursor = Number.parseInt(response.headers.get("x-subtitle-cursor") ?? "", 10);
-      if (Number.isInteger(cursor)) {
-        this.#rememberCursor(track.index, cursor);
-      }
-      const added = this.#deliverCues(track.index, el.track, parseVttCues(vtt));
-      console.debug(
-        `[torrent-tv][subtitles] embedded track seeded "${el.label}" with ${added.added} cue(s) ` +
-        `(track ${track.index}, cursor ${Number.isInteger(cursor) ? cursor : "none"}, ` +
-        `clusters ${response.headers.get("x-subtitle-covered-clusters") ?? "?"}/` +
-        `${response.headers.get("x-subtitle-indexed-clusters") ?? "?"})`
-      );
-      this.#reportSubtitleCoverage(`seed of track ${track.index}`);
-    } catch (e) {
-      if (isAbortError(e)) {
-        return;
-      }
-      console.warn(`[torrent-tv][subtitles] embedded track ${track.index} seed failed:`, e);
-    }
+  #markCut(textTrack, isCut) {
+    const menu = this.#menuEntryOf(textTrack)?.menu;
+    if (!menu || (menu.cut === true) === isCut) return;
+    menu.cut = isCut;
+    this.#publishMenu();
   }
 
   /**
@@ -1290,80 +1120,19 @@ export class SubtitlePlayback {
   }
 
   /**
-   * A track's new cues, pushed by the proxy the moment it read them off its
-   * own download — the sole ongoing delivery path; nothing on this side asks
-   * again. Applies to whichever track is named, `mode` included: a track the
-   * viewer has not turned on yet still gets its cues, so turning it on later
-   * shows them at once instead of waiting for a fetch.
-   *
-   * @param {{ fileIndex: number, trackIndex: number, cues: object[], language: string,
-   *   detectedLanguage?: { code: string, name: string } | null, cursor?: number }} event
-   * @returns {void}
-   */
-  onCues(event) {
-    console.debug(
-      `[torrent-tv][subtitles] push received: file=${event.fileIndex} track=${event.trackIndex} ` +
-      `${Array.isArray(event.cues) ? event.cues.length : "?"} cue(s) ` +
-      `(context file=${this.#subtitleContext?.fileIndex ?? "none"}, ` +
-      `knownTrack=${this.#embeddedTextTracks.has(event.trackIndex)})`
-    );
-    if (!this.#subtitleContext || this.#subtitleContext.fileIndex !== event.fileIndex) {
-      return; // a push for a file that is no longer the one open
-    }
-    this.#refineSubtitleLabel(event.trackIndex, event.detectedLanguage);
-    // Cues the proxy has taken back: read from a stretch that turned out not to
-    // be a cluster. Named by the found-order number each cue was sent with.
-    if (Array.isArray(event.withdrawn) && event.withdrawn.length > 0) {
-      const withdrawnFrom = this.#embeddedTextTracks.get(event.trackIndex);
-      if (withdrawnFrom) {
-        const removed = removeCues(withdrawnFrom, event.withdrawn, this.#cueKeysOf(withdrawnFrom), this.#cueIdsOf(withdrawnFrom));
-        console.debug(`[torrent-tv][subtitles] track ${event.trackIndex}: ${removed} cue(s) taken back by the proxy`);
-      }
-    }
-    // Before anything else: a batch whose cues all fell away as empty still
-    // moves the proxy's count forward, and a cursor left behind would have this
-    // page ask for those same seqs again after every reconnect.
-    if (Number.isFinite(event.cursor)) {
-      this.#rememberCursor(event.trackIndex, event.cursor);
-    }
-    const textTrack = this.#embeddedTextTracks.get(event.trackIndex);
-    if (!textTrack || !Array.isArray(event.cues) || event.cues.length === 0) {
-      return;
-    }
-    const added = this.#deliverCues(event.trackIndex, textTrack, event.cues);
-    if (added.held) {
-      return; // still being armed; these are added the moment it is
-    }
-    if (added.added > 0) {
-      // Against the position being played, because that is the only thing that
-      // decides whether these cues are of any use yet: a batch covering the
-      // stretch the viewer passed two minutes ago and a batch covering the next
-      // line of dialogue are the same event without this comparison.
-      const now = this.#getVideoElement() instanceof HTMLVideoElement ? this.#getVideoElement().currentTime : 0;
-      const first = event.cues[0]?.startSeconds ?? 0;
-      const last = event.cues[event.cues.length - 1]?.endSeconds ?? first;
-      console.debug(
-        `[torrent-tv][subtitles] track ${event.trackIndex}: +${added.added} cue(s) pushed, ` +
-        `covering ${first.toFixed(1)}-${last.toFixed(1)}s, playhead ${now.toFixed(1)}s ` +
-        `(${(first - now).toFixed(1)}s ahead of it)`
-      );
-      this.#reportSubtitleCoverage(`push for track ${event.trackIndex}`);
-    }
-  }
-
-  /**
    * What each track the viewer has turned ON can actually draw at the position
    * being played, and — when it can draw nothing — how far away its nearest cue
    * is and how long the viewer has been waiting.
    *
    * This is the reading the 2026-08-26 report had no answer from. The chain has
    * three places a cue can be late in — the download that has not reached the
-   * cluster, the push that did not arrive or landed on another track, and the
-   * player that holds the cue and draws nothing — and every log line so far
+   * cluster, the line that did not reach this page or landed on another track,
+   * and the player that holds the cue and draws nothing — and every log line so far
    * belonged to one of them alone. Comparing what the track HOLDS against
    * `currentTime` separates all three from one occurrence: a cue that covers
-   * the playhead and nothing on screen is the player's; no cue and no push is
-   * the download's; a push whose cues sit behind the playhead is its own answer.
+   * the playhead and nothing on screen is the player's; no cue and no line
+   * arriving is the download's; lines that arrive behind the playhead are their
+   * own answer.
    *
    * @param {string} cause - What prompted the reading, for the log.
    * @returns {void}
@@ -1414,21 +1183,6 @@ export class SubtitlePlayback {
   }
 
   /**
-   * The record of what one track already holds, made on first use.
-   *
-   * @param {TextTrack} track
-   * @returns {Set<string>}
-   */
-  #cueKeysOf(track) {
-    let keys = this.#subtitleCueKeys.get(track);
-    if (!keys) {
-      keys = new Set();
-      this.#subtitleCueKeys.set(track, keys);
-    }
-    return keys;
-  }
-
-  /**
    * Repeat the coverage reading every second while a showing track has nothing
    * to draw, so the moment its first usable cue arrives is timed rather than
    * inferred. Stops itself as soon as every showing track covers the playhead.
@@ -1454,68 +1208,6 @@ export class SubtitlePlayback {
   }
 
   /**
-   * Ask for each embedded track again, from where this page left off.
-   *
-   * The proxy pushes cues to the CHANNELS subscribed to a file, and it drops a
-   * channel from that list the moment it closes. The only thing that subscribes
-   * is a request for that file's subtitles, which is made once when the file is
-   * opened — so a reconnect that swaps the connection under a live player left
-   * the page permanently unsubscribed: cues already delivered kept showing,
-   * nothing further ever arrived, and no line said so. Each request here both
-   * carries the cues missed while the channel was gone and puts the new channel
-   * back on the list.
-   *
-   * @returns {void}
-   */
-  onTransportReconnected() {
-    const context = this.#subtitleContext;
-    if (!context || this.#embeddedTextTracks.size === 0 || this.#subtitleResubscribing) {
-      return;
-    }
-    const tracks = offeredSubtitleTracks(this.#planTracks?.subtitles);
-    if (tracks.length === 0) {
-      return;
-    }
-    console.debug(
-      `[torrent-tv][subtitles] re-subscribing ${tracks.length} embedded track(s) after a reconnect`
-    );
-    // One at a time: two reconnects close together would otherwise ask twice
-    // from the same cursor. What comes back cannot double a cue in any case —
-    // every append is judged against what the track already holds — but two
-    // answers to the same question are bytes and a walk for nothing.
-    this.#subtitleResubscribing = true;
-    const epoch = this.#subtitleEpoch;
-    const asked = [];
-    for (const track of tracks) {
-      const element = this.#embeddedTrackElements.get(track.index);
-      // A track still being armed has its own first seed coming, and that one
-      // asks from the beginning; a second request now would ask from a cursor
-      // this page has not yet caught up to.
-      if (!element || !this.#subtitleArmed.has(track.index)) {
-        continue;
-      }
-      asked.push(this.#seedEmbeddedTrack({
-        track,
-        el: element,
-        fileIndex: context.fileIndex,
-        // The transport OBJECT survives a seamless reconnect — the connection
-        // inside it is replaced — so either reads the new channel; the current
-        // one is named first all the same.
-        transport: this.#getTransport() ?? context.transport,
-        sourceKey: context.sourceKey,
-        epoch,
-        // Where this page left off. Absent for a track that has never been told
-        // one — then the request asks for everything, which is what a page
-        // holding nothing wants.
-        since: this.#subtitleCursors.get(track.index) ?? null
-      }));
-    }
-    void Promise.allSettled(asked).then(() => {
-      this.#subtitleResubscribing = false;
-    });
-  }
-
-  /**
    * Watch what the viewer has turned on, and say so.
    *
    * Four jobs, and they belong together because all of them answer a change of
@@ -1532,8 +1224,8 @@ export class SubtitlePlayback {
    * 4. It reads what the tracks showing can draw at this position
    *    (`#reportSubtitleCoverage`).
    *
-   * Cues arrive by push (`onCues`) regardless of `mode`, so none are started or
-   * stopped here.
+   * Every track gets its lines regardless of `mode` (`showTrack`), so nothing is
+   * asked for or stopped here.
    *
    * Registered ONCE for the life of the `<video>` element, not once per file:
    * the element survives an episode switch, and a listener per file would both

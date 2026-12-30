@@ -146,11 +146,8 @@ export function fakeTransport({ honoursAbort = true } = {}) {
         requests.push(request);
       });
     },
-    /** The cue requests for one file, in the order they were made. */
-    seeds(fileIndex) {
-      return requests.filter((request) => request.url.startsWith("/api/subtitles?") &&
-        request.url.includes(`&fileIndex=${fileIndex}&trackIndex=`));
-    },
+    /** The requests for the lines of a track inside the film. */
+    get trackRequests() { return requests.filter(({ url }) => /^\/api\/subtitles\?.*trackIndex=/.test(url)); },
     selections() {
       return requests.filter((request) => request.options.method === "POST").map((request) => JSON.parse(request.options.body));
     }
@@ -159,13 +156,17 @@ export function fakeTransport({ honoursAbort = true } = {}) {
 
 /**
  * The viewer's store as `SubtitlePlayback` uses it. It keeps the last value, as the real one does: an equal value is no
- * change. `changes` are the choices written, in order; `choice` is the present one.
+ * change. `changes` are the choices written, in order; `choice` is the present one. It reads the stores of the open file as well.
  */
 export function fakeViewing() {
   const changes = [];
+  const tracks = new Map();
   let choice;
   return {
     changes,
+    /** The stores of the open file: what the present one of each track has. */
+    tracks,
+    linesOf: (trackIndex) => tracks.get(trackIndex) ?? { lines: [], isCut: false, detectedLanguage: null },
     get choice() { return choice; },
     set(fact, value) {
       assert.equal(fact, "subtitles", "the subtitle choice writes no other fact");
@@ -175,7 +176,10 @@ export function fakeViewing() {
       return true;
     },
     /** The page opens another file: its store is a new one, with no choice yet. */
-    openFile() { choice = undefined; }
+    openFile() {
+      choice = undefined;
+      tracks.clear();
+    }
   };
 }
 

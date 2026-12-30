@@ -419,6 +419,8 @@ export class ViewingPage {
   /** Each snapshot of the chapters the page gave its components, and the chapters on the timeline after each. */
   chapterSnapshots = [];
   timelines = [];
+  /** The rows of the subtitle menu, "Off" left out. */
+  menu = [];
   #range = { mediaChaptersCues: [] };
   #panel = new PanelElement("ul");
   #controller = new FakeElement();
@@ -555,6 +557,7 @@ export class ViewingPage {
     });
     document.addEventListener(LOADING_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "overlay", text: detail?.status }); });
     document.addEventListener(LOADING_EVENTS.PLAYBACK_FAILED, ({ detail }) => { this.shown.push({ kind: "failure", ...detail }); });
+    document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, ({ detail }) => { this.menu = detail.items; });
     document.addEventListener(ERROR_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "error screen", ...detail }); });
     // The part of the player component that draws the chapters.
     const timeline = new ChapterTimeline(video, this.#range, new FakeElement());
@@ -587,6 +590,11 @@ export class ViewingPage {
     await settled();
     return isThere;
   }
+  /** What the subtitle track at this place holds: each line as `[start, end, text]`, in the order of the film. */
+  subtitles(at = 0) {
+    return this.video.textTracks[at].cues.map(({ startTime, endTime, text }) => [startTime, endTime, text])
+      .sort(([a, , one], [b, , other]) => a - b || one.localeCompare(other));
+  }
   /** Whether the error screen with Retry is what the viewer sees: nothing has covered it since. */
   get isRetryOffered() {
     const last = this.shown.findLast(({ kind }) => kind === "error screen" || kind === "overlay");
@@ -607,6 +615,7 @@ export class ViewingPage {
     for (let left = ms; left > 0; left -= STEP_MS) {
       const step = Math.min(STEP_MS, left);
       this.#t.mock.timers.tick(step);
+      this.video.loadTracks();
       this.video.pass(step);
       await settled(8);
     }

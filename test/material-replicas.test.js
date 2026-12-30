@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FileStoresPage, reading, settled } from "./fixtures/file-stores-page.js";
-import { chapter, chaptersStore, trackStore } from "./fixtures/material-stores.js";
+import { chapter, chaptersStore, line, trackStore } from "./fixtures/material-stores.js";
 
 const OPENING = chapter("Opening", 0);
 const MIDDLE = chapter("Middle", 60);
@@ -431,3 +431,289 @@ test("a page without a file has nothing to close (AC 4.1)", (t) => {
   page.replicas.closeFile();
   assert.deepEqual(page.told.filter((snapshot) => snapshot !== null), []);
 });
+
+// --- the lines of a track ----------------------------------------------------------------------------------------------
+
+const ONE = line(1, "One");
+const TWO = line(4, "Two");
+const THREE = line(7, "Three");
+const shownOf = (...lines) => lines.map(({ start, end, text }) => [start, end, text]);
+
+/** The page with a track of a proxy that has read 40 clusters, two lines of it, and then a restarted proxy that names a store of 10. */
+async function restarted(t, lines, { clusters = 10, old = [ONE, TWO] } = {}) {
+  const before = trackStore(40, old);
+  const { page, link } = await reading(t, { tracks: { 0: before } });
+  link.lose();
+  const next = page.connect();
+  await next.names({});
+  assert.deepEqual(page.linesOf(0), shownOf(...old), "the lines stay while no store is named");
+  const after = trackStore(clusters, lines, BEHIND);
+  await next.names({ tracks: { 0: after } });
+  return { page, next, before, after };
+}
+
+test("the lines of a track are those of its store, without the ones taken back, and each change is told (AC 4.1)", async (t) => {
+  const store = trackStore(1, [ONE, TWO]);
+  store.write({ cues: { 1: null } });
+  const { page } = await reading(t, { tracks: { 2: store } });
+  assert.deepEqual(page.linesOf(2), shownOf(ONE));
+  assert.deepEqual([...new Set(page.tracks)], [2]);
+  const { length } = page.tracks;
+  store.write({ cues: { 2: THREE } });
+  await settled();
+  assert.deepEqual(page.linesOf(2), shownOf(ONE, THREE));
+  assert.ok(page.tracks.length > length);
+  assert.equal(page.told.filter(Boolean).length, 0, "nothing is said of chapters");
+});
+
+test("a track of the store is cut or not, and has the language read from its text (AC 4.1)", async (t) => {
+  const store = trackStore(1, [ONE]);
+  const { page } = await reading(t, { tracks: { 0: store } });
+  assert.deepEqual([page.replicas.linesOf(0).isCut, page.replicas.linesOf(0).detectedLanguage ?? null], [false, null]);
+  const detectedLanguage = { code: "rus", name: "Russian" };
+  store.write({ track: { clusters: 2, cut: true, detectedLanguage } });
+  await settled();
+  assert.deepEqual([page.replicas.linesOf(0).isCut, page.replicas.linesOf(0).detectedLanguage], [true, detectedLanguage]);
+});
+
+test("two records of one start and text are one line with the greater end, whichever comes first (AC 4.1)", async (t) => {
+  const store = trackStore(1, [line(1, "One", 2), line(1.0002, "One", 5), line(4, "Two", 9), line(4, "Two", 6), line(4, "Other", 5)]);
+  const { page } = await reading(t, { tracks: { 0: store } });
+  assert.deepEqual(page.linesOf(0).map(([start, end, text]) => [Math.round(start), end, text]), [[1, 5, "One"], [4, 5, "Other"], [4, 9, "Two"]]);
+});
+
+for (const [name, replaces] of [["the control connection alone", true], ["the whole connection", false]]) {
+  test(`lines that changed while ${name} was away are those of the store after it: one more, one longer, one taken back (AC 4.1)`, async (t) => {
+    const store = trackStore(1, [ONE, TWO, THREE]);
+    const { page, link } = await reading(t, { tracks: { 0: store } });
+    link.lose();
+    store.write({ cues: { 1: line(4, "Two", 6.5), 2: null, 3: line(9, "Four") } });
+    await settled();
+    assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO, THREE), "they stay meanwhile");
+    await page.connect({ replaces }).names({ tracks: { 0: store } });
+    assert.deepEqual(page.linesOf(0), shownOf(ONE, line(4, "Two", 6.5), line(9, "Four")));
+  });
+}
+
+test("each track has the lines of its own store, and a change of one is told for that one (AC 4.1)", async (t) => {
+  const [first, second] = [trackStore(1, [ONE]), trackStore(1, [TWO])];
+  const { page } = await reading(t, { tracks: { 0: first, 11: second } });
+  assert.deepEqual([page.linesOf(0), page.linesOf(11)], [shownOf(ONE), shownOf(TWO)]);
+  const { length } = page.tracks;
+  second.write({ cues: { 1: THREE } });
+  await settled();
+  assert.deepEqual([page.linesOf(0), page.linesOf(11)], [shownOf(ONE), shownOf(TWO, THREE)]);
+  assert.deepEqual([...new Set(page.tracks.slice(length))], [11]);
+});
+
+test("a restarted proxy that has read less shows the lines of both runs, each once and as it has it, and no less than before (AC 4.1)", async (t) => {
+    const shorter = line(4, "Two", 5);
+    const { page, before } = await restarted(t, [shorter, THREE]);
+    assert.deepEqual(page.linesOf(0), shownOf(ONE, shorter, THREE));
+    assert.equal(page.closedOf(before), 0);
+  });
+
+test("the lines of the run before go once the new one has read as many clusters, and not one cluster earlier (AC 4.1)", async (t) => {
+  const { page, before, after } = await restarted(t, [TWO]);
+  after.write({ track: { clusters: 39, cut: false }, cues: { 1: THREE } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO, THREE));
+  assert.deepEqual(page.lines.filter((said) => said.startsWith("[material] replaced")), []);
+  after.write({ track: { clusters: 40, cut: false } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), shownOf(TWO, THREE), "none of the old run is left");
+  assert.equal(page.closedOf(before), 1);
+  assert.deepEqual(page.lines.filter((said) => said.startsWith("[material] replaced")), ["[material] replaced track=0 lines=2 clusters=40"]);
+});
+
+test("a new store that has read more than the one before when it is named shows its own lines at once (AC 4.1)", async (t) => {
+  const { page } = await restarted(t, [THREE], { clusters: 41 });
+  assert.deepEqual(page.linesOf(0), shownOf(THREE));
+});
+
+test("a line the seek's own read has found is shown beside the old ones before any cluster is read (AC 4.1)", async (t) => {
+  const { page } = await restarted(t, [THREE], { clusters: 0 });
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO, THREE));
+});
+
+test("two stores of which none has read a cluster are both shown, and the first cluster of the new one ends that (AC 4.1)", async (t) => {
+  const { page, link } = await reading(t, { tracks: { 0: trackStore(0, [ONE]) } });
+  const next = trackStore(0, [TWO]);
+  await link.names({ tracks: { 0: next } });
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO));
+  next.write({ track: { clusters: 1, cut: false } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), shownOf(TWO));
+});
+
+test("a line taken back by the new run stays while the old one has it (AC 4.1)", async (t) => {
+  const { page, after } = await restarted(t, [TWO, THREE]);
+  after.write({ cues: { 0: null, 1: null } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO));
+});
+
+test("of three runs the lines of the last two are shown, and the second is what the third has to catch up with (AC 4.1)", async (t) => {
+  const { page, next, before, after } = await restarted(t, [TWO]);
+  const third = trackStore(5, [THREE]);
+  await next.names({ tracks: { 0: third } });
+  assert.deepEqual(page.linesOf(0), shownOf(TWO, THREE));
+  assert.equal(page.closedOf(before), 1);
+  third.write({ track: { clusters: 10, cut: false } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), shownOf(THREE));
+  assert.equal(page.closedOf(after), 1);
+});
+
+test("a refused store of a track costs its lines alone: the other track, the chapters and the connection go on (AC 4.1)", async (t) => {
+  const [refused, other, chapters] = [trackStore(1, [ONE]), trackStore(1, [TWO]), chaptersStore("available", [OPENING])];
+  const { page, link } = await reading(t, { chapters, tracks: { 0: refused, 1: other } });
+  const { length } = page.tracks;
+  refused.spoils = true;
+  refused.write({ track: { clusters: 2, cut: false }, cues: { 1: THREE } });
+  await settled();
+  assert.deepEqual(page.linesOf(0), []);
+  assert.ok(page.tracks.slice(length).includes(0), "the page is told");
+  other.write({ cues: { 1: THREE } });
+  chapters.write({ chapters: { 1: ENDING } });
+  await settled();
+  assert.deepEqual([page.linesOf(1), page.chapters[1], link.connection.closes], [shownOf(TWO, THREE), ["Opening", "Ending"], 0]);
+});
+
+test("a new store of a track that is refused leaves the lines of the one before (AC 4.1)", async (t) => {
+  const { page, link } = await reading(t, { tracks: { 0: trackStore(40, [ONE]) } });
+  const refused = trackStore(50, [THREE], BEHIND);
+  refused.spoils = true;
+  await link.names({ tracks: { 0: refused } });
+  assert.deepEqual(page.linesOf(0), shownOf(ONE));
+});
+
+const RUSSIAN = { code: "rus", name: "Russian" };
+const GERMAN = { code: "ger", name: "German" };
+
+/** A store of a track that has read 40 clusters, has one line, is cut and reads as Russian. */
+function cutRussian() {
+  const store = trackStore(40, [ONE]);
+  store.write({ track: { clusters: 40, cut: true, detectedLanguage: RUSSIAN } });
+  return store;
+}
+
+const saidOf = ({ replicas }) => {
+  const { isCut, detectedLanguage } = replicas.linesOf(0);
+  return [isCut, detectedLanguage];
+};
+
+test("while two runs are shown the track is cut or not, and has the language, as the newer one says (AC 4.1)", async (t) => {
+  const { page, link } = await reading(t, { tracks: { 0: cutRussian() } });
+  const newer = trackStore(10, [TWO], BEHIND);
+  newer.write({ track: { clusters: 10, cut: false, detectedLanguage: GERMAN } });
+  await link.names({ tracks: { 0: newer } });
+  assert.deepEqual([page.linesOf(0), ...saidOf(page)], [shownOf(ONE, TWO), false, GERMAN]);
+});
+
+test("a newer store of two shown that is refused leaves the lines of the one before, its cut and its language (AC 4.1)", async (t) => {
+  const { page, link } = await reading(t, { tracks: { 0: cutRussian() } });
+  const newer = trackStore(10, [THREE], BEHIND);
+  await link.names({ tracks: { 0: newer } });
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, THREE));
+  newer.spoils = true;
+  newer.write({ track: { clusters: 11, cut: false } });
+  await settled();
+  assert.deepEqual([page.linesOf(0), ...saidOf(page)], [shownOf(ONE), true, RUSSIAN]);
+});
+
+test("the page that moves back to the proxy of the run before, which has read more, shows its lines alone (AC 4.1)", async (t) => {
+  const { page, link } = await reading(t, { tracks: { 0: trackStore(40, [ONE, TWO]) } });
+  const second = page.connect({ beside: true });
+  await second.names({ tracks: { 0: trackStore(10, [THREE], BEHIND) } });
+  await second.use();
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO, THREE));
+  await link.use();
+  assert.deepEqual(page.linesOf(0), shownOf(ONE, TWO));
+});
+
+test("closing the file leaves no lines, and what comes late of its stores gives none (AC 4.1)", async (t) => {
+  const { page, before, after } = await restarted(t, [THREE]);
+  page.replicas.closeFile();
+  const { length } = page.tracks;
+  assert.deepEqual(page.linesOf(0), []);
+  after.write({ cues: { 5: line(20, "Late") } });
+  await settled();
+  assert.deepEqual([page.linesOf(0), page.tracks.length], [[], length]);
+  assert.deepEqual([page.closedOf(before), page.closedOf(after)], [1, 1]);
+});
+
+// --- a store that changes while it is compared -------------------------------------------------------------------------
+
+/**
+ * Writes one more line into each of these stores before each of these turns of the link, and carries all there is to carry.
+ *
+ * @returns {Promise<number>} The lines written into each.
+ */
+async function writtenWhileCompared(link, stores, turnsOfWrites) {
+  let written = 0;
+  for (let turn = 0; turn <= turnsOfWrites.at(-1) || !link.isIdle; turn += 1) {
+    if (turnsOfWrites.includes(turn)) {
+      written += 1;
+      for (const store of stores) {
+        store.write({ track: { clusters: 1 + written, cut: false }, cues: { [written]: line(written * 3, `Line ${written}`) } });
+      }
+      await settled();
+    }
+    await link.turn();
+  }
+  return written;
+}
+
+/** The first line and this many written after it, as the page gives them. */
+const writtenLines = (written) => Array.from({ length: written + 1 }, (_, at) => [at * 3, at * 3 + 2, `Line ${at}`]);
+
+// The turns of the writes and the delays are those at which a link that drops one of two waiting questions of a kind for one
+// store leaves a track without a line.
+for (const [name, count, delay, turnsOfWrites] of [["the store of one track", 1, 1, [1, 3, 5]],
+  ["the stores of four tracks", 4, 5, [1, 5, 9, 13, 17, 21]]]) {
+  test(`${name}, changed between the page's questions and their answers, ends synchronized with all its lines when every question is answered in its turn (AC 4.1)`,
+    { timeout: 30_000 }, async (t) => {
+      const page = new FileStoresPage(t);
+      const link = page.connectByTurns({ delay });
+      const stores = Array.from({ length: count }, () => trackStore(1, [line(0, "Line 0")]));
+      await link.names({ tracks: { ...stores } });
+      const written = await writtenWhileCompared(link, stores, turnsOfWrites);
+      assert.ok(link.overlaps > 0, "two comparisons of one store waited for their answers at once");
+      assert.deepEqual(stores.map((_, track) => page.linesOf(track)), stores.map(() => writtenLines(written)));
+      assert.equal(page.lines.filter((said) => said.startsWith("[sync] first store=")).length, count);
+      for (const store of stores) store.write({ cues: { [written + 1]: line((written + 1) * 3, `Line ${written + 1}`) } });
+      await link.drain();
+      assert.deepEqual(stores.map((_, track) => page.linesOf(track)), stores.map(() => writtenLines(written + 1)));
+    });
+}
+
+// --- the wait for a store of a track, in the log -----------------------------------------------------------------------
+
+test("the wait for a named store of a track says which track, and its milliseconds once it is synchronized (AC 4.1)", async (t) => {
+  const page = new FileStoresPage(t);
+  const link = page.connectByTurns();
+  const [first, twelfth] = [trackStore(1, [ONE]), trackStore(1, [TWO])];
+  await link.names({ tracks: { 0: first, 11: twelfth } });
+  assert.deepEqual(waitsOf(page).sort(), [begins(first, "track=0"), begins(twelfth, "track=11")].sort());
+  page.clock += 900;
+  await link.drain();
+  assert.deepEqual(waitsOf(page, first), [begins(first, "track=0"), ends(first, "track=0", "synchronized", 900)]);
+  assert.deepEqual(waitsOf(page, twelfth), [begins(twelfth, "track=11"), ends(twelfth, "track=11", "synchronized", 900)]);
+});
+
+for (const [name, how, spoils, end] of [
+  ["whose connection is lost", "connection-lost", false, (link) => link.lose()],
+  ["that is refused", "refused", true, (link) => link.drain()]
+]) {
+  test(`the wait for a store of a track ${name} ends with its milliseconds and why (AC 4.1)`, async (t) => {
+    const page = new FileStoresPage(t);
+    const link = page.connectByTurns();
+    const store = trackStore(1, [ONE]);
+    store.spoils = spoils;
+    await link.names({ tracks: { 3: store } });
+    page.clock += 400;
+    await end(link);
+    assert.deepEqual(waitsOf(page), [begins(store, "track=3"), ends(store, "track=3", how, 400)]);
+  });
+}

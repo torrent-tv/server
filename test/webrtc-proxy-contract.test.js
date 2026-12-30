@@ -312,6 +312,15 @@ for (const on of ["media", "control"]) {
     assert.deepEqual(scene.warnings, [`[contract] dropped type=${OLD_CHAPTERS} reason=type path=/type ${FROM}`]);
     assert.deepEqual([scene.given, pushed], [[], []]);
   });
+
+  test(`the old message with the lines of a track on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, BOUND, async (t) => {
+    const scene = await connectWithStore(t);
+    const pushed = [];
+    for (const handler of OLD_HANDLERS) scene.proxy[handler] = () => { pushed.push(handler); };
+    scene[on].receive({ type: OLD_CUES, fileIndex: 2, trackIndex: 0, cursor: 1, cues: [{ seq: 1, startSeconds: 1, endSeconds: 2, text: "One" }] });
+    assert.deepEqual(scene.warnings, [`[contract] dropped type=${OLD_CUES} reason=type path=/type ${FROM}`]);
+    assert.deepEqual([scene.given, pushed], [[], []]);
+  });
 }
 
 test("a message that is not of the contract on the probe channel leaves one line", BOUND, async (t) => {
@@ -587,24 +596,6 @@ test("a link.probe without a seq is an event of the contract and leaves no line"
   const { media, control, warnings } = await connect(t);
   for (const channel of [media, control]) channel.receive(eventFrom(PROXY, "link.probe", { sentAt: 1 }));
   assert.deepEqual(warnings, []);
-});
-
-test("the lines a proxy pushes in today's form reach the page from both channels without a line in the log", BOUND, async (t) => {
-  const { proxy, media, control, warnings } = await connect(t);
-  const got = [];
-  proxy[OLD_HANDLERS[1]] = ({ trackIndex }) => got.push(trackIndex);
-  for (const [trackIndex, channel] of [media, control].entries()) channel.receive({ type: OLD_CUES, trackIndex });
-  assert.deepEqual(got, [0, 1]);
-  assert.deepEqual(warnings, []);
-});
-
-test("a callback of the proxy's messages that throws is reported by a warning and the next message still arrives", BOUND, async (t) => {
-  const { proxy, media, warnings } = await connect(t);
-  let calls = 0;
-  proxy[OLD_HANDLERS[1]] = () => { calls += 1; if (calls === 1) throw new Error("handler broke"); };
-  for (let sent = 0; sent < 2; sent += 1) media.receive({ type: OLD_CUES });
-  assert.equal(calls, 2);
-  assert.deepEqual(warnings.map((line) => line.includes("handler broke")), [true]);
 });
 
 test("every event of a page load names one viewer, over reconnects, proxies and channels, and it is the session's consumer id", BOUND, async (t) => {

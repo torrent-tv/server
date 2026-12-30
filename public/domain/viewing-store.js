@@ -63,7 +63,7 @@ export function createViewingStore({ createWriter, createReader, createMaterialR
   const material = createMaterialReplicas({
     createReader, log, now,
     onChapters: (snapshot) => { store.onChapters(snapshot && { sourceKey: file.sourceKey, fileIndex: file.fileIndex, ...snapshot }); },
-    onTrack: () => {}
+    onTrack: (trackIndex) => { store.onTrack(trackIndex); }
   });
   /** The open file: `{ sourceKey, fileIndex, writer, seek }`, or null. */
   let file = null;
@@ -359,6 +359,9 @@ export function createViewingStore({ createWriter, createReader, createMaterialR
       return trusted(inUse)?.getValue("advice") ?? null;
     },
 
+    /** The lines shown for a track of the open file, as `material-replicas.js` reads them. */
+    linesOf: (trackIndex) => material.linesOf(trackIndex),
+
     /** The page has let go of its sessions itself: their leaving the proxy's store is no end to tell. */
     sessionsReleased() {
       if (heardSessions) heardSessions.ids = [];
@@ -521,7 +524,14 @@ export function createViewingStore({ createWriter, createReader, createMaterialR
      * @type {(snapshot: { sourceKey: string, fileIndex: number, state: string, complete?: boolean, reason?: string,
      *   sections: object[] } | null) => void}
      */
-    onChapters: () => {}
+    onChapters: () => {},
+
+    /**
+     * The lines, the language or the cut of a track of the open file may have changed; `linesOf` reads them.
+     *
+     * @type {(trackIndex: number) => void}
+     */
+    onTrack: () => {}
   };
 
   /** The page plays over this connection, or over none. An answer another connection gave does not count for it. */
