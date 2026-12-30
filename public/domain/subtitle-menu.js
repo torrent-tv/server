@@ -32,6 +32,7 @@ export function subtitleMenuState(items) {
  * @property {boolean} [forced]
  * @property {boolean} [hearingImpaired]
  * @property {boolean} [machineTranslated]
+ * @property {boolean} [cut] - The track has more lines than the proxy keeps.
  * @property {boolean} showing
  */
 
@@ -69,7 +70,7 @@ export function subtitleMenuItems(entries, statuses = []) {
     .flatMap((language) => {
       if (language.tracks.length === 1) {
         const entry = language.tracks[0];
-        const details = detailsOf(entry, language.tracks);
+        const details = withCut(entry, detailsOf(entry, language.tracks));
         const text = details.length ? `${language.name} (${details.join(" · ")})` : language.name;
         return [trackItem(entry, language.name, [], text, 0)];
       }
@@ -126,9 +127,18 @@ function trackItems(tracks, language, parentLabels, depth, detailsOf, comparison
   includeSource = false) {
   return tracks.map(entry => {
     const details = detailsOf(entry, comparison, includeTeam, includeSource);
-    const text = details.join(" · ") || language.name;
+    const text = details.length ? withCut(entry, details).join(" · ")
+      : entry.cut === true ? `${language.name} (incomplete)` : language.name;
     return trackItem(entry, language.name, parentLabels, text, depth);
   });
+}
+
+/**
+ * The labels of an entry with what is said about the track itself. It tells no two entries apart, so it is added after
+ * those that do, also to a single entry.
+ */
+function withCut(entry, details) {
+  return entry.cut === true ? [...details, "incomplete"] : details;
 }
 
 /**

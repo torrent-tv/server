@@ -334,7 +334,7 @@ async function rotateRead(error) {
     text: `#rotation = null; #cancelRequested = false; #lastProxyDescriptor = {}; #videoElement = null; #proxy = harness.from;
       #logEvt() {} #isAbortError() { return false; } #sleep() { return Promise.resolve(); }
       // Whatever else the page asks of its subtitles or its session after the move is answered with nothing.
-      #subtitlePlayback = new Proxy({ onTransportReconnected() {} }, { get: (fake, name) => fake[name] ?? (async () => {}) });
+      #subtitlePlayback = new Proxy({}, { get: () => async () => {} });
       #adoptProxy(proxy) { harness.adopted = (harness.adopted ?? 0) + 1; harness.adoptedProxy = proxy; }
       #proxySelector = { reconnectTo: async () => {
         harness.attempts = (harness.attempts ?? 0) + 1;

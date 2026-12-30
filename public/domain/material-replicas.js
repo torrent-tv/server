@@ -2,13 +2,18 @@
  * @file The one reader of the stores of the open file, `material.sync` (torrent-tv/meta#574, stage 4): one replica for each
  * store that a proxy names. No content is copied: what is shown is read from the replica.
  *
- * The chapters and every track are places of the file, and each place shows one store. What the connection in use names
- * takes a place once it is synchronized, and until then what is shown there stays. A name that is missing empties nothing,
- * so a restarted proxy that has not named its stores yet leaves the chapters on screen.
+ * The chapters and every track are places of the file. What the connection in use names takes a place once it is
+ * synchronized, and until then what is shown there stays. A name that is missing empties nothing, so a restarted proxy that
+ * has not named its stores yet leaves the chapters and the lines on screen.
+ *
+ * A track shows two stores while a new one has read less of the file than the one before: the lines of both, until the new
+ * one has read at least one cluster and at least as many as the old one.
  *
  * The wait for a named store has a line when it begins and one when it ends, with its milliseconds and why it ended. No
  * timer measures it. A store that was synchronized or refused is not waited for again in its file.
  */
+
+import { identityOf } from "./track-cues.js";
 
 /** The place of the chapters; every other place is a track's number. */
 const CHAPTERS = "chapters";
@@ -40,7 +45,10 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
   const arrived = new Set();
   /** What each open connection names, the id of the store by place. */
   const names = new Map();
-  /** `{ shown, next }` by place: the replica shown there, and the one that is to take it over; either may be null. */
+  /**
+   * `{ shown, next }` by place. `shown` are the replicas whose content is on screen, the newest last: one, or two of a
+   * track. `next` is the one that is to take the place over, or null.
+   */
   const places = new Map();
   let inUse = null;
   /** The chapters last told, as JSON, or null. */
@@ -91,7 +99,7 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
   /** A replica has news. One that neither is shown nor waits for its place changes nothing on screen. */
   function changed(replica) {
     const place = places.get(replica.place);
-    if (place?.shown === replica || place?.next === replica) update(replica.place);
+    if (place?.shown.includes(replica) || place?.next === replica) update(replica.place);
   }
 
   const stateOf = (replica) => (replica.isRefused ? "error" : replica.reader.replica.getValue("state")?.state);
@@ -105,9 +113,43 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
   function takeOver(key, place) {
     const { shown, next } = place;
     if (!next || !(next.isSynchronized || next.isRefused)) return;
-    if (shown && (next.isRefused || (key === CHAPTERS && hasAnswer(shown) && !hasAnswer(next)))) return;
-    place.shown = next;
+    if (shown.length > 0 && next.isRefused) return;
+    if (key === CHAPTERS) {
+      if (shown.length > 0 && hasAnswer(shown.at(-1)) && !hasAnswer(next)) return;
+      place.shown = [next];
+    } else {
+      // The newest store with lines stays beside the one that takes over; the one before it goes.
+      const before = shown.findLast((replica) => replica !== next && !replica.isRefused);
+      place.shown = before ? [before, next] : [next];
+    }
     place.next = null;
+  }
+
+  const clustersOf = (replica) => replica.reader.replica?.getValue("track")?.clusters ?? 0;
+
+  /** The lines of one store by identity; of two records of one identity, the one that ends later. */
+  function linesIn(replica) {
+    const lines = new Map();
+    const store = replica.reader.replica;
+    for (const key of store?.getRowIds("cues") ?? []) {
+      const cue = store.getCell("cues", key, "cue");
+      if (cue.withdrawn) continue;
+      const identity = identityOf(cue);
+      if (!(lines.get(identity)?.end >= cue.end)) lines.set(identity, cue);
+    }
+    return lines;
+  }
+
+  /** A track's new store that has read as much of the file as the one before shows its lines alone. */
+  function replaceTrack(track, place) {
+    // A refused store has no lines to keep beside another one's.
+    if (place.shown.length > 1) place.shown = place.shown.filter((replica) => !replica.isRefused);
+    if (place.shown.length < 2) return;
+    const [old, newest] = place.shown;
+    const clusters = clustersOf(newest);
+    if (clusters < 1 || clusters < clustersOf(old)) return;
+    place.shown = [newest];
+    log(`[material] replaced track=${track} lines=${linesIn(newest).size} clusters=${clusters}`);
   }
 
   function chaptersOf(replica) {
@@ -131,8 +173,9 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
   function update(key) {
     const place = places.get(key);
     takeOver(key, place);
-    if (place.shown) {
-      if (key === CHAPTERS) tellChapters(place.shown);
+    if (key !== CHAPTERS) replaceTrack(key, place);
+    if (place.shown.length > 0) {
+      if (key === CHAPTERS) tellChapters(place.shown[0]);
       else onTrack(key);
     }
     closeUnused();
@@ -145,10 +188,10 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
       if (!named.has(key)) place.next = null;
     }
     for (const [key, subject] of named) {
-      const place = places.get(key) ?? { shown: null, next: null };
+      const place = places.get(key) ?? { shown: [], next: null };
       places.set(key, place);
       const replica = replicas.get(subject);
-      place.next = replica === place.shown ? null : replica;
+      place.next = replica === place.shown.at(-1) ? null : replica;
       if (place.next) update(key);
     }
     closeUnused();
@@ -156,7 +199,7 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
 
   /** Close what no connection names and no place shows. A refused one is kept, so that it is not asked for again. */
   function closeUnused() {
-    const shown = new Set([...places.values()].map((place) => place.shown));
+    const shown = new Set([...places.values()].flatMap((place) => place.shown));
     for (const [subject, replica] of replicas) {
       if (replica.connections.size > 0 || replica.isRefused || shown.has(replica)) continue;
       replicas.delete(subject);
@@ -219,6 +262,27 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
     use(connection) {
       inUse = connection;
       follow();
+    },
+
+    /**
+     * The lines shown for a track now, read from its stores. `isCut`, the language and the clusters are those of the newest
+     * store.
+     *
+     * @param {number} trackIndex
+     * @returns {{ lines: { start: number, end: number, text: string }[], isCut: boolean,
+     *   detectedLanguage: { code: string, name: string } | null, clusters: number }}
+     */
+    linesOf(trackIndex) {
+      const shown = places.get(trackIndex)?.shown ?? [];
+      // Of one line in two stores the newer one's record is taken.
+      const lines = new Map(shown.flatMap((replica) => [...linesIn(replica)]));
+      const track = shown.at(-1)?.reader.replica?.getValue("track");
+      return {
+        lines: [...lines.values()],
+        isCut: track?.cut === true,
+        detectedLanguage: track?.detectedLanguage ?? null,
+        clusters: track?.clusters ?? 0
+      };
     },
 
     closeFile() {

@@ -93,6 +93,42 @@ test("cue counts are shown only when every alternative has a complete count", ()
   assert.deepEqual(subtitleMenuItems([{ ...entries[0] }, { ...entries[1], cueCount: null }]).map(item => item.text), ["English", "English", "English"]);
 });
 
+test("a cut track says so beside its name, also when it is the only one (AC 4.1)", () => {
+  const [item] = subtitleMenuItems([{ key: "a", language: "en", source: "In container", cut: true }]);
+  assert.deepEqual([item.key, item.text], ["a", "English (incomplete)"]);
+  assert.match(item.accessibleText, /incomplete/);
+});
+
+test("a track that is not cut says nothing of it", () => {
+  for (const cut of [false, undefined]) {
+    assert.deepEqual(subtitleMenuItems([{ key: "a", language: "en", source: "In container", cut }]).map(({ text }) => text), ["English"]);
+  }
+});
+
+test("of several tracks only the cut ones say so, after what tells them apart (AC 4.1)", () => {
+  const items = subtitleMenuItems([
+    { key: "full", language: "en", source: "In container", trackTitle: "Full", cut: true },
+    { key: "sdh", language: "en", source: "In container", trackTitle: "SDH" },
+    { key: "forced", language: "en", source: "In container", trackTitle: "Forced", cut: true }
+  ]);
+  assert.deepEqual(items.map(({ text }) => text),
+    ["English", "Full dialogue · incomplete", "Dialogue and sound descriptions", "Signs and foreign dialogue · incomplete"]);
+});
+
+test("two cut tracks both say so, and a cut one does not stand for a difference between two (AC 4.1)", () => {
+  const entries = [{ key: "a", language: "en", source: "OpenSubtitles", uploaderName: "one", cut: true },
+    { key: "b", language: "en", source: "OpenSubtitles", uploaderName: "other" }];
+  assert.deepEqual(subtitleMenuItems(entries).map(({ text }) => text), ["English", "Uploaded by one · incomplete", "Uploaded by other"]);
+  assert.deepEqual(subtitleMenuItems(entries.map((entry) => ({ ...entry, cut: true }))).map(({ text }) => text),
+    ["English", "Uploaded by one · incomplete", "Uploaded by other · incomplete"]);
+});
+
+test("a cut track that nothing tells from its language says so beside the language's name (AC 4.1)", () => {
+  const items = subtitleMenuItems([{ key: "plain", language: "en", source: "In container", cut: true },
+    { key: "sdh", language: "en", source: "In container", trackTitle: "SDH" }]);
+  assert.deepEqual(items.map(({ text }) => text), ["English", "English (incomplete)", "Dialogue and sound descriptions"]);
+});
+
 test("language variants remain separate and a sole provider heading is hidden", () => {
   const items = subtitleMenuItems([
     { key: "pt-br", language: "pt-BR", source: "OpenSubtitles", forced: true },

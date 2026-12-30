@@ -8,11 +8,10 @@ What the server and the page send and accept. Types, data and reasons: the proxy
 
 ### Requirement: Each kind has one form
 
-Server and page SHALL send and accept the link, identity and HTTP kinds only as events, and the kinds still in today's
+Server and page SHALL send and accept the link, identity, HTTP and store kinds only as events, and a tunnel's kinds of today's
 form only in that form. Every text message of a tunnel and of a data channel SHALL go through `read` before any use. A dropped
 message SHALL change nothing, close nothing and write a `[contract] dropped type= reason= path= from=` line with
-`console.warn`. A message in today's form with a wrong field passes `read`: on a tunnel `websocket-messages` states its check and its
-line. `from` SHALL be escaped, so that a line stays one line whatever the proxy's id holds. One tunnel WebSocket, before and after the
+`console.warn`. A message in today's form with a wrong field passes `read`: `websocket-messages` states its check and line. `from` SHALL be escaped, so that a line stays one line whatever the proxy's id holds. One tunnel WebSocket, before and after the
 proof together, and one peer connection of the page SHALL write at most 20 such lines, and at their end
 `[contract] dropped more=<n> from=<who>` when there were more.
 
@@ -48,6 +47,10 @@ proof together, and one peer connection of the page SHALL write at most 20 such 
 #### Scenario: A frame with a flag other than the last-frame bit
 - **WHEN** the page gets a frame with a bit other than 0 and 1, with bit 1 on the media channel, or shorter than its header says
 - **THEN** it is dropped with `type=- reason=frame path=-`
+
+#### Scenario: A message without `specversion` on a data channel (AC 4.1)
+- **WHEN** `{ "type": "subtitle-cues" }` or any other message of the old form arrives at the page
+- **THEN** it is dropped with one line `[contract] dropped`
 
 ### Requirement: A page is one sender
 

@@ -1,13 +1,10 @@
-// The life of embedded subtitle delivery across a file switch, a reconnect and
-// a page the proxy has not yet answered (torrent-tv/meta#48).
+// The life of embedded subtitles across a file switch and the load of their
+// track elements (torrent-tv/meta#48, torrent-tv/meta#574).
 //
-// Three defects were found here by review on 2026-08-20, and none had a check:
-// a listener stayed registered for every episode opened, a delivery wrote its
-// read position after the file it belonged to had been left, and a delivery
-// that was ending removed the entry of the one that replaced it. Delivery now
-// belongs to `SubtitlePlayback`: one `change` listener for the life of the
-// `<video>` element, a one-off seed per track, pushes after it, and a
-// re-subscription after a reconnect. These checks hold that shape against the
+// `SubtitlePlayback` has one `change` listener for the life of the `<video>`
+// element, and each embedded track shows the lines of its store, which the
+// check gives: `viewing.tracks` is what the stores have, and `showTrack` says
+// that one of them has changed. These checks hold that shape against the
 // browser's own events, with every network answer released by hand.
 //
 // No browser, no proxy and no torrent: the `<video>`, its track list, the track
@@ -19,6 +16,7 @@ import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.
 import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { embeddedSubtitleIdentity, subtitleStartChoice } from "../public/domain/subtitle-start.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
+import { line } from "./fixtures/material-stores.js";
 import { seeded } from "./fixtures/seeded-input.js";
 import { announceFilm, answer, fail, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 
@@ -55,7 +53,7 @@ function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider dis
     getFiles: () => [{ name: "e1.mkv" }, { name: "e2.mkv" }],
     registerSourceOnProxy,
     getAbortSignal: () => pageSignal,
-    getConsumerId: () => "viewer-1",
+    linesOf: viewing.linesOf,
     logEvent: line => { logged.push(line); },
     viewing,
     subtitleWaitMayEnd: () => { waitEnds.push(viewing.choice); }
@@ -69,14 +67,19 @@ function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider dis
     mock.timers.reset();
   });
 
-  /** Open a file, let its track elements load, and let the first seed go out. */
+  /** Open a file and let its track elements load. */
   async function open(fileIndex) {
     await playback.loadForVideo(fileIndex);
     video.loadTracks();
     await settle();
   }
   const currentTrack = () => video.textTracks[0];
-  return { video, transport, viewing, playback, logged, waitEnds, open, currentTrack };
+  /** The store of a track has these lines now, and the page is told so. */
+  const has = (trackIndex, lines, more = {}) => {
+    viewing.tracks.set(trackIndex, { lines, isCut: false, detectedLanguage: null, ...more });
+    playback.showTrack(trackIndex);
+  };
+  return { video, transport, viewing, playback, logged, waitEnds, open, currentTrack, has };
 }
 
 test("one change listener serves every episode, and it writes the choice for the episode open now", async (t) => {
@@ -95,125 +98,131 @@ test("one change listener serves every episode, and it writes the choice for the
   assert.deepEqual(viewing.changes, [{ fileIndex: 1, trackIndex: 0 }]);
 });
 
-test("a seed answered after its file was left writes neither cues nor its read position into the next file", async (t) => {
-  const { transport, playback, open, currentTrack } = setUp(t, { honoursAbort: false });
-  await open(0);
-  const [leftBehind] = transport.seeds(0);
-  assert.ok(leftBehind, "opening a file asks for the cues the proxy has already read");
+const textsOf = (track) => track.cues.map(({ text }) => text);
 
-  await open(1);
-  const [current] = transport.seeds(1);
-  // The answer for the file that was left arrives first, with a cursor far
-  // ahead of anything the new file has been told.
-  answer(leftBehind, { body: vtt("from the episode left behind"), headers: { "x-subtitle-cursor": "7" } });
-  await settle();
-  assert.deepEqual(currentTrack().cues, [], "cues of the file that was left landed in the one open now");
-
-  answer(current, { body: vtt("this episode"), headers: { "x-subtitle-cursor": "2" } });
-  await settle();
-  assert.deepEqual(currentTrack().cues.map((cue) => cue.text), ["this episode"]);
-
-  // After a reconnect the page asks from where IT left off. A cursor written
-  // by the stale seed would ask from 7 and lose cues 3-7 of this episode.
-  playback.onTransportReconnected();
-  await settle();
-  const resubscribed = transport.seeds(1).at(-1);
-  assert.notEqual(resubscribed, current);
-  assert.match(resubscribed.url, /&since=2$/);
-});
-
-test("a seed still waiting for the proxy stops at its next step once its file is left", async (t) => {
-  const { transport, open } = setUp(t);
-  await open(0);
-  // An older proxy that has not read the track yet and does not push: the seed
-  // asks again after its poll interval.
-  answer(transport.seeds(0)[0], { status: 202 });
-  await settle();
-  mock.timers.tick(5_000);
-  await settle();
-  assert.equal(transport.seeds(0).length, 2, "a seed waiting on a proxy that does not push asks again");
-  answer(transport.seeds(0)[1], { status: 202 });
-  await settle();
-
-  await open(1);
-  const asksForNext = transport.seeds(1).length;
-  mock.timers.tick(5_000);
-  await settle();
-  assert.equal(transport.seeds(0).length, 2, "the seed of a file that was left asked the proxy again");
-  assert.equal(transport.seeds(1).length, asksForNext, "the stale seed's step disturbed the open file's own seed");
-});
-
-test("a proxy that pushes ends the seed: nothing is asked again", async (t) => {
-  const { transport, open } = setUp(t);
-  await open(0);
-  answer(transport.seeds(0)[0], { status: 202, headers: { "x-subtitle-delivery": "push" } });
-  await settle();
-  mock.timers.tick(60_000);
-  await settle();
-  assert.equal(transport.seeds(0).length, 1);
-});
-
-test("cues pushed while a track is still loading are held, then added once it has loaded", async (t) => {
-  const { video, playback, currentTrack } = setUp(t);
+test("lines the store had before the file's track has loaded are in it once after that (AC 4.1)", async (t) => {
+  const { video, playback, currentTrack, has } = setUp(t);
   await playback.loadForVideo(0);
-  // The track element exists and has not finished its own load: cues put into
-  // it now would be emptied by that load.
-  playback.onCues({ fileIndex: 0, trackIndex: 0, cursor: 1, cues: [{ id: 1, startSeconds: 1, endSeconds: 2, text: "held" }] });
+  // The track element has not finished its own load, which would empty the track of what is put into it now.
+  has(0, [line(1, "One")]);
+  has(0, [line(1, "One"), line(4, "Two")]);
   assert.deepEqual(currentTrack().cues, []);
-
   video.loadTracks();
   await settle();
-  assert.deepEqual(currentTrack().cues.map((cue) => cue.text), ["held"]);
+  assert.deepEqual(textsOf(currentTrack()), ["One", "Two"]);
 });
 
-test("a push for a file that was left is dropped, and so is a push held for it", async (t) => {
-  const { video, playback, open, currentTrack } = setUp(t);
-  await playback.loadForVideo(0);
-  playback.onCues({ fileIndex: 0, trackIndex: 0, cursor: 1, cues: [{ id: 1, startSeconds: 1, endSeconds: 2, text: "held for the old file" }] });
-  // The file is left before its track has loaded.
-  await open(1);
+test("a track that loads after its store was read has the lines without another word of the store (AC 4.1)", async (t) => {
+  const { viewing, open, currentTrack } = setUp(t);
+  viewing.tracks.set(0, { lines: [line(1, "One")], isCut: false, detectedLanguage: null });
+  await open(0);
+  assert.deepEqual(textsOf(currentTrack()), ["One"]);
+});
+
+test("the track follows its store: a line more, one longer and one taken back (AC 4.1)", async (t) => {
+  const { open, currentTrack, has } = setUp(t);
+  await open(0);
+  has(0, [line(1, "One"), line(4, "Two"), line(7, "Three")]);
+  const [one] = currentTrack().cues;
+  has(0, [line(1, "One"), line(4, "Two", 6.5), line(9, "Four")]);
+  assert.deepEqual(currentTrack().cues.map(({ startTime, endTime, text }) => [startTime, endTime, text]),
+    [[1, 3, "One"], [4, 6.5, "Two"], [9, 11, "Four"]]);
+  assert.equal(currentTrack().cues[0], one, "a line that stays is not taken off");
+});
+
+test("a line about a track is written when something changed in it, and none when nothing did (AC 4.1)", async (t) => {
+  const { open, has } = setUp(t);
+  const lines = [];
+  t.mock.method(console, "debug", (...said) => { lines.push(said.join(" ")); });
+  await open(0);
+  has(0, [line(1, "One"), line(4, "Two")], { clusters: 3 });
+  has(0, [line(1, "One"), line(4, "Two")], { clusters: 3 });
+  const material = lines.filter((said) => said.startsWith("[material] track="));
+  assert.equal(material.length, 1);
+  assert.match(material[0], /^\[material\] track=0 added=2 removed=0 changed=0 lines=2 clusters=/);
+});
+
+test("the next file has none of the lines of the one before, also when that one was left before its track had loaded (AC 4.1)", async (t) => {
+  const { video, viewing, playback, open, currentTrack, has } = setUp(t);
+  await open(0);
+  has(0, [line(1, "First file")]);
+  viewing.openFile();
+  await playback.loadForVideo(1);
+  has(0, [line(1, "Left early")]);
+  viewing.openFile();
+  await open(0);
   video.loadTracks();
   await settle();
-  playback.onCues({ fileIndex: 0, trackIndex: 0, cursor: 2, cues: [{ id: 2, startSeconds: 3, endSeconds: 4, text: "late push" }] });
   assert.deepEqual(currentTrack().cues, []);
-
-  playback.onCues({ fileIndex: 1, trackIndex: 0, cursor: 1, cues: [{ id: 1, startSeconds: 5, endSeconds: 6, text: "this episode" }] });
-  assert.deepEqual(currentTrack().cues.map((cue) => cue.text), ["this episode"]);
+  has(0, [line(5, "This file")]);
+  assert.deepEqual(textsOf(currentTrack()), ["This file"]);
 });
 
-test("reconnects close together ask once; the next reconnect asks from the newest cursor", async (t) => {
-  const { transport, playback, open } = setUp(t);
+test("the lines of the next file are put into its track only once that one has loaded (AC 4.1)", async (t) => {
+  const { video, viewing, playback, open, currentTrack, has } = setUp(t);
   await open(0);
-  answer(transport.seeds(0)[0], { body: vtt("first"), headers: { "x-subtitle-cursor": "3" } });
+  viewing.openFile();
+  await playback.loadForVideo(1);
+  has(0, [line(1, "Second file")]);
+  assert.deepEqual(currentTrack().cues, [], "its load would empty the track");
+  video.loadTracks();
   await settle();
-  playback.onCues({ fileIndex: 0, trackIndex: 0, cursor: 5, cues: [{ id: 5, startSeconds: 4, endSeconds: 5, text: "pushed" }] });
-
-  playback.onTransportReconnected();
-  playback.onTransportReconnected();
-  await settle();
-  assert.equal(transport.seeds(0).length, 2, "two reconnects in a row asked twice from the same cursor");
-  assert.match(transport.seeds(0)[1].url, /&since=5$/);
-
-  answer(transport.seeds(0)[1], { body: vtt("first", "missed while away"), headers: { "x-subtitle-cursor": "6" } });
-  await settle();
-  playback.onTransportReconnected();
-  await settle();
-  assert.equal(transport.seeds(0).length, 3);
-  assert.match(transport.seeds(0)[2].url, /&since=6$/);
+  assert.deepEqual(textsOf(currentTrack()), ["Second file"]);
 });
 
-test("leaving a file cancels its seed request, and the cancellation is not reported as a failure", async (t) => {
-  const { transport, open } = setUp(t);
-  const warnings = [];
-  const warn = console.warn;
-  console.warn = (...args) => warnings.push(args.join(" "));
-  t.after(() => { console.warn = warn; });
+test("a store of a track that no file on the page has is left alone (AC 4.1)", async (t) => {
+  const { video, open, has } = setUp(t);
+  has(0, [line(1, "No file is open")]);
   await open(0);
-  const [request] = transport.seeds(0);
-  await open(1);
-  assert.equal(request.options.signal.aborted, true);
-  await settle();
-  assert.deepEqual(warnings.filter((line) => line.includes("seed")), []);
+  has(7, [line(1, "A picture of text")]);
+  assert.equal(video.textTracks.length, 1);
+  assert.deepEqual(textsOf(video.textTracks[0]), ["No file is open"], "what its own store has");
+});
+
+test("every track is filled, whichever is chosen, so that one turned on has its lines at once (AC 4.1)", async (t) => {
+  const { video, playback, open, has } = setUp(t);
+  playback.setPlan(NO_DEFAULT);
+  await open(0);
+  has(0, [line(1, "English")]);
+  has(1, [line(1, "German")]);
+  assert.deepEqual([...video.textTracks].map((track) => [track.mode, ...textsOf(track)]), [["disabled", "English"], ["disabled", "German"]]);
+});
+
+/** The rows of the subtitle menu on screen, "Off" left out. */
+function menuOf() {
+  let items = [];
+  document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, (event) => { items = event.detail.items; });
+  return () => items.map(({ text }) => text);
+}
+
+test("the language read from the lines names a track whose file states none, and no track whose file does (AC 4.1)", async (t) => {
+  const { video, playback, open, has } = setUp(t);
+  const menu = menuOf();
+  playback.setPlan({ subtitleTracks: [{ index: 0, textBased: true }, { index: 1, textBased: true, language: "ger" }] });
+  await open(0);
+  const detectedLanguage = { code: "rus", name: "Russian" };
+  for (const trackIndex of [0, 1]) has(trackIndex, [line(1, "One")], { detectedLanguage });
+  assert.deepEqual(menu().toSorted(), ["German", "Russian"]);
+  assert.deepEqual([...video.textTracks].map(({ language }) => language), ["rus", "de"]);
+});
+
+test("a track that the proxy has cut is marked in the menu, and only that one (AC 4.1)", async (t) => {
+  const { playback, open, has } = setUp(t);
+  const menu = menuOf();
+  playback.setPlan(NO_DEFAULT);
+  await open(0);
+  has(1, [line(1, "German")], { isCut: true });
+  assert.deepEqual(menu().toSorted(), ["English", "German (incomplete)"]);
+});
+
+test("the mark of a cut track goes once the store of the track is not cut (AC 4.1)", async (t) => {
+  const { playback, open, has } = setUp(t);
+  const menu = menuOf();
+  playback.setPlan(NO_DEFAULT);
+  await open(0);
+  has(1, [line(1, "German")], { isCut: true });
+  has(1, [line(1, "German")]);
+  assert.deepEqual(menu().toSorted(), ["English", "German"]);
 });
 
 // --- the viewer's current choice, and the fact it is written as (torrent-tv/meta#261, torrent-tv/meta#574) ----------
@@ -972,20 +981,12 @@ test("the menu published for the embedded tracks holds every one, in the plan's 
     ["embedded:0", "embedded:1", "embedded:2", "embedded:3", "embedded:4"]);
 });
 
-test("after a reconnect each embedded track is asked again, and each answer lands in its own track", async (t) => {
-  const { video, transport, playback, open } = setUp(t);
+test("of many embedded tracks each has the lines of its own store (AC 4.1)", async (t) => {
+  const { video, playback, open, has } = setUp(t);
   playback.setPlan({ subtitleTracks: manyTracks(3) });
   await open(0);
-  for (const request of transport.seeds(0)) answer(request, { body: vtt("first") });
-  await settle();
-  playback.onTransportReconnected();
-  await settle();
-  const again = transport.seeds(0).slice(3);
-  assert.deepEqual(again.map((request) => Number(/&trackIndex=(\d+)/.exec(request.url)[1])), [0, 1, 2]);
-  again.forEach((request, index) => answer(request, { body: vtt("first", `of track ${index}`) }));
-  await settle();
-  assert.deepEqual([...video.textTracks].map((track) => track.cues.map((cue) => cue.text)),
-    [0, 1, 2].map((index) => ["first", `of track ${index}`]));
+  for (const trackIndex of [2, 0, 1]) has(trackIndex, [line(1, "first"), line(4, `of track ${trackIndex}`)]);
+  assert.deepEqual([...video.textTracks].map(textsOf), [0, 1, 2].map((index) => ["first", `of track ${index}`]));
 });
 
 /** A page for more than one `SubtitlePlayback`, each with its own `<video>`, on a plan of its own. */
@@ -1007,7 +1008,6 @@ function manyPages(t) {
       getFiles: () => [{ name: "e1.mkv" }, { name: "e2.mkv" }],
       registerSourceOnProxy: async () => "source-key",
       getAbortSignal: () => new AbortController().signal,
-      getConsumerId: () => "viewer-1",
       logEvent: () => {},
       viewing: fakeViewing()
     });

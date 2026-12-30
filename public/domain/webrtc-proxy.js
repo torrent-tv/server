@@ -68,8 +68,6 @@ const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel",
 const STORE_EVENTS = ["viewer.sync", "viewing.sync", "material.sync"];
 /** Those a proxy sends in frames when one is longer than a message. */
 const FRAMED_EVENTS = ["material.sync"];
-/** The kinds a proxy still sends in the form without `specversion`. */
-const LEGACY_KINDS = ["subtitle-cues"];
 
 // How often the browser writes its transport counters to the log. The proxy
 // samples its own on the same cadence, so the two lines can be subtracted.
@@ -339,16 +337,6 @@ export class WebRtcProxy {
    */
   onDeliveryResumed = null;
 
-  /**
-   * Called on every unsolicited `subtitle-cues` push from the proxy — new
-   * cues for one track, found off the proxy's own download rather than in
-   * answer to a request this side made. Assign a handler to receive them.
-   *
-   * @type {((event: { fileIndex: number, trackIndex: number, cues: object[], language: string,
-   *   detectedLanguage: { code: string, name: string } | null, withdrawn: Array<number | string>,
-   *   cursor: number | null }) => void) | null}
-   */
-  onSubtitleCues = null;
 
   /**
    * Fire onConnectionLost once, only for losses of an established connection.
@@ -1282,7 +1270,7 @@ export class WebRtcProxy {
       this.#onResponseBinaryChunk(new Uint8Array(raw), label);
       return;
     }
-    this.#dispatchText(raw, label, { types: PROXY_EVENTS, legacy: LEGACY_KINDS });
+    this.#dispatchText(raw, label, { types: PROXY_EVENTS });
   }
 
   /**
@@ -1290,7 +1278,7 @@ export class WebRtcProxy {
    *
    * @param {string} raw
    * @param {string} label - The channel it arrived on.
-   * @param {{ types: string[], legacy?: string[], framed?: boolean }} expected - As `read` of the contract takes it.
+   * @param {{ types: string[], framed?: boolean }} expected - As `read` of the contract takes it.
    */
   #dispatchText(raw, label, expected) {
     const result = read(raw, { source: sourceOf("proxies", this.#proxyId), ...expected });
@@ -1299,11 +1287,6 @@ export class WebRtcProxy {
       drops?.dropped(result);
       return;
     }
-    if (result.legacy) {
-      this.#dispatchLegacyMessage(result.legacy);
-      return;
-    }
-
     const { event } = result;
     if (event.type === "link.probe") {
       // A numbered probe from the proxy. Recorded per channel; the echo timer
@@ -1347,30 +1330,6 @@ export class WebRtcProxy {
     } else {
       this.#pending.delete(id);
       entry.reject(new Error(event.data.reason ?? "Proxy cancelled the response."));
-    }
-  }
-
-  /**
-   * Hand a message the proxy pushes, not a reply to any request this side made,
-   * to its handler.
-   *
-   * @param {{ type: string }} msg - One of `LEGACY_KINDS`; its fields are not checked by the contract.
-   */
-  #dispatchLegacyMessage(msg) {
-    if (msg.type === "subtitle-cues") {
-      try {
-        this.onSubtitleCues?.({
-          fileIndex: msg.fileIndex,
-          trackIndex: msg.trackIndex,
-          cues: Array.isArray(msg.cues) ? msg.cues : [],
-          language: msg.language ?? "",
-          detectedLanguage: msg.detectedLanguage ?? null,
-          withdrawn: Array.isArray(msg.withdrawn) ? msg.withdrawn : [],
-          cursor: Number.isFinite(msg.cursor) ? msg.cursor : null
-        });
-      } catch (error) {
-        console.warn("[webrtc-proxy] onSubtitleCues handler failed:", error);
-      }
     }
   }
 

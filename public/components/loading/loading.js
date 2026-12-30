@@ -2921,6 +2921,8 @@ export class Loading extends StateDerivedView {
     this.#viewing.onChapters = (snapshot) => {
       document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHAPTERS, { detail: snapshot }));
     };
+    // And the lines of its subtitle tracks, from the store of each.
+    this.#viewing.onTrack = (trackIndex) => this.#subtitlePlayback.showTrack(trackIndex);
     this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
     waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null,
       generation: this.#playbackEpoch }));
@@ -2933,7 +2935,6 @@ export class Loading extends StateDerivedView {
       getFiles: () => this.#session.current?.files,
       registerSourceOnProxy: (transport) => this.#session.registerSourceOnProxy(transport),
       getAbortSignal: () => this.#session.abortController.signal,
-      getConsumerId: () => this.#session.consumerId,
       logEvent: (message) => this.#logEvt(message),
       viewing: this.#viewing,
       subtitleWaitMayEnd: () => { for (const look of [...this.#subtitleWaits]) look(); }
@@ -6152,9 +6153,6 @@ export class Loading extends StateDerivedView {
     // connection is raised beside it and adopted only once it has proved itself.
     proxy.onDeliveryStalled = () => this.#onDeliveryStalled(proxy);
     proxy.onDeliveryResumed = () => this.#onDeliveryResumed(proxy);
-    // Subtitle cues, pushed as the proxy reads them off its own download —
-    // never polled for. See `SubtitlePlayback.onCues`.
-    proxy.onSubtitleCues = (event) => this.#subtitlePlayback.onCues(event);
     // Stamp the forwarded log with the connection that is about to carry the
     // session. The connection announces itself as soon as it has an id, which
     // is what covers the connect phase; this is the correction, for the case
@@ -7201,9 +7199,6 @@ export class Loading extends StateDerivedView {
           this.#throwIfCancelled();
           if (hasSession) {
             this.#loadUnderKeptPlayer();
-            // The old channel took the subtitle subscription with it when it
-            // closed, and nothing on this path would ever ask again.
-            this.#subtitlePlayback.onTransportReconnected();
             console.debug("[torrent-tv] reconnect: seamless resume");
             this.#armStabilityTimer();
             recovery?.end("success", "no-change");
@@ -7498,8 +7493,6 @@ export class Loading extends StateDerivedView {
           this.#viewing.adopted(trial.viewingConnection);
           this.#adoptProxy(trial);
           trial = null;
-          // The old connection took the subtitle subscription with it.
-          this.#subtitlePlayback.onTransportReconnected();
           this.#logEvt(
             `moved to a second connection ${Math.round(performance.now() - rotation.startedAt)}ms after delivery stopped ` +
               `(attempt ${attempt})`
@@ -7643,8 +7636,6 @@ export class Loading extends StateDerivedView {
       this.#loadUnderKeptPlayer();
       // The session is held again: advice for it may have come before it was.
       this.#onViewingAdvice(this.#viewing.advice);
-      // The old channel took the subtitle subscription with it.
-      this.#subtitlePlayback.onTransportReconnected();
       this.#logEvt(
         `reconnect: session ${shown} recreated under the kept player at ${video.currentTime.toFixed(1)}s, ` +
           `${bufferedAheadSeconds(video).toFixed(1)}s still buffered`
