@@ -3,11 +3,12 @@
  * browser gives the page, joined to one fake proxy process in memory. No socket is opened and nothing reaches a torrent.
  */
 
-import { bodyFrame, eventFrom, proxySource, readFrame } from "./contract-events.js";
+import { bodyFrame, eventFrames, eventFrom, proxySource, readFrame } from "./contract-events.js";
 import { ViewingProcess } from "./viewing-proxy.js";
 
 export const PROXY_ID = "fake-proxy";
 const PROBE_EVERY_MS = 500;
+const MAX_MESSAGE_BYTES = 262_144;
 
 /** One data channel of the page. What arrives while the page sleeps is counted as received and is handled when it wakes. */
 class Channel extends EventTarget {
@@ -237,12 +238,12 @@ export class ProxyProcess {
   #sequence = 0;
 
   /**
-   * @param {{ answers?: boolean, id?: string }} [options] - `answers`: whether it adopts each seek as it arrives; `id`: the id
-   *   the server names it by.
+   * @param {{ answers?: boolean, id?: string, now?: () => number }} [options] - `answers`: whether it adopts each seek as it
+   *   arrives; `id`: the id the server names it by; `now`: its clock.
    */
-  constructor({ answers = true, id = PROXY_ID } = {}) {
+  constructor({ answers = true, id = PROXY_ID, now } = {}) {
     this.id = id;
-    this.viewing = new ViewingProcess({ id, answers, onChange: (facts) => { this.journal.push(...facts); } });
+    this.viewing = new ViewingProcess({ id, answers, now, onChange: (facts) => { this.journal.push(...facts); } });
   }
 
   /** Requests whose method and path, without the query, match. */
@@ -287,7 +288,11 @@ export class ProxyProcess {
 
   channelOpened(channel) {
     if (channel.label === "proxy-control") {
-      const connection = { send: (event) => { channel.deliver(JSON.stringify(event)); }, close: () => {} };
+      const connection = { send: (event) => {
+        const text = JSON.stringify(event);
+        if (Buffer.byteLength(text) <= MAX_MESSAGE_BYTES) channel.deliver(text);
+        else for (const frame of eventFrames(event)) channel.deliver(frame);
+      }, close: () => {} };
       channel.viewingEnd = connection;
       this.viewing.connected(connection);
     }
@@ -329,7 +334,7 @@ export class ProxyProcess {
     const event = JSON.parse(raw);
     const type = String(event.type).replace("courses.webauth.", "");
     if (type === "http.request") void this.#request(channel, event);
-    else if (type === "viewer.sync" || type === "viewing.sync") this.viewing.receive(channel.viewingEnd, event);
+    else if (type === "viewer.sync" || type === "viewing.sync" || type === "material.sync") this.viewing.receive(channel.viewingEnd, event);
     else if (type === "link.ping") this.#send(channel, "link.echo", {}, { causationid: event.id });
     else this.events.push({ type, data: event.data, channel });
   }

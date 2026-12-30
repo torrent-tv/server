@@ -200,6 +200,7 @@ Pure ES Modules — no build step, no bundler.
 | `webseed.js` | Builds playback URLs from webseed entries |
 | `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, starts a session once the proxy has answered the present seek |
 | `viewing-store.js` | What the viewer wants of the open file, in one store the proxy reads, the wait for its answer to a seek, and its advice and ended sessions |
+| `material-replicas.js` | Reads the proxy's stores of the open file (its chapters) and says which store is shown |
 | `proxy-transport.js` | Unified `fetch(path)` abstraction over HTTP or WebRTC data channel |
 | `webrtc-proxy.js` | WebRTC peer connection + data channel to proxy (signalling, ping, fetch) |
 | `framed-events.js` | Joins the binary frames of an event too long for one message, one at a time, bounded in bytes |
@@ -248,16 +249,18 @@ Text messages are CloudEvents in JSON, `type` with the prefix `courses.webauth.`
 | Browser → Proxy | `link.tunnel-unseen` | |
 | Browser → Proxy | `link.sample` | `mbps`, `medianMbps`, `startedAt`, `completedAt`, `clockEpoch` |
 | both | `viewer.sync` | a message of the store of the viewer's facts, which the page writes |
-| both | `viewing.sync` | a message of the proxy's store of its answer to a seek, its advice and its sessions, which the proxy writes |
-| Proxy → Browser | `material.sync` | a message of a store of the file's material, which the proxy writes; the page reads none yet |
+| both | `viewing.sync` | a message of the proxy's store of its answer to a seek, its advice, its sessions and the ids of the stores of the file, which the proxy writes |
+| both | `material.sync` | a message of a store of the file's material (its chapters, the lines of one track), which the proxy writes and the page reads |
 
-`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. Bit 1 marks a frame of an event and not of a body: on the control channel the proxy sends a `material.sync` event longer than a message (262 144 bytes) in such frames under the event's id, and the page joins one event at a time, of at most 4 194 304 bytes (`public/domain/framed-events.js`). `subtitle-cues` and `chapters-changed` (from the proxy) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
+`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. Bit 1 marks a frame of an event and not of a body: on the control channel the proxy sends a `material.sync` event longer than a message (262 144 bytes) in such frames under the event's id, and the page joins one event at a time, of at most 4 194 304 bytes (`public/domain/framed-events.js`). `subtitle-cues` (from the proxy) still goes in its own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
 
 ### The viewer's intents
 
 The page writes what the viewer wants of the open file into one store (`public/domain/viewing-store.js`): `file`, `seek` with an id of its own, `paused`, `picture`, `subtitles` and `report` (where the viewer is and what the page holds). The store is synchronized with the proxy as `viewer.sync` on every control channel, so a proxy that connects later, or starts anew, reads all of it from there. The proxy answers a seek in its own store, `viewing.sync`: `seekAnswer` with the id of the seek. Nothing of the new place is asked for before that answer.
 
 The same store holds the proxy's `advice` on the output of a session and `sessions`, the ids of the sessions it has. The page reads both from the connection in use: it follows a changed advice, and it rebuilds playback when a session it holds has left `sessions`. What changed while a connection was away is read at its next synchronization.
+
+It also holds `material`: the ids of the stores of the open file. The page keeps one replica of each and reads it over every connection that names it (`public/domain/material-replicas.js`); the chapters on the timeline and in the panel are those of the chapters store, and no request is made for them. Choosing another file ends the stores of the one before at once. What is on screen stays while a connection is away, and while a restarted proxy has named no store or has not finished reading the chapters.
 
 ```mermaid
 sequenceDiagram
@@ -273,6 +276,8 @@ sequenceDiagram
   L->>PR: viewer.sync: report
   L->>PR: http.request for the segments of the new place
   PR-->>L: viewing.sync: advice, sessions (when they change)
+  PR-->>L: viewing.sync: material, the ids of the stores of the file
+  PR-->>L: material.sync: the chapters (when they change)
   Note over L,PR: the connection is lost and made again
   L->>PR: viewer.sync: the whole store, with the same seek
   PR-->>L: viewing.sync: seekAnswer { id, adopted: true }

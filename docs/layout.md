@@ -25,8 +25,19 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   It also tells `loading.js` what the proxy's store of the connection in use holds
   besides: a changed `advice` (`onAdvice`), and the ids that have left `sessions`
   (`onSessionsEnded`); `torrent-session.js` says when the page released its
-  sessions itself.
+  sessions itself. It gives `material-replicas.js` the stores of the file that
+  each connection's proxy names (`material`) and their events, and passes on the
+  chapters shown (`onChapters`).
   Log lines: `[seek] waits`, `[seek] wait … ended=`, `[seek] unanswered`.
+- `domain/material-replicas.js` — the one reader of the proxy's stores of the
+  open file (`material.sync`), one replica for each store a proxy names, read
+  over every connection that names it. It decides which store is shown for the
+  chapters and for each track: what is shown stays until a store that the
+  connection in use names is synchronized, and chapters that were read stay
+  until the new store has been read too. The stores are closed with the file,
+  and the file ends when another one is chosen. Log lines: `[material] chapters
+  state=… sections=…`, and for the wait for each store `[material] waits
+  store=…` and `[material] wait store=… ended=… ms=…`.
 - `domain/seek-position.js` — the order of a seek: stop the loading, write the seek
   and a report, wait for the answer, report again, load at the new place.
 - `domain/net-report.js` — writes `report` and `picture` into the store, and sends
@@ -110,9 +121,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   numeric. Repeated and replacement responses cannot multiply the timer.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
-  a private candidate is seen. It hands the proxy's pushed `subtitle-cues` and
-  `chapters-changed` messages to `components/loading/loading.js`
-  (`onSubtitleCues`, `onChaptersChanged`); wire format in the proxy's
+  a private candidate is seen. It hands the proxy's pushed `subtitle-cues`
+  messages to `components/loading/loading.js` (`onSubtitleCues`); wire format in
+  the proxy's
   [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md).
   Every message goes through `read` of `@torrent-tv/contract` before use
   (README, "Data Channel Wire Protocol"). Signalling is

@@ -231,6 +231,9 @@ const lastReport = (channel) => eventsOf(channel.sent, "link.report").at(-1)?.da
 
 /** What the proxy's store tells now and a proxy of before pushes. In parts, so that a search for the old names finds none. */
 const STORE_KINDS = [["viewing", "advice"], ["session", "gone"]].map((parts) => parts.join("-"));
+/** The same of the file's stores, and the names of the handlers the page had for the two kinds. */
+const [OLD_CHAPTERS, OLD_CUES] = [["chapters", "changed"], ["subtitle", "cues"]].map((parts) => parts.join("-"));
+const OLD_HANDLERS = [["Chapters", "Changed"], ["Subtitle", "Cues"]].map((parts) => `on${parts.join("")}`);
 
 // Each message would end, fill or fail the waiting request `id`, or count as a probe, if it were used.
 const BAD_MESSAGES = [
@@ -241,8 +244,8 @@ const BAD_MESSAGES = [
   ["an event of an unknown type", (id) => eventFrom(PROXY, "http.unknown", {}, { causationid: id }), "type=courses.webauth.http.unknown reason=type path=/type"],
   ["an event only the page sends", (id) => eventFrom(PROXY, "http.request", { method: "GET", path: "/", query: "", headers: {}, bodyBytes: 0 }, { id }),
     "type=courses.webauth.http.request reason=type path=/type"],
-  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "chapters-changed", {}),
-    "type=courses.webauth.chapters-changed reason=type path=/type"],
+  ["a kind a proxy pushed before the stores, sent as an event", () => eventFrom(PROXY, OLD_CUES, {}),
+    `type=courses.webauth.${OLD_CUES} reason=type path=/type`],
   ...STORE_KINDS.map((type) => [`the old ${type}`, () => ({ type, sessionId: "s1" }), `type=${type} reason=type path=/type`]),
   ["the old start of an answer", (id) => ({ type: "response-start", requestId: id, status: 404 }), "type=response-start reason=type path=/type"],
   ["the old text chunk of an answer", (id) => ({ type: "response-chunk", requestId: id, data: btoa("old"), done: true }), "type=response-chunk reason=type path=/type"],
@@ -279,7 +282,7 @@ for (const on of ["media", "control"]) {
       const before = scene.warnings.length;
       const { channel, request, id } = waiting[on];
       const pushed = [];
-      for (const handler of ["onChaptersChanged", "onSubtitleCues"]) scene.proxy[handler] = () => pushed.push(handler);
+      for (const handler of OLD_HANDLERS) scene.proxy[handler] = () => pushed.push(handler);
 
       const message = make(id);
       channel.receiveRaw(typeof message === "string" ? message : JSON.stringify(message));
@@ -298,6 +301,17 @@ for (const on of ["media", "control"]) {
       assert.equal(await response.text(), "ok");
     });
   }
+}
+
+for (const on of ["media", "control"]) {
+  test(`the old message about chapters on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, BOUND, async (t) => {
+    const scene = await connectWithStore(t);
+    const pushed = [];
+    for (const handler of OLD_HANDLERS) scene.proxy[handler] = () => { pushed.push(handler); };
+    scene[on].receive({ type: OLD_CHAPTERS, sourceKey: "torrent:abc", fileIndex: 2 });
+    assert.deepEqual(scene.warnings, [`[contract] dropped type=${OLD_CHAPTERS} reason=type path=/type ${FROM}`]);
+    assert.deepEqual([scene.given, pushed], [[], []]);
+  });
 }
 
 test("a message that is not of the contract on the probe channel leaves one line", BOUND, async (t) => {
@@ -483,7 +497,7 @@ test("the end of the control channel lets go of an unfinished event, and the nex
 for (const [name, framed, refusal] of [
   ["that is another store's", () => materialEvent({ type: "viewing.sync" }), "type=courses.webauth.viewing.sync reason=type path=/type"],
   ["that is no store's", () => probe(9), "type=courses.webauth.link.probe reason=type path=/type"],
-  ["in the form a proxy still pushes", () => ({ type: "chapters-changed" }), "type=chapters-changed reason=type path=/type"],
+  ["in the form a proxy pushed before the stores", () => ({ type: OLD_CHAPTERS }), `type=${OLD_CHAPTERS} reason=type path=/type`],
   ["of another proxy", () => materialEvent({ source: "/proxies/other" }), "type=material.sync reason=source path=/source"],
   ["that is broken JSON", () => "{", "type=- reason=json path=-"],
   ["whose bytes are no UTF-8", null, "type=- reason=json path=-"]
@@ -491,7 +505,7 @@ for (const [name, framed, refusal] of [
   test(`a framed event ${name} leaves one line and is given to nobody, and the next one is given on`, BOUND, async (t) => {
     const { proxy, control, given, warnings } = await connectWithStore(t);
     const pushed = [];
-    proxy.onChaptersChanged = () => { pushed.push("chapters"); };
+    for (const handler of OLD_HANDLERS) proxy[handler] = () => { pushed.push(handler); };
     const frames = framed === null ? [bodyFrame(3, randomUUID(), Uint8Array.of(0x22, 0xc3, 0x28, 0x22))] : eventFrames(framed());
     for (const frame of frames) control.receiveRaw(frame);
     const next = materialEvent();
@@ -575,23 +589,20 @@ test("a link.probe without a seq is an event of the contract and leaves no line"
   assert.deepEqual(warnings, []);
 });
 
-test("what the proxy pushes in today's form reaches the page from both channels without a line", BOUND, async (t) => {
+test("the lines a proxy pushes in today's form reach the page from both channels without a line in the log", BOUND, async (t) => {
   const { proxy, media, control, warnings } = await connect(t);
   const got = [];
-  proxy.onChaptersChanged = ({ type }) => got.push(type);
-  proxy.onSubtitleCues = () => got.push("subtitle-cues");
-  const kinds = ["chapters-changed", "subtitle-cues"];
-  for (const channel of [media, control]) for (const type of kinds) channel.receive({ type });
-  assert.deepEqual(got, [...kinds, ...kinds]);
+  proxy[OLD_HANDLERS[1]] = ({ trackIndex }) => got.push(trackIndex);
+  for (const [trackIndex, channel] of [media, control].entries()) channel.receive({ type: OLD_CUES, trackIndex });
+  assert.deepEqual(got, [0, 1]);
   assert.deepEqual(warnings, []);
 });
 
 test("a callback of the proxy's messages that throws is reported by a warning and the next message still arrives", BOUND, async (t) => {
   const { proxy, media, warnings } = await connect(t);
   let calls = 0;
-  proxy.onChaptersChanged = () => { calls += 1; if (calls === 1) throw new Error("handler broke"); };
-  media.receive({ type: "chapters-changed" });
-  media.receive({ type: "chapters-changed" });
+  proxy[OLD_HANDLERS[1]] = () => { calls += 1; if (calls === 1) throw new Error("handler broke"); };
+  for (let sent = 0; sent < 2; sent += 1) media.receive({ type: OLD_CUES });
   assert.equal(calls, 2);
   assert.deepEqual(warnings.map((line) => line.includes("handler broke")), [true]);
 });

@@ -32,9 +32,13 @@ function answered(status, body) {
     json: async () => body, text: async () => (typeof body === "string" ? body : JSON.stringify(body ?? "")) };
 }
 
+/** The stores of the file, which no session is started by. */
+const noMaterial = () => ({ named() {}, receive() {}, disconnected() {}, use() {}, closeFile() {} });
+
 /** The viewer's store with file 4 open, over a process that adopts each seek. */
 function openStore(t) {
-  const viewing = createViewingStore({ createWriter, createReader, log: () => {}, now: Date.now, randomUUID, setTimer: () => 0, clearTimer: () => {} });
+  const viewing = createViewingStore({ createWriter, createReader, createMaterialReplicas: noMaterial, log: () => {}, now: Date.now, randomUUID,
+    setTimer: () => 0, clearTimer: () => {} });
   const process = new ViewingProcess();
   t.after(() => { process.close(); });
   const pageEnd = {

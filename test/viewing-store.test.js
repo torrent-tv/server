@@ -1,7 +1,8 @@
 /**
  * @file The viewer's store of the page and the wait for the answer to a seek (torrent-tv/meta#574, stage 3): each exit of
  * `whenAnswered`, `untilAnswered` and `ended`, over the contract's own stores on both sides, fake connections and a fake clock.
- * And what the page is told of the proxy's facts (stage 4): the advice, and the sessions that have ended.
+ * And what the page is told of the proxy's facts (stage 4): the advice, and the sessions that have ended. And which connection
+ * the stores of the open file are read over; what is shown of them is in `material-replicas.test.js`.
  */
 
 import assert from "node:assert/strict";
@@ -9,9 +10,11 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { eventFrom } from "./fixtures/contract-events.js";
+import { chapter, chaptersStore, line, trackStore } from "./fixtures/material-stores.js";
 import { ViewingProcess } from "./fixtures/viewing-proxy.js";
 
 const module = await import("../public/domain/viewing-store.js").catch((missing) => ({ missing }));
+const material = await import("../public/domain/material-replicas.js").catch((missing) => ({ missing }));
 
 const SOURCE = "/viewers/viewer-1";
 const WINDOW_MS = 60_000;
@@ -69,6 +72,10 @@ class Page {
   /** Each advice the page was told, and each list of ended sessions. */
   advised = [];
   ended = [];
+  /** Each snapshot of the chapters the page was told. */
+  chapters = [];
+  /** The id of each store of the file whose reader was closed. */
+  closed = [];
   leavesOutSeeks = false;
   #links = [];
 
@@ -82,6 +89,14 @@ class Page {
         return new Proxy(writer, { get: (target, name) => (name === "set" ? set : target[name]) });
       },
       createReader,
+      createMaterialReplicas: (options) => material.createMaterialReplicas({
+        ...options,
+        createReader: (made) => {
+          const reader = options.createReader(made);
+          const { close } = reader;
+          return Object.assign(reader, { close: () => { this.closed.push(made.subject); close(); } });
+        }
+      }),
       log: (line) => { this.lines.push(line); },
       now: this.clock.now,
       randomUUID,
@@ -91,6 +106,7 @@ class Page {
     this.store.onConnectionFailed = (connection, reason) => { this.failed.push({ connection, reason }); };
     this.store.onAdvice = (advice) => { this.advised.push(advice); };
     this.store.onSessionsEnded = (ids) => { this.ended.push([...ids]); };
+    this.store.onChapters = (snapshot) => { this.chapters.push(structuredClone(snapshot)); };
     t.after(() => { for (const link of this.#links) link.lose(); });
   }
 
@@ -1237,3 +1253,153 @@ test("a proxy that writes only its answers has its seek adopted, keeps its conne
   assert.equal(seek.ended.value, "adopted");
   assert.deepEqual([page.failed, page.advised, page.ended, page.store.advice ?? null], [[], [], [], null]);
 });
+
+// --- the stores of the open file ---------------------------------------------------------------------------------------
+
+const OPENING = chapter("Opening", 0);
+const ENDING = chapter("Ending", 120);
+const NEW_OPENING = chapter("New opening", 0);
+const titles = (snapshot) => snapshot && snapshot.sections.map(({ title }) => title);
+
+/** The page with the film open over a process that adopts each seek and names these chapters. */
+async function withChapters(t, store = chaptersStore("available", [OPENING])) {
+  const scene = await watching(t);
+  scene.proxy.names({ chapters: store });
+  await settled();
+  return { ...scene, store };
+}
+
+test("the chapters are told with the file they belong to (AC 4.1)", async (t) => {
+  const { page } = await withChapters(t);
+  const { sourceKey, fileIndex, state } = page.chapters.at(-1);
+  assert.deepEqual({ sourceKey, fileIndex, state, titles: titles(page.chapters.at(-1)) }, { ...FILM, state: "available", titles: ["Opening"] });
+});
+
+test("the names of a store of the file count only while the proxy's store names the store of the open file (AC 4.1)", async (t) => {
+  const page = new Page(t);
+  const proxy = silent(t, page.clock);
+  await page.connect(proxy);
+  page.open(0);
+  await settled();
+  proxy.names({ chapters: chaptersStore("available", [OPENING]) });
+  await settled();
+  proxy.answer({ viewing: randomUUID() });
+  await settled();
+  assert.deepEqual(page.chapters.filter(Boolean), [], "it speaks of another store of the page");
+  proxy.answer();
+  await settled();
+  assert.deepEqual(titles(page.chapters.at(-1)), ["Opening"]);
+});
+
+for (const { name, whole } of LOSSES) {
+  test(`chapters that changed while ${name} was away are told over the next one (AC 4.1)`, async (t) => {
+    const { page, proxy, link, store } = await withChapters(t);
+    const { length } = page.chapters;
+    link.lose({ whole });
+    store.write({ chapters: { 0: chapter("Opening, renamed", 0), 1: ENDING } });
+    await settled();
+    assert.equal(page.chapters.length, length, "nothing is told while it is away");
+    await page.connect(proxy, { mediaReplaced: whole });
+    assert.deepEqual(page.chapters.slice(length).map(titles), [["Opening, renamed", "Ending"]]);
+  });
+
+  test(`after ${name} was lost the chapters of a restarted proxy whose clock is 10 minutes behind follow those before (AC 4.1)`, async (t) => {
+    const { page, proxy, link } = await withChapters(t);
+    const { length } = page.chapters;
+    link.lose({ whole });
+    proxy.close();
+    const now = () => page.clock.now() - 600_000;
+    const restarted = new ViewingProcess({ now });
+    t.after(() => { restarted.close(); });
+    restarted.names();
+    await page.connect(restarted, { mediaReplaced: whole });
+    const store = chaptersStore("pending", [], { now });
+    restarted.names({ chapters: store });
+    await settled();
+    assert.equal(page.chapters.length, length);
+    store.write({ state: { state: "available", complete: true }, chapters: { 0: NEW_OPENING } });
+    await settled();
+    assert.deepEqual(page.chapters.slice(length).map(titles), [["New opening"]]);
+  });
+}
+
+test("another file has none of the chapters of the one before it, whatever of theirs comes late (AC 4.1)", async (t) => {
+  const { page, proxy, store } = await withChapters(t);
+  const { length } = page.chapters;
+  proxy.answers = false;
+  page.open(0, OTHER_FILM);
+  store.write({ chapters: { 1: ENDING } });
+  await settled();
+  assert.deepEqual(page.chapters.slice(length), [null], "the proxy still names the stores of the file before");
+  proxy.names({ chapters: chaptersStore("available", [NEW_OPENING]) });
+  proxy.answer();
+  await settled();
+  const { fileIndex, ...snapshot } = page.chapters.at(-1);
+  assert.deepEqual([fileIndex, titles(snapshot)], [OTHER_FILM.fileIndex, ["New opening"]]);
+});
+
+test("the chapters of a second connection are told once the page has moved to it, and those of the first no more (AC 4.1)", async (t) => {
+  const { page, store } = await withChapters(t);
+  const { length } = page.chapters;
+  const second = answering(t, page.clock);
+  second.names({ chapters: chaptersStore("available", [NEW_OPENING]) });
+  const trial = await page.connect(second, { mediaReplaced: false });
+  assert.equal(page.chapters.length, length, "while it is tried");
+  page.store.adopted(trial.connection);
+  await settled();
+  store.write({ chapters: { 1: ENDING } });
+  await settled();
+  assert.deepEqual(page.chapters.slice(length).map(titles), [["New opening"]]);
+});
+
+test("the chapters of a second connection are read while it is tried, so that the move to it waits for no message (AC 4.1)", async (t) => {
+  const { page } = await withChapters(t);
+  const { length } = page.chapters;
+  const second = answering(t, page.clock);
+  second.names({ chapters: chaptersStore("available", [NEW_OPENING]) });
+  const trial = await page.connect(second, { mediaReplaced: false });
+  trial.connection.holdsMessages = true;
+  page.store.adopted(trial.connection);
+  await settled();
+  assert.deepEqual(page.chapters.slice(length).map(titles), [["New opening"]]);
+});
+
+test("a store that another takes the place of is closed, also when the channel that named it ended alone (AC 4.1)", async (t) => {
+  const { page, proxy, link, store } = await withChapters(t);
+  link.lose({ whole: false });
+  await page.connect(proxy, { mediaReplaced: false });
+  proxy.names({ chapters: chaptersStore("available", [NEW_OPENING]) });
+  await settled();
+  assert.deepEqual(titles(page.chapters.at(-1)), ["New opening"]);
+  assert.deepEqual(page.closed, [store.id]);
+});
+
+test("the move to a second connection of the same proxy tells no chapters again, and the store goes on over it (AC 4.1)", async (t) => {
+  const { page, proxy, link, store } = await withChapters(t);
+  const { length } = page.chapters;
+  const trial = await page.connect(proxy, { mediaReplaced: false });
+  page.store.adopted(trial.connection);
+  link.lose();
+  await settled();
+  assert.equal(page.chapters.length, length);
+  store.write({ chapters: { 1: ENDING } });
+  await settled();
+  assert.deepEqual(titles(page.chapters.at(-1)), ["Opening", "Ending"]);
+});
+
+for (const [name, make] of [["the chapters", () => ({ chapters: chaptersStore("available", [OPENING]) })],
+  ["a track", () => ({ tracks: { 0: trackStore(1, [line(1, "One")]) } })]]) {
+  test(`a refused store of ${name} fails no connection, and the next seek is adopted (AC 4.1)`, async (t) => {
+    const { page, proxy, link } = await watching(t);
+    const named = make();
+    const [store] = [named.chapters, ...Object.values(named.tracks ?? {})].filter(Boolean);
+    store.spoils = true;
+    proxy.names(named);
+    await settled();
+    assert.equal(page.lines.filter((said) => said.startsWith("[sync] refused type=material.sync")).length, 1, "it was read and refused");
+    assert.deepEqual([page.failed, link.connection.closes], [[], 0]);
+    const seek = page.seek(500);
+    await settled();
+    assert.equal(seek.ended.value, "adopted");
+  });
+}

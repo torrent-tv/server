@@ -9,6 +9,7 @@ import {
   sectionLabel
 } from "../public/domain/chapter-navigation.js";
 import { MEDIA_INFO_EVENTS } from "../public/shared/events.js";
+import { PanelElement } from "./fixtures/chapter-panel.js";
 import * as before from "./fixtures/page-before-linear.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
 import { seeded } from "./fixtures/seeded-input.js";
@@ -93,6 +94,18 @@ test("nested intervals stop at the parent's inferred display end", () => {
   assert.equal(currentSectionId(source, 12, 30), "next");
 });
 
+for (const [field, titlesAndEnds] of [
+  ["parentId", [["Part", 90], ["Next", 300]]], ["endSeconds", [["Part", 95], ["Next", 300]]], ["displayEndSeconds", [["Part", 90], ["Next", 300]]]
+]) {
+  test(`a chapter of the store without ${field} has its place and its title (AC 4.1)`, () => {
+    const { [field]: _absent, ...part } =
+      { id: "part", parentId: "gone", order: 0, startSeconds: 60, endSeconds: 90, displayEndSeconds: 95, type: "chapter", title: " Part " };
+    const intervals = playbackSectionIntervals([part, { id: "next", order: 1, startSeconds: 100, type: "chapter", title: "Next" }], 300);
+    assert.deepEqual(intervals.map((section) => [sectionLabel(section), section.endSeconds]), titlesAndEnds);
+    assert.equal(chapterTree([part]).length, 1);
+  });
+}
+
 test("invalid intervals are omitted and unknown duration produces no timeline cues", () => {
   const source = [
     { id: "bad", startSeconds: 4, endSeconds: 3, displayEndSeconds: 9 },
@@ -100,6 +113,12 @@ test("invalid intervals are omitted and unknown duration produces no timeline cu
   ];
   assert.deepEqual(playbackSectionIntervals(source, 10), []);
   assert.deepEqual(playbackSectionIntervals(source, Infinity), []);
+});
+
+test("a chapter is named by its title and by what kind it is, and one without words is untitled (AC 4.1)", () => {
+  assert.equal(sectionLabel({ type: "chapter", title: "The road" }), "The road");
+  assert.equal(sectionLabel({ type: "credits", title: "Cast" }), "Credits: Cast");
+  assert.equal(sectionLabel({ type: "opening", title: "  " }), "Opening: Untitled chapter");
 });
 
 test("chapter time uses a compact media timestamp", () => {
@@ -190,21 +209,6 @@ test("generated chapters give the intervals and the current chapter they gave be
   }
 });
 
-/** As much of an element as the chapter panel touches when it draws. */
-class PanelElement {
-  dataset = {};
-  children = [];
-  attributes = new Map();
-  constructor(name) { this.localName = name; }
-  append(...children) { for (const child of children) this.children.push(child); }
-  replaceChildren() { this.children = []; }
-  setAttribute(name, value) { this.attributes.set(name, String(value)); }
-  removeAttribute(name) { this.attributes.delete(name); }
-  addEventListener() {}
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-}
-
 /** Draws the panel for these sections and returns, for each nested list, its id and what its button says it controls. */
 async function drawnLists(source) {
   const root = new PanelElement("ul");
@@ -220,7 +224,7 @@ async function drawnLists(source) {
   globalThis.document = page;
   new Chapters();
   page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHAPTERS,
-    { detail: { sourceKey: "source", fileIndex: 0, generation: 1, sections: source, state: "ready", complete: true } }));
+    { detail: { sourceKey: "source", fileIndex: 0, sections: source, state: "available", complete: true } }));
 
   const lists = [];
   const unread = [root];
@@ -234,6 +238,60 @@ async function drawnLists(source) {
     }
   }
   return lists;
+}
+
+/** An element of the panel as far as a click on it goes: what is above it, what it is and what it listens to. */
+class ClickElement extends PanelElement {
+  parentElement = null;
+  listeners = new Map();
+  append(...children) {
+    for (const child of children) child.parentElement = this;
+    super.append(...children);
+  }
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  matches(selector) {
+    if (selector === "ul.chapters__children") return this.localName === "ul" && this.className === "chapters__children";
+    const mark = { "button[data-chapter-id]": "chapterId", "button[data-chapter-expand]": "chapterExpand" }[selector];
+    return this.localName === "button" && mark in this.dataset;
+  }
+  closest(selector) { return this.matches(selector) ? this : (this.parentElement?.closest(selector) ?? null); }
+}
+
+const SHOWN_FILE = { sourceKey: "torrent:abc", fileIndex: 2 };
+
+for (const [name, file, isOpen] of [
+  ["stays open over the next snapshot of the same file", SHOWN_FILE, true],
+  ["is folded for another file of the torrent", { ...SHOWN_FILE, fileIndex: 3 }, false],
+  ["is folded for the file of the same number of another torrent", { ...SHOWN_FILE, sourceKey: "torrent:def" }, false]
+]) {
+  test(`a chapter the viewer has opened in the panel ${name} (AC 4.1)`, async (t) => {
+    const root = new ClickElement("ul");
+    const page = Object.assign(new EventTarget(), {
+      readyState: "complete",
+      querySelector: () => root,
+      createElement: (kind) => new ClickElement(kind),
+      createElementNS: (_namespace, kind) => new ClickElement(kind)
+    });
+    const elementsNamed = (localName) => ({ [Symbol.hasInstance]: (element) => element?.localName === localName });
+    Object.assign(globalThis, { Element: ClickElement, HTMLButtonElement: elementsNamed("button"), HTMLUListElement: elementsNamed("ul") });
+    t.after(() => { for (const global of ["Element", "HTMLButtonElement", "HTMLUListElement"]) delete globalThis[global]; });
+    globalThis.document = Object.assign(new EventTarget(), { readyState: "complete", querySelector: () => new PanelElement("ul") });
+    const { Chapters } = await import("../public/components/chapters/chapters.js");
+    globalThis.document = page;
+    new Chapters();
+    const snapshot = (of) => {
+      page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHAPTERS, { detail: { ...of, state: "available", complete: true,
+        sections: [{ id: "a", startSeconds: 0, title: "Part" }, { id: "a1", parentId: "a", startSeconds: 1, title: "Inside" }] } }));
+      const [, expand, list] = root.children[0].children;
+      return { expand, list };
+    };
+    const first = snapshot(SHOWN_FILE);
+    root.listeners.get("click")({ target: first.expand });
+    assert.deepEqual([first.expand.getAttribute("aria-expanded"), first.list.hidden], ["true", false]);
+    const next = snapshot(file);
+    assert.deepEqual([next.expand.getAttribute("aria-expanded"), next.list.hidden], [String(isOpen), !isOpen]);
+  });
 }
 
 test("each button of the chapter panel names the list of its own subchapters", async () => {

@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.6
+
+### Patch Changes
+
+- Chapters appear as soon as the video source has read them, also after a lost connection, and stay on screen while the connection is away.
+
 ## 0.72.5
 
 ### Patch Changes
