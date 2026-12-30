@@ -2672,7 +2672,7 @@ export class Loading extends StateDerivedView {
       console.error("[torrent-tv] playback failed:", message, error);
       if (epoch === this.#playbackEpoch) {
         if (error instanceof SeekRefusedError) this.#armRetryOfOpenFile();
-        else if (error?.code === "NO_PROXY_AVAILABLE" && error.canRetry) this.#armRetryOfConnection();
+        else if (error?.code === "SERVER_FULL" || (error?.code === "NO_PROXY_AVAILABLE" && error.canRetry)) this.#armRetryOfConnection();
       }
       this.#failWith(epoch, error);
     });
@@ -4765,7 +4765,7 @@ export class Loading extends StateDerivedView {
       connect?.end(this.#isAbortError(error) ? "cancelled" : "failed", "connect-failed");
       this.#throwIfCancelled();
       // After a refusal, none of those the pool named could be connected: the refusal stands.
-      if (error?.name === "AbortError" || this.#refusedProxiesForThisOpen.size === 0) {
+      if (error?.name === "AbortError" || error?.code === "SERVER_FULL" || this.#refusedProxiesForThisOpen.size === 0) {
         throw error;
       }
       this.#debug("no other proxy could be connected after a refusal", { fileIndex, why: String(error?.message ?? error) });
@@ -5390,7 +5390,7 @@ export class Loading extends StateDerivedView {
       } catch (error) {
         this.#finishCapacityRetry(openingRetry, error, epoch);
         this.#throwIfCancelled(epoch);
-        if (!refusal || error?.name === "AbortError") {
+        if (!refusal || error?.name === "AbortError" || error?.code === "SERVER_FULL") {
           throw error;
         }
         break;
@@ -6016,6 +6016,8 @@ export class Loading extends StateDerivedView {
       // Asking for a network permission on behalf of an attempt nobody is
       // waiting for is worse than merely wasteful.
       this.#throwIfAbandoned(record);
+      // No other proxy and no permission helps when the server has no place for the page.
+      if (publicOnlyError?.code === "SERVER_FULL") throw publicOnlyError;
       if (publicOnlyError?.code === "NO_PROXY_AVAILABLE") {
         return this.#connectBeyondName(record, unreached, publicOnlyError, retryOpeningTransport);
       }
@@ -6054,6 +6056,7 @@ export class Loading extends StateDerivedView {
         local?.end(error?.name === "AbortError" ? "cancelled" : "failed", "connect-failed");
         endLocalRetry({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
           error: String(error?.message ?? error) });
+        if (error?.code === "SERVER_FULL") throw error;
         // silent-ok: the error goes to `#connectBeyondName`, which throws it, or
         // logs that the limit is given up.
         return this.#connectBeyondName(record, unreached, error, retryOpeningTransport);

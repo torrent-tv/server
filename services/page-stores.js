@@ -21,7 +21,7 @@ import { MAX_OPEN, MAX_SIGNAL_BYTES } from "@torrent-tv/contract/bounds.js";
 import { bytesOf, createActualTrace, createDropLog, read, sourceOf } from "@torrent-tv/contract/envelope.js";
 import { CONNECT_TIMEOUT_MS } from "../public/domain/connect-deadline.js";
 import { shortProxyId } from "../utils/proxy-id.js";
-import { closeSocket, createSender } from "./store-socket.js";
+import { closeSocket, createSender, MAX_PAGE_SOCKETS } from "./store-socket.js";
 import { withFailureLogged } from "./websocket-messages.js";
 
 /** The events a page sends: its own store, and what its replica asks of the server's. */
@@ -40,7 +40,8 @@ const MAX_QUEUED_BYTES = 65_536;
 
 /**
  * @typedef {object} PageStores
- * @property {(socket: import("ws").WebSocket) => void} opened - A page has opened a signalling socket.
+ * @property {(socket: import("ws").WebSocket) => void} opened - A page has opened a signalling socket; closed at once when
+ *   the server has no place for it.
  * @property {(socket: import("ws").WebSocket) => void} closed - It has closed.
  * @property {(proxyId: string) => Map<string, Offer>} offersFor - The open offers to this proxy by id, the oldest first.
  * @property {(proxyId: string, offerIds: Iterable<string>) => void} offered - These offers stand in the store the proxy reads.
@@ -155,6 +156,11 @@ export function createPageStores({ createReader, createWriter, log, now, isConne
 
   return {
     opened(socket) {
+      if (pages.size >= MAX_PAGE_SOCKETS) {
+        log(`[signal] refused: full open=${pages.size} limit=${MAX_PAGE_SOCKETS}`);
+        closeSocket(socket, 1013, "server full");
+        return;
+      }
       const resource = randomUUID();
       const name = `[signal] page-${resource.slice(0, 8)}`;
       // The library would catch an error too, and write its message as it is.

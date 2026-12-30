@@ -60,6 +60,7 @@ The connection SHALL stay open and the handover SHALL go on with the next messag
 | the instance asked | `take-over` | `slot` | text, or absent |
 | the instance asked | `arrived` | `proxyId` | text |
 | the instance asked | `serving` | none | |
+| the instance asked | `full` | none | |
 | the starting instance | `state` | `state` | one of `starting`, `standby`, `taking-over`, `serving`, `handing-over`, `draining` |
 | the starting instance | `state` | `slot`, `version` | text |
 | the starting instance | `serve` | none | |
@@ -90,3 +91,24 @@ A `slot` or `version` of the peer in a log line SHALL be cut to 64 characters an
 #### Scenario: What the peer says of itself in the log (AC-2.6)
 - **WHEN** the peer's `slot` or `version` holds a line break or is longer than 64 characters
 - **THEN** each log line stays one line and holds at most 64 characters of it, escaped
+
+### Requirement: A release ends when the new instance is full
+
+While it takes over, the new instance SHALL send `{ "type": "full" }` to the old one each time it refuses a tunnel because it has no place (`server-limits`). On that message from the instance it hands over to, the old instance SHALL wait for no more proxies, tell the new one to serve and drain as usual. A `full` from another connection, or while the instance does not hand over, SHALL change nothing. An instance that takes over from nobody SHALL send none.
+
+#### Scenario: A proxy takes a place at the new instance first (AC 5.1)
+- **GIVEN** 100 proxies that follow moves at the old instance and one more that has connected to the new one
+- **WHEN** the new instance refuses the last proxy that moves, before the challenge or after its proof
+- **THEN** the new instance serves and the old one stands by
+
+#### Scenario: Places are free, or nothing is refused (AC 5.1)
+- **WHEN** a proxy still waits and the new instance has refused no tunnel
+- **THEN** no `full` is sent, and the old instance waits
+
+#### Scenario: A `full` that does not count (AC 5.1)
+- **WHEN** `full` comes from a connection that is not the one taking over, or while the old instance does not hand over
+- **THEN** nothing changes
+
+#### Scenario: A full instance that serves (AC 5.1)
+- **WHEN** it refuses a tunnel
+- **THEN** it sends no `full`

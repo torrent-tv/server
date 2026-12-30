@@ -24,6 +24,7 @@
 import { fitSignal } from "@torrent-tv/contract/bounds.js";
 import { createDropLog, logText, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
+import { viewerError } from "../viewer-failure.js";
 import { RECONNECT_BACKOFF_MS } from "./delivery-deadline.js";
 
 /** The events the server sends: its own store, and what its replica asks of the page's. */
@@ -431,6 +432,9 @@ export class SignallingSession {
 function refusalOf(code, reason) {
   if (code === 1013 && reason === "proxy full") {
     return Object.assign(new Error("The proxy has no place for another connection."), { code: "PROXY_FULL" });
+  }
+  if (code === 1013 && reason === "server full") {
+    return Object.assign(viewerError("The server is full, try again.", { canRetry: true }), { code: "SERVER_FULL" });
   }
   return new Error(`The server ended the attempt to connect (${code} ${JSON.stringify(reason)}).`);
 }

@@ -103,8 +103,8 @@ function socketClass(network) {
   const offered = ({ isControl, proxyId, sdp, give, refuse }) => {
     network.offeredTo.push(proxyId);
     if (isControl) network.controlAttempts.push(Date.now());
-    if (network.process?.isFull) {
-      later(() => { refuse(1013, "proxy full"); });
+    if (network.isServerFull || network.process?.isFull) {
+      later(() => { refuse(1013, network.isServerFull ? "server full" : "proxy full"); });
       return;
     }
     if (isControl && !network.opensControl) {
@@ -143,6 +143,8 @@ export class Network {
   process = null;
   /** Whether a control connection asked for now opens; one that does not fails at once. */
   opensControl = true;
+  /** Whether the server has no place for another page. */
+  isServerFull = false;
   /** The proxy each offer was made to, in order. */
   offeredTo = [];
   /** When each control connection was asked for. */

@@ -396,6 +396,26 @@ for (const [code, reason] of [[1008, "another offer"], [1008, "attempt over"], [
   });
 }
 
+test("1013 with the reason \"server full\" ends the attempt with an error for the viewer that offers Retry", { ...BOUND }, async (t) => {
+  const state = await attempt(t);
+  assertOffered(state);
+  state.sockets[0].drops(1013, "server full");
+  await state.pass(BACKOFF_MS);
+  assert.deepEqual(state.messages, ["The server is full, try again."]);
+  const [{ code, canRetry, viewerFacing }] = state.failures;
+  assert.deepEqual({ code, canRetry, viewerFacing }, { code: "SERVER_FULL", canRetry: true, viewerFacing: true });
+  assert.equal(state.sockets.length, 1);
+});
+
+test("a page whose socket is refused before its offer because the server is full ends the attempt", { ...BOUND }, async (t) => {
+  const state = await attempt(t, { peer: fakePeer({ createOffer: () => new Promise(() => {}) }) });
+  assert.equal(state.sockets[0].offer, null);
+  state.sockets[0].drops(1013, "server full");
+  await settled();
+  assert.deepEqual(state.failures.map(({ code }) => code), ["SERVER_FULL"]);
+  assert.equal(state.sockets.length, 1);
+});
+
 test("a bad fact of the server ends the attempt", { ...BOUND }, async (t) => {
   const state = await attempt(t);
   assertOffered(state);
@@ -683,7 +703,7 @@ test("the drop lines that were held back are counted when the session is closed"
   assert.equal(state.lines.filter((line) => /^\[contract\] dropped more=\d+ from=server$/.test(line)).length, 1, state.lines.slice(-3).join("\n"));
 });
 
-for (const [code, reason] of [[1008, "proxy full"]]) {
+for (const [code, reason] of [[1008, "proxy full"], [1008, "server full"]]) {
   test(`${code} with the reason "${reason}" is not read as a full ${reason.split(" ")[0]}`, { ...BOUND }, async (t) => {
     const state = await attempt(t);
     state.sockets[0].drops(code, reason);

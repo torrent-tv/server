@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.76.0
+
+### Minor Changes
+
+- When the server has no place for another viewer, the page says so at once and offers Retry.
+
 ## 0.75.1
 
 ### Patch Changes

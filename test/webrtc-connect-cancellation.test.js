@@ -77,6 +77,21 @@ test("cancelling a connection whose offer the server has closes its peer and ope
   assert.deepEqual(peers.map(({ closed }) => closed), [1]);
 });
 
+test("a full server ends the connection before its owner does, and a cancellation after that changes nothing", async t => {
+  const { sockets, peers } = fakeSignalling(t);
+  const controller = new AbortController();
+  const proxy = new WebRtcProxy("fake");
+  const pending = proxy.connect(undefined, { signal: controller.signal });
+  const refused = assert.rejects(pending, { code: "SERVER_FULL" });
+  await settled();
+  sockets[0].drops(1013, "server full");
+  await refused;
+  proxy.close();
+  controller.abort();
+  await settled();
+  assert.deepEqual([sockets.length, peers.map(({ closed }) => closed)], [1, [1]]);
+});
+
 test("already cancelled preparation creates no signalling socket", async t => {
   const { sockets, peers } = fakeSignalling(t);
   const controller = new AbortController();
