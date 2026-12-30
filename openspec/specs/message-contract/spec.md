@@ -46,7 +46,7 @@ proof together, and one peer connection of the page SHALL write at most 20 such 
   whatever UUID its `causationid` is
 
 #### Scenario: A frame with a flag other than the last-frame bit
-- **WHEN** the page gets such a frame, or one shorter than its header says
+- **WHEN** the page gets a frame with a bit other than 0 and 1, with bit 1 on the media channel, or shorter than its header says
 - **THEN** it is dropped with `type=- reason=frame path=-`
 
 ### Requirement: A page is one sender
@@ -124,3 +124,28 @@ The pinned contract SHALL have every fact that a proxy in use writes: a server w
 #### Scenario: A proxy without them (AC 4.1)
 - **WHEN** the proxy writes `viewing` and `seekAnswer` alone and sends `viewing-advice` and `session-gone` as messages
 - **THEN** the seek is answered, each message is dropped with a log line, and no connection is closed
+
+### Requirement: The page joins one framed event at a time
+
+The page SHALL join the binary frames with bit 1 on the control channel into one `material.sync` event under their id, and read it with `framed` after the last. It SHALL hold one unfinished event for each channel and at most 4 194 304 bytes of it
+(`MAX_FRAMED_EVENT_BYTES`). It SHALL let go of an unfinished event when the channel ends. A frame without bytes that is not the last of its event SHALL be dropped as a bad frame, and its event with it.
+
+#### Scenario: A long store arrives (AC 4.1)
+- **WHEN** an event of 531 313 bytes arrives in frames
+- **THEN** it is read as if it had come as one message
+
+#### Scenario: A second one begins before the first ended (AC 4.1)
+- **WHEN** a frame of another event comes in between
+- **THEN** that event is dropped with one line `reason=frame`, and the first is read whole
+
+#### Scenario: A frame without bytes that is not the last (AC 4.1)
+- **WHEN** such a frame arrives, first or in the middle of an event, once or many times
+- **THEN** one line `reason=frame` is written, the event is not read, and the next one is
+
+#### Scenario: One above the bound (AC 4.1)
+- **WHEN** the frames of an event hold 4 194 305 bytes
+- **THEN** it is dropped with one line `reason=size`, nothing of it is kept, and the next event is read
+
+#### Scenario: A store of the file that nothing reads yet (AC 4.1)
+- **WHEN** a `material.sync` event arrives, joined or in one message
+- **THEN** it is not given to the reader of `viewing.sync`, no connection is closed and no line is written

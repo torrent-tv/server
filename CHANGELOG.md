@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.5
+
+### Patch Changes
+
+- The player can now receive from the video source a subtitle track too long to be sent in one piece.
+
 ## 0.72.4
 
 ### Patch Changes

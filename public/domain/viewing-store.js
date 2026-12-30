@@ -428,12 +428,13 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       settleAsks();
     },
 
-    /** A checked event of one of the two stores. */
+    /** A checked event of a store. */
     receive(connection, event) {
       const link = linkOf(connection);
       if (!link) return;
       if (event.type.endsWith("viewer.sync")) file?.writer.receive(connection, event);
-      else link.reader?.receive(connection, event);
+      // A `material.sync` has no reader yet; this one would take it for a new store of the proxy.
+      else if (event.type.endsWith("viewing.sync")) link.reader?.receive(connection, event);
       if (link.isOverdue && isOwed(link)) void judge(link, file.seek);
     },
 
