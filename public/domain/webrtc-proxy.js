@@ -20,8 +20,9 @@
  * 8. `fetch()` routes media and control separately; `ping()` uses control.
  */
 
-import { createDropLog, logText, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
+import { createDropLog, FRAME_EVENT, FRAME_LAST, logText, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { CONNECT_TIMEOUT_MS } from "./connect-deadline.js";
+import { createFramedEvents } from "./framed-events.js";
 import { VIEWER_ID } from "./viewer-id.js";
 import { waitTrace } from "./wait-trace.js";
 import { ControlConnection } from "./transport/control-connection.js";
@@ -62,7 +63,11 @@ import {
 /** The page's own `source`, the same on every connection to every proxy. */
 const SOURCE = sourceOf("viewers", VIEWER_ID);
 /** The events a proxy sends to the page. */
-const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel", "viewer.sync", "viewing.sync"];
+const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel", "viewer.sync", "viewing.sync", "material.sync"];
+/** The events of a store: given to the page's store, in the order of arrival. */
+const STORE_EVENTS = ["viewer.sync", "viewing.sync", "material.sync"];
+/** Those a proxy sends in frames when one is longer than a message. */
+const FRAMED_EVENTS = ["material.sync"];
 /** The kinds a proxy still sends in the form without `specversion`. */
 const LEGACY_KINDS = ["subtitle-cues", "chapters-changed"];
 
@@ -126,6 +131,8 @@ export class WebRtcProxy {
   #drops = null;
   /** The same of the control peer, which is replaced on its own. */
   #controlDrops = null;
+  /** The unfinished framed event of the control channel, made and let go of with `#controlDrops`. */
+  #controlFramed = null;
   /** @type {number | null} HTTP port of the proxy's LAN server (for #lanProbeUrl). */
   #proxyLocalPort;
   /** @type {boolean} Whether the proxy's LOCAL-address candidates are used (see constructor). */
@@ -934,6 +941,10 @@ export class WebRtcProxy {
         this.#traceControlEnd = null;
         this.#controlChannel = channel;
         this.#controlDrops = this.#createDropLog();
+        this.#controlFramed = createFramedEvents({
+          onText: text => this.#dispatchText(text, "proxy-control", { types: FRAMED_EVENTS, framed: true }),
+          onDropped: refusal => this.#controlDrops?.dropped(refusal)
+        });
         // A body of up to REQUEST_CHUNK_THRESHOLD_BYTES waits for this channel's buffer.
         channel.bufferedAmountLowThreshold = REQUEST_BUFFERED_LOW_BYTES;
         this.#dropControlHold();
@@ -948,6 +959,7 @@ export class WebRtcProxy {
         if (this.#controlChannel === channel) this.#controlChannel = null;
         this.#controlDrops?.close();
         this.#controlDrops = null;
+        this.#controlFramed = null;
         this.#probeSeen.delete("proxy-control");
         this.#probeSeenAt.delete("proxy-control");
         this.#controlCounters = {};
@@ -1266,15 +1278,25 @@ export class WebRtcProxy {
    * @param {string} label - The channel it arrived on.
    */
   #dispatchChannelMessage(raw, label) {
-    const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
-    // Binary messages carry response body frames (see wire protocol).
+    // Binary messages carry frames of response bodies and of long events (see wire protocol).
     if (raw instanceof ArrayBuffer) {
-      this.#onResponseBinaryChunk(new Uint8Array(raw), drops);
+      this.#onResponseBinaryChunk(new Uint8Array(raw), label);
       return;
     }
+    this.#dispatchText(raw, label, { types: PROXY_EVENTS, legacy: LEGACY_KINDS });
+  }
 
-    const result = read(raw, { source: sourceOf("proxies", this.#proxyId), types: PROXY_EVENTS, legacy: LEGACY_KINDS });
+  /**
+   * Check the text of a message, or of an event joined from frames, and act on it.
+   *
+   * @param {string} raw
+   * @param {string} label - The channel it arrived on.
+   * @param {{ types: string[], legacy?: string[], framed?: boolean }} expected - As `read` of the contract takes it.
+   */
+  #dispatchText(raw, label, expected) {
+    const result = read(raw, { source: sourceOf("proxies", this.#proxyId), ...expected });
     if (result.reason) {
+      const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
       drops?.dropped(result);
       return;
     }
@@ -1305,7 +1327,7 @@ export class WebRtcProxy {
       return;
     }
 
-    if (event.type === "viewer.sync" || event.type === "viewing.sync") {
+    if (STORE_EVENTS.includes(event.type)) {
       const connection = label === "proxy-control" ? this.#viewingConnection : null;
       if (connection?.early) connection.early.push(event);
       else if (connection) this.#viewing.receive(connection, event);
@@ -1358,21 +1380,29 @@ export class WebRtcProxy {
   }
 
   /**
-   * Handle a binary response body frame.
-   * Layout: [flags(1)][idLen(1)][requestId(ASCII)][payload]; flags bit 0 =
-   * last frame, the only bit there is.
+   * Handle a binary frame: of a response body, or of an event.
+   * Layout: [flags(1)][idLen(1)][id(ASCII)][payload]; flags bit 0 = last
+   * frame, bit 1 = a frame of an event, which only the control channel
+   * carries.
    *
    * @param {Uint8Array} bytes
-   * @param {ReturnType<typeof createDropLog> | null} drops
+   * @param {string} label - The channel it arrived on.
    */
-  #onResponseBinaryChunk(bytes, drops) {
+  #onResponseBinaryChunk(bytes, label) {
     const [flags, idLen] = bytes;
-    if (bytes.length < 2 || flags > 1 || bytes.length < 2 + idLen) {
+    const isOfEvent = (flags & FRAME_EVENT) !== 0;
+    if (bytes.length < 2 || flags > (FRAME_LAST | FRAME_EVENT) || bytes.length < 2 + idLen ||
+        (isOfEvent && label !== "proxy-control")) {
+      const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
       drops?.dropped({ reason: "frame", type: "", path: "" });
       return;
     }
     const requestId = ASCII_DECODER.decode(bytes.subarray(2, 2 + idLen));
     const payload = bytes.subarray(2 + idLen);
+    if (isOfEvent) {
+      this.#controlFramed?.take(requestId, payload, (flags & FRAME_LAST) !== 0);
+      return;
+    }
 
     const entry = this.#pending.get(requestId);
     if (!entry || entry.isPing) return;
@@ -1387,7 +1417,7 @@ export class WebRtcProxy {
       entry.chunks.push(payload);
       if (entry.demand) entry.demand.bytes += payload.length;
     }
-    if (flags === 1) {
+    if (flags === FRAME_LAST) {
       this.#pending.delete(requestId);
       const finishedAt = performance.now();
       const totalBytes = entry.chunks.reduce((sum, chunk) => sum + chunk.length, 0);

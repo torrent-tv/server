@@ -118,6 +118,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   (README, "Data Channel Wire Protocol"). Signalling is
   `domain/transport/signalling-session.js`; the permission request is
   `domain/local-network-permission.js`.
+- `domain/framed-events.js` — joins the frames of one event too long for a
+  message, one at a time for a channel and bounded in bytes; `webrtc-proxy.js`
+  makes one for each control channel and reads the joined text as any message.
 - `domain/viewer-id.js` — the viewer's id, one for each page load: the
   session's `consumerId` and the `source` of every event the page sends.
 - `domain/tunnel-watch.js` — on `visibilitychange` to visible and `online` (no timer)

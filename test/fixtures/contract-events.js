@@ -30,7 +30,7 @@ export const isEvent = (message, type) => message?.type === PREFIX + type;
 export const eventsOf = (messages, type) => messages.filter((message) => isEvent(message, type));
 
 /**
- * A body frame: `[flags][idLength][id][payload]`; bit 0 of `flags` is the last frame.
+ * A frame: `[flags][idLength][id][payload]`; bit 0 of `flags` is the last frame, bit 1 a frame of an event and not of a body.
  *
  * @param {number} flags
  * @param {string} id
@@ -46,6 +46,22 @@ export function bodyFrame(flags, id, payload = "") {
   frame.set(idBytes, 2);
   frame.set(bytes, 2 + idBytes.length);
   return frame.buffer;
+}
+
+/**
+ * The frames of an event too long for one message, as a proxy cuts it.
+ *
+ * @param {object | string} event - Or the text it is sent as.
+ * @param {{ id?: string, frameBytes?: number }} [options]
+ * @returns {ArrayBuffer[]}
+ */
+export function eventFrames(event, { id = event.id ?? randomUUID(), frameBytes = 65_536 } = {}) {
+  const bytes = new TextEncoder().encode(typeof event === "string" ? event : JSON.stringify(event));
+  const frames = [];
+  for (let from = 0; from < bytes.length; from += frameBytes) {
+    frames.push(bodyFrame(from + frameBytes >= bytes.length ? 3 : 2, id, bytes.subarray(from, from + frameBytes)));
+  }
+  return frames;
 }
 
 /** The parts of a sent body frame. */
