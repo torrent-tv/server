@@ -15,9 +15,9 @@ after the add-on release carrying the new proxy.
 - [ ] 3a. `routes/ws/proxy-tunnel/get.js` and `server.js`: one function judges
       `SERVER_PUBLIC_HOST` (unset, invalid, host); the refusal and the startup
       warning say "invalid" and quote the value. AC-4.
-- [ ] 4. `routes/api/proxy-clients/register/post.js` and `server.js:196`: the
-      route writes nothing and echoes `{ client: { id } }`. AC-7.
-- [ ] 5. `README.md` (register route and tunnel description), changeset
+- [ ] 4. The registration route is gone (`unused-proxy-routes-go`,
+      torrent-tv/meta#574). AC-7.
+- [ ] 5. `README.md` (tunnel description), changeset
       (`.changeset/*.md`, a plain description, simple and as short as possible) for `CHANGELOG.md`.
 - [ ] 6. After release: field check on the Home Assistant host (AC-9).
 
@@ -34,25 +34,23 @@ code exists.
       (authentication of a proxy).
    2. `services/proxy-tunnel-server.js` `registerConnection` (replacement
       rule): the same file, service-level cases. AC-3, AC-5. High risk.
-   3. `routes/api/proxy-clients/register/post.js`:
-      `test/proxy-clients-register.test.js`. AC-7 (server part). Low risk: the
-      main case and the 400 case.
+   3. The registration route answers 404: `test/unused-proxy-routes.test.js`.
+      AC-7 (server part). Low risk.
    4. `services/proxy-identity-proof.js` is covered through the route tests
       (every proof shape the route can receive); it has no test file of its
       own, so the tests stay independent of its function names.
 2. Out of scope: `server.js` wiring (checked by the route tests calling the
    handlers with the same dependencies); the proxy side and AC-1, AC-6, AC-8
    (proxy repository); AC-9 (field check); `utils/token.js` (unchanged).
-3. Depth: the proof check and replacement rule get every case of part 3 below;
-   the register route gets one positive group and one negative.
+3. Depth: the proof check and replacement rule get every case of part 3 below.
 
 ### 2. Types and levels
 
 1. Integration (real `createProxyTunnelServer`, real `createProxyClientsStore`,
    real route handlers, a fake proxy socket, mocked `setTimeout`):
    `node --test test/proxy-tunnel-identity.test.js`.
-2. Integration (Fastify `inject()` over the register and list routes):
-   `node --test test/proxy-clients-register.test.js`.
+2. Integration (`server.js` as a child process):
+   `node --test test/unused-proxy-routes.test.js`.
 3. Unit (`registerConnection` with fake sockets), in the first file.
 4. Proofs are made with `crypto.generateKeyPairSync("ed25519")` and the exact
    text and id of issue meta#475 "How" 1-2, independent of the server code.
@@ -99,10 +97,7 @@ code exists.
    1008 and the verified connection stays (no connection-change event for it);
    verified replaces verified and unverified; unverified replaces unverified;
    a closed verified connection leaves the id free.
-5. AC-7: the answer is exactly `200 { client: { id } }`; no record is
-   written for a new id, none changes for an id already held by a connected
-   proxy, `upsertClient` is not called, `GET /api/proxy-clients` is unchanged;
-   a body with no id is 400.
+5. AC-7: the registration route answers 404 and no record changes.
 6. Not covered: a proof that arrives after the socket closed (the socket emits
    no message); message ordering across two server slots (nothing is stored,
    design 2.4); a legacy connection sending a `proof` message (ignored, design
@@ -112,11 +107,10 @@ code exists.
 
 1. Before the code exists the new tests fail for these reasons: the route
    sends no `identity.challenge` (AC-2 to AC-5 route cases); `registerConnection`
-   ignores `verified` and replaces (AC-5 service cases); the register route
-   stores a record and answers the full summary (AC-7). Command:
-   `node --test test/proxy-tunnel-identity.test.js test/proxy-clients-register.test.js`.
+   ignores `verified` and replaces (AC-5 service cases). Command:
+   `node --test test/proxy-tunnel-identity.test.js`.
    Cases that describe behaviour that already holds (legacy accepted, verified
-   replaces, 400) are not marked `todo`.
+   replaces) are not marked `todo`.
 2. No real timers: `mock.timers` for `setTimeout`; no network; every test has a
    `timeout` bound of 5 s.
 3. Exit: `npm test` (lint plus every test).

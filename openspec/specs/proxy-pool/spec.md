@@ -132,24 +132,24 @@ The server SHALL store a record of a proxy that connects to the tunnel, whether
 or not the connection carries `x-proxy-name`. A proxy with a legacy id SHALL be
 stored when it connects; a proxy with a `k1-` id SHALL be stored only after a
 valid `identity.proof`. A stored proxy that has an open tunnel SHALL be listed
-by `GET /api/proxy-clients` and SHALL be a candidate of
+by `GET /api/proxy-clients/health` and SHALL be a candidate of
 `POST /api/proxy-clients/choose`.
 
 #### Scenario: A legacy proxy that sends no name
 - **WHEN** a proxy with a legacy id connects without `x-proxy-name`
-- **THEN** `GET /api/proxy-clients` lists it and `POST /api/proxy-clients/choose`
+- **THEN** `GET /api/proxy-clients/health` lists it and `POST /api/proxy-clients/choose`
   can choose it
 
 #### Scenario: A `k1-` proxy that sends no name
 - **WHEN** a proxy with a `k1-` id connects without `x-proxy-name` and then sends
   a valid `identity.proof`
-- **THEN** `GET /api/proxy-clients` lists it and `POST /api/proxy-clients/choose`
+- **THEN** `GET /api/proxy-clients/health` lists it and `POST /api/proxy-clients/choose`
   can choose it
 
 #### Scenario: A `k1-` proxy before its proof
 - **WHEN** a proxy with a `k1-` id connects without `x-proxy-name` and has not
   yet sent a valid proof
-- **THEN** no record of it is stored and `GET /api/proxy-clients` does not list it
+- **THEN** no record of it is stored and `GET /api/proxy-clients/health` does not list it
 
 ### Requirement: The server ignores `x-proxy-name`
 
@@ -165,26 +165,19 @@ same record, the same listing and the same answers.
 
 ### Requirement: A proxy record and the proxy answers carry no name
 
-A proxy record SHALL have no `name`. The answers of `GET /api/proxy-clients`,
-`GET /api/proxy-clients/health` (each entry of `clients`),
-`POST /api/proxy-clients/can-serve`, `POST /api/proxy-clients/choose` (each
-candidate and `chosen`) and `POST /api/proxy-clients/register` SHALL carry no
-`name`. `POST /api/proxy-clients/register` SHALL still accept a body that has
-`name`, ignore it, and answer 200 `{ client: { id } }`; its 400 answers for a
-missing `id` or `baseUrl` are unchanged.
+A proxy record SHALL have no `name`. The answers of `GET /api/proxy-clients/health` (each entry of `clients`), `POST /api/proxy-clients/can-serve` and `POST /api/proxy-clients/choose` (each candidate and `chosen`) SHALL carry no `name`.
 
 #### Scenario: The listing
-- **WHEN** a proxy is connected and `GET /api/proxy-clients` is asked
-- **THEN** its entry has `id`, `baseUrl`, `createdAt` and `lastSeenAt` and no `name`
+- **WHEN** a proxy is connected and `GET /api/proxy-clients/health` is asked
+- **THEN** its entry has no `name`
 
 #### Scenario: A choice
 - **WHEN** `POST /api/proxy-clients/choose` names a connected proxy
 - **THEN** `chosen` and every entry of `candidates` have no `name`
 
 #### Scenario: Register with a name
-- **WHEN** a proxy released earlier posts `id`, `name` and `baseUrl` to
-  `POST /api/proxy-clients/register`
-- **THEN** the answer is 200 `{ client: { id } }` and no record changes
+- **WHEN** `POST /api/proxy-clients/register` or `GET /api/proxy-clients` is asked
+- **THEN** the answer is 404 and no record changes
 
 ### Requirement: The page names a proxy by its id
 
@@ -232,13 +225,13 @@ an empty `id` or an `id` longer than 200 characters.
 
 The answer SHALL NOT state a name, address, state, film, round trip or any fact other than
 whether a tunnel connection is open. Whether a proxy has an open tunnel for an id is
-already learnable by any viewer: `GET /api/proxy-clients` lists the connected proxies with
-their ids, and a signal sent to `/ws/browser-signal` for an id is answered by that proxy only
-when its tunnel is open.
+already learnable by any viewer: `GET /api/proxy-clients/health` lists the connected proxies with
+their ids, and the page's socket says for the proxy of its offer whether its
+tunnel is open.
 
 #### Scenario: The answer for a proxy that is connected
 - **WHEN** `seen` is `true`
-- **THEN** the id is also in the `clients` of `GET /api/proxy-clients` whenever the store holds
+- **THEN** the id is also in the `clients` of `GET /api/proxy-clients/health` whenever the store holds
   a record of that proxy (a proxy without a record is connected and not listed)
 
 ### Requirement: An answer about proxies carries only their contact data

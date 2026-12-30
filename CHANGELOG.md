@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.76.1
+
+### Patch Changes
+
+- The addresses of the people who run a video source are no longer in one open list.
+
 ## 0.76.0
 
 ### Minor Changes

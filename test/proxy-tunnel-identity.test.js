@@ -12,7 +12,7 @@ import { EventEmitter } from "node:events";
 import test, { mock } from "node:test";
 import Fastify from "fastify";
 import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
-import { handleApiProxyClientsGet } from "../routes/api/proxy-clients/get.js";
+import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
@@ -79,7 +79,7 @@ function setup(t, options = {}) {
   };
   const listed = async () => {
     const reply = { send(body) { reply.body = body; return reply; } };
-    await handleApiProxyClientsGet({}, reply, { clientsStore, tunnelServer });
+    await handleApiProxyClientsHealthGet({ headers: {} }, reply, { clientsStore, tunnelServer });
     return reply.body.clients.map((client) => client.id);
   };
   return { tunnelServer, clientsStore, connect, listed, logs };

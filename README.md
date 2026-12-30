@@ -77,8 +77,6 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 ### HTTP / WebSocket Routes
 
 ```
-POST /api/proxy-clients/register      answers 200 and writes nothing (kept for proxies released before the tunnel registered them)
-GET  /api/proxy-clients               list all registered proxy clients
 GET  /api/proxy-clients/health        the connected proxies, each as its contact data (id, baseUrl, sameNetwork), and `left`: how the tunnel of each proxy that has left closed (id, code, ownStop), only for proxies the pool knows by record; an entry goes when that proxy connects again
 POST /api/proxy-clients/choose        the proxy this viewer should connect to, for a film and the size of its torrent
 POST /api/proxy-clients/seen          `{ seen }`: whether the server holds an open tunnel for the proxy id in the body

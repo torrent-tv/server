@@ -3,7 +3,7 @@
 Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
 `routes/ws/proxy-tunnel/get.js` (`handleWsProxyTunnel`),
 `services/proxy-tunnel-server.js` (`registerConnection`, `onMessage`),
-`routes/api/proxy-clients/register/post.js`, `server.js:190` and `:198` (wiring).
+`server.js:190` (wiring).
 
 ## 1. Proof check: `services/proxy-identity-proof.js` (new, pure)
 
@@ -98,16 +98,10 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    `registerConnection` so the service is safe on its own (AC-5, tested at
    service level).
 
-## 4. Registration route: `routes/api/proxy-clients/register/post.js`
+## 4. Registration route
 
-The route stops calling `upsertClient`. It answers `200 { client: { id } }`
-with the `id` of the body; a `name` in the body is ignored. The request validation stays unchanged
-(`routes/api/proxy-clients/register/post.js:31-36`: 400 for a missing or empty
-`id`, 400 for a missing or empty `baseUrl`); the token check, `buildReachableBaseUrl`,
-`normalizeRemoteIp` and `toClientSummary` are deleted. It stays so that proxies
-released earlier, which register over HTTP, get an answer and keep running;
-deleting it belongs to ending legacy acceptance. `server.js:198` no longer
-passes `clientsStore` and `serverToken`.
+It is gone (`unused-proxy-routes-go`, torrent-tv/meta#574): a proxy is stored from
+its tunnel alone.
 
 ## 5. Fit with the current code (checked 2026-12-16)
 

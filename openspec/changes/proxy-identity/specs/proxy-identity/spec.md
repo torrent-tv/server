@@ -18,7 +18,7 @@ proof SHALL be refused.
 
 #### Scenario: Before the proof
 - **WHEN** a fake proxy socket has connected and not yet sent a proof
-- **THEN** `GET /api/proxy-clients` does not list its id and an offer to that
+- **THEN** `GET /api/proxy-clients/health` does not list its id and an offer to that
   id is not given to it
 
 #### Scenario: Valid proof
@@ -144,13 +144,3 @@ accepted as before this change, and SHALL NOT replace a verified connection. A
 - **WHEN** `registerConnection` is called for a verified id with a connection that
   is not verified
 - **THEN** the verified connection stays and the new one is closed
-
-### Requirement: The register route writes nothing
-
-`POST /api/proxy-clients/register` SHALL change no record and SHALL answer
-`200 { client: { id } }` with the `id` of the request; a `name` in the request is ignored.
-
-#### Scenario: Register call
-- **WHEN** a proxy released earlier posts its id, name and base URL
-- **THEN** the answer is 200 with its id and no name and `GET /api/proxy-clients`
-  is unchanged
