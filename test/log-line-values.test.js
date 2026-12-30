@@ -266,7 +266,7 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
       connected,
       `[tunnel] Proxy ${written} replaced its connection (previous: no proof, new: no proof)`,
       `[contract] dropped type=- reason=type path=/type from=${written}`,
-      `[tunnel] ${written}: message dropped ("can-serve-response": requestId)`,
+      `[contract] dropped type=can-serve-response reason=type path=/type from=${written}`,
       `[reachability] ${written}: endpoint refused (externalIp)`,
       `[tunnel] Proxy disconnected: ${written} (code 1000, "shutdown")`
     ]);

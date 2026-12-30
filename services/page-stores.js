@@ -22,7 +22,7 @@ import { bytesOf, createActualTrace, createDropLog, read, sourceOf } from "@torr
 import { CONNECT_TIMEOUT_MS } from "../public/domain/connect-deadline.js";
 import { shortProxyId } from "../utils/proxy-id.js";
 import { closeSocket, createSender } from "./store-socket.js";
-import { createMessageHandling } from "./websocket-messages.js";
+import { withFailureLogged } from "./websocket-messages.js";
 
 /** The events a page sends: its own store, and what its replica asks of the server's. */
 const PAGE_EVENTS = ["connecting.sync", "signalling.sync"];
@@ -157,6 +157,8 @@ export function createPageStores({ createReader, createWriter, log, now, isConne
     opened(socket) {
       const resource = randomUUID();
       const name = `[signal] page-${resource.slice(0, 8)}`;
+      // The library would catch an error too, and write its message as it is.
+      const take = withFailureLogged({ name, handle: () => { takeOffer(page, page.reader.replica.getValue("offer")); } });
       const send = createSender({ socket, limit: MAX_QUEUED_BYTES, name, log });
       /** @type {Page} */
       const page = {
@@ -167,11 +169,11 @@ export function createPageStores({ createReader, createWriter, log, now, isConne
           close() { endWith(page, 1008, "bad store"); }
         },
         writer: createWriter({ type: "signalling.sync", log, now }),
-        reader: createReader({ type: "connecting.sync", log, now, onChange() { takeOffer(page, page.reader.replica.getValue("offer")); } }),
+        reader: createReader({ type: "connecting.sync", log, now, onChange() { take({ type: "connecting.sync" }); } }),
         drops: createDropLog({ from: `page-${resource.slice(0, 8)}`, warn: (line) => { console.warn(line); } })
       };
       pages.set(socket, page);
-      const { take } = createMessageHandling({
+      const give = withFailureLogged({
         name,
         handle: (event) => { (event.type === "connecting.sync" ? page.reader : page.writer).receive(page.connection, event); }
       });
@@ -189,7 +191,7 @@ export function createPageStores({ createReader, createWriter, log, now, isConne
             return;
           }
         }
-        take(event, []);
+        give(event);
       });
       page.reader.connected(page.connection);
       page.writer.attach(page.connection);

@@ -1,6 +1,6 @@
 /**
- * @file What still arrives on a connection the server replaced: a signal, an
- * answer and an event of the proxy's store are taken, and a `link.echo` is not
+ * @file What still arrives on a connection the server replaced: an event of
+ * the proxy's store is taken, and a `link.echo` is not
  * (torrent-tv/meta#574, criteria 2.6 and 5.2; `proxy-pool`). The unit cases use the
  * real tunnel server with fake sockets; the last two run `server.js` as a
  * child process with `ws` clients on 127.0.0.1.
@@ -111,69 +111,6 @@ test("a link.echo on a replaced connection leaves the round trip of the newer on
   assert.equal(tunnelServer.stateOf("proxy-1")?.rttMs, 40);
 });
 
-/** What has become of a question by now: its offer, "ended" without one, or "open". */
-const outcome = (answered) => Promise.race([
-  answered.then(({ offer }) => offer, () => "ended"),
-  new Promise((resolve) => { setImmediate(resolve, "open"); })
-]);
-
-const answerTo = (socket, copy) => ({ type: "can-serve-response", requestId: socket.sent.findLast(({ type }) => type === "can-serve-request").requestId, offer: { copy, transcode: [] } });
-
-test("an answer on a replaced connection ends a question asked on it", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const first = connect();
-  const answered = tunnelServer.requestCanServe("proxy-1", {});
-  connect();
-  first.receive(answerTo(first, [480]));
-  assert.deepEqual(await outcome(answered), { copy: [480], transcode: [] });
-});
-
-test("an answer on a replaced connection ends a question asked on the newer one", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const [first, second] = [connect(), connect()];
-  const answered = tunnelServer.requestCanServe("proxy-1", {});
-  first.receive(answerTo(second, [480]));
-  assert.deepEqual(await outcome(answered), { copy: [480], transcode: [] });
-});
-
-test("an answer on the newer connection ends a question asked on the replaced one", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const first = connect();
-  const answered = tunnelServer.requestCanServe("proxy-1", {});
-  connect().receive(answerTo(first, [720]));
-  assert.deepEqual(await outcome(answered), { copy: [720], transcode: [] });
-});
-
-test("a question ends when the replaced connection it was asked on closes, and one asked on the newer stays open", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const first = connect();
-  const onFirst = tunnelServer.requestCanServe("proxy-1", {});
-  const second = connect();
-  const onSecond = tunnelServer.requestCanServe("proxy-1", {});
-  assert.equal(await outcome(onFirst), "open");
-  first.ends(1000, "replaced");
-  assert.deepEqual([await outcome(onFirst), await outcome(onSecond)], ["ended", "open"]);
-  second.receive(answerTo(second, [720]));
-  assert.deepEqual(await outcome(onSecond), { copy: [720], transcode: [] });
-});
-
-test("a question ends when the only connection of its proxy closes", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const only = connect();
-  const answered = tunnelServer.requestCanServe("proxy-1", {});
-  only.ends(1000, "replaced");
-  assert.equal(await outcome(answered), "ended");
-});
-
-test("an answer to a question on a replaced connection is taken after the newer one has closed", { ...BOUND }, async (t) => {
-  const { tunnelServer, connect } = setup(t);
-  const first = connect();
-  const answered = tunnelServer.requestCanServe("proxy-1", {});
-  connect().ends(1000, "replaced");
-  first.receive(answerTo(first, [480]));
-  assert.deepEqual(await outcome(answered), { copy: [480], transcode: [] });
-});
-
 test("a link.echo on a replaced connection writes no line", { ...BOUND }, (t) => {
   const { lines, connect } = setup(t);
   const first = connect();
@@ -241,20 +178,19 @@ test("the server offers a proxy that restarted by its new store, not by what sti
   assert.deepEqual({ earlier: await holds(earlierFilm), newer: await holds(newerFilm) }, { earlier: false, newer: true });
 });
 
-test("the server takes the answer to a question that came on the earlier tunnel", { ...WIRE_BOUND }, async (t) => {
+test("the server takes the verdict on a question that came on the earlier tunnel", { ...WIRE_BOUND }, async (t) => {
   const { connect, settled, post } = await startServer(t);
-  const first = await connect();
-  const received = [];
-  first.on("message", (data) => { received.push(JSON.parse(String(data))); });
+  const asked = Promise.withResolvers();
+  const proxy = new TunnelProxy({ onChange: () => { if (proxy.questions.length > 0) asked.resolve(); } });
+  const first = await connect(proxy);
   await settled(first);
-  const question = post("/api/proxy-clients/can-serve", { mediaInfo: { height: 720 } });
-  while (!received.some(({ type }) => type === "can-serve-request")) await once(first, "message");
-  const { requestId } = received.find(({ type }) => type === "can-serve-request");
+  const question = post("/api/proxy-clients/can-serve", { mediaInfo: { width: 1280, height: 720 } });
+  await Promise.race([asked.promise, question.then(() => { assert.fail("the page is answered before the proxy was asked"); })]);
 
-  // It does not read the server's close yet, so its answer comes before its own.
+  // It does not read the server's close yet, so its verdict comes before its own.
   first.pause();
   await settled(await connect());
-  first.send(JSON.stringify({ type: "can-serve-response", requestId, offer: { copy: [720], transcode: [] } }));
+  proxy.answers({ copy: [720], transcode: [] });
   const closed = once(first, "close");
   first.resume();
   assert.equal((await closed)[0], 1000);

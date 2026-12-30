@@ -104,7 +104,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   // A `k1-` id is registered only after a valid proof of its key. Until then
   // nothing is stored, nothing is relayed and no store of this server is on the
   // tunnel: messages other than the proof are discarded here and never reach
-  // the tunnel server. The kinds without `specversion` go without a line.
+  // the tunnel server.
   const nonce = makeNonce();
   const judged = judgePublicHost(publicHost);
   const host = judged.state === "host" ? judged.host : "";
@@ -117,8 +117,10 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   };
   const onProofMessage = (rawData) => {
     const result = readFromProxy(rawData, trimmedProxyId, ["identity.proof"]);
-    if (result.reason) drops.dropped(result);
-    if (!result.event) return;
+    if (!result.event) {
+      drops.dropped(result);
+      return;
+    }
     stop();
     const failure = host === "" ? "no-public-host" : proofFailure({
       proxyId: trimmedProxyId,
