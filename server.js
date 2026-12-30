@@ -151,8 +151,15 @@ app.addHook("onClose", async () => {
 });
 
 await app.register(fastifyWebsocket, {
-  // `ws` closes the socket of a larger message with 1009 before it is parsed.
-  options: { maxPayload: MAX_MESSAGE_BYTES },
+  options: {
+    // `ws` closes the socket of a larger message with 1009 before it is parsed.
+    maxPayload: MAX_MESSAGE_BYTES,
+    // It keeps a buffer for each piece of a message it has not read whole, and closes a socket with more of them with 1008.
+    // Fragments: the largest message in pieces of 1 KiB (chosen).
+    maxFragments: MAX_MESSAGE_BYTES / 1024,
+    // Reads: in pieces of 512 bytes, below the 536 of the default TCP segment over IPv4 (RFC 9293, 3.7.1).
+    maxBufferedChunks: MAX_MESSAGE_BYTES / 512
+  },
   // The errors of every WebSocket route: one its handler throws and one `ws`
   // raises for a frame it does not take. For the second `ws` has already begun
   // to close with the code of the error; the plugin's own handler would end
