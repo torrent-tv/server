@@ -11,8 +11,8 @@
  *
  * 1. The new instance (N) opens `/internal/hand-over` on its peer (O) and both
  *    say who they are. N takes over when O serves and N is not older.
- * 2. O stops accepting new tunnels and asks every proxy that follows moves to
- *    open a second connection; nginx sends that connection to N, because O
+ * 2. O stops accepting new tunnels and says to every proxy, in its store, that
+ *    it leaves. Each that follows moves opens a second connection; nginx sends that connection to N, because O
  *    refuses it. N tells O each proxy that has arrived.
  * 3. When every such proxy still connected to O has arrived at N, O tells N to
  *    serve. N serves; O stops accepting pages and new signalling sockets.
@@ -203,6 +203,7 @@ export function createInstanceRole({
     await onServe();
     left = false;
     state = InstanceState.SERVING;
+    tunnelServer.stay();
     say(`serving v${version}: ${reason}`);
   }
 
@@ -330,9 +331,7 @@ export function createInstanceRole({
             const followers = tunnelServer.connectedProxies().filter((proxy) => proxy.followsMoves);
             waitingFor = new Set(followers.map((proxy) => proxy.proxyId));
             say(`handing over to slot ${message.slot === undefined ? "?" : quoted(message.slot)}; asking ${followers.length} proxy(ies) to move`);
-            for (const { proxyId } of followers) {
-              tunnelServer.askToMove(proxyId);
-            }
+            tunnelServer.leave();
             void checkHandedOver();
             return;
           }

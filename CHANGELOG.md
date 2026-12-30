@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.74.0
+
+### Minor Changes
+
+- The video source is chosen by what it says at that moment, also right after an update of the site or when the source renews its connection.
+
 ## 0.73.1
 
 ### Patch Changes

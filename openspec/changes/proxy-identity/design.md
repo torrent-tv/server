@@ -34,8 +34,8 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    of `URL.host` (host and port when not default), compared in lower case; the
    request's `Host` header is not used for the proof (see 2.5). When the
    variable is unset or empty, every proof is a failed proof.
-   - a message whose type is not `identity.proof` (a proxy sends `proxy-state`
-     and `proxy-endpoint` at `open`, before it has the challenge): discarded,
+   - a message whose type is not `identity.proof` (a proxy sends its store only
+     after the server's, which comes after the proof): discarded,
      neither stored nor relayed; the connection stays open and the timer runs;
    - an `identity.proof` that fails `verifyProof`: clear the timer, close 1008
      `identity proof failed`, log the reason class (bad shape, id mismatch,
@@ -111,9 +111,9 @@ passes `clientsStore` and `serverToken`.
 
 ## 5. Fit with the current code (checked 2026-12-16)
 
-1. Messages sent by the proxy at `open` (`proxy-state`, `proxy-endpoint`, sent by
-   `onConnect` in the proxy's `bin/cli.js`) arrive before its proof and are
-   discarded (the connection stays open); the new proxy repeats them after the proof (proxy design 2.3).
+1. A message before the proof is discarded and the connection stays open. The
+   proxy says of itself in its store, which it gives to a tunnel after the
+   server's first event, and that comes after the proof (`proxy-stores`).
 2. Host: the server compares the proof with its own `SERVER_PUBLIC_HOST`; the
    proxy signs the host of `--server-url`. The two agree when the proxy is
    given the server's public address; the failure log line names the expected

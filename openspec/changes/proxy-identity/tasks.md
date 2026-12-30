@@ -63,7 +63,7 @@ code exists.
 1. AC-2: no listing, no stored record, no relayed signal in either direction
    before the proof; a valid proof lists the proxy, stores its base URL,
    and signals flow both ways; the challenge is 32 random bytes in base64url;
-   a `proxy-state` sent before the proof is neither stored nor relayed, the
+   a `proxy.sync` sent before the proof is neither stored nor relayed, the
    connection stays open, and a valid proof after it registers the proxy; a
    socket closed before its proof, or refused, logs no "connected" or
    "disconnected" line for its id; request values in log lines are written with

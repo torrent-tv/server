@@ -40,4 +40,4 @@ id. - можно так.", "Доказательство при подключе
 
 Ending legacy acceptance and deleting the register route (owner decision);
 accounts (#27); the proxy's public IP from the connection, per-IP and registry
-limits, `proxy-state` validation.
+limits, validation of the proxy's state.

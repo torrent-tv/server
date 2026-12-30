@@ -6,7 +6,6 @@
  */
 
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import test from "node:test";
 import Fastify from "fastify";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
@@ -16,6 +15,8 @@ import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { MAX_PROXY_ID_LENGTH } from "../utils/proxy-id.js";
+import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const BASE_URL = "http://192.168.1.7:9090";
@@ -25,25 +26,18 @@ const MEDIA_INFO = { width: 1280, height: 720, fps: 25, bitrateKbps: 2000 };
 
 /** What each proxy says of itself: numbers that are recognised wherever they appear. */
 const STATE = {
-  type: "proxy-state",
   metrics: { cpuLoad: 0.123, memFree: 0.456, encodeSpeedX: 7.89, takesBodyBytes: 7654321, takesValues: 98765 },
   holds: [{ infoHash: FILM, progress: 0.4, bytes: 1, wholeFiles: [] }]
 };
 
 /** A fake proxy socket that answers a can-serve question as a proxy that can serve 720p, and notes each question. */
 function fakeSocket(questioned = () => {}) {
-  const socket = new EventEmitter();
-  socket.readyState = 1;
-  socket.close = () => {};
-  socket.send = (data) => {
-    const message = JSON.parse(data);
-    if (message.type === "can-serve-request") {
-      questioned();
-      queueMicrotask(() => socket.emit("message", Buffer.from(JSON.stringify({
-        type: "can-serve-response", requestId: message.requestId, offer: { copy: [720], transcode: [] }
-      })), false));
-    }
-  };
+  const socket = tunnelSocket();
+  socket.on("sent", (message) => {
+    if (message.type !== "can-serve-request") return;
+    questioned();
+    queueMicrotask(() => socket.receive({ type: "can-serve-response", requestId: message.requestId, offer: { copy: [720], transcode: [] } }));
+  });
   return socket;
 }
 
@@ -52,7 +46,7 @@ function fakeSocket(questioned = () => {}) {
  * `takes[id]`, when given, is what that proxy states it takes of a torrent, in
  * the place of the two numbers of `STATE`.
  */
-function setup(t, ids = ["proxy-1", "proxy-2"], takes = {}) {
+async function setup(t, ids = ["proxy-1", "proxy-2"], takes = {}) {
   t.mock.method(console, "log", () => {});
   const clientsStore = createProxyClientsStore();
   const tunnelServer = createProxyTunnelServer();
@@ -68,8 +62,11 @@ function setup(t, ids = ["proxy-1", "proxy-2"], takes = {}) {
     const socket = fakeSocket(() => questioned.push(id));
     handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": BASE_URL } }, { ...deps, serverToken: "" });
     const state = takes[id] ? { ...STATE, metrics: { ...otherMetrics, ...takes[id] } } : STATE;
-    socket.emit("message", Buffer.from(JSON.stringify(state)));
+    const proxy = new TunnelProxy({ id });
+    proxy.write({ state });
+    proxy.joins(socket);
   }
+  await settled();
   const ask = async (method, url, payload) => (await app.inject({ method, url, ...(payload ? { payload } : {}) })).json();
   return { app, tunnelServer, ask, questioned };
 }
@@ -86,36 +83,37 @@ async function answersOf(ask) {
 const keysOf = (entries) => entries.map((entry) => Object.keys(entry).sort());
 
 test("an answer to a choice is the chosen proxy, whether to move and the candidates", { ...BOUND }, async (t) => {
-  const { ask } = setup(t);
+  const { ask } = await setup(t);
   assert.deepEqual(Object.keys(await ask("POST", "/choose", {})).sort(), ["candidates", "chosen", "move"]);
 });
 
 test("the chosen proxy and each candidate carry only how to reach them", { ...BOUND }, async (t) => {
-  const { ask } = setup(t);
+  const { ask } = await setup(t);
   const { chosen, candidates } = await ask("POST", "/choose", { infoHash: FILM });
   assert.deepEqual(keysOf([chosen, ...candidates]), [CONTACT, CONTACT, CONTACT]);
 });
 
 test("a choice with no proxy left has a null chosen, no move and no candidates", { ...BOUND }, async (t) => {
-  const { ask } = setup(t, ["proxy-1"]);
+  const { ask } = await setup(t, ["proxy-1"]);
   assert.deepEqual(await ask("POST", "/choose", { tried: [{ id: "proxy-1", error: "ICE failed" }], current: "proxy-1" }),
     { chosen: null, move: false, candidates: [] });
 });
 
 test("each entry of the pool answer carries only how to reach the proxy", { ...BOUND }, async (t) => {
-  const { ask } = setup(t);
+  const { ask } = await setup(t);
   assert.deepEqual(keysOf((await ask("GET", "/health")).clients), [CONTACT, CONTACT]);
 });
 
 test("each proxy of the can-serve answer carries only its id", { ...BOUND }, async (t) => {
-  const { ask } = setup(t);
+  const { ask } = await setup(t);
   const { asked, clients } = await ask("POST", "/can-serve", { mediaInfo: MEDIA_INFO });
   assert.equal(asked, 2);
   assert.deepEqual(clients, [{ id: "proxy-1" }, { id: "proxy-2" }]);
 });
 
 test("no answer holds what a proxy measured or holds, or why the choice was narrowed", { ...BOUND }, async (t) => {
-  const { ask } = setup(t);
+  const { ask, tunnelServer } = await setup(t);
+  assert.deepEqual(tunnelServer.stateOf("proxy-1")?.metrics, STATE.metrics, "the server has what the proxy measured");
   for (const [route, answer] of Object.entries(await answersOf(ask))) {
     const text = JSON.stringify(answer);
     assert.deepEqual(["0.123", "0.456", "7.89", "7654321", "98765", "rttMs", "score", "holds", "narrowedBy"].filter((word) => text.includes(word)), [], `${route}: ${text}`);
@@ -123,7 +121,8 @@ test("no answer holds what a proxy measured or holds, or why the choice was narr
 });
 
 test("a fact the server comes to store about a proxy is in no answer", { ...BOUND }, async (t) => {
-  const { tunnelServer, ask } = setup(t);
+  const { tunnelServer, ask } = await setup(t);
+  assert.ok(tunnelServer.stateOf("proxy-1") && tunnelServer.stateOf("proxy-2"), "the server has the states of both");
   const stateOf = tunnelServer.stateOf.bind(tunnelServer);
   t.mock.method(tunnelServer, "stateOf", (id) => {
     const state = stateOf(id);
@@ -152,13 +151,13 @@ for (const [what, torrent] of [
   ["false", false]
 ]) {
   test(`a torrent stated as ${what} is answered 400`, { ...BOUND }, async (t) => {
-    const { app } = setup(t);
+    const { app } = await setup(t);
     assert.equal(await statusOf(app, torrent), 400);
   });
 }
 
 test("no torrent, a null one and one of zeros are answered", { ...BOUND }, async (t) => {
-  const { app } = setup(t);
+  const { app } = await setup(t);
   for (const torrent of [undefined, null, { bodyBytes: 0, values: 0 }]) assert.equal(await statusOf(app, torrent), 200, String(JSON.stringify(torrent)));
 });
 
@@ -179,14 +178,14 @@ const canServeLines = () => console.log.mock.calls.map((call) => call.arguments.
 
 test("a proxy that would refuse the torrent is neither asked nor named as one that can serve",
   { ...BOUND }, async (t) => {
-    const { ask, questioned } = setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": AMPLE });
+    const { ask, questioned } = await setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": AMPLE });
     const { asked, clients } = await canServe(ask, { torrent: TORRENT });
     assert.deepEqual([questioned, asked, clients], [["proxy-2"], 1, [{ id: "proxy-2" }]]);
   });
 
 test("either number below the torrent's leaves a proxy out, and an equal one or none stated does not",
   { ...BOUND }, async (t) => {
-    const { ask, questioned } = setup(t, ["bytes", "values", "both", "equal", "silent", "one-enough"], {
+    const { ask, questioned } = await setup(t, ["bytes", "values", "both", "equal", "silent", "one-enough"], {
       bytes: { takesBodyBytes: 1024 },
       values: { takesValues: 9 },
       both: { takesBodyBytes: 1024, takesValues: 9 },
@@ -201,13 +200,13 @@ test("either number below the torrent's leaves a proxy out, and an equal one or 
 
 test("when every proxy would refuse the torrent, none is asked and the list is empty",
   { ...BOUND }, async (t) => {
-    const { ask, questioned } = setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES });
+    const { ask, questioned } = await setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES });
     assert.deepEqual([await canServe(ask, { torrent: TORRENT }), questioned], [{ asked: 0, clients: [] }, []]);
   });
 
 for (const [what, more] of [["no torrent", {}], ["a null torrent", { torrent: null }]]) {
   test(`with ${what} stated, every proxy is asked which can serve`, { ...BOUND }, async (t) => {
-    const { ask, questioned } = setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES });
+    const { ask, questioned } = await setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES });
     const { clients } = await canServe(ask, more);
     assert.deepEqual([questioned, clients.length], [["proxy-1", "proxy-2"], 2]);
   });
@@ -215,7 +214,7 @@ for (const [what, more] of [["no torrent", {}], ["a null torrent", { torrent: nu
 
 test("a can-serve question with a torrent that is not two whole numbers from 0 is answered 400",
   { ...BOUND }, async (t) => {
-    const { app } = setup(t);
+    const { app } = await setup(t);
     const wrong = [
       { bodyBytes: -1, values: 1 }, { bodyBytes: 1.5, values: 1 }, { bodyBytes: 2 ** 53, values: 1 },
       { bodyBytes: 1 }, { values: 1 }, { bodyBytes: "1", values: 1 }, [1, 2], 7, "torrent"
@@ -229,19 +228,19 @@ test("a can-serve question with a torrent that is not two whole numbers from 0 i
 
 test("a proxy left out for memory is counted in the log with the size of the torrent",
   { ...BOUND }, async (t) => {
-    const { ask } = setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": AMPLE });
+    const { ask } = await setup(t, ["proxy-1", "proxy-2"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": AMPLE });
     await canServe(ask, { torrent: TORRENT });
     assert.deepEqual(canServeLines(), ["[proxy-choice] can serve: 1 of 2 left out for memory; torrent 2 KiB, 10 value(s)"]);
   });
 
 test("the log line counts the proxies left out, of those connected", { ...BOUND }, async (t) => {
-  const { ask } = setup(t, ["proxy-1", "proxy-2", "proxy-3"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES, "proxy-3": AMPLE });
+  const { ask } = await setup(t, ["proxy-1", "proxy-2", "proxy-3"], { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES, "proxy-3": AMPLE });
   await canServe(ask, { torrent: TORRENT });
   assert.deepEqual(canServeLines(), ["[proxy-choice] can serve: 2 of 3 left out for memory; torrent 2 KiB, 10 value(s)"]);
 });
 
 test("nobody left out for memory writes no line", { ...BOUND }, async (t) => {
-  const { ask } = setup(t, ["proxy-1", "proxy-2"], { "proxy-1": AMPLE, "proxy-2": AMPLE });
+  const { ask } = await setup(t, ["proxy-1", "proxy-2"], { "proxy-1": AMPLE, "proxy-2": AMPLE });
   await canServe(ask, { torrent: TORRENT });
   assert.deepEqual(canServeLines(), []);
 });
@@ -251,7 +250,7 @@ test("nobody left out for memory writes no line", { ...BOUND }, async (t) => {
 test("the proxy in hand is asked and named whatever memory it states, and another below the torrent is not",
   { ...BOUND }, async (t) => {
     const ids = ["proxy-1", "proxy-2", "proxy-3"];
-    const { ask, questioned } = setup(t, ids, { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES, "proxy-3": AMPLE });
+    const { ask, questioned } = await setup(t, ids, { "proxy-1": TOO_FEW_BYTES, "proxy-2": TOO_FEW_BYTES, "proxy-3": AMPLE });
     const { asked, clients } = await canServe(ask, { torrent: TORRENT, current: "proxy-1" });
     const left = ["proxy-1", "proxy-3"];
     assert.deepEqual([questioned, asked, clients.map(({ id }) => id)], [left, 2, left]);
@@ -263,7 +262,7 @@ const canServeStatus = async (app, current) =>
 
 test("a can-serve question whose proxy in hand is not an id is answered 400",
   { ...BOUND }, async (t) => {
-    const { app } = setup(t);
+    const { app } = await setup(t);
     const codes = [];
     const wrong = [5, false, {}, ["proxy-1"], "x".repeat(MAX_PROXY_ID_LENGTH + 1)];
     for (const current of wrong) codes.push(await canServeStatus(app, current));
@@ -271,7 +270,7 @@ test("a can-serve question whose proxy in hand is not an id is answered 400",
   });
 
 test("no proxy in hand, a null one and an id of the greatest length are answered", { ...BOUND }, async (t) => {
-  const { app } = setup(t);
+  const { app } = await setup(t);
   for (const current of [undefined, null, "x".repeat(MAX_PROXY_ID_LENGTH)]) {
     assert.equal(await canServeStatus(app, current), 200, String(current));
   }

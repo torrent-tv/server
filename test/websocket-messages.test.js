@@ -6,13 +6,13 @@
  * table of its socket.
  * The unit cases use the real tunnel server, signal hub and routes with fake
  * sockets; the last cases run `server.js` as a child process with `ws` clients
- * on 127.0.0.1. The address in `proxy-endpoint` has its own files
- * (`test/proxy-endpoint-check*.test.js`).
+ * on 127.0.0.1. What a proxy writes in its store has its own files
+ * (`test/proxy-stores.test.js`, `test/proxy-endpoint-check*.test.js`).
  */
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import { connect } from "node:net";
 import test from "node:test";
 import { WebSocket } from "ws";
@@ -23,6 +23,8 @@ import { createSignalHub } from "../services/signal-hub.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { eventFrom, eventsOf, isEvent, proxySource } from "./fixtures/contract-events.js";
 import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
+import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
+import { settled as arrived } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const WIRE_BOUND = { timeout: 60_000 };
@@ -41,7 +43,7 @@ const WRONG = {
 
 const HOLD = { infoHash: FILM, progress: 0.5, bytes: 1, wholeFiles: [0] };
 const METRICS = { cpuLoad: 0.25, memFree: 0.5, encodeSpeedX: 2, encodeOccupiedCostSec: 0.5, takesBodyBytes: 3_711_321, takesValues: 52_365 };
-const STATE = { type: "proxy-state", metrics: METRICS, holds: [HOLD] };
+const STATE = { metrics: METRICS, holds: [HOLD] };
 const ANSWER = { type: "answer", sdp: "v=0" };
 const CANDIDATE = { type: "candidate", candidate: "candidate:1", mid: "0" };
 
@@ -54,16 +56,6 @@ const echo = (sentAt, id = "proxy-1") => eventFrom(proxySource(id), "link.echo",
  * with a value in it.
  */
 const TUNNEL_FIELDS = [
-  ["proxy-state", "metrics", ["object"], (metrics) => ({ ...STATE, metrics })],
-  ["proxy-state", "metrics.cpuLoad", ["absent", "number"], (cpuLoad) => ({ ...STATE, metrics: { ...METRICS, cpuLoad } })],
-  ["proxy-state", "metrics.memFree", ["absent", "number"], (memFree) => ({ ...STATE, metrics: { ...METRICS, memFree } })],
-  ["proxy-state", "metrics.encodeSpeedX", ["absent", "null", "number"], (encodeSpeedX) => ({ ...STATE, metrics: { ...METRICS, encodeSpeedX } })],
-  ["proxy-state", "metrics.encodeOccupiedCostSec", ["absent", "number"], (encodeOccupiedCostSec) => ({ ...STATE, metrics: { ...METRICS, encodeOccupiedCostSec } })],
-  ["proxy-state", "metrics.takesBodyBytes", ["absent", "number"], (takesBodyBytes) => ({ ...STATE, metrics: { ...METRICS, takesBodyBytes } })],
-  ["proxy-state", "metrics.takesValues", ["absent", "number"], (takesValues) => ({ ...STATE, metrics: { ...METRICS, takesValues } })],
-  ["proxy-state", "holds", ["array"], (holds) => ({ ...STATE, holds })],
-  ["proxy-state", "holds", ["absent", "object"], (hold) => ({ ...STATE, holds: [HOLD, hold] })],
-  ["proxy-state", "holds.infoHash", ["text"], (infoHash) => ({ ...STATE, holds: [HOLD, { ...HOLD, infoHash }] })],
   ["can-serve-response", "requestId", ["text"], (requestId) => ({ requestId, offer: { copy: [720], transcode: [] } })],
   ["can-serve-response", "offer", ["absent", "null", "object"], (offer, requestId) => ({ requestId, offer })],
   ["can-serve-response", "offer.copy", [], (copy, requestId) => ({ requestId, offer: { copy, transcode: [] } })],
@@ -113,28 +105,40 @@ const LARGEST_MESSAGE = 262_144;
 
 /** A fake `ws` socket. `receive` gives it a text or a message; what the server throws is kept in `thrown`. */
 function fakeSocket() {
-  const socket = new EventEmitter();
-  Object.assign(socket, { readyState: 1, sent: [], closes: [], thrown: [] });
-  socket.send = (data) => { socket.sent.push(JSON.parse(data)); };
-  socket.close = (code, reason) => {
-    socket.closes.push({ code, reason });
-    socket.readyState = 2;
-  };
-  socket.receive = (message) => {
+  const socket = tunnelSocket();
+  const { receiveText } = socket;
+  socket.thrown = [];
+  socket.receiveText = (text) => {
     try {
-      socket.emit("message", Buffer.from(typeof message === "string" ? message : JSON.stringify(message)));
+      receiveText(text);
     } catch (error) {
       socket.thrown.push(error.message);
     }
   };
+  socket.receive = (message) => { socket.receiveText(typeof message === "string" ? message : JSON.stringify(message)); };
   return socket;
 }
 
-/** The tunnel server and signal hub with their routes, every console line kept. */
+/** Gives a tunnel the stores of a proxy that has written this state. */
+async function says(socket, state, id = "proxy-1") {
+  const proxy = new TunnelProxy({ id });
+  proxy.write({ state });
+  proxy.joins(socket);
+  await arrived();
+  return proxy;
+}
+
+/** The last question the server asked on this tunnel. */
+const questionOf = (socket) => socket.sent.findLast(({ type }) => type === "can-serve-request");
+
+/** The tunnel server and signal hub with their routes, every console line kept but those of the stores. */
 function world(t) {
   const lines = [];
   for (const level of ["log", "info", "warn", "error", "debug"]) {
-    t.mock.method(console, level, (...args) => { lines.push(args.join(" ")); });
+    t.mock.method(console, level, (...args) => {
+      const line = args.join(" ");
+      if (!line.startsWith("[sync]")) lines.push(line);
+    });
   }
   const tunnelServer = createProxyTunnelServer();
   const signalHub = createSignalHub();
@@ -158,6 +162,9 @@ function world(t) {
   };
 }
 
+/** The signals a proxy got; the stores of its tunnel send events of their own. */
+const signalsOf = (proxy) => proxy.sent.filter(({ type }) => type === "signal");
+
 const pageName = (page) => `[signal] session ${JSON.stringify(page.sessionId.slice(0, 8))}`;
 
 const refused = (type, reason, path, id = "proxy-1") => `[contract] dropped type=${type} reason=${reason} path=${path} from="${id}"`;
@@ -172,12 +179,13 @@ const refused = (type, reason, path, id = "proxy-1") => `[contract] dropped type
 async function assertNoEffect(t, message) {
   const w = world(t);
   const socket = w.connectProxy();
-  socket.receive({ ...STATE, holds: [] });
+  await says(socket, { ...STATE, holds: [] });
   socket.receive(echo(999_960));
   const before = structuredClone(w.tunnelServer.stateOf("proxy-1"));
-  assert.equal(before.rttMs, 40);
+  assert.equal(before?.rttMs, 40, "the state and the round trip are on the server");
+  w.lines.length = 0;
   const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-  const { requestId } = socket.sent.at(-1);
+  const { requestId } = questionOf(socket);
   const sentBefore = socket.sent.length;
   socket.receive(message.requestId === "request-1" ? { ...message, requestId } : message);
   // The question is still open: only this answer ends it.
@@ -226,8 +234,6 @@ test("a dropped link.echo with a wrong type in sentAt writes one line that names
 test("a number that is not finite is a wrong type in a tunnel message", { ...BOUND }, (t) => {
   for (const [text, line] of [
     [JSON.stringify(echo(0)).replace('"sentAt":0', '"sentAt":-1e999'), refused("link.echo", "schema", "/data/sentAt")],
-    ['{"type":"proxy-state","metrics":{"cpuLoad":-1e999,"memFree":1},"holds":[]}',
-      '[tunnel] "proxy-1": message dropped ("proxy-state": metrics.cpuLoad)'],
     ['{"type":"can-serve-response","requestId":"r","offer":{"copy":[1e999],"transcode":[]}}',
       '[tunnel] "proxy-1": message dropped ("can-serve-response": offer.copy)']
   ]) {
@@ -238,31 +244,14 @@ test("a number that is not finite is a wrong type in a tunnel message", { ...BOU
   }
 });
 
-test("a valid proxy-state is stored with the six metrics the server uses and no other", { ...BOUND }, (t) => {
+test("a state with no metrics of the encoder, or with encodeSpeedX null, is on the server as the proxy wrote it", { ...BOUND }, async (t) => {
   const w = world(t);
-  w.connectProxy().receive({ ...STATE, metrics: { ...METRICS, uptime: 5, note: { more: [1] } } });
-  const state = w.tunnelServer.stateOf("proxy-1");
-  assert.deepEqual(state.metrics, METRICS);
-  assert.equal(state.holds[0].infoHash, FILM);
-  assert.deepEqual(w.lines, []);
-});
-
-test("a proxy-state with no encode metrics, or with encodeSpeedX null, is stored", { ...BOUND }, (t) => {
-  const w = world(t);
-  const socket = w.connectProxy();
+  const proxy = await says(w.connectProxy(), STATE);
+  assert.deepEqual(w.tunnelServer.stateOf("proxy-1"), { ...STATE, rttMs: null });
   for (const metrics of [{ cpuLoad: 0.5, memFree: 0.5 }, { ...METRICS, encodeSpeedX: null }, { takesValues: 1 }, {}]) {
-    socket.receive({ type: "proxy-state", metrics, holds: [] });
-    assert.deepEqual(w.tunnelServer.stateOf("proxy-1").metrics, metrics);
-  }
-  assert.deepEqual(w.lines, []);
-});
-
-test("a number that is not finite in what a proxy takes drops its state", { ...BOUND }, (t) => {
-  for (const name of ["takesBodyBytes", "takesValues"]) {
-    const w = world(t);
-    w.connectProxy().receive(`{"type":"proxy-state","metrics":{"${name}":1e999},"holds":[]}`);
-    assert.equal(w.tunnelServer.stateOf("proxy-1"), null, name);
-    assert.deepEqual(w.lines, [`[tunnel] "proxy-1": message dropped ("proxy-state": metrics.${name})`]);
+    proxy.write({ state: { metrics, holds: [] } });
+    await arrived();
+    assert.deepEqual(w.tunnelServer.stateOf("proxy-1")?.metrics, metrics);
   }
 });
 
@@ -270,7 +259,7 @@ test("a valid can-serve-response is given on with copy and transcode only", { ..
   const w = world(t);
   const socket = w.connectProxy();
   const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-  const { requestId } = socket.sent.at(-1);
+  const { requestId } = questionOf(socket);
   socket.receive({ type: "can-serve-response", requestId, offer: { copy: [720], transcode: [480], note: "x" } });
   assert.deepEqual((await answered).offer, { copy: [720], transcode: [480] });
 });
@@ -280,7 +269,7 @@ test("a can-serve-response with no offer or null answers that the proxy cannot s
     const w = world(t);
     const socket = w.connectProxy();
     const answered = w.tunnelServer.requestCanServe("proxy-1", {});
-    socket.receive({ type: "can-serve-response", requestId: socket.sent.at(-1).requestId, offer });
+    socket.receive({ type: "can-serve-response", requestId: questionOf(socket).requestId, offer });
     assert.equal((await answered).offer, null);
     assert.deepEqual(w.lines, []);
   }
@@ -318,7 +307,7 @@ test("a page's offer and candidate are given on as they came, with their optiona
     CANDIDATE, { ...CANDIDATE, connectionId: "control-1" }, { type: "candidate", candidate: "candidate:1" }
   ].map((message) => ({ ...message, proxyId: "proxy-1" }));
   for (const message of given) page.receive(message);
-  assert.deepEqual(proxy.sent.map(({ signal }) => signal), given);
+  assert.deepEqual(signalsOf(proxy).map(({ signal }) => signal), given);
   assert.deepEqual(w.lines, []);
 });
 
@@ -332,7 +321,7 @@ for (const row of PAGE_FIELDS) {
       const page = w.openPage();
       page.receive(message);
       const said = JSON.stringify(message).slice(0, 200);
-      assert.deepEqual({ proxy: proxy.sent, page: page.sent }, { proxy: [], page: [] }, said);
+      assert.deepEqual({ proxy: signalsOf(proxy), page: page.sent }, { proxy: [], page: [] }, said);
       assert.deepEqual({ thrown: page.thrown, closes: page.closes }, { thrown: [], closes: [] }, said);
       assert.deepEqual(w.lines, [`${pageName(page)}: message dropped ("${type}": ${field})`]);
     }
@@ -383,7 +372,7 @@ const SOCKETS = {
       const proxy = w.connectProxy("proxy-2");
       const offer = { type: "offer", sdp: "v=0", proxyId: "proxy-2" };
       socket.receive(offer);
-      assert.deepEqual(proxy.sent, [{ type: "signal", sessionId: socket.sessionId, signal: offer }]);
+      assert.deepEqual(signalsOf(proxy), [{ type: "signal", sessionId: socket.sessionId, signal: offer }]);
     }
   }
 };
@@ -436,13 +425,13 @@ test("only the first message with a wrong field in a kind without specversion wr
   const { open, works } = SOCKETS["the tunnel"];
   const first = open(w);
   first.receive(WRONG_SIGNAL);
-  first.receive({ ...STATE, holds: null });
+  first.receive({ type: "can-serve-response" });
   works(w, first);
   first.receive(WRONG_SIGNAL);
   assert.deepEqual(w.lines, [WRONG_SIGNAL_LINE]);
-  open(w).receive({ ...STATE, holds: null });
+  open(w).receive({ type: "can-serve-response" });
   assert.deepEqual(w.lines.filter((line) => line.includes("dropped")),
-    [WRONG_SIGNAL_LINE, '[tunnel] "proxy-1": message dropped ("proxy-state": holds)']);
+    [WRONG_SIGNAL_LINE, '[tunnel] "proxy-1": message dropped ("can-serve-response": requestId)']);
 });
 
 test("a text the contract refuses and a message with a wrong field are counted apart on the tunnel", { ...BOUND }, (t) => {
@@ -459,27 +448,32 @@ test("the line of a dropped message writes the proxy id escaped", { ...BOUND }, 
   assert.deepEqual(w.lines, [`[tunnel] ${JSON.stringify(id)}: message dropped ("signal": sessionId)`]);
 });
 
-test("a refused address and a dropped message each write their own first line", { ...BOUND }, (t) => {
+test("a refused address and a dropped message each write their own first line", { ...BOUND }, async (t) => {
   const w = world(t);
   const socket = w.connectProxy();
-  socket.receive({ type: "proxy-endpoint", endpoint: 7 });
+  const proxy = await says(socket, STATE);
+  proxy.write({ endpoint: { externalIp: "no-address", externalPort: 9090, protocol: "TCP" } });
+  await arrived();
   socket.receive(WRONG_SIGNAL);
-  assert.deepEqual(w.lines, ['[reachability] "proxy-1": endpoint refused (endpoint)', WRONG_SIGNAL_LINE]);
+  assert.deepEqual(w.lines, ['[reachability] "proxy-1": endpoint refused (externalIp)', WRONG_SIGNAL_LINE]);
 });
 
-test("a tunnel handler that throws is logged once for the connection, and the tunnel goes on working", { ...BOUND }, (t) => {
+test("a tunnel handler that throws is logged once for the connection, and the tunnel goes on working", { ...BOUND }, async (t) => {
   const w = world(t);
   const taken = [];
   w.tunnelServer.setEndpointHandler((id, endpoint) => { taken.push(endpoint); });
   w.tunnelServer.setSignalHandler(() => { throw new Error("fake\nfailure"); });
   const socket = w.connectProxy();
+  const proxy = await says(socket, STATE);
+  w.lines.length = 0;
   const signal = { type: "signal", sessionId: "session-1", signal: ANSWER };
   socket.receive(signal);
   socket.receive(signal);
   assert.deepEqual({ thrown: socket.thrown, closes: socket.closes }, { thrown: [], closes: [] });
   assert.deepEqual(w.lines, ['[tunnel] "proxy-1": message failed ("signal": "fake\\nfailure")']);
   const endpoint = { externalIp: null, externalPort: 9090, protocol: "TCP" };
-  socket.receive({ type: "proxy-endpoint", endpoint });
+  proxy.write({ endpoint });
+  await arrived();
   assert.deepEqual(taken, [endpoint]);
 });
 
@@ -524,7 +518,7 @@ test("before the proof of its key a proxy's other messages are discarded, only w
     tunnelServer: w.tunnelServer, clientsStore: createProxyClientsStore(), serverToken: "", publicHost: "server.example"
   });
   t.after(() => socket.emit("close", 1000, Buffer.from("")));
-  for (const message of [STATE, ...TUNNEL_FIELDS.flatMap((row) => wrongMessages(row))]) socket.receive(message);
+  for (const message of TUNNEL_FIELDS.flatMap((row) => wrongMessages(row))) socket.receive(message);
   assert.deepEqual(w.lines, []);
   for (const text of NO_TYPE) socket.receive(text);
   assert.deepEqual(w.lines, NO_TYPE.map((text) => (NO_OBJECT.includes(text) ? refused("-", "json", "-", id) : refused("-", "type", "/type", id))));
@@ -565,10 +559,11 @@ async function startServer(t, extraEnv = {}) {
   Object.assign(env, extraEnv);
   const { port, output } = await startServerProcess(t, { env });
 
-  /** A client that keeps what it receives; `next` waits for a message, and gives null when the socket closes first. */
-  const open = async (path, headers = {}, options = {}) => {
+  /** A client that keeps what it receives, with `stores` the connection of these too; `next` waits for a message, and gives null when the socket closes first. */
+  const open = async (path, headers = {}, options = {}, stores = null) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers, ...options });
     t.after(() => socket.terminate());
+    stores?.uses(socket);
     const received = [];
     const waiting = new Set();
     const settle = () => { for (const check of waiting) check(); };
@@ -616,9 +611,12 @@ async function startServer(t, extraEnv = {}) {
     await proxy.next(() => eventsOf(proxy.received, "link.probe").length > count);
   };
 
-  const proxy = await openProxy("proxy-good");
-  proxy.say(STATE);
-  await settled(proxy);
+  const teller = new TunnelProxy({ id: "proxy-good" });
+  teller.write({ state: STATE });
+  const proxy = { ...await open("/ws/proxy-tunnel", { "x-proxy-id": teller.id }, {}, teller), id: teller.id };
+  const holdsTheFilm = async () => (await ask("/api/proxy-clients/choose", { infoHash: FILM, current: "another" })).body?.move === true;
+  const deadline = Date.now() + 5_000;
+  while (!await holdsTheFilm()) assert.ok(Date.now() < deadline, `the state of the good proxy never reached the server\n${output()}`);
   const page = await openPage();
   return {
     port, proxy, page, open, openProxy, openPage, ask, settled,
@@ -655,17 +653,18 @@ test("the server works on after a proxy sent every message with every wrong type
     other.say(echo(value, other.id));
     other.say({ ...ping(other.id), source: value });
   }
-  for (const endpoint of Object.values(WRONG)) {
-    other.say({ type: "proxy-endpoint", endpoint });
-    other.say({ type: "proxy-endpoint", endpoint: { externalIp: endpoint, externalPort: 9090, protocol: "TCP" } });
-    other.say({ type: "proxy-endpoint", endpoint: { externalIp: null, externalPort: 9090, protocol: endpoint } });
+  for (const type of ["proxy-state", "proxy-endpoint"]) {
+    for (const value of Object.values(WRONG)) {
+      for (const field of ["metrics", "holds", "endpoint"]) other.say({ type, [field]: value });
+    }
   }
+  for (const data of Object.values(WRONG)) other.say(eventFrom(proxySource(other.id), "proxy.sync", data, { subject: randomUUID() }));
   other.say(ping(other.id));
   // The pong comes after the answers to everything sent before it.
   const answered = Promise.race([once(other.socket, "pong"), once(other.socket, "close")]);
   other.socket.ping();
   await answered;
-  assert.equal(other.received.length, 1, "only the valid link.ping is answered");
+  assert.equal(eventsOf(other.received, "link.probe").length, 1, "only the valid link.ping is answered");
   await server.stillWorks();
   assert.equal(other.socket.readyState, WebSocket.OPEN);
   assert.deepEqual(server.page.received.map((message) => message?.type), ["session", "answer"]);
@@ -690,16 +689,18 @@ test("the server works on after a page sent every message with every wrong type"
 });
 
 for (const [name, text] of [
-  ["proxy-state", `{"type":"proxy-state","metrics":{"cpuLoad":0.5,"memFree":0.5,"note":${DEEP}},"holds":[]}`],
+  ["proxy.sync", JSON.stringify(eventFrom(proxySource("proxy-other"), "proxy.sync", ["~a", 3, "DEEP"], { subject: randomUUID() })).replace('"DEEP"', DEEP)],
   ["signal", `{"type":"signal","sessionId":"SESSION","signal":{"type":"answer","sdp":"other","note":${DEEP}}}`]
 ]) {
   test(`the server works on after a proxy's ${name} with a deeply nested extra field`, { ...WIRE_BOUND }, async (t) => {
     const server = await startServer(t);
     const other = await server.openProxy("proxy-other");
     other.say(text.replace("SESSION", server.page.sessionId));
-    await server.settled(other);
+    if (name === "signal") {
+      await server.settled(other);
+      assert.equal(other.socket.readyState, WebSocket.OPEN);
+    }
     await server.stillWorks();
-    assert.equal(other.socket.readyState, WebSocket.OPEN);
   });
 }
 
@@ -716,9 +717,10 @@ test("the server works on after a page's offer with a deeply nested extra field"
 
 test("a page is still sent to a proxy after another proxy named a film by an object", { ...WIRE_BOUND }, async (t) => {
   const server = await startServer(t);
-  const other = await server.openProxy("proxy-other");
-  other.say({ ...STATE, holds: [{ infoHash: WRONG.object }] });
-  await server.settled(other);
+  const hostile = new TunnelProxy({ id: "proxy-other" });
+  hostile.forges("state", STATE, { ...STATE, holds: [{ ...HOLD, infoHash: WRONG.object }] });
+  const other = await server.open("/ws/proxy-tunnel", { "x-proxy-id": hostile.id }, {}, hostile);
+  assert.equal((await once(other.socket, "close"))[0], 1008);
   await server.stillWorks();
 });
 
@@ -810,7 +812,7 @@ for (const [where, route] of Object.entries(ROUTES)) {
     const before = client.received.length;
     client.socket.send(filled(route, client, LARGEST_MESSAGE + 1), { binary: false });
     assert.equal(await client.ended(), 1009);
-    assert.deepEqual(client.received.slice(before).filter((message) => message.type !== "session" && !isEvent(message, "identity.challenge")), []);
+    assert.deepEqual(client.received.slice(before).filter((message) => message.type !== "session" && !isEvent(message, "identity.challenge") && !isEvent(message, "server.sync")), []);
     await server.stillWorks();
     assert.deepEqual(client.witness?.received.slice(1) ?? [], []);
     const again = await openRoute(server, route);

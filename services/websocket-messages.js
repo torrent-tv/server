@@ -40,7 +40,7 @@ export const optional = (accepts) => (value) => value === undefined || accepts(v
  * @param {unknown} message
  * @returns {string | null}
  */
-export function wrongField(checks, message) {
+function wrongField(checks, message) {
   return checks.find(([, accepts]) => !accepts(message))?.[0] ?? null;
 }
 

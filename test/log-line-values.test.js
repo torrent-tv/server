@@ -16,6 +16,8 @@ import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createReachabilityProber } from "../services/reachability-prober.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { eventFrom, proxySource } from "./fixtures/contract-events.js";
+import { TunnelProxy, stateOf, tunnelSocket } from "./fixtures/tunnel-proxy.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 
@@ -99,6 +101,13 @@ test("the line of a proxy a page could not reach holds 300 characters of the err
   );
 });
 
+/** Gives a fake tunnel the stores of a proxy that has written its state. */
+function saysOf(socket, id, state) {
+  const proxy = new TunnelProxy({ id });
+  proxy.write({ state });
+  proxy.joins(socket);
+}
+
 // A choice that narrowed the pool.
 
 const HELD_FILM = "a".repeat(40);
@@ -108,14 +117,11 @@ async function narrowedChoiceLines(t, proxies) {
   keepLines(t);
   const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore() };
   for (const [id, holds, encodeSpeedX = 3] of proxies) {
-    const socket = fakeSocket();
+    const socket = tunnelSocket();
     handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": "http://192.168.1.7:9090" } }, { ...deps, serverToken: "" });
-    socket.emit("message", Buffer.from(JSON.stringify({
-      type: "proxy-state",
-      metrics: { cpuLoad: 0.2, memFree: 0.5, encodeSpeedX },
-      holds: holds ? [{ infoHash: HELD_FILM, progress: 1, bytes: 1, wholeFiles: [] }] : []
-    })));
+    saysOf(socket, id, stateOf({ encodeSpeedX, holds: holds ? [{ infoHash: HELD_FILM, progress: 1, bytes: 1, wholeFiles: [] }] : [] }));
   }
+  await settled();
   const lines = keepLines(t);
   await handleApiProxyClientsChoosePost({ body: { infoHash: HELD_FILM }, headers: {}, ip: "127.0.0.1", raw: new EventEmitter() }, fakeReply(), deps);
   return lines;
@@ -149,10 +155,11 @@ async function torrentChoiceLines(t, proxies) {
   keepLines(t);
   const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore() };
   for (const [id, metrics] of proxies) {
-    const socket = fakeSocket();
+    const socket = tunnelSocket();
     handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id, "x-proxy-base-url": "http://192.168.1.7:9090" } }, { ...deps, serverToken: "" });
-    socket.emit("message", Buffer.from(JSON.stringify({ type: "proxy-state", metrics: { cpuLoad: 0.2, memFree: 0.5, ...metrics }, holds: [] })));
+    saysOf(socket, id, stateOf(metrics));
   }
+  await settled();
   const lines = keepLines(t);
   await handleApiProxyClientsChoosePost({ body: { torrent: STATED }, headers: {}, ip: "127.0.0.1", raw: new EventEmitter() }, fakeReply(), deps);
   return lines;
@@ -194,18 +201,21 @@ function fakeSocket() {
   return socket;
 }
 
-/** The lines written when the proxy `id` reports `endpoint` over its tunnel and the check has ended. */
+/** The lines about addresses written when the proxy `id` writes `endpoint` in its store and the check has ended. */
 async function reportLines(t, id, endpoint, clientsStore) {
   const lines = keepLines(t);
   const tunnelServer = createProxyTunnelServer();
   const prober = createReachabilityProber({ clientsStore, tunnelServer });
   let checked = null;
   tunnelServer.setEndpointHandler((proxyId, reported) => { checked = prober.probe(proxyId, reported); });
-  const socket = fakeSocket();
+  const socket = tunnelSocket();
   tunnelServer.registerConnection(id, socket);
-  socket.emit("message", Buffer.from(JSON.stringify({ type: "proxy-endpoint", endpoint })));
+  const proxy = new TunnelProxy({ id });
+  proxy.write({ endpoint });
+  proxy.joins(socket);
+  await settled();
   await checked;
-  return lines;
+  return lines.filter((line) => line.startsWith("[reachability]"));
 }
 
 for (const [what, endpoint, end] of [
@@ -231,12 +241,12 @@ test("the line of a check that fails holds the proxy id escaped and cut", { ...B
   }
 });
 
-test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOUND }, (t) => {
+test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOUND }, async (t) => {
   for (const [id, written] of IDS) {
     const lines = keepLines(t);
     const deps = { tunnelServer: createProxyTunnelServer(), clientsStore: createProxyClientsStore(), serverToken: "" };
     const connect = () => {
-      const socket = fakeSocket();
+      const socket = tunnelSocket();
       handleWsProxyTunnel(socket, { headers: { "x-proxy-id": id } }, deps);
       return socket;
     };
@@ -244,16 +254,20 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
     const socket = connect();
     socket.emit("message", Buffer.from("{}"));
     socket.emit("message", Buffer.from('{"type":"signal"}'));
-    socket.emit("message", Buffer.from('{"type":"proxy-endpoint","endpoint":7}'));
+    const proxy = new TunnelProxy({ id });
+    proxy.write({ endpoint: { externalIp: "no-address", externalPort: 9090, protocol: "TCP" } });
+    proxy.joins(socket);
+    await settled();
     socket.emit("close", 1000, Buffer.from("shutdown"));
     const connected = `[tunnel] Proxy connected: ${written} (legacy, no proof)`;
-    assert.deepEqual(lines, [
+    assert.deepEqual(lines.filter((line) => /[\n\r]/.test(line)), [], "every line is one line");
+    assert.deepEqual(lines.filter((line) => !line.startsWith("[sync]")), [
       connected,
       connected,
       `[tunnel] Proxy ${written} replaced its connection (previous: no proof, new: no proof)`,
       `[contract] dropped type=- reason=type path=/type from=${written}`,
       `[tunnel] ${written}: message dropped ("signal": sessionId)`,
-      `[reachability] ${written}: endpoint refused (endpoint)`,
+      `[reachability] ${written}: endpoint refused (externalIp)`,
       `[tunnel] Proxy disconnected: ${written} (code 1000, "shutdown")`
     ]);
   }

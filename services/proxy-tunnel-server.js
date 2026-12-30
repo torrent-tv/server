@@ -1,38 +1,30 @@
 import { randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import { createActualTrace, createDropLog, isOpeningId, OPENING_MAX_OPERATIONS, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
+import { createActualTrace, createDropLog, isOpeningId, MAX_MESSAGE_BYTES, OPENING_MAX_OPERATIONS, read, sourceOf } from "@torrent-tv/contract/envelope.js";
+import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { loggedProxyId } from "../utils/proxy-id.js";
-import { createMessageHandling, isObject, isText, optional, wrongField } from "./websocket-messages.js";
+import { createProxyStores } from "./proxy-stores.js";
+import { closeSocket, createSender } from "./store-socket.js";
+import { createMessageHandling, isObject, isText, optional } from "./websocket-messages.js";
 
 const isNumbers = (value) => Array.isArray(value) && value.every(Number.isFinite);
 
-/** The metrics of a `proxy-state` a proxy choice reads; no other is kept. */
-const KEPT_METRICS = ["cpuLoad", "memFree", "encodeSpeedX", "encodeOccupiedCostSec", "takesBodyBytes", "takesValues"];
-
 /** The events a registered proxy sends; the contract checks them whole. */
-const TUNNEL_EVENTS = ["link.ping", "link.echo"];
+const TUNNEL_EVENTS = ["link.ping", "link.echo", "server.sync", "proxy.sync"];
+/**
+ * The most bytes a tunnel may have queued when the server sends to it. Chosen: one message of the largest size may still
+ * be on its way when the next one is made, and a proxy that has two of them waiting does not take them in time.
+ */
+const MAX_QUEUED_BYTES = 2 * MAX_MESSAGE_BYTES;
 
 /**
  * The messages a proxy still sends in the form without `specversion`, with the
  * check of each field the server uses (`openspec/specs/websocket-messages`):
- * the contract has no schema for them. The address in `proxy-endpoint` is
- * checked by `ENDPOINT_CHECKS`: a refused one has its own log line.
+ * the contract has no schema for them.
  *
  * @type {Map<string, import("./websocket-messages.js").FieldCheck[]>}
  */
 const TUNNEL_MESSAGES = new Map([
-  ["proxy-state", [
-    ["metrics", ({ metrics }) => isObject(metrics)],
-    ["metrics.cpuLoad", ({ metrics }) => optional(Number.isFinite)(metrics.cpuLoad)],
-    ["metrics.memFree", ({ metrics }) => optional(Number.isFinite)(metrics.memFree)],
-    ["metrics.encodeSpeedX", ({ metrics }) => metrics.encodeSpeedX === null || optional(Number.isFinite)(metrics.encodeSpeedX)],
-    ["metrics.encodeOccupiedCostSec", ({ metrics }) => optional(Number.isFinite)(metrics.encodeOccupiedCostSec)],
-    ["metrics.takesBodyBytes", ({ metrics }) => optional(Number.isFinite)(metrics.takesBodyBytes)],
-    ["metrics.takesValues", ({ metrics }) => optional(Number.isFinite)(metrics.takesValues)],
-    ["holds", ({ holds }) => Array.isArray(holds) && holds.every(isObject)],
-    ["holds.infoHash", ({ holds }) => holds.every(({ infoHash }) => isText(infoHash))]
-  ]],
   ["can-serve-response", [
     ["requestId", ({ requestId }) => isText(requestId)],
     ["offer", ({ offer }) => offer === null || optional(isObject)(offer)],
@@ -47,23 +39,8 @@ const TUNNEL_MESSAGES = new Map([
     ["signal.candidate", ({ signal }) => (signal.type === "candidate" ? isText : optional(isText))(signal.candidate)],
     ["signal.mid", ({ signal }) => optional(isText)(signal.mid)],
     ["signal.connectionId", ({ signal }) => optional(isText)(signal.connectionId)]
-  ]],
-  ["proxy-endpoint", []]
+  ]]
 ]);
-
-/**
- * The form of the address a proxy reports (`openspec/specs/proxy-reachability`).
- * `isIP` accepts an IPv6 zone (`%en0`), which names an interface of one machine
- * and never an address of the internet.
- *
- * @type {import("./websocket-messages.js").FieldCheck[]}
- */
-const ENDPOINT_CHECKS = [
-  ["endpoint", isObject],
-  ["externalIp", ({ externalIp }) => externalIp === null || (isText(externalIp) && !externalIp.includes("%") && isIP(externalIp) !== 0)],
-  ["externalPort", ({ externalPort }) => Number.isInteger(externalPort) && externalPort >= 1 && externalPort <= 65535],
-  ["protocol", ({ protocol }) => protocol === "TCP" || protocol === "UDP"]
-];
 
 /**
  * The two closes a proxy sends for its own stop, as `[code, reason]`: SIGINT
@@ -137,8 +114,11 @@ export function createTunnelDropLog(proxyId) {
  *   Every proxy with an open tunnel connection now.
  * @property {(options?: { signal?: AbortSignal }) => Promise<void>} waitForFirstConnection
  *   Resolve when a proxy tunnel is connected, or reject when the caller aborts.
- * @property {(proxyId: string) => void} askToMove
- *   Ask a proxy to open a connection to the server instance that replaces this one.
+ * @property {() => void} leave
+ *   Say to every proxy, also to one that registers later, that this server
+ *   process hands over: each opens a tunnel to the one that replaces it.
+ * @property {() => void} stay
+ *   Say to every proxy that this server process serves.
  * @property {(code: number, reason: string) => void} closeAll
  *   Close every tunnel connection.
  * @property {(handler: (proxyId: string, connected: boolean) => void) => void} setConnectionHandler
@@ -155,15 +135,16 @@ export function createTunnelDropLog(proxyId) {
  *   Wire up the callback that receives WebRTC signals from proxies.
  *   Called once during server bootstrap.
  * @property {(handler: (proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => void) => void} setEndpointHandler
- *   Wire up the callback that receives `proxy-endpoint` reports (the UPnP-mapped
- *   external endpoint). Called once during server bootstrap.
+ *   Wire up the callback told each address a proxy writes into its store (the
+ *   UPnP-mapped external endpoint) that can be used. Called once during server
+ *   bootstrap.
  * @property {(proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => () => boolean} endpointWatch
- *   Returns a function that says whether the proxy's connection of this moment
- *   is still its current one and `endpoint` still the last address it reported.
- *   An address counts as the last one until the connection reports another.
+ *   Returns a function that says whether the proxy is connected, its store is
+ *   still the one of this moment and `endpoint` still the last address accepted
+ *   from it. While the store has none, any address counts as the last one.
  * @property {(proxyId: string) => ProxyState | null} stateOf
- *   What a connected proxy last said about itself (`proxy-state`), with the
- *   tunnel round trip last measured; `null` before it has said anything.
+ *   What a proxy says about itself now (the fact `state` of its store), with
+ *   the tunnel round trip last measured; `null` before it has said anything.
  * @property {(proxyId: string, mediaInfo: object, timeoutMs?: number) => Promise<{ offer: { copy: number[], transcode: number[] } | null, rttMs: number }>} requestCanServe
  *   Ask a proxy whether it could sustain a file it is only told about. Rejects
  *   when the time runs out or the connection it was asked on closes.
@@ -180,13 +161,12 @@ export function createTunnelDropLog(proxyId) {
  */
 
 /**
- * What a proxy said about itself (`proxy-state`).
+ * What a proxy says about itself.
  *
  * @typedef {Object} ProxyState
  * @property {{ cpuLoad?: number, memFree?: number, encodeSpeedX?: number | null, encodeOccupiedCostSec?: number,
  *   takesBodyBytes?: number, takesValues?: number }} metrics - `takes*`: the longest body and the most values it takes now.
  * @property {{ infoHash: string, progress: number | null, bytes: number, wholeFiles?: number[] }[]} holds - The films it holds.
- * @property {number} receivedAt - When it said it.
  * @property {number | null} rttMs - The tunnel round trip last measured.
  */
 
@@ -194,7 +174,8 @@ export function createTunnelDropLog(proxyId) {
  * Create the server-side WebSocket tunnel manager.
  *
  * Maintains one persistent WebSocket connection per proxy client, which
- * carries WebRTC signalling, can-serve questions and the proxy's state.
+ * carries the stores of the proxy and this server (`proxy-stores.js`), WebRTC
+ * signalling and can-serve questions.
  *
  * @returns {ProxyTunnelServer}
  */
@@ -246,17 +227,6 @@ export function createProxyTunnelServer() {
     }
     return product;
   }
-  /**
-   * What each connected proxy last said about itself: its load and free
-   * memory, its room for one more encode, the largest torrent it takes, and
-   * the films it holds. The proxy
-   * sends it when it changes (proxy `transport/proxy-state.js`), so a proxy
-   * choice reads it here instead of asking every proxy and waiting
-   * (torrent-tv/meta#36). Forgotten with the proxy's connection.
-   *
-   * @type {Map<string, ProxyState>}
-   */
-  const states = new Map();
   /** The last tunnel round trip measured, per proxy. @type {Map<string, number>} */
   const roundTrips = new Map();
   /**
@@ -287,11 +257,6 @@ export function createProxyTunnelServer() {
   const followingMoves = new WeakSet();
   /** Sockets whose proxy proved its key (torrent-tv/meta#475). */
   const verifiedSockets = new WeakSet();
-  /** Sockets on which a refused address was logged. @type {WeakSet<import("ws").WebSocket>} */
-  const refusedEndpointLogged = new WeakSet();
-  /** The last address taken on each connection. @type {WeakMap<import("ws").WebSocket, object>} */
-  const reportedEndpoints = new WeakMap();
-
   const connectedProxies = () => {
     const proxies = [];
     for (const [proxyId, socket] of connections) {
@@ -341,52 +306,47 @@ export function createProxyTunnelServer() {
   let onSignalFromProxy = null;
 
   /**
-   * Called when a proxy reports its UPnP-mapped external endpoint.
+   * Called when a proxy has written an address that can be used.
    * Set from the outside (server.js) to trigger the dial-back probe.
    *
    * @type {((proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => void) | null}
    */
   let onEndpointFromProxy = null;
 
-  /**
-   * Take the address a proxy reports: only in the form of `ENDPOINT_CHECKS`,
-   * and of it only the three fields. The first one refused on a connection is
-   * logged.
-   *
-   * @param {unknown} endpoint
-   * @param {string} proxyId
-   * @param {import("ws").WebSocket} socket
-   * @returns {void}
-   */
-  function onEndpoint(endpoint, proxyId, socket) {
-    const refused = wrongField(ENDPOINT_CHECKS, endpoint);
-    if (refused === null) {
-      const { externalIp, externalPort, protocol } = endpoint;
-      const reported = { externalIp, externalPort, protocol };
-      reportedEndpoints.set(socket, reported);
-      onEndpointFromProxy?.(proxyId, reported);
-    } else if (!refusedEndpointLogged.has(socket)) {
-      refusedEndpointLogged.add(socket);
-      console.log(`[reachability] ${loggedProxyId(proxyId)}: endpoint refused (${refused})`);
-    }
-  }
+  const stores = createProxyStores({
+    createReader,
+    createWriter,
+    log: (line) => console.log(line),
+    debug: (line) => console.debug(line),
+    now: () => Date.now(),
+    onEndpoint: (proxyId, endpoint) => onEndpointFromProxy?.(proxyId, endpoint)
+  });
+
+  const isConnected = (proxyId) => connections.get(proxyId)?.readyState === 1 /* OPEN */;
 
   /**
    * Process a single message received from a proxy, already checked by the
    * contract or against `TUNNEL_MESSAGES`.
-   * Routes the message to the correct pending request by requestId,
-   * or forwards WebRTC signal / endpoint messages to their handlers.
-   * A replaced connection gives on messages until it has closed. Its answers
-   * and signals are taken, because a proxy answers on the connection a request
-   * came in on; what the proxy says of itself is taken only from its current
-   * connection (`proxy-pool`).
+   * Gives an event of a store to the stores, an answer to the pending request
+   * of its requestId, and a WebRTC signal to its handler.
+   * A replaced connection gives on messages until it has closed. Its stores,
+   * answers and signals are taken: the stores are the proxy's and not the
+   * connection's, and a proxy answers on the connection a request came in on.
+   * The round trip is that of the current connection (`proxy-pool`).
    *
    * @param {any} message
    * @param {string} proxyId - The proxy that owns this tunnel connection.
    * @param {import("ws").WebSocket} socket
+   * @param {import("./proxy-stores.js").StoreConnection} connection - The same tunnel as the stores know it.
+   * @param {ReturnType<typeof createSender>} send - Sends on this tunnel.
    * @returns {void}
    */
-  function onMessage(message, proxyId, socket) {
+  function onMessage(message, proxyId, socket, connection, send) {
+    if (message.type === "server.sync" || message.type === "proxy.sync") {
+      stores.receive(proxyId, connection, message);
+      return;
+    }
+
     const isAnswer = message.type === "signal" || message.type === "can-serve-response";
     if (!isAnswer && connections.get(proxyId) !== socket) return;
 
@@ -395,9 +355,7 @@ export function createProxyTunnelServer() {
     // with no timer of its own. A message and not a WebSocket ping frame: on
     // the field path (Cloudflare, nginx) a ping frame's pong never came back.
     if (message.type === "link.ping") {
-      if (socket.readyState === 1 /* OPEN */) {
-        socket.send(write("link.probe", source, { sentAt: Date.now() }).text);
-      }
+      send("link.probe", source, { sentAt: Date.now() });
       return;
     }
 
@@ -407,23 +365,6 @@ export function createProxyTunnelServer() {
       if (sentAt !== undefined && sentAt <= Date.now()) {
         roundTrips.set(proxyId, Date.now() - sentAt);
       }
-      return;
-    }
-
-    // What the proxy says about itself, sent when it changes.
-    if (message.type === "proxy-state") {
-      const kept = KEPT_METRICS.filter((name) => message.metrics[name] !== undefined);
-      states.set(proxyId, {
-        metrics: Object.fromEntries(kept.map((name) => [name, message.metrics[name]])),
-        holds: message.holds,
-        receivedAt: Date.now()
-      });
-      return;
-    }
-
-    // Endpoint report from proxy (UPnP-mapped external endpoint).
-    if (message.type === "proxy-endpoint") {
-      onEndpoint(message.endpoint, proxyId, socket);
       return;
     }
 
@@ -462,15 +403,15 @@ export function createProxyTunnelServer() {
       const previousSocket = connections.get(proxyId);
       const previousOpen = previousSocket && previousSocket.readyState < 2 /* CLOSING */;
       if (previousOpen && !verified && verifiedSockets.has(previousSocket)) {
-        socket.close(1008, "identity proof failed");
+        closeSocket(socket, 1008, "identity proof failed");
         return;
       }
       if (previousOpen) {
         const stateOf = (isVerified) => (isVerified ? "key proved" : "no proof");
         console.log(`[tunnel] Proxy ${loggedProxyId(proxyId)} replaced its connection (previous: ${stateOf(verifiedSockets.has(previousSocket))}, new: ${stateOf(verified)})`);
         retireOpeningSignals(previousSocket);
-        previousSocket.close(1000, "replaced");
       }
+      if (previousSocket) closeSocket(previousSocket, 1000, "replaced");
       departures.delete(proxyId);
       connections.set(proxyId, socket);
       if (verified) {
@@ -479,11 +420,18 @@ export function createProxyTunnelServer() {
       if (followsMoves) {
         followingMoves.add(socket);
       }
+      const send = createSender({
+        socket, limit: MAX_QUEUED_BYTES, name: `[tunnel] Proxy ${loggedProxyId(proxyId)}`, log: (line) => console.log(line)
+      });
+      const connection = {
+        send({ type, subject, data }) { send(type, source, data, { subject }); },
+        close(reason = "bad store") { closeSocket(socket, 1008, reason); }
+      };
       const dropLog = drops ?? createTunnelDropLog(proxyId);
       if (!drops) socket.on("close", () => dropLog.close());
       const { take } = createMessageHandling({
         name: `[tunnel] ${loggedProxyId(proxyId)}`,
-        handle: (message) => onMessage(message, proxyId, socket)
+        handle: (message) => onMessage(message, proxyId, socket, connection, send)
       });
       socket.on("message", (rawData) => {
         const result = readFromProxy(rawData, proxyId, TUNNEL_EVENTS);
@@ -495,8 +443,10 @@ export function createProxyTunnelServer() {
           take(result.legacy, TUNNEL_MESSAGES.get(result.legacy.type));
         }
       });
+      stores.registered(proxyId, connection);
       socket.on("close", (code, reason) => {
         retireOpeningSignals(socket);
+        stores.closed(proxyId, connection);
         for (const [requestId, pending] of pendingCanServeRequests) {
           if (pending.socket === socket) {
             pendingCanServeRequests.delete(requestId);
@@ -505,7 +455,6 @@ export function createProxyTunnelServer() {
         }
         if (connections.get(proxyId) === socket) {
           connections.delete(proxyId);
-          states.delete(proxyId);
           roundTrips.delete(proxyId);
           departures.set(proxyId, { code, ownStop: isProxyOwnStop(code, reason.toString()) });
           onConnectionChange?.(proxyId, false);
@@ -577,19 +526,16 @@ export function createProxyTunnelServer() {
       });
     },
 
-    askToMove(proxyId) {
-      const socket = connections.get(proxyId);
-      if (socket && socket.readyState === 1 /* OPEN */) {
-        socket.send(JSON.stringify({ type: "server-moving" }));
-      }
+    leave() {
+      stores.leave();
+    },
+
+    stay() {
+      stores.stay();
     },
 
     closeAll(code, reason) {
-      for (const socket of connections.values()) {
-        if (socket.readyState < 2 /* CLOSING */) {
-          socket.close(code, reason);
-        }
-      }
+      for (const socket of connections.values()) closeSocket(socket, code, reason);
     },
 
     setConnectionHandler(handler) {
@@ -603,8 +549,7 @@ export function createProxyTunnelServer() {
      * @returns {boolean}
      */
     isConnected(proxyId) {
-      const socket = connections.get(proxyId);
-      return socket != null && socket.readyState === 1 /* OPEN */;
+      return isConnected(proxyId);
     },
 
     /**
@@ -619,7 +564,7 @@ export function createProxyTunnelServer() {
     },
 
     /**
-     * Wire up the callback that receives `proxy-endpoint` reports.
+     * Wire up the callback told each address of a proxy that can be used.
      * Called once during server bootstrap.
      *
      * @param {(proxyId: string, endpoint: { externalIp: string | null, externalPort: number, protocol: string }) => void} handler
@@ -630,21 +575,21 @@ export function createProxyTunnelServer() {
     },
 
     endpointWatch(proxyId, endpoint) {
-      const socket = connections.get(proxyId);
-      return () => socket !== undefined && connections.get(proxyId) === socket &&
-        isDeepStrictEqual(reportedEndpoints.get(socket) ?? endpoint, endpoint);
+      const store = stores.storeOf(proxyId);
+      return () => store !== null && isConnected(proxyId) && stores.storeOf(proxyId) === store &&
+        isDeepStrictEqual(stores.acceptedEndpoint(proxyId) ?? endpoint, endpoint);
     },
 
     /**
-     * What a connected proxy last said about itself, and the tunnel round trip
-     * last measured to it. `null` while it has said nothing yet — a proxy that
-     * has just connected sends its state at once.
+     * What a proxy says about itself now, and the tunnel round trip last
+     * measured to it. `null` while its store has no state here yet: the first
+     * synchronization follows the registration at once.
      *
      * @param {string} proxyId
      * @returns {ProxyState | null}
      */
     stateOf(proxyId) {
-      const state = states.get(proxyId);
+      const state = stores.valuesOf(proxyId)?.state;
       return state ? { ...state, rttMs: roundTrips.get(proxyId) ?? null } : null;
     },
 
