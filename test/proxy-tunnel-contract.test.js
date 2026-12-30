@@ -4,17 +4,18 @@
  * and leaves one line (torrent-tv/meta#574). The tunnel route, the tunnel
  * server and the store are real, wired as `server.js` wires them; the proxy
  * socket is a fake. The messages are written from the contract's table of
- * types, not with its own `write`.
+ * types, not with its own `write`; the state comes from the proxy's store.
  */
 
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { EventEmitter } from "node:events";
 import test from "node:test";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { TunnelProxy, stateOf, tunnelSocket } from "./fixtures/tunnel-proxy.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const HOST = "webauth.courses";
@@ -24,22 +25,16 @@ const PROXY = proxySource(ID);
 const MAX_MESSAGE_BYTES = 262_144;
 /** Lines about dropped messages for one connection. */
 const MAX_DROP_LINES = 20;
-const STATE = { metrics: { cpuLoad: 0.5 }, holds: [] };
+const STATE = stateOf({ cpuLoad: 0.5 });
 
-/** A fake proxy socket: records what the server sends and how it closes. */
+/** A fake proxy socket whose close ends it at once. */
 function fakeSocket() {
-  const socket = new EventEmitter();
-  socket.readyState = 1;
-  socket.sent = [];
-  socket.closes = [];
-  socket.send = (data) => { socket.sent.push(JSON.parse(data)); };
+  const socket = tunnelSocket();
+  const { close } = socket;
   socket.close = (code, reason) => {
-    socket.closes.push({ code, reason });
-    socket.readyState = 3;
-    socket.emit("close", code, Buffer.from(reason ?? ""));
+    close(code, reason);
+    socket.ends(code, reason);
   };
-  socket.receiveText = (text) => { socket.emit("message", Buffer.from(text), false); };
-  socket.receive = (message) => socket.receiveText(JSON.stringify(message));
   return socket;
 }
 
@@ -72,11 +67,21 @@ function setup(t) {
   return { ...makeServer(), makeServer, lines, contractLines: () => warnings.filter((line) => line.startsWith("[contract]")) };
 }
 
+/** Gives this socket the stores of a proxy that has said its state. */
+async function saysItsState(socket, id = ID) {
+  const proxy = new TunnelProxy({ id });
+  proxy.write({ state: STATE });
+  proxy.joins(socket);
+  await settled();
+  return proxy;
+}
+
 /** A connected proxy that has said its state and has a measured round trip of 40 ms. */
-function measured(t) {
+async function measured(t) {
   const world = setup(t);
   const socket = world.connect();
-  socket.receive({ type: "proxy-state", ...STATE });
+  await saysItsState(socket);
+  assert.ok(world.tunnelServer.stateOf(ID), "the state in the proxy's store is on the server");
   socket.receive(eventFrom(PROXY, "link.echo", { sentAt: Date.now() - 40 }, { causationid: randomUUID() }));
   return { ...world, socket };
 }
@@ -121,10 +126,16 @@ const BAD_MESSAGES = [
     "type=courses.webauth.identity.proof reason=type path=/type"],
   ["the old keepalive", () => ({ type: "ping" }), "type=ping reason=type path=/type"],
   ["the old echo", () => ({ type: "rtt-echo", sentAt: Date.now() - 7 }), "type=rtt-echo reason=type path=/type"],
-  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "proxy-state", { metrics: { cpuLoad: 0.9 }, holds: [] }),
-    "type=courses.webauth.proxy-state reason=type path=/type"],
-  ["a kind still in today's form with a specversion", () => ({ specversion: "1.0", type: "proxy-state", metrics: { cpuLoad: 0.9 }, holds: [] }),
-    "type=proxy-state reason=type path=/type"],
+  ["the old state", () => ({ type: "proxy-state", metrics: { cpuLoad: 0.9 }, holds: [] }), "type=proxy-state reason=type path=/type"],
+  ["the old address", () => ({ type: "proxy-endpoint", endpoint: { externalIp: null, externalPort: 9090, protocol: "TCP" } }),
+    "type=proxy-endpoint reason=type path=/type"],
+  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "can-serve-response", { requestId: "r", offer: null }),
+    "type=courses.webauth.can-serve-response reason=type path=/type"],
+  ["a kind still in today's form with a specversion", () => ({ specversion: "1.0", type: "can-serve-response", requestId: "r", offer: null }),
+    "type=can-serve-response reason=type path=/type"],
+  ["a proxy.sync of another proxy", () => eventFrom("/proxies/legacy-2", "proxy.sync", ["~a", 2, [0, 1]], { subject: randomUUID() }),
+    "type=proxy.sync reason=source path=/source"],
+  ["a proxy.sync of no store", () => eventFrom(PROXY, "proxy.sync", ["~a", 2, [0, 1]]), "type=proxy.sync reason=schema path=/subject"],
   ["a link.ping of another proxy", () => eventFrom("/proxies/legacy-2", "link.ping", {}), "type=link.ping reason=source path=/source"],
   ["a link.echo of another proxy", () => echo({ sentAt: Date.now() - 7 }, {}, "/proxies/legacy-2"), "type=link.echo reason=source path=/source"],
   ["a link.echo of a viewer with the proxy's id", () => echo({ sentAt: Date.now() - 7 }, {}, `/viewers/${ID}`), "type=link.echo reason=source path=/source"],
@@ -137,8 +148,8 @@ const BAD_MESSAGES = [
 ];
 
 for (const [name, make, refusal] of BAD_MESSAGES) {
-  test(`${name} on a tunnel leaves one line and changes nothing, and the next message is handled`, BOUND, (t) => {
-    const { tunnelServer, signals, endpoints, socket, lines, contractLines } = measured(t);
+  test(`${name} on a tunnel leaves one line and changes nothing, and the next message is handled`, { ...BOUND }, async (t) => {
+    const { tunnelServer, signals, endpoints, socket, lines, contractLines } = await measured(t);
     const before = tunnelServer.stateOf(ID);
     const sentBefore = socket.sent.length;
     const linesBefore = lines.length;
@@ -161,49 +172,45 @@ test("a link.ping is answered by one link.probe of the server with the time it w
   const { connect } = setup(t);
   const socket = connect();
   socket.receive(eventFrom(PROXY, "link.ping", {}));
-  assert.equal(socket.sent.length, 1);
-  assertServerEvent(socket.sent[0], "link.probe");
-  assert.deepEqual(socket.sent[0].data, { sentAt: 1_000_000 });
+  const probes = eventsOf(socket.sent, "link.probe");
+  assert.equal(probes.length, 1);
+  assertServerEvent(probes[0], "link.probe");
+  assert.deepEqual(probes[0].data, { sentAt: 1_000_000 });
 });
 
-test("a link.echo sets the round trip, and one without sentAt keeps it and leaves no line", BOUND, (t) => {
-  const { tunnelServer, socket, contractLines } = measured(t);
+test("a link.echo sets the round trip, and one without sentAt keeps it and leaves no line", { ...BOUND }, async (t) => {
+  const { tunnelServer, socket, contractLines } = await measured(t);
   assert.equal(tunnelServer.stateOf(ID).rttMs, 40);
   socket.receive(echo({}));
   assert.equal(tunnelServer.stateOf(ID).rttMs, 40);
   assert.deepEqual(contractLines(), []);
 });
 
-test("a link.echo of a time to come is not measured", BOUND, (t) => {
-  const { tunnelServer, socket } = measured(t);
+test("a link.echo of a time to come is not measured", { ...BOUND }, async (t) => {
+  const { tunnelServer, socket } = await measured(t);
   socket.receive(echo({ sentAt: Date.now() + 1 }));
   assert.equal(tunnelServer.stateOf(ID).rttMs, 40);
 });
 
-test("a link.echo on a connection that was replaced does not change the round trip of the one in its place", BOUND, (t) => {
-  const { tunnelServer, connect, socket: replaced } = measured(t);
+test("a link.echo on a connection that was replaced does not change the round trip of the one in its place", { ...BOUND }, async (t) => {
+  const { tunnelServer, connect, socket: replaced } = await measured(t);
   const socket = connect();
-  socket.receive({ type: "proxy-state", ...STATE });
+  await saysItsState(socket);
   socket.receive(echo({ sentAt: Date.now() - 25 }));
   replaced.receive(echo({ sentAt: Date.now() - 7 }));
   assert.equal(tunnelServer.stateOf(ID).rttMs, 25);
 });
 
 test("the kinds still in today's form are handled in it without a line", BOUND, async (t) => {
-  const { tunnelServer, signals, endpoints, connect, contractLines } = setup(t);
+  const { tunnelServer, signals, connect, contractLines } = setup(t);
   const socket = connect();
   const signal = { type: "answer", sdp: "v=0" };
-  const endpoint = { externalIp: "203.0.113.5", externalPort: 9090, protocol: "TCP" };
   socket.receive({ type: "signal", sessionId: "s1", signal });
-  socket.receive({ type: "proxy-endpoint", endpoint });
-  socket.receive({ type: "proxy-state", ...STATE });
   const answer = tunnelServer.requestCanServe(ID, {});
   const offer = { copy: [720], transcode: [] };
-  socket.receive({ type: "can-serve-response", requestId: socket.sent.at(-1).requestId, offer });
+  socket.receive({ type: "can-serve-response", requestId: socket.sent.find(({ type }) => type === "can-serve-request").requestId, offer });
   assert.deepEqual((await answer).offer, offer);
   assert.deepEqual(signals, [{ sessionId: "s1", signal }]);
-  assert.deepEqual(endpoints, [{ proxyId: ID, endpoint }]);
-  assert.deepEqual(tunnelServer.stateOf(ID).metrics, STATE.metrics);
   assert.deepEqual(contractLines(), []);
 });
 
@@ -314,16 +321,34 @@ test("the kinds still in today's form are discarded without a line before the pr
   const { tunnelServer, signals, endpoints, connect, contractLines } = setup(t);
   const identity = makeIdentity();
   const socket = connect(identity.id);
-  socket.receive({ type: "proxy-state", ...STATE });
   socket.receive({ type: "signal", sessionId: "s1", signal: { type: "answer", sdp: "v=0" } });
-  socket.receive({ type: "proxy-endpoint", endpoint: { externalIp: null, externalPort: 9090, protocol: "TCP" } });
   socket.receive({ type: "can-serve-response", requestId: "r1", offer: null });
   assert.deepEqual(contractLines(), []);
   assert.equal(tunnelServer.isConnected(identity.id), false);
   socket.receive(identity.proofFor(socket));
   assert.equal(tunnelServer.isConnected(identity.id), true);
-  assert.equal(tunnelServer.stateOf(identity.id), null);
   assert.deepEqual([signals, endpoints, socket.closes], [[], [], []]);
+});
+
+test("a proxy.sync before the proof is dropped with one line and nothing of it is kept, and the proof registers the proxy", BOUND, async (t) => {
+  const { tunnelServer, connect, contractLines } = setup(t);
+  const identity = makeIdentity();
+  const socket = connect(identity.id);
+  const proxy = new TunnelProxy({ id: identity.id });
+  // It writes its store without waiting for the server's, as no proxy does.
+  const connection = proxy.opened((text) => { socket.receiveText(text); }, () => {});
+  proxy.attaches(connection);
+  proxy.write({ state: STATE });
+  await settled();
+  const sent = contractLines();
+  assert.ok(sent.length > 0);
+  for (const line of sent) assert.equal(line, `[contract] dropped type=courses.webauth.proxy.sync reason=type path=/type from="${identity.id}"`);
+  proxy.closed(connection);
+  assert.deepEqual([tunnelServer.isConnected(identity.id), socket.closes], [false, []]);
+  socket.receive(identity.proofFor(socket));
+  await settled();
+  assert.equal(tunnelServer.isConnected(identity.id), true);
+  assert.equal(tunnelServer.stateOf(identity.id), null);
 });
 
 const without = (event, field) => ({ ...event, data: Object.fromEntries(Object.entries(event.data).filter(([name]) => name !== field)) });

@@ -132,7 +132,7 @@ tunnelServer.setSignalHandler((sessionId, signal) => {
   signalHub.forwardToBrowser(sessionId, signal);
 });
 
-// Dial-back reachability probe: when a proxy reports its UPnP-mapped endpoint,
+// Dial-back reachability probe: when a proxy writes its UPnP-mapped endpoint,
 // connect to it from the droplet to verify it is reachable from the internet.
 const reachabilityProber = createReachabilityProber({ clientsStore, tunnelServer });
 tunnelServer.setEndpointHandler((proxyId, endpoint) => {

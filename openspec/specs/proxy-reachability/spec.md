@@ -8,38 +8,38 @@ TBD - created by archiving change proxy-endpoint-check. Update Purpose after arc
 
 ### Requirement: The address a proxy reports is checked before any use
 
-The address a proxy reports SHALL be checked before any use. It SHALL be taken only as an object with `externalIp` null or a
-text without a zone (`%`) that `node:net` `isIP` accepts, `externalPort` an integer from 1 to 65535, and `protocol` `"TCP"` or
-`"UDP"`; only these three fields SHALL be kept. Anything else SHALL be dropped whole: nothing is stored, no connection is made, an address stored
-before stays, and the tunnel stays open. The first one dropped on a connection SHALL write one line
-`[reachability] <proxy id>: endpoint refused (<field>)` with the id through `JSON.stringify` and without the received value;
-later ones on that connection SHALL write nothing. `<field>` is `externalIp`, `externalPort` or `protocol`, the one that is
-missing or not accepted, and `endpoint` when the message holds no object (an array is not one).
+The fact `endpoint` of a proxy SHALL be checked before any use: its form by the contract, and `externalIp`, when it is not null, as a text without a zone (`%`) that `node:net` `isIP` accepts. One that `isIP` refuses SHALL be dropped whole:
+nothing is stored, no connection is made, an address stored before and the tunnel stay, and one line `[reachability] <proxy id>: endpoint refused (externalIp)` is written, with the id through `JSON.stringify` and without the value.
 
 #### Scenario: A valid address (AC-2.5)
-- **WHEN** a proxy reports an object with a valid `externalIp`, `externalPort` and `protocol`, and other fields beside them
-- **THEN** the three fields are stored and the others are not
+- **WHEN** a proxy writes `endpoint` with a valid `externalIp`, `externalPort` and `protocol`
+- **THEN** the three fields are stored
 
 #### Scenario: No external IP known (AC-2.5)
 - **WHEN** a proxy reports `externalIp: null` with a valid port and protocol
 - **THEN** the address is stored, its reachability is unknown and no connection is made
 
 #### Scenario: Not an object (AC-2.5)
-- **WHEN** a proxy reports a text, a number, an array, null or nothing as the address
-- **THEN** nothing is stored, no connection is made, and the line names `endpoint`
+- **WHEN** a proxy writes a text, a number or an array as `endpoint`
+- **THEN** nothing is stored, no connection is made, and its store is refused (`proxy-stores`)
 
 #### Scenario: An `externalIp` that is not accepted (AC-2.5)
-- **WHEN** `externalIp` is missing, neither null nor a text, or a text that `isIP` does not accept (a host name, an address
-  with a port, a path or brackets, a short or decimal form), or an IPv6 address with a zone (`fe80::1%en0`), of any length
+- **WHEN** `externalIp` is a text that `isIP` does not accept (a host name, an address
+  with a port, a path or brackets, a short or decimal form), or an IPv6 address with a zone (`fe80::1%en0`), of at most the
+  contract's 45 characters
 - **THEN** nothing is stored, no connection is made, and the line names `externalIp`
+
+#### Scenario: An `externalIp` longer than the contract takes (AC-2.5)
+- **WHEN** `externalIp` is a text of more than 45 characters
+- **THEN** nothing is stored, no connection is made, its store is refused, and the tunnel is closed with 1008
 
 #### Scenario: An `externalPort` that is not accepted (AC-2.5)
 - **WHEN** `externalPort` is missing, not a number, not an integer, below 1 or above 65535
-- **THEN** nothing is stored, no connection is made, and the line names `externalPort`; 1 and 65535 are taken
+- **THEN** nothing is stored, no connection is made, and its store is refused; 1 and 65535 are taken
 
 #### Scenario: A `protocol` that is not accepted (AC-2.5)
 - **WHEN** `protocol` is missing or anything but `"TCP"` or `"UDP"`, lower case included
-- **THEN** nothing is stored, no connection is made, and the line names `protocol`
+- **THEN** nothing is stored, no connection is made, and its store is refused
 
 #### Scenario: An address stored before (AC-2.5)
 - **GIVEN** a proxy with a stored address
@@ -47,8 +47,8 @@ missing or not accepted, and `endpoint` when the message holds no object (an arr
 - **THEN** the stored address and its result stay as they were, the tunnel stays open, and the next valid address is taken
 
 #### Scenario: Several dropped on one connection (AC-2.5)
-- **WHEN** a proxy reports several addresses that are dropped, a valid one between them
-- **THEN** only the first writes a line; the first one dropped on another connection, of this proxy or another, writes its own
+- **WHEN** a proxy writes several texts that are no address, a valid one between them
+- **THEN** only the first writes a line; after a renewal of the tunnel the next one that is refused writes one
 
 #### Scenario: The line is one line (AC-2.5)
 - **GIVEN** a proxy id holding a line break and quotes
@@ -111,18 +111,17 @@ every connection and checking the other proxies. The line starts with `[reachabi
 
 ### Requirement: Only the result of a current check is stored
 
-The result of an address check SHALL be stored only while the connection it was started for is still the proxy's current one and
-the address is still the last one the proxy reported; otherwise the result SHALL be dropped and what is stored SHALL stay as it
-was. A reported address that is refused is not one the proxy reported. The periodic round follows the same rule: its check is
-started for the connection that is current then, and an address stored from an earlier connection counts as the last one reported
-until the proxy reports another.
+The result of an address check SHALL be stored only while the proxy is connected, its store is the one of the check's beginning, and the last address accepted from that store is the checked one or there is none; otherwise it
+SHALL be dropped and what is stored SHALL stay. A refused address SHALL NOT replace the last accepted one.
 
 #### Scenario: The proxy connected again during a check (AC-2.6)
-- **WHEN** a check ends after a newer connection of the proxy registered, whatever its result, also when the newer connection reported the same address
-- **THEN** its result is not stored
+- **WHEN** a check ends after a newer connection of the same proxy process registered
+- **THEN** its result is stored, because the address did not change (AC 5.2)
+- **WHEN** the newer connection is of a proxy that restarted
+- **THEN** its result is not stored, and the address of the new store is checked
 
 #### Scenario: The proxy left during a check (AC-2.6)
-- **WHEN** a check ends after the connection it was started for has closed
+- **WHEN** a check ends after the last connection of the proxy has closed
 - **THEN** its result is not stored
 
 #### Scenario: Another address during a check (AC-2.6)
@@ -134,7 +133,7 @@ until the proxy reports another.
 - **THEN** the result of the valid one is stored
 
 #### Scenario: The periodic round (AC-2.6)
-- **WHEN** the proxy connects again or reports another address during a check of the round, or the round starts while another
+- **WHEN** the proxy restarts or writes another address during a check of the round, or the round starts while another
   address is being checked
 - **THEN** the result of the round for the stored address is not stored
 

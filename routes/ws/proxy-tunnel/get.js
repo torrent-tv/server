@@ -3,6 +3,7 @@ import { loggedProxyId } from "../../../utils/proxy-id.js";
 import { isTokenValid } from "../../../utils/token.js";
 import { isKeyId, makeNonce, proofFailure } from "../../../services/proxy-identity-proof.js";
 import { createTunnelDropLog, readFromProxy } from "../../../services/proxy-tunnel-server.js";
+import { closeSocket } from "../../../services/store-socket.js";
 
 /** How long a `k1-` proxy has to answer the challenge (owner's figure, torrent-tv/meta#475 "How" 2). */
 const IDENTITY_PROOF_TIMEOUT_MS = 10_000;
@@ -70,13 +71,13 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   const clientToken = headerOf(req, "x-proxy-token");
 
   if (!isTokenValid(serverToken, clientToken)) {
-    socket.close(1008, "Unauthorized");
+    closeSocket(socket, 1008, "Unauthorized");
     return;
   }
 
   const trimmedProxyId = headerOf(req, "x-proxy-id").trim();
   if (trimmedProxyId.length === 0) {
-    socket.close(1008, "x-proxy-id header required");
+    closeSocket(socket, 1008, "x-proxy-id header required");
     return;
   }
 
@@ -101,10 +102,9 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
   }
 
   // A `k1-` id is registered only after a valid proof of its key. Until then
-  // nothing is stored and nothing is relayed: messages other than the proof
-  // are discarded here and never reach the tunnel server. The kinds without
-  // `specversion` go without a line: a proxy sends its state as soon as the
-  // connection opens.
+  // nothing is stored, nothing is relayed and no store of this server is on the
+  // tunnel: messages other than the proof are discarded here and never reach
+  // the tunnel server. The kinds without `specversion` go without a line.
   const nonce = makeNonce();
   const judged = judgePublicHost(publicHost);
   const host = judged.state === "host" ? judged.host : "";
@@ -129,7 +129,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     });
     if (failure !== null) {
       console.warn(`[tunnel] Identity proof failed for ${loggedProxyId(trimmedProxyId)}: ${failure}, ${expected}`);
-      socket.close(1008, "identity proof failed");
+      closeSocket(socket, 1008, "identity proof failed");
       return;
     }
     register(true);
@@ -140,7 +140,7 @@ export function handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, s
     timer = null;
     console.warn(`[tunnel] No identity proof from ${loggedProxyId(trimmedProxyId)} within ${IDENTITY_PROOF_TIMEOUT_MS} ms, ${expected}`);
     socket.off("message", onProofMessage);
-    if (socket.readyState < 2 /* CLOSING */) socket.close(1008, "identity proof required");
+    closeSocket(socket, 1008, "identity proof required");
   }, IDENTITY_PROOF_TIMEOUT_MS);
   socket.send(write("identity.challenge", tunnelServer.source, { nonce }).text);
 }

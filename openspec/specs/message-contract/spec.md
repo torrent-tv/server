@@ -28,8 +28,8 @@ proof together, and one peer connection of the page SHALL write at most 20 such 
 - **THEN** the `signal` has the one line of `websocket-messages`, and each broken text a `[contract]` line
 
 #### Scenario: Before the proof
-- **WHEN** a `k1-` proxy sends `proxy-state` before its `identity.proof`
-- **THEN** it is discarded without a line, whatever its fields hold, and the proof registers the proxy
+- **WHEN** a `k1-` proxy sends a `proxy.sync` before its `identity.proof`
+- **THEN** it is dropped with one line and nothing is kept, and the proof registers the proxy
 
 #### Scenario: Dropped messages before and after the proof
 - **WHEN** a `k1-` proxy sends 15 bad messages, its valid proof, 15 more bad messages, and closes

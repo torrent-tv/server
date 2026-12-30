@@ -43,16 +43,24 @@ test("a starting instance decides from what its peer says", () => {
 
 /**
  * The parts of the tunnel server and the signal hub a role uses, with proxies
- * that are plain records. A proxy that follows moves "moves" when asked: it
- * connects to `whereMovesGo`, as nginx would send it there.
+ * that are plain records. A proxy that follows moves "moves" when the server
+ * says that it leaves: it connects to `whereMovesGo`, as nginx would send it there.
+ * `said` holds what the role told every proxy, in order.
  */
 function fakeServer() {
   const proxies = new Map();
   let handler = () => {};
   let whereMovesGo = null;
+  const said = [];
   const tunnelServer = {
     connectedProxies: () => [...proxies.values()].map(({ proxyId, followsMoves }) => ({ proxyId, followsMoves })),
-    askToMove: (proxyId) => { queueMicrotask(() => whereMovesGo?.connect(proxyId, true)); },
+    leave: () => {
+      said.push("leaving");
+      for (const { proxyId, followsMoves } of proxies.values()) {
+        if (followsMoves) queueMicrotask(() => whereMovesGo?.connect(proxyId, true));
+      }
+    },
+    stay: () => { said.push("staying"); },
     closeAll: () => {
       for (const proxyId of [...proxies.keys()]) {
         proxies.delete(proxyId);
@@ -71,6 +79,7 @@ function fakeServer() {
     signalHub,
     browsers,
     proxies,
+    said,
     connect(proxyId, followsMoves) {
       proxies.set(proxyId, { proxyId, followsMoves });
       handler(proxyId, true);
@@ -163,10 +172,10 @@ test("a proxy that leaves during the handover is not waited for", async (t) => {
 
   const fresh = fakeServer();
   // Only "stays" arrives; "goes" disconnects from the old instance instead.
-  old.tunnelServer.askToMove = (proxyId) => {
+  old.tunnelServer.leave = () => {
     queueMicrotask(() => {
-      if (proxyId === "stays") fresh.connect(proxyId, true);
-      else old.disconnect(proxyId);
+      fresh.connect("stays", true);
+      old.disconnect("goes");
     });
   };
   const newRole = createInstanceRole({
@@ -191,7 +200,6 @@ test("the old instance serves again when the new one goes away mid-handover", as
   await oldRole.start();
   // A proxy that never arrives keeps the handover open.
   old.connect("slow", true);
-  old.tunnelServer.askToMove = () => {};
   const listening = await listenFor(oldRole);
   t.after(() => listening.close());
 
@@ -208,6 +216,33 @@ test("the old instance serves again when the new one goes away mid-handover", as
   await waitFor(() => oldRole.describe().state === InstanceState.SERVING, "the old instance serving again");
   assert.equal(oldRole.acceptsTunnels(), true);
   assert.deepEqual(events, ["serves", "serves"]);
+});
+
+test("every proxy is told once that the server leaves, that it stays when the new instance goes away, and that it leaves again", { timeout: 5_000 }, async (t) => {
+  const { server, connect, state } = await servingInstance(t, ["proxy-1", "proxy-2"]);
+  server.said.length = 0;
+  const first = connect();
+  first.receive(TAKE_OVER);
+  assert.deepEqual(server.said, ["leaving"]);
+  first.emit("close");
+  await turn();
+  assert.equal(state(), InstanceState.SERVING);
+  assert.deepEqual(server.said, ["leaving", "staying"]);
+  connect().receive(TAKE_OVER);
+  assert.equal(state(), InstanceState.HANDING_OVER);
+  assert.deepEqual(server.said, ["leaving", "staying", "leaving"]);
+});
+
+test("a proxy that registers for the first time during the handover is not waited for", { timeout: 5_000 }, async (t) => {
+  const { server, connect } = await servingInstance(t, ["proxy-1"]);
+  server.said.length = 0;
+  const peer = connect();
+  peer.receive(TAKE_OVER);
+  server.connect("proxy-2", true);
+  peer.receive({ type: "arrived", proxyId: "proxy-1" });
+  await turn();
+  assert.deepEqual(server.said, ["leaving"]);
+  assert.deepEqual(peer.sent, [{ type: "serve" }]);
 });
 
 test("an older instance starting beside a newer one stands by", async (t) => {
@@ -278,7 +313,7 @@ async function servingInstance(t, followers = []) {
     return socket;
   };
   lines.length = 0;
-  return { role, lines, connect, state: () => role.describe().state };
+  return { role, server, lines, connect, state: () => role.describe().state };
 }
 
 /** An instance that starts in slot b, connected to its peer. */

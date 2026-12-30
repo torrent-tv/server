@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import test, { mock } from "node:test";
 import Fastify from "fastify";
@@ -406,13 +406,14 @@ for (const [label, mutate] of [
   });
 }
 
-test("a proxy-state sent before the proof is neither stored nor relayed and the connection stays open, and a valid proof after it registers the proxy", BOUND, async (t) => {
+test("an event of a store sent before the proof is neither stored nor answered and the connection stays open, and a valid proof after it registers the proxy", BOUND, async (t) => {
   const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
   const nonce = nonceOf(socket);
-  socket.receive({ type: "proxy-state", metrics: { cpuLoad: 0.5 }, holds: [] });
+  socket.receive(eventFrom(proxySource(identity.id), "proxy.sync", ["~a", 2, [0, 1]], { subject: randomUUID() }));
   assert.deepEqual(socket.closes, []);
+  assert.equal(socket.sent.length, 1, "the challenge");
   assert.equal(socket.readyState, 1);
   assert.equal(tunnelServer.stateOf(identity.id), null);
   assert.deepEqual(await listed(), []);
@@ -495,7 +496,7 @@ test("registerConnection keeps a verified connection and closes an unverified ne
   // The refused newcomer closing does not take the verified connection's place away.
   assert.deepEqual(tunnelServer.connectedProxies(), [{ proxyId: "k1-abc", followsMoves: false }]);
   tunnelServer.sendSignal("k1-abc", "s1", { type: "offer", sdp: "v=0" });
-  assert.equal(first.sent.length, 1);
+  assert.equal(first.sent.filter((message) => message.type === "signal").length, 1);
   assert.equal(second.sent.length, 0);
 });
 

@@ -12,6 +12,7 @@ import { WebSocket } from "ws";
 import { chooseProxy } from "../services/proxy-choice.js";
 import { eventFrom, isEvent, proxySource } from "./fixtures/contract-events.js";
 import { startServerProcess } from "./fixtures/server-process.js";
+import { TunnelProxy, stateOf } from "./fixtures/tunnel-proxy.js";
 
 const FILM = "84acab5f03b1477337d989d05578c84519585af7";
 
@@ -114,11 +115,9 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
   socket = new WebSocket(`ws://127.0.0.1:${port}/ws/proxy-tunnel`, {
     headers: { "x-proxy-id": "proxy-1", "x-proxy-base-url": "http://192.168.1.7:9090" }
   });
-  socket.on("open", () => socket.send(JSON.stringify({
-    type: "proxy-state",
-    metrics: { cpuLoad: 0.25, memFree: 0.6, encodeSpeedX: 3 },
-    holds: [{ infoHash: FILM, progress: 0.4, bytes: 1, wholeFiles: [] }]
-  })));
+  const teller = new TunnelProxy();
+  teller.write({ state: stateOf({ cpuLoad: 0.25, memFree: 0.6, encodeSpeedX: 3, holds: [{ infoHash: FILM, progress: 0.4, bytes: 1, wholeFiles: [] }] }) });
+  teller.uses(socket);
   const resumedChoice = await waitingChoice;
   assert.equal(resumedChoice.chosen.id, "proxy-1");
   assert.equal(resumedChoice.move, false, "a page with no proxy in hand has none to leave");
@@ -127,7 +126,7 @@ test("what a proxy says over its tunnel decides the choice, and what it holds st
     new Promise((_, reject) => setTimeout(() => reject(new Error("selection waited despite an unsuitable connected pool")), 1000))
   ]);
   assert.equal(restrictedChoice.chosen, null);
-  await waitFor(async () => (await choose({ infoHash: FILM, current: "another" })).move === true, "the proxy's state reaching the choice");
+  await waitFor(async () => (await choose({ infoHash: FILM, current: "another" })).move === true, "the proxy's state reaching the choice", 5_000);
 
   const answer = await choose({ infoHash: FILM });
   assert.equal(answer.chosen.id, "proxy-1");

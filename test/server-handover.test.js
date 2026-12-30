@@ -2,7 +2,7 @@
  * @file Two real server processes hand over a proxy at a release.
  *
  * The slot that serves holds a proxy's tunnel. A new version starts in the
- * other slot, the proxy is asked to move and reaches the new process — here
+ * other slot, the proxy reads in the server's store that it leaves and reaches the new process — here
  * directly, where nginx would send it after the old one refused it — and the
  * new process lists it, with no display name even though the connection
  * carried one, without the separate registration request. The old one then
@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { WebSocket } from "ws";
 import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
+import { TunnelProxy } from "./fixtures/tunnel-proxy.js";
 
 
 // The limit only turns a hang into a failure: two server processes started on a
@@ -60,15 +61,11 @@ function fakeProxy(firstPort, moveToPort) {
         "x-proxy-follows-moves": "1"
       }
     });
-    socket.on("message", async (data) => {
-      const message = JSON.parse(String(data));
-      if (message.type === "health-request") {
-        socket.send(JSON.stringify({ type: "health-response", requestId: message.requestId, metrics: {}, holds: [] }));
-      }
-      if (message.type === "server-moving") {
-        open(await moveToPort);
-      }
-    });
+    // One pair of stores for each server, as a proxy has it.
+    const proxy = new TunnelProxy({ onChange: async (facts) => {
+      if (facts.includes("leaving") && proxy.facts.leaving) open(await moveToPort);
+    } });
+    proxy.uses(socket);
     sockets.push(socket);
   };
   open(firstPort);
@@ -106,7 +103,7 @@ test("a new slot takes the proxy over and the old one refuses what it no longer 
   await waitFor(async () => {
     if ((b.child.exitCode ?? b.child.signalCode) !== null) throw new Error(`slot b ended before it served\n${b.output()}`);
     return (await instanceOf(portB))?.state === "serving";
-  }, `slot b serving\n${b.output()}\n${a.output()}`);
+  }, `slot b serving\n${b.output()}\n${a.output()}`, 30_000);
 
   const listed = await (await fetch(`http://127.0.0.1:${portB}/api/proxy-clients/health`)).json();
   const text = JSON.stringify(listed);

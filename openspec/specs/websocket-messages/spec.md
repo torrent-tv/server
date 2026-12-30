@@ -11,7 +11,7 @@ TBD - created by archiving change proxy-endpoint-check. Update Purpose after arc
 Whatever message a WebSocket of the server receives (the proxy tunnel and the page's signalling socket), the server SHALL go
 on serving every other connection, and no message SHALL act on another connection's state by a wrong type. A text that is no
 JSON object with a text `type` SHALL be dropped. On the tunnel `message-contract` states how a text is read, how an event (`link.*`,
-`identity.*`) is checked, and the lines about a text that is unreadable, of an unknown type or an event that is not accepted; what
+`identity.*`, the stores) is checked, and the lines about a text that is unreadable, of an unknown type or an event that is not accepted; what
 follows about lines holds there only for the kinds without `specversion`. Each field a handler uses SHALL be checked for its type before its use; a message with a wrong one SHALL be dropped whole. If a
 handler fails for any other reason, the failure SHALL be logged and the message dropped. The first dropped message of a
 connection SHALL write one line, with the id through `JSON.stringify`, the type cut to 64 characters, and without the received
@@ -24,11 +24,6 @@ is accepted absent but not null, unless null is named:
 |---|---|---|---|
 | tunnel | `link.ping` | none | `message-contract`, with its own lines and their own count |
 | tunnel | `link.echo` | `sentAt` | number, or absent, by `message-contract`, with its own lines and their own count; one in the future or absent is ignored without a line |
-| tunnel | `proxy-state` | `metrics` | object |
-| tunnel | `proxy-state` | `metrics.cpuLoad`, `metrics.memFree`, `metrics.encodeOccupiedCostSec` | number, or absent |
-| tunnel | `proxy-state` | `metrics.encodeSpeedX` | number, null, or absent |
-| tunnel | `proxy-state` | `holds` | array of objects |
-| tunnel | `proxy-state` | `holds.infoHash`, of each entry | text |
 | tunnel | `can-serve-response` | `requestId` | text; one nobody waits for is ignored without a line |
 | tunnel | `can-serve-response` | `offer` | object, null, or absent |
 | tunnel | `can-serve-response` | `offer.copy`, `offer.transcode` | array of numbers |
@@ -38,16 +33,14 @@ is accepted absent but not null, unless null is named:
 | tunnel | `signal` | `signal.sdp` | text; absent only when `signal.type` is not `answer` |
 | tunnel | `signal` | `signal.candidate` | text; absent only when `signal.type` is not `candidate` |
 | tunnel | `signal` | `signal.mid`, `signal.connectionId` | text, or absent |
-| tunnel | `proxy-endpoint` | `endpoint` | `proxy-reachability`, with its own line and its own count |
 | page | `offer`, `candidate` | `proxyId` | text that is not empty |
 | page | `offer` | `sdp` | text |
 | page | `candidate` | `candidate` | text |
 | page | `candidate` | `mid` | text, or absent |
 | page | `offer`, `candidate` | `connectionId` | text, or absent |
 
-A message of any other type SHALL be dropped. Of `metrics` only the four fields above and the two of "The largest
-torrent a proxy takes is checked and kept" SHALL be kept, and of `offer` only `copy`
-and `transcode`, so that nothing else a proxy sends is in an answer to a page.
+A message of any other type SHALL be dropped. Of `offer` only `copy`
+and `transcode` SHALL be kept, so that nothing else a proxy sends is in an answer to a page.
 
 The line is `[tunnel] <proxy id>: message dropped (<reason>)` or `[signal] session <id8>: message dropped (<reason>)`, `<id8>`
 the first 8 characters of the session id. `<reason>` is `no type`, `<type>: unknown type` or `<type>: <field>`, `<type>`
@@ -73,9 +66,8 @@ without a line; every other text but its proof is dropped as `message-contract` 
 - **THEN** the message is dropped as one of a wrong type
 
 #### Scenario: What a proxy says about itself (AC-2.5)
-- **WHEN** a proxy sends a valid `proxy-state` with other metrics beside the six, or a valid `can-serve-response` with other
-  fields in its `offer`
-- **THEN** the six metrics, or `copy` and `transcode`, are kept and the others are not
+- **WHEN** a proxy sends a valid `can-serve-response` with other fields in its `offer`
+- **THEN** `copy` and `transcode` are kept and the others are not
 
 #### Scenario: A type the socket does not know (AC-2.5)
 - **WHEN** a proxy or a page sends a text `type` that is in no row of its socket, `constructor` or a very long one included
@@ -127,21 +119,6 @@ sender.
 #### Scenario: Compression (AC-2.5)
 - **WHEN** a client that offers compression sends a message of 262,145 bytes
 - **THEN** its socket is closed with the code 1009, whether or not the server agreed to compression
-
-### Requirement: The largest torrent a proxy takes is checked and kept
-
-Beside the metrics of `proxy-state` named in "Every message received on a WebSocket is checked before its use", the server
-SHALL keep `metrics.takesBodyBytes` and `metrics.takesValues`, each a number or absent. A message with another type in
-one of them SHALL be dropped whole, with the line that requirement states. A metric named in neither requirement SHALL
-still not be kept.
-
-#### Scenario: Both numbers, one or none
-- **WHEN** a proxy sends a valid `proxy-state` with both numbers, with one of them or with neither
-- **THEN** the message is taken, and what was sent of the two is kept beside the other metrics
-
-#### Scenario: A wrong type
-- **WHEN** one of the two is null, a text, an array, an object, a boolean or a number that is not finite
-- **THEN** nothing of the message is stored, the line names the field, and the connection stays open
 
 ### Requirement: Optional opening diagnostics do not change signalling routing
 

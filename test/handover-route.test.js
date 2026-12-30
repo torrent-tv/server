@@ -10,7 +10,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import test from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
-import { eventFrom, proxySource } from "./fixtures/contract-events.js";
+import { eventFrom, isEvent, proxySource } from "./fixtures/contract-events.js";
 import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
 
 const WIRE_BOUND = { timeout: 60_000 };
@@ -53,7 +53,8 @@ async function startServer(t, ready, peer) {
     },
     /**
      * Open a WebSocket at `target` as it stands and say `messages`: the status,
-     * and the type of the first answer. The socket then ends, unless `stay`.
+     * and the type of the first answer, which the store that every tunnel gets
+     * is not. The socket then ends, unless `stay`.
      */
     ask(target, messages, headers = {}, { stay = false } = {}) {
       return new Promise((resolve) => {
@@ -71,7 +72,10 @@ async function startServer(t, ready, peer) {
         };
         socket.on("error", () => {});
         socket.on("open", () => { for (const message of [messages].flat()) socket.send(JSON.stringify(message)); });
-        socket.on("message", (data) => end(101, JSON.parse(String(data)).type));
+        socket.on("message", (data) => {
+          const message = JSON.parse(String(data));
+          if (!isEvent(message, "server.sync")) end(101, message.type);
+        });
         socket.on("unexpected-response", (_request, response) => end(response.statusCode, null));
         socket.on("close", () => end(101, null));
       });
