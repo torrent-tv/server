@@ -35,7 +35,7 @@ export async function libraryClosingServer(t) {
   return {
     server,
     /**
-     * A new connection, whose socket `takes` gets, and which `ws` closes after `bytes` of the client.
+     * A new connection, whose socket `takes` gets with its client, and which `ws` closes after `bytes` of the client.
      *
      * @returns {Promise<import("ws").WebSocket>}
      */
@@ -45,7 +45,7 @@ export async function libraryClosingServer(t) {
       clients.push(client);
       const [socket] = await accepted;
       socket.on("error", () => {});
-      takes(socket);
+      takes(socket, client);
       client.send(bytes);
       const deadline = Date.now() + LIMIT_MS;
       while (socket.readyState === WebSocket.OPEN) {

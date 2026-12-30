@@ -87,6 +87,12 @@ export function createTunnelDropLog(proxyId) {
  * @property {(socket: import("ws").WebSocket) => void} refuseFull
  *   Close the socket of a proxy there is no room for, with a line, and tell
  *   the handler of `setRefusalHandler`.
+ * @property {(socket: import("ws").WebSocket) => boolean} beginChallenge
+ *   Count this socket among those that wait for their identity proof, at most
+ *   `MAX_TUNNELS`: after a release every proxy may come back at once. With so
+ *   many waiting the socket is closed as by `refuseFull`, and this is `false`.
+ * @property {(socket: import("ws").WebSocket) => void} endChallenge
+ *   The socket waits no more; one that did not wait changes nothing.
  * @property {(handler: () => void) => void} setRefusalHandler
  *   Wire up the callback told of each such refusal.
  * @property {() => { proxyId: string, followsMoves: boolean }[]} connectedProxies
@@ -193,6 +199,9 @@ export function createProxyTunnelServer() {
   /** Told of each refusal for want of a place. @type {(() => void) | null} */
   let onRefusedFull = null;
 
+  /** The sockets that wait for their identity proof. @type {Set<import("ws").WebSocket>} */
+  const challenged = new Set();
+
   /** @type {Set<() => void>} */
   const firstConnectionWaiters = new Set();
 
@@ -229,10 +238,19 @@ export function createProxyTunnelServer() {
 
   const hasRoom = (proxyId) => connections.has(proxyId) || connections.size < MAX_TUNNELS;
 
-  function refuseFull(socket) {
-    console.log(`[tunnel] refused: full open=${connections.size} limit=${MAX_TUNNELS}`);
+  function refuseFull(socket, count = `open=${connections.size}`) {
+    console.log(`[tunnel] refused: full ${count} limit=${MAX_TUNNELS}`);
     closeSocket(socket, 1013, "server full");
     onRefusedFull?.();
+  }
+
+  function beginChallenge(socket) {
+    if (challenged.size >= MAX_TUNNELS) {
+      refuseFull(socket, `challenged=${challenged.size}`);
+      return false;
+    }
+    challenged.add(socket);
+    return true;
   }
 
   /**
@@ -278,7 +296,9 @@ export function createProxyTunnelServer() {
   return {
     source,
     hasRoom,
-    refuseFull,
+    refuseFull: (socket) => refuseFull(socket),
+    beginChallenge,
+    endChallenge(socket) { challenged.delete(socket); },
 
     /**
      * Register a WebSocket connection for the given proxy ID.
