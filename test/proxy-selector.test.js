@@ -150,3 +150,61 @@ test("a question for a magnet link states no torrent", { ...BOUND }, async (t) =
   const bodies = await questionsOf(t, { infoHash: FILM, torrent: null });
   assert.deepEqual(bodies.map((body) => "torrent" in body), [false, false]);
 });
+
+// A proxy that has no place for another connection.
+
+const FULL = "The proxy has no place for another connection.";
+const BUSY = { code: "NO_PROXY_AVAILABLE", message: "Every video source is busy right now. Try again.", canRetry: true };
+const NONE_THERE = { code: "NO_PROXY_AVAILABLE", message: "No video source is available right now. Try again later.", canRetry: false };
+
+/**
+ * One `chooseBestProxy` over a server that names each of these proxies until it is tried, where no connection can be made:
+ * `ends[id]` is the code of its error. Resolves with the error, the proxies asked and what the caller was told.
+ */
+async function selectionOver(t, proxies, ends, options = {}) {
+  const asked = [], told = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { tried = [] } = JSON.parse(body);
+    return { ok: true, json: async () => ({ chosen: proxies.find(({ id }) => !tried.some((one) => one.id === id)) ?? null, move: false, candidates: [] }) };
+  });
+  t.mock.method(WebRtcProxy.prototype, "connect", async function connect() {
+    asked.push(this.proxyId);
+    throw ends[this.proxyId] === "PROXY_FULL" ? Object.assign(new Error(FULL), { code: "PROXY_FULL" }) : new Error("no route");
+  });
+  t.mock.method(WebRtcProxy.prototype, "close", () => {});
+  t.mock.method(console, "warn", () => {});
+  const error = await new ProxySelector().chooseBestProxy({ onUnreachable: (one) => told.push(one), ...options })
+    .then(() => assert.fail("a connection was made"), (failure) => failure);
+  return { error: { code: error.code, message: error.message, canRetry: error.canRetry }, asked, told };
+}
+
+for (const sameNetwork of [true, false]) {
+  const where = sameNetwork ? "on the viewer's own network" : "on another network";
+
+  test(`a full proxy ${where} is named as tried, another one is asked, and the viewer reads that all are busy`, { ...BOUND }, async (t) => {
+    const proxies = [{ ...chosenProxy, sameNetwork }, { ...chosenProxy, id: "proxy-2" }];
+    const { error, asked, told } = await selectionOver(t, proxies, { "proxy-1": "PROXY_FULL" });
+    assert.deepEqual(asked, ["proxy-1", "proxy-2"]);
+    assert.deepEqual(told, [{ id: "proxy-1", error: FULL, code: "PROXY_FULL" }, { id: "proxy-2", error: "no route" }]);
+    assert.deepEqual(error, BUSY);
+  });
+
+  test(`a full proxy ${where} that is the only one is asked once, and the viewer reads that all are busy`, { ...BOUND }, async (t) => {
+    const { error, asked } = await selectionOver(t, [{ ...chosenProxy, sameNetwork }], { "proxy-1": "PROXY_FULL" });
+    assert.deepEqual(asked, ["proxy-1"]);
+    assert.deepEqual(error, BUSY);
+  });
+}
+
+test("a proxy that was full in an earlier selection makes all busy in the next one, without being asked again", { ...BOUND }, async (t) => {
+  const tried = [{ id: "proxy-1", error: "another text", code: "PROXY_FULL" }];
+  const { error, asked } = await selectionOver(t, [chosenProxy], {}, { tried });
+  assert.deepEqual(asked, []);
+  assert.deepEqual(error, BUSY);
+});
+
+test("proxies that could not be reached leave the text that none is available, whatever their error says", { ...BOUND }, async (t) => {
+  const { error, asked } = await selectionOver(t, [chosenProxy], {}, { tried: [{ id: "proxy-9", error: FULL }] });
+  assert.deepEqual(asked, ["proxy-1"]);
+  assert.deepEqual(error, NONE_THERE);
+});

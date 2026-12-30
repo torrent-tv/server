@@ -7,6 +7,7 @@
  */
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import test, { after, before } from "node:test";
@@ -120,8 +121,8 @@ test("the page's own modules find every import and load exactly the expected con
   const asked = await loadModules(entries, imports);
   assert.ok(asked.includes("/domain/webrtc-proxy.js"), "the search did not reach the page's transport");
   assert.deepEqual(asked.filter((path) => path.startsWith("/vendor/contract/")).sort(),
-    ["/vendor/contract/actual-trace.js", "/vendor/contract/delivery-trace-replay.js", "/vendor/contract/delivery-trace.js",
-      "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
+    ["/vendor/contract/actual-trace.js", "/vendor/contract/bounds.js", "/vendor/contract/delivery-trace-replay.js",
+      "/vendor/contract/delivery-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
       "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
 });
 
@@ -138,21 +139,30 @@ test("the trace and opening replay modules are served from the pinned contract p
 
 /**
  * Send one message on a new WebSocket of the server and tell what came of it: the messages received, and the close code
- * when the connection closed. A ping follows the message, so its pong comes after everything the message was answered with.
+ * when the connection closed. A ping follows the message, so once its pong is here the message has been read; the answer to it may
+ * come before the pong or after it.
  */
-async function send(t, path, headers, text) {
+async function send(t, path, headers, text, isAnswer) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers });
   t.after(() => socket.terminate());
   const received = [];
-  socket.on("message", (data) => { received.push(JSON.parse(String(data))); });
-  await once(socket, "open");
-  return new Promise((resolve) => {
-    socket.on("error", () => {}); // a write on a connection the server has closed; its close follows
-    socket.on("close", (code) => resolve({ received, code }));
-    socket.on("pong", () => resolve({ received, code: null }));
-    socket.send(text);
-    socket.ping();
+  let isRead = false;
+  const { promise, resolve } = Promise.withResolvers();
+  const look = () => { if (isRead && received.some(isAnswer)) resolve({ received, code: null }); };
+  socket.on("message", (data) => {
+    received.push(JSON.parse(String(data)));
+    look();
   });
+  socket.on("pong", () => {
+    isRead = true;
+    look();
+  });
+  socket.on("error", () => {}); // a write on a connection the server has closed; its close follows
+  socket.on("close", (code) => { resolve({ received, code }); });
+  await once(socket, "open");
+  socket.send(text);
+  socket.ping();
+  return promise;
 }
 
 // Each message is one its route answers, filled up with the spaces JSON allows after a value.
@@ -160,20 +170,22 @@ const ROUTES = [
   ["the proxy's tunnel", "/ws/proxy-tunnel", { "x-proxy-id": "proxy-1" },
     () => eventFrom(proxySource("proxy-1"), "link.ping", {}), (message) => isEvent(message, "link.probe")],
   ["the page's signalling", "/ws/browser-signal", {},
-    () => ({ type: "offer", proxyId: "nobody", sdp: "v=0" }), (message) => message.type === "proxy-offline"],
+    // The hashes of an empty store, which the server's reader answers with a question of its own.
+    () => eventFrom(`/viewers/${randomUUID()}`, "connecting.sync", ["~a", 2, [0, 0]], { subject: randomUUID() }),
+    (message) => isEvent(message, "connecting.sync")],
   ["the handover between two servers", "/internal/hand-over", {},
     () => ({ type: "hello", slot: "b", version: "0.0.1" }), (message) => message.type === "state"]
 ];
 
 for (const [name, path, headers, make, isAnswer] of ROUTES) {
-  test(`${name} reads a message of 262 144 bytes`, BOUND, async (t) => {
-    const { received, code } = await send(t, path, headers, JSON.stringify(make()).padEnd(MAX_MESSAGE_BYTES));
+  test(`${name} reads a message of 262 144 bytes`, { ...BOUND }, async (t) => {
+    const { received, code } = await send(t, path, headers, JSON.stringify(make()).padEnd(MAX_MESSAGE_BYTES), isAnswer);
     assert.equal(code, null, "the connection stays open");
     assert.equal(received.filter(isAnswer).length, 1);
   });
 
   test(`${name} is closed with 1009 by a message of 262 145 bytes, which is not read`, BOUND, async (t) => {
-    const { received, code } = await send(t, path, headers, JSON.stringify(make()).padEnd(MAX_MESSAGE_BYTES + 1));
+    const { received, code } = await send(t, path, headers, JSON.stringify(make()).padEnd(MAX_MESSAGE_BYTES + 1), isAnswer);
     assert.equal(code, 1009);
     assert.deepEqual(received.filter(isAnswer), []);
   });

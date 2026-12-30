@@ -25,7 +25,6 @@ const stateWith = (cpuLoad, infoHash = "a".repeat(40)) => stateOf({ cpuLoad, hol
 const PROXY = proxySource("proxy-1");
 const echo = (sentAt) => eventFrom(PROXY, "link.echo", { sentAt }, { causationid: randomUUID() });
 const ENDPOINT = { externalIp: "8.8.8.8", externalPort: 9090, protocol: "TCP" };
-const SIGNAL = { type: "signal", sessionId: "session-1", signal: { type: "answer", sdp: "v=0" } };
 
 function setup(t) {
   const lines = [];
@@ -34,9 +33,8 @@ function setup(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(Date, "now", () => NOW);
   const tunnelServer = createProxyTunnelServer();
-  const taken = { endpoints: [], signals: [] };
+  const taken = { endpoints: [] };
   tunnelServer.setEndpointHandler((_id, endpoint) => { taken.endpoints.push(endpoint); });
-  tunnelServer.setSignalHandler((sessionId, signal) => { taken.signals.push({ sessionId, signal }); });
   return {
     tunnelServer,
     taken,
@@ -167,23 +165,12 @@ test("a question ends when the only connection of its proxy closes", { ...BOUND 
   assert.equal(await outcome(answered), "ended");
 });
 
-test("a signal on a replaced connection is given on as one on the newer is", { ...BOUND }, (t) => {
-  const { taken, connect } = setup(t);
-  const [first, second] = [connect(), connect()];
-  first.receive(SIGNAL);
-  second.receive(SIGNAL);
-  const given = { sessionId: SIGNAL.sessionId, signal: SIGNAL.signal };
-  assert.deepEqual(taken.signals, [given, given]);
-});
-
-test("a signal and an answer on a replaced connection are taken after the newer one has closed", { ...BOUND }, async (t) => {
-  const { tunnelServer, taken, connect } = setup(t);
+test("an answer to a question on a replaced connection is taken after the newer one has closed", { ...BOUND }, async (t) => {
+  const { tunnelServer, connect } = setup(t);
   const first = connect();
   const answered = tunnelServer.requestCanServe("proxy-1", {});
   connect().ends(1000, "replaced");
-  first.receive(SIGNAL);
   first.receive(answerTo(first, [480]));
-  assert.equal(taken.signals.length, 1);
   assert.deepEqual(await outcome(answered), { copy: [480], transcode: [] });
 });
 
@@ -228,7 +215,7 @@ async function startServer(t) {
     });
     return response.json();
   };
-  return { open, connect: (proxy) => open("/ws/proxy-tunnel", { "x-proxy-id": "proxy-1" }, proxy), settled, post };
+  return { connect: (proxy) => open("/ws/proxy-tunnel", { "x-proxy-id": "proxy-1" }, proxy), settled, post };
 }
 
 test("the server offers a proxy that restarted by its new store, not by what still came on the earlier tunnel", { ...WIRE_BOUND }, async (t) => {
@@ -254,43 +241,22 @@ test("the server offers a proxy that restarted by its new store, not by what sti
   assert.deepEqual({ earlier: await holds(earlierFilm), newer: await holds(newerFilm) }, { earlier: false, newer: true });
 });
 
-test("the server gives on the answers to an offer and a question that came on the earlier tunnel", { ...WIRE_BOUND }, async (t) => {
-  const { open, connect, settled, post } = await startServer(t);
-  const collect = (socket) => {
-    const received = [];
-    socket.on("message", (data) => { received.push(JSON.parse(String(data))); });
-    /** Resolves with the first message of that type, received already or later. */
-    return async (type) => {
-      while (!received.some((message) => message.type === type)) await once(socket, "message");
-      return received.find((message) => message.type === type);
-    };
-  };
+test("the server takes the answer to a question that came on the earlier tunnel", { ...WIRE_BOUND }, async (t) => {
+  const { connect, settled, post } = await startServer(t);
   const first = await connect();
-  const asked = collect(first);
+  const received = [];
+  first.on("message", (data) => { received.push(JSON.parse(String(data))); });
   await settled(first);
-  const page = await open("/ws/browser-signal");
-  const given = [];
-  page.on("message", (data) => { given.push(JSON.parse(String(data))); });
-  page.send(JSON.stringify({ type: "offer", sdp: "offer", proxyId: "proxy-1" }));
-  const { sessionId } = await asked("signal");
   const question = post("/api/proxy-clients/can-serve", { mediaInfo: { height: 720 } });
-  const { requestId } = await asked("can-serve-request");
+  while (!received.some(({ type }) => type === "can-serve-request")) await once(first, "message");
+  const { requestId } = received.find(({ type }) => type === "can-serve-request");
 
-  // It does not read the server's close yet, so its answers come before its own.
+  // It does not read the server's close yet, so its answer comes before its own.
   first.pause();
   await settled(await connect());
-  first.send(JSON.stringify({ type: "signal", sessionId, signal: { type: "answer", sdp: "answer" } }));
   first.send(JSON.stringify({ type: "can-serve-response", requestId, offer: { copy: [720], transcode: [] } }));
   const closed = once(first, "close");
   first.resume();
   assert.equal((await closed)[0], 1000);
-
-  // The reply to an offer for a proxy that is not there comes after everything given to the page before.
-  page.send(JSON.stringify({ type: "offer", sdp: "offer", proxyId: "nobody" }));
-  while (!given.some(({ type }) => type === "proxy-offline")) await once(page, "message");
-  const { clients } = await question;
-  assert.deepEqual(
-    { page: given.filter(({ type }) => type === "answer"), clients },
-    { page: [{ type: "answer", sdp: "answer" }], clients: [{ id: "proxy-1" }] }
-  );
+  assert.deepEqual((await question).clients, [{ id: "proxy-1" }]);
 });

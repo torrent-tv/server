@@ -146,7 +146,7 @@ export function decideOnPeer(self, peer) {
  *   version: string,
  *   peerUrl: string | null,
  *   tunnelServer: import("./proxy-tunnel-server.js").ProxyTunnelServer,
- *   signalHub: import("./signal-hub.js").SignalHub,
+ *   signalHub: Pick<import("./page-stores.js").PageStores, "latestOpenedAt" | "closeAll">,
  *   connectDeadlineMs: number,
  *   onServe?: () => Promise<void> | void,
  *   onLeave?: () => Promise<void> | void,

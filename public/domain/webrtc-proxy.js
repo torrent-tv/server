@@ -8,13 +8,13 @@
  *
  * ## Connection flow
  *
- * 1. `connect()` opens a signalling WebSocket to the server.
- * 2. The server responds with `{ type: "session", sessionId }`.
- * 3. The browser creates an `RTCPeerConnection` with an ordered data channel,
- *    generates an SDP offer, and sends it through the WebSocket.
- * 4. The server forwards the offer to the proxy via the proxy tunnel.
- * 5. The proxy generates an SDP answer; the server forwards it back.
- * 6. ICE candidates are exchanged the same way until the P2P path is found.
+ * 1. `connect()` opens a signalling WebSocket to the server and creates an
+ *    `RTCPeerConnection` with an ordered data channel.
+ * 2. The browser's SDP offer goes into the page's store on that socket.
+ * 3. The server puts the offer among those its proxy reads over the tunnel.
+ * 4. The proxy's SDP answer comes back the same way, into the server's store.
+ * 5. ICE candidates are added to the offer and to the answer as they are found.
+ * 6. The offer is taken back as soon as the data channel is open.
  * 7. Capability version 2 adds a control-only peer through its own signalling
  *    socket. `connect()` resolves when both required channels are open.
  * 8. `fetch()` routes media and control separately; `ping()` uses control.
@@ -27,7 +27,7 @@ import { createFramedEvents } from "./framed-events.js";
 import { VIEWER_ID } from "./viewer-id.js";
 import { waitTrace } from "./wait-trace.js";
 import { ControlConnection } from "./transport/control-connection.js";
-import { SignallingSession } from "./transport/signalling-session.js";
+import { PAGE_PARTS, SignallingSession } from "./transport/signalling-session.js";
 import {
   deliveryDueWithinMs,
   emptyArrivalEstimate,
@@ -300,7 +300,6 @@ export class WebRtcProxy {
   #signalSessionId = null;
   #traceContext = null;
   #traceSignalEnd = null;
-  #traceSessionEnd = null;
   #traceOfferEnd = null;
   #traceAnswerEnd = null;
   #traceGatherEnd = null;
@@ -433,7 +432,7 @@ export class WebRtcProxy {
   }
 
   /**
-   * The signalling session id the proxy knows this connection by.
+   * The id of this connection's offer, by which the server and the proxy name it.
    *
    * Exposed so the log forwarder can be told about the connection that is
    * actually CARRYING the session rather than about every connection that ever
@@ -505,7 +504,7 @@ export class WebRtcProxy {
   }
 
   /**
-   * Open the signalling WebSocket, complete the SDP handshake, and wait for
+   * Make the offer, take the proxy's answer over the signalling, and wait for
    * the data channel to become open.
    *
    * @param {number} [timeoutMs=CONNECT_TIMEOUT_MS]
@@ -547,17 +546,12 @@ export class WebRtcProxy {
     }
     this.#traceContext = waitTrace.contextForOperation("A2");
     const finishConnect = waitTrace.open("A2.connection-attempt", { proxyId: this.#proxyId }, this.#traceContext);
-    this.#traceSessionEnd = waitTrace.open("A2.2.websocket-session", {
-      process: "A2.2.1", proxyId: this.#proxyId
-    }, this.#traceContext);
     this.#signalling = this.#createSignalling();
     try {
       this.#signalling.open();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.#openingJoin?.end("failed", "connect-failed");
-      this.#traceSessionEnd?.({ outcome: "error", error: message });
-      this.#traceSessionEnd = null;
       finishConnect({ outcome: "error", error: message });
       throw error;
     }
@@ -577,14 +571,13 @@ export class WebRtcProxy {
         if (err) this.#openingJoin?.end("failed", "connect-failed");
         const traceResult = { outcome: err ? "error" : "ready", error: err?.message };
         this.#traceSignalEnd?.(traceResult);
-        this.#traceSessionEnd?.(traceResult);
         this.#traceOfferEnd?.(traceResult);
         this.#traceAnswerEnd?.(traceResult);
         this.#traceGatherEnd?.(traceResult);
         this.#traceMediaEnd?.(traceResult);
         this.#traceControlEnd?.(traceResult);
         this.#traceJoinEnd?.(traceResult);
-        this.#traceSignalEnd = this.#traceSessionEnd = this.#traceOfferEnd = this.#traceAnswerEnd =
+        this.#traceSignalEnd = this.#traceOfferEnd = this.#traceAnswerEnd =
           this.#traceGatherEnd = this.#traceMediaEnd = this.#traceControlEnd = this.#traceJoinEnd = null;
         finishConnect({ outcome: err ? "error" : "connected", error: err?.message });
         settled = true;
@@ -608,14 +601,14 @@ export class WebRtcProxy {
   #createSignalling() {
     const settle = (error) => this.#connectSettler?.(error);
     const session = new SignallingSession({
+      ...PAGE_PARTS,
       proxyId: this.#proxyId,
+      role: "media",
       opening: this.#opening, openingPeer: this.#openingPeer, openingResource: this.#openingResource,
-      createPeer: (sessionId) => {
-        this.#traceSessionEnd?.({ outcome: "session-received", connection: sessionId });
-        this.#traceSessionEnd = null;
-        this.#traceSignalEnd = waitTrace.open("A2.2.signalling", { connection: sessionId }, this.#traceContext);
-        // Record the session id and hand it to the log forwarder so browser logs
-        // can be joined to the proxy's `[webrtc] Session <id>` lines.
+      createPeer: (offerId) => {
+        this.#traceSignalEnd = waitTrace.open("A2.2.signalling", { connection: offerId }, this.#traceContext);
+        // Record the offer's id and hand it to the log forwarder so browser logs
+        // can be joined to the proxy's lines about this connection.
         //
         // Announced here AND again when the connection is adopted as the
         // transport, last writer wins. Here, because the forwarder stamps whole
@@ -625,16 +618,14 @@ export class WebRtcProxy {
         // all, so leaving it to adoption alone left exactly those lines
         // unstamped. Again at adoption, because with more than one connection
         // this one may not be the one that carries the session.
-        this.#signalSessionId = typeof sessionId === "string" ? sessionId : null;
-        if (this.#signalSessionId) {
-          console.debug(`[ice] signalling session ${this.#signalSessionId}`);
-          try {
-            window.__ttvClientLogger?.setSignalSession?.(this.#signalSessionId);
-          } catch {
-            // silent-ok: the log forwarder is a debugging aid, and signalling must
-            // not fail because a diagnostic could not be tagged. Nothing is
-            // abandoned here — the session continues either way.
-          }
+        this.#signalSessionId = offerId;
+        console.debug(`[ice] signalling session ${offerId}`);
+        try {
+          window.__ttvClientLogger?.setSignalSession?.(offerId);
+        } catch {
+          // silent-ok: the log forwarder is a debugging aid, and signalling must
+          // not fail because a diagnostic could not be tagged. Nothing is
+          // abandoned here — the session continues either way.
         }
         return this.#createPeerConnection(settle);
       },
@@ -688,20 +679,7 @@ export class WebRtcProxy {
           console.debug("[torrent-tv][ice] further candidate refusals on this connection are not being written");
         }
       },
-      onUnreadable: (error, raw) => {
-        // A signalling message that cannot be read is a step of the connect that
-        // silently did not happen, and the viewer meets it later as "no proxy
-        // answered". Say what arrived — truncated, because a malformed frame can
-        // be any size at all.
-        console.warn(
-          `[torrent-tv][signal] a signalling message could not be parsed (${error instanceof Error ? error.message : String(error)}): ` +
-          `${String(raw).slice(0, 200)}`
-        );
-      },
-      onProxyTunnel: report => this.#logProxyTunnel(report),
-      onFail: settle,
-      onSocketClosed: () => settle(new Error("WebSocket closed before data channel was established.")),
-      onSocketError: () => settle(new Error("WebSocket error during WebRTC signalling."))
+      onFail: settle
     });
     void session.answered.then(() => {
       waitTrace.event("A2.media-answer-applied", { connection: this.#signalSessionId }, this.#traceContext);
@@ -713,25 +691,6 @@ export class WebRtcProxy {
       this.#settleConnected(settle);
     });
     return session;
-  }
-
-  /**
-   * Write what the server said about the proxy's tunnel while the offer waits
-   * (torrent-tv/meta#247, item 11 step 6). The proxy id is the viewer's input
-   * and goes through `JSON.stringify`, so one id gives one line.
-   */
-  #logProxyTunnel(report) {
-    const id = JSON.stringify(this.#proxyId.slice(0, 8));
-    if (report.state === "offline") {
-      console.debug(`[signal] proxy ${id} has no tunnel yet (waiting: ${report.waiting})`);
-    } else if (report.state === "connected") {
-      const after = report.waitedMs === null
-        ? "(no report before that it had no tunnel)"
-        : `${report.waitedMs} ms after it had no tunnel`;
-      console.debug(`[signal] proxy ${id} connected, offer and ${report.resent - 1} candidate(s) sent again ${after}`);
-    } else {
-      console.debug(`[signal] proxy ${id} connected but the signalling socket is closed; the attempt ends when the socket closes`);
-    }
   }
 
   /** Record a handshake step in the wait trace; spans return their end function. */
@@ -751,7 +710,7 @@ export class WebRtcProxy {
 
   /**
    * Create the RTCPeerConnection and attach the data channels. The signalling
-   * session sends the offer.
+   * session makes the offer.
    *
    * @param {(err?: Error) => void} settle
    * @returns {RTCPeerConnection}
@@ -804,6 +763,7 @@ export class WebRtcProxy {
       waitTrace.event("A2.media-open", { connection: this.#signalSessionId }, this.#traceContext);
       this.#traceMediaEnd?.({ outcome: "open" });
       this.#traceMediaEnd = null;
+      this.#signalling?.connected();
       // A silence is counted from the moment there was something to deliver on.
       this.#lastArrivalAt = performance.now();
       this.#settleConnected(settle);
@@ -837,7 +797,7 @@ export class WebRtcProxy {
         this.#traceGatherEnd?.({ outcome: "complete" });
         this.#traceGatherEnd = null;
       }
-      if (event.candidate) this.#signalling?.sendCandidate(event.candidate);
+      this.#signalling?.addLocalCandidate(event.candidate);
     });
 
     // Diagnostics (temporary): ICE state transitions + the selected pair, so a
@@ -1983,7 +1943,7 @@ export class WebRtcProxy {
         });
         this.#controlCounters = channels;
         this.#controlTransportIn = transport?.bytesReceived ?? null;
-        console.debug(`[dc-control-transport] session=${this.#controlLink.signalSessionId} connectionId=${this.#controlLink.connectionId} ` +
+        console.debug(`[dc-control-transport] offer=${this.#controlLink.signalSessionId} ` +
           `received=${this.#controlTransportIn ?? "?"} sent=${transport?.bytesSent ?? "?"} ` +
           `state=${controlPc.connectionState} channels=${JSON.stringify(channels)} at=${new Date().toISOString()}`);
       }).catch(() => {});

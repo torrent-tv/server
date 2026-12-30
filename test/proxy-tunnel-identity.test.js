@@ -17,6 +17,8 @@ import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { TunnelProxy } from "./fixtures/tunnel-proxy.js";
+import { later, settled } from "./fixtures/turns.js";
 
 const HOST = "webauth.courses";
 const PROOF_TIMEOUT_MS = 10_000;
@@ -67,8 +69,6 @@ function setup(t, options = {}) {
   }
   const tunnelServer = createProxyTunnelServer();
   const clientsStore = createProxyClientsStore();
-  const signals = [];
-  tunnelServer.setSignalHandler((sessionId, signal) => { signals.push({ sessionId, signal }); });
   // An older proxy sends `x-proxy-name`; `name: null` is a proxy that sends none.
   const connect = ({ id, host = HOST, name = "Living room" }) => {
     const socket = fakeSocket();
@@ -82,7 +82,7 @@ function setup(t, options = {}) {
     await handleApiProxyClientsGet({}, reply, { clientsStore, tunnelServer });
     return reply.body.clients.map((client) => client.id);
   };
-  return { tunnelServer, clientsStore, signals, connect, listed, logs };
+  return { tunnelServer, clientsStore, connect, listed, logs };
 }
 
 /** The challenge the server sent. */
@@ -106,33 +106,51 @@ function prove(socket, data) {
   socket.receive(eventFrom(proxySource(socket.proxyId), "identity.proof", data, { causationid: challengeOf(socket).id }));
 }
 
-const proofSignal = { sessionId: "s1", signal: { type: "answer", sdp: "v=0" } };
+/** What a proxy says of itself. */
+const STATE = { metrics: { cpuLoad: 0.25, memFree: 0.5 }, holds: [] };
 
-test("a k1 proxy that has not proved its key is not listed and no signal reaches it or comes from it", BOUND, async (t) => {
-  const { tunnelServer, signals, connect, listed } = setup(t);
+/** How many events of its stores the server sent on this tunnel. */
+const storeEvents = (socket) => eventsOf(socket.sent, "server.sync").length + eventsOf(socket.sent, "proxy.sync").length;
+
+/** Gives the tunnel the stores of a proxy that has said its state; with `unasked` it sends its own before the server's. */
+async function joins(socket, { unasked = false } = {}) {
+  const proxy = new TunnelProxy({ id: socket.proxyId });
+  proxy.write({ state: STATE });
+  const connection = proxy.opened((text) => { socket.receive(JSON.parse(text)); }, () => {});
+  const { send } = socket;
+  socket.send = (data) => {
+    send(data);
+    later(() => { proxy.receive(connection, JSON.parse(data)); });
+  };
+  if (unasked) proxy.attaches(connection);
+  for (const message of [...socket.sent]) later(() => { proxy.receive(connection, message); });
+  await settled();
+  return proxy;
+}
+
+test("a k1 proxy that has not proved its key is not listed, and no store reaches it or is taken from it", BOUND, async (t) => {
+  const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
   nonceOf(socket);
+  await joins(socket, { unasked: true });
   assert.deepEqual(await listed(), []);
   assert.equal(tunnelServer.isConnected(identity.id), false);
-  tunnelServer.sendSignal(identity.id, "s1", { type: "offer", sdp: "v=0" });
-  socket.receive({ type: "signal", ...proofSignal });
-  assert.equal(socket.sent.some((message) => message.type === "signal"), false);
-  assert.deepEqual(signals, []);
+  assert.equal(storeEvents(socket), 0);
+  assert.equal(tunnelServer.stateOf(identity.id), null);
 });
 
-test("a k1 proxy that sent a valid proof is listed and signals flow both ways", BOUND, async (t) => {
-  const { tunnelServer, signals, connect, listed } = setup(t);
+test("a k1 proxy that sent a valid proof is listed and the stores flow both ways", { ...BOUND }, async (t) => {
+  const { tunnelServer, connect, listed } = setup(t);
   const identity = makeIdentity();
   const socket = connect({ id: identity.id });
   prove(socket, identity.proof(nonceOf(socket)));
   assert.deepEqual(await listed(), [identity.id]);
   assert.equal(tunnelServer.isConnected(identity.id), true);
   assert.deepEqual(socket.closes, []);
-  tunnelServer.sendSignal(identity.id, "s1", { type: "offer", sdp: "v=0" });
-  assert.deepEqual(socket.sent.filter((message) => message.type === "signal"), [{ type: "signal", sessionId: "s1", signal: { type: "offer", sdp: "v=0" } }]);
-  socket.receive({ type: "signal", ...proofSignal });
-  assert.deepEqual(signals, [proofSignal]);
+  const proxy = await joins(socket);
+  assert.deepEqual(proxy.first, { leaving: false });
+  assert.deepEqual(tunnelServer.stateOf(identity.id)?.metrics, STATE.metrics);
 });
 
 test("the base URL of a k1 proxy is stored only after its proof, and the record has no name", BOUND, (t) => {
@@ -181,8 +199,8 @@ test("a k1 proxy that sends no name and a wrong proof is not stored", BOUND, asy
   assert.deepEqual(await listed(), []);
 });
 
-test("a proof made with another key for the id of a verified proxy closes the newcomer with 1008 and leaves the first connection open", BOUND, async (t) => {
-  const { tunnelServer, signals, connect, listed } = setup(t);
+test("a proof made with another key for the id of a verified proxy closes the newcomer with 1008 and leaves the first connection open", { ...BOUND }, async (t) => {
+  const { tunnelServer, connect, listed } = setup(t);
   const real = makeIdentity();
   const attacker = makeIdentity();
   const first = connect({ id: real.id });
@@ -194,11 +212,11 @@ test("a proof made with another key for the id of a verified proxy closes the ne
   assert.equal(first.readyState, 1);
   assert.equal(tunnelServer.isConnected(real.id), true);
   assert.deepEqual(await listed(), [real.id]);
-  tunnelServer.sendSignal(real.id, "s1", { type: "offer", sdp: "v=0" });
-  assert.equal(first.sent.filter((message) => message.type === "signal").length, 1);
-  assert.equal(second.sent.filter((message) => message.type === "signal").length, 0);
-  second.receive({ type: "signal", ...proofSignal });
-  assert.deepEqual(signals, []);
+  await joins(second, { unasked: true });
+  assert.equal(storeEvents(second), 0);
+  assert.equal(tunnelServer.stateOf(real.id), null, "nothing the newcomer says is taken");
+  await joins(first);
+  assert.deepEqual(tunnelServer.stateOf(real.id)?.metrics, STATE.metrics);
 });
 
 test("a proof made by the key of the id for the id of another proxy is refused", BOUND, async (t) => {
@@ -457,7 +475,7 @@ test("a k1 connection that closes before its proof is not closed again at 10 sec
   assert.deepEqual(socket.closes, [{ code: 1001, reason: "going away" }]);
 });
 
-test("a legacy id with no proof is accepted at once and stays open after 10 seconds", BOUND, async (t) => {
+test("a legacy id with no proof is accepted at once and stays open after 10 seconds", { ...BOUND }, async (t) => {
   const { tunnelServer, connect, listed } = setup(t);
   const legacyId = "5b0c8f0e-6c60-4f2e-9d3a-0f6f3f0a7d11";
   const socket = connect({ id: legacyId });
@@ -465,8 +483,7 @@ test("a legacy id with no proof is accepted at once and stays open after 10 seco
   assert.equal(tunnelServer.isConnected(legacyId), true);
   mock.timers.tick(PROOF_TIMEOUT_MS * 3);
   assert.deepEqual(socket.closes, []);
-  tunnelServer.sendSignal(legacyId, "s1", { type: "offer", sdp: "v=0" });
-  assert.equal(socket.sent.filter((message) => message.type === "signal").length, 1);
+  assert.deepEqual((await joins(socket)).first, { leaving: false });
 });
 
 test("a k1 id with no proof never replaces a verified connection", BOUND, (t) => {
@@ -481,7 +498,7 @@ test("a k1 id with no proof never replaces a verified connection", BOUND, (t) =>
   assert.equal(tunnelServer.isConnected(identity.id), true);
 });
 
-test("registerConnection keeps a verified connection and closes an unverified newcomer with 1008", BOUND, (t) => {
+test("registerConnection keeps a verified connection and closes an unverified newcomer with 1008", { ...BOUND }, async (t) => {
   const tunnelServer = createProxyTunnelServer();
   const changes = [];
   tunnelServer.setConnectionHandler((proxyId, connected) => { changes.push([proxyId, connected]); });
@@ -495,8 +512,8 @@ test("registerConnection keeps a verified connection and closes an unverified ne
   assert.deepEqual(changes, [["k1-abc", true]]);
   // The refused newcomer closing does not take the verified connection's place away.
   assert.deepEqual(tunnelServer.connectedProxies(), [{ proxyId: "k1-abc", followsMoves: false }]);
-  tunnelServer.sendSignal("k1-abc", "s1", { type: "offer", sdp: "v=0" });
-  assert.equal(first.sent.filter((message) => message.type === "signal").length, 1);
+  await settled();
+  assert.ok(storeEvents(first) > 0);
   assert.equal(second.sent.length, 0);
 });
 

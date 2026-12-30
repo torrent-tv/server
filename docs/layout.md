@@ -133,7 +133,8 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md).
   Every message goes through `read` of `@torrent-tv/contract` before use
   (README, "Data Channel Wire Protocol"). Signalling is
-  `domain/transport/signalling-session.js`; the permission request is
+  `domain/transport/signalling-session.js`, whose stores live as long as one
+  attempt to connect a peer; the permission request is
   `domain/local-network-permission.js`.
 - `domain/framed-events.js` — joins the frames of one event too long for a
   message, one at a time for a channel and bounded in bytes; `webrtc-proxy.js`

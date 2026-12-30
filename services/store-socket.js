@@ -1,7 +1,7 @@
 /**
- * @file How this server sends on a socket that carries stores and how it closes one (`openspec/specs/proxy-stores`): a
- * client that does not take what is sent in time is ended, so that what waits for it has a bound, and no socket is left
- * closing with bytes queued.
+ * @file How this server sends on a socket that carries stores and how it closes one (`openspec/specs/proxy-stores`,
+ * `openspec/specs/signalling-stores`): a client that does not take what is sent in time is ended, so that what waits
+ * for it has a bound, and no socket is left closing with bytes queued.
  */
 
 import { write } from "@torrent-tv/contract/envelope.js";

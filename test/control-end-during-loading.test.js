@@ -11,6 +11,8 @@ import { LOADING_EVENTS } from "../public/shared/events.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
+import { pageSocketClass } from "./fixtures/page-socket.js";
+import { settled as signalled } from "./fixtures/turns.js";
 
 // The end of either association of a proxy connection during loading reaches its recovery, and a reported loss closes the
 // whole connection (torrent-tv/meta#247, AC-16). Home Assistant, 2026-12-23: the control association of a connection died
@@ -92,21 +94,10 @@ function installFakes(t) {
     }
     become(state) { this.connectionState = state; this.dispatchEvent(new Event("connectionstatechange")); }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() {
-      super();
-      world.sockets.push(this);
+  class Socket extends pageSocketClass(world.sockets) {
+    constructor(url) {
+      super(url);
       world.connection?.sockets.push(this);
-    }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
     }
   }
   const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
@@ -132,19 +123,15 @@ async function connect(world, { controlOpens = true, mediaOpens = true } = {}) {
   world.proxies.push(proxy);
   const ready = proxy.connect();
   const { peers, sockets } = connection;
-  sockets[0].receive({ type: "session", sessionId: "session" });
-  await flush();
-  sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
-  sockets[1].receive({ type: "session", sessionId: "control-session" });
-  await flush();
+  await signalled();
+  sockets[0].answers("media-answer");
+  await signalled();
   peers[0].become("connected");
   const media = peers[0].channels.find(channel => channel.label === "proxy");
   if (mediaOpens) media.open();
   const control = peers[1].channels[0];
-  const connectionId = sockets[1].sent.find(message => message.type === "offer" && message.connectionId).connectionId;
-  sockets[1].receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
+  sockets[1].answers("control-answer");
+  await signalled();
   if (controlOpens) {
     control.open();
     if (mediaOpens) await ready; else await flush();
@@ -402,7 +389,7 @@ for (const [name, end, reason, whenChannelStaysOpen] of MEDIA_ENDS) {
     assert.deepEqual(seen, { isOpen: false, peersClosed: [true, true, true] });
   });
 
-  test(`${name} after a control end leaves the proxy closed`, whenChannelStaysOpen, async t => {
+  test(`${name} after a control end leaves the proxy closed`, { ...whenChannelStaysOpen }, async t => {
     const scene = await afterControlEnd(t);
     end(scene);
     await scene.streamOutcome;
@@ -417,7 +404,7 @@ for (const [name, end, reason, whenChannelStaysOpen] of MEDIA_ENDS) {
     assert.deepEqual(scene.peers.map(peer => peer.closed > 0), [true, true, true]);
   });
 
-  test(`${name} after a control end makes a later request reject with "Data channel is not open."`, whenChannelStaysOpen,
+  test(`${name} after a control end makes a later request reject with "Data channel is not open."`, { ...whenChannelStaysOpen },
     async t => {
       const scene = await afterControlEnd(t);
       end(scene);
@@ -425,7 +412,7 @@ for (const [name, end, reason, whenChannelStaysOpen] of MEDIA_ENDS) {
       await assert.rejects(scene.proxy.fetch("/api/sources"), { name: "Error", message: "Data channel is not open." });
     });
 
-  test(`${name} after a control end makes a ping reject with "Data channel is not open."`, whenChannelStaysOpen, async t => {
+  test(`${name} after a control end makes a ping reject with "Data channel is not open."`, { ...whenChannelStaysOpen }, async t => {
     const scene = await afterControlEnd(t);
     end(scene);
     await scene.streamOutcome;
@@ -777,7 +764,7 @@ for (const [name, end, flow, failureMarks] of SOURCE_FLOW_LOSSES) {
       scene.env.logged.join(" | ") || "nothing was logged");
   });
 
-  test(`${name} dispatches no playback failure`, failureMarks, async t => {
+  test(`${name} dispatches no playback failure`, { ...failureMarks }, async t => {
     const scene = await sourceFlowScene(t);
     end(scene.env.runs[0]);
     await scene.settled();

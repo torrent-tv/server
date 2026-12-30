@@ -17,7 +17,7 @@ cross-repository order: `proxy/openspec/changes/one-way-per-task/design.md`.
   `/healthz`, the disk check `/health`); both stay, sharing one body function
   only if either is touched.
 - Route input validation and error replies are written one way.
-- Signalling relay (`services/signal-hub.js` + tunnel `signal`), proxy choice
+- Signalling (`services/page-stores.js` + `services/proxy-stores.js`), proxy choice
   and scoring (`services/proxy-choice.js`, `proxy-candidates.js`) and event
   names (`shared/events.js`) have one owner each.
 - `store/proxy-clients-store.js` (identity, reachability) and

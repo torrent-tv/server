@@ -14,6 +14,7 @@ import { noteViewerStopped, pauseWithoutIntent } from "../../public/domain/playb
 import { ChapterTimeline } from "../../public/components/player/chapter-timeline.js";
 import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS, signalApp } from "../../public/shared/events.js";
 import { clickChapter, PanelElement, panelTexts } from "./chapter-panel.js";
+import { delivered } from "./turns.js";
 import { Network, PROXY_ID } from "./viewing-network.js";
 import { FakeTrackElement, FakeVideo } from "./subtitle-playback.js";
 
@@ -28,6 +29,7 @@ let pages = 0;
 /** Lets every delivery that needs no timer arrive. */
 export async function settled(turns = 24) {
   for (let turn = 0; turn < turns; turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
+  await delivered();
 }
 
 /** A request to the server ends at once when its caller aborts it, as `fetch` does. */
@@ -432,10 +434,11 @@ export class ViewingPage {
    *
    * @param {import("node:test").TestContext} t
    * @param {import("./viewing-network.js").ProxyProcess} process
-   * @param {{ search?: string }} [options]
+   * @param {{ search?: string, pool?: object[] | null }} [options] - `pool`: the processes the server chooses from.
    */
-  static async load(t, process, { search = "" } = {}) {
+  static async load(t, process, { search = "", pool = null } = {}) {
     const page = new ViewingPage();
+    page.pool = pool;
     page.#t = t;
     page.network.process = process;
     page.#install(t, search);
@@ -546,7 +549,7 @@ export class ViewingPage {
     const process = this.pool.find(({ id }) => !this.gone.has(id) && !tried.some((one) => one.id === id) && (onlyIds === null || onlyIds.includes(id)));
     if (process === undefined) return Response.json({ chosen: null });
     this.network.process = process;
-    return Response.json({ chosen: { id: process.id, baseUrl: "http://192.0.2.1:8080" } });
+    return Response.json({ chosen: { id: process.id, baseUrl: "http://192.0.2.1:8080", sameNetwork: process.sameNetwork } });
   }
 
   #listen() {

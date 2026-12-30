@@ -4,6 +4,8 @@
  */
 
 import { bodyFrame, eventFrames, eventFrom, proxySource, readFrame } from "./contract-events.js";
+import { pageSocketClass } from "./page-socket.js";
+import { later } from "./turns.js";
 import { ViewingProcess } from "./viewing-proxy.js";
 
 export const PROXY_ID = "fake-proxy";
@@ -92,54 +94,57 @@ function peerClass(network) {
   };
 }
 
+/** Turns in which the page applies an answer and makes what follows from it. */
+const APPLYING_TURNS = 2;
+
 function socketClass(network) {
-  return class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    constructor() {
-      super();
-      network.sockets += 1;
-      const sessionId = `signal-${network.sockets}`;
-      setImmediate(() => { this.#receive({ type: "session", sessionId }); });
+  const taken = new Set();
+  /** Takes an offer once: `give` sends the answer, `refuse` closes the socket. */
+  const offered = ({ isControl, proxyId, sdp, give, refuse }) => {
+    network.offeredTo.push(proxyId);
+    if (isControl) network.controlAttempts.push(Date.now());
+    if (network.process?.isFull) {
+      later(() => { refuse(1013, "proxy full"); });
+      return;
     }
-    send(raw) {
-      const { type, sdp, connectionId } = JSON.parse(raw);
-      if (type !== "offer") return;
-      const isControl = connectionId !== undefined;
-      if (isControl) network.controlAttempts.push(Date.now());
-      if (isControl && !network.opensControl) {
-        setImmediate(() => { this.close(); });
-        return;
-      }
-      const answer = (process) => {
-        setImmediate(async () => {
-          this.#receive({ type: "answer", sdp: "answer", separateControl: 2, ...(isControl && { connectionId }) });
-          await new Promise((resolve) => { setImmediate(resolve); });
-          network.peers.find((peer) => peer.offer === sdp)?.establish(process);
-        });
+    if (isControl && !network.opensControl) {
+      later(() => { refuse(1008, "attempt over"); });
+      return;
+    }
+    const answer = (process) => {
+      const establish = (turns) => {
+        if (turns > 0) later(() => { establish(turns - 1); });
+        else network.peers.find((peer) => peer.offer === sdp)?.establish(process);
       };
-      if (network.process) answer(network.process);
-      else network.waiting.push(answer);
-    }
-    #receive(message) {
-      if (this.readyState === 1) this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
-    }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
-    }
+      later(() => {
+        give();
+        establish(APPLYING_TURNS);
+      });
+    };
+    if (network.process) answer(network.process);
+    else network.waiting.push(answer);
   };
+  return class Socket extends pageSocketClass([], { onOffer: (socket, { id, proxyId, role, description }) => {
+    if (taken.has(id)) return;
+    taken.add(id);
+    socket.says({ proxyConnected: network.process !== null });
+    offered({
+      isControl: role === "control", proxyId, sdp: description.sdp,
+      give: () => { if (socket.readyState === 1) socket.answers("answer", [], id); },
+      refuse: (code, reason) => { socket.drops(code, reason); }
+    });
+  } }) {};
 }
 
 /** What lies between the page and the proxies. */
 export class Network {
   peers = [];
-  sockets = 0;
   /** The process that answers an offer; null while no proxy can be reached. */
   process = null;
   /** Whether a control connection asked for now opens; one that does not fails at once. */
   opensControl = true;
+  /** The proxy each offer was made to, in order. */
+  offeredTo = [];
   /** When each control connection was asked for. */
   controlAttempts = [];
   /** The offers no process has answered yet. */
@@ -222,6 +227,10 @@ export class ProxyProcess {
   namesSeek = true;
   /** Whether its store says at once which sessions it has. */
   tellsSessions = true;
+  /** Whether the server closes the socket of each offer to it because it has no place. */
+  isFull = false;
+  /** Whether the server says that it is on the viewer's own network. */
+  sameNetwork = false;
   /** Whether it sends probes. */
   probes = true;
   film = {

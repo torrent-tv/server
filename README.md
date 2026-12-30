@@ -33,7 +33,7 @@ graph TB
   subgraph Server["Server (Fastify)"]
     API[REST API]
     TS[ProxyTunnelServer]
-    SH[SignalHub]
+    SH[PageStores]
     FS[Static files]
   end
 
@@ -71,7 +71,7 @@ Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 - **What the proxy tells the page** — the proxy writes `advice` (the height and cushion it asks for and its serving verdict, for one session) and `sessions` (the ids of the sessions it has) into its store, `viewing.sync`; in playback and in pause the page does not poll for them, and the waits (the start, a seek, a stall) still read the advice's fields from the progress answers they ask for. Schemas: `@torrent-tv/contract` (`asyncapi.json`). The server itself does not carry them.
 - **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
 - **Proxy table and choice** — every proxy writes its state (load, free memory, room for one more encode, the longest body and the most values of a torrent it takes, the films it holds) into its store when it changes; the server reads it there with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`): it prefers, in this order, one that is reachable, one that takes the torrent the page states the size of, one with room for an encode, and one that holds the film. The films a proxy holds are not stated to the page, though `move` and the order of `candidates` in the answer follow from them.
-- **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.
+- **WebRTC signalling** — gives the offer a page writes into its store to the selected proxy and the proxy's answer to that page alone (`services/page-stores.js`), enabling P2P data channel establishment.
 - **Static file serving** — serves the frontend from `public/`, and hls.js from `/vendor/`. `hls.min.js` is changed when the server starts (`utils/hls-js-file.js`); with an hls.js file in which the changes cannot be made the server does not start, and `node ./server.js --check` fails.
 
 ### HTTP / WebSocket Routes
@@ -116,15 +116,15 @@ The provider-separated response format, anime routing and artwork selection are 
 Each proxy client opens one persistent WebSocket to this endpoint after starting. The server uses it for these purposes:
 
 - **Identity proof** — a proxy whose id starts with `k1-` (SHA-256 of its Ed25519 public key) gets an `identity.challenge` with a random nonce and is listed and relayed, and its record stored, only after an `identity.proof` whose signature covers `torrent-tv proxy tunnel v1`, the nonce and the server's own host from `SERVER_PUBLIC_HOST` (the request's `Host` header is not used); a wrong proof, or any proof while `SERVER_PUBLIC_HOST` is unset, closes the tunnel with 1008 `identity proof failed`, none within 10 s with 1008 `identity proof required`. A `SERVER_PUBLIC_HOST` that is set but is not a host (whitespace, `/`, `\`, `?`, `#` or `@` in it, or not parseable) is reported as invalid, quoted, at startup and on each refusal, and refuses every `k1-` proof like an unset one. A verified connection is never replaced by an unverified one. A replaced open connection logs `[tunnel] Proxy <id> replaced its connection (previous: <key proved|no proof>, new: <key proved|no proof>)`. A proxy with another id is accepted as legacy without a proof.
-- **Proxy state** — on every registered tunnel the proxy and the server each have one store the other reads (`services/proxy-stores.js`): the proxy writes `state` (`metrics`, `holds`) and `endpoint` into `proxy.sync`, the server writes `leaving` into `server.sync`. A choice reads the state there and nothing is asked of a proxy when a viewer is placed. The stores end with the proxy's last tunnel, with the line `[sync] store dropped proxy=<id8> bytes=<n>`; a fact the contract does not allow ends the proxy's and closes its tunnels with 1008 `bad store`. A tunnel carries one `proxy.sync` for its life: an event with another `subject` closes it with 1008 `another store`. The server answers the keepalive `link.ping` with a `link.probe`, and the proxy's `link.echo` gives the tunnel round trip on the server's own clock.
+- **Proxy state** — on every registered tunnel the proxy and the server each have one store the other reads (`services/proxy-stores.js`): the proxy writes `state` (`metrics`, `holds`), `endpoint` and `answers` into `proxy.sync`, the server writes `leaving` and `offers` into `server.sync`. A choice reads the state there and nothing is asked of a proxy when a viewer is placed. The stores end when the proxy has no tunnel and no page has an open offer to it, with the line `[sync] store dropped proxy=<id8> bytes=<n>`; a fact the contract does not allow ends the proxy's and closes its tunnels with 1008 `bad store`. A tunnel carries one `proxy.sync` for its life: an event with another `subject` closes it with 1008 `another store`. The server answers the keepalive `link.ping` with a `link.probe`, and the proxy's `link.echo` gives the tunnel round trip on the server's own clock.
 - **Move** — an instance that hands over to another writes `leaving` `true`, also for a proxy whose tunnel is registered later, and the proxy opens a tunnel to the other instance; one that serves again writes `false` (`services/instance-role.js`).
-- **WebRTC signal forwarding** — SDP offers from the browser are forwarded to the proxy; answers and ICE candidates from the proxy are forwarded back to the browser. A proxy without an open tunnel gets nothing and the server keeps nothing: see "A proxy without a tunnel" below.
+- **WebRTC signalling** — `offers` holds the open offers of the pages that connect to this proxy, and `answers` what the proxy has answered: see "WebRTC Signalling Flow" below. The changes of one turn of the event loop make one write of `offers`.
 - **Limit** — a tunnel with more than 524,288 bytes queued (two messages of the largest size) when the server has an event of a store or a `link.probe` for it is ended without a close frame and without that event, with `[tunnel] Proxy <id>: not reading, queued=<n> limit=524288`: its proxy does not take what is sent in time. When the server closes a tunnel that has bytes queued, it ends it without a close frame too, and without a line. A tunnel that the WebSocket library is closing by itself (a close frame of the proxy, a protocol error, a message over the limit) when the server replaces or closes it is ended at once.
 - **Reachability** — a proxy that opened a port on its router writes `endpoint: { externalIp, externalPort, protocol }`; the server requests `/healthz` there and repeats it every 5 minutes (`services/reachability-prober.js`). An `externalIp` that is no address is refused, with the line `[reachability] <id>: endpoint refused (externalIp)` for the first one of a connection. Only a public address is connected to; any other one is recorded as `reachable: false`. A result is stored only while the proxy is connected, its store is the one of the check's beginning and the address the last one accepted from it.
 
-Every message on this socket, on `/ws/browser-signal` and on `/internal/hand-over` is checked before its use, each kind in one place. On this socket `identity.*`, `link.*` and the stores are CloudEvents of the package `@torrent-tv/contract`, whose `read` checks them whole by its schemas; each fact of a store is checked by the replica that reads it. `signal` and `can-serve-response` still come in their own form without `specversion`, and their fields are checked by `TUNNEL_MESSAGES` of `services/proxy-tunnel-server.js`. The other two sockets have `PAGE_MESSAGES` of `services/signal-hub.js`, and `ASKED_MESSAGES` and `STARTER_MESSAGES` of `services/instance-role.js`; all these tables are applied by `services/websocket-messages.js`. From a tunnel that a newer one of the same proxy replaced, the stores, a `signal` and a `can-serve-response` are taken until it closes, and a `link.*` is dropped. A can-serve question ends when the tunnel it was asked on closes.
+Every message on this socket, on `/ws/browser-signal` and on `/internal/hand-over` is checked before its use, each kind in one place. On this socket and on the page's `identity.*`, `link.*` and the stores are CloudEvents of the package `@torrent-tv/contract`, whose `read` checks them whole by its schemas; each fact of a store is checked by the replica that reads it, and a bad one closes the socket with 1008 `bad store`. `can-serve-response` still comes in its own form without `specversion`, and its fields are checked by `TUNNEL_MESSAGES` of `services/proxy-tunnel-server.js`. The handover has `ASKED_MESSAGES` and `STARTER_MESSAGES` of `services/instance-role.js`; these tables are applied by `services/websocket-messages.js`. From a tunnel that a newer one of the same proxy replaced, the stores and a `can-serve-response` are taken until it closes, and a `link.*` is dropped. A can-serve question ends when the tunnel it was asked on closes.
 
-A message that fails its check is dropped whole and the socket stays open. A tunnel message that is no JSON object, has a type the server does not take, a `source` that is not this proxy or a content its schema refuses is logged as `[contract] dropped type=<type> reason=<size|json|type|source|schema> path=<path> from=<proxy id>`, at most 20 lines for each WebSocket and at its close `[contract] dropped more=<n> from=<proxy id>` for the rest; the id is cut to 200 characters. The first message a table refuses on a connection writes `[tunnel] <id>: message dropped (<reason>)`, `[signal] session <id8>: message dropped (<reason>)` or `[instance <slot>] peer: message dropped (<reason>)`; the first one whose handling fails writes the same beginning with `message failed (<type>: <error>)`. On every WebSocket route a message above 262,144 bytes, the contract's `MAX_MESSAGE_BYTES`, closes its socket with 1009 and is not parsed.
+A message that fails its check is dropped whole and the socket stays open. A message of the tunnel or of a page that is no JSON object, has a type the server does not take, a `source` that is not this proxy (or no page) or a content its schema refuses is logged as `[contract] dropped type=<type> reason=<size|json|type|source|schema|id> path=<path> from=<proxy id, or page-<id8> of the socket>`, at most 20 lines for each WebSocket and at its close `[contract] dropped more=<n> from=<...>` for the rest; a proxy's id is cut to 200 characters. The first message a table refuses on a connection writes `[tunnel] <id>: message dropped (<reason>)` or `[instance <slot>] peer: message dropped (<reason>)`; the first one whose handling fails writes the same beginning, or `[signal] page-<id8>` for a page, with `message failed (<type>: <error>)`. On every WebSocket route a message above 262,144 bytes, the contract's `MAX_MESSAGE_BYTES`, closes its socket with 1009 and is not parsed.
 
 ### WebRTC Signalling Flow
 
@@ -138,38 +138,48 @@ sequenceDiagram
   S-->>B: { chosen, move }
 
   B->>S: WebSocket /ws/browser-signal
-  S-->>B: { type: "session", sessionId }
-
   B->>B: new RTCPeerConnection + DataChannel
   B->>B: createOffer()
-  B->>S: { type: "offer", proxyId, sdp }
-  S->>P: forward offer via tunnel WS
+  B->>S: connecting.sync: offer { id, proxyId, role, description, candidates }
+  S-->>B: signalling.sync: proxyConnected
+  S->>P: server.sync: offers { id: offer } via tunnel WS
 
   P->>P: new RTCPeerConnection
   P->>P: setRemoteDescription(offer)
   P->>P: createAnswer()
-  P->>S: { type: "answer", sdp } via tunnel WS
-  S->>B: forward answer
+  P->>S: proxy.sync: answers { id: answer } via tunnel WS
+  S->>B: signalling.sync: answer { offerId, description, candidates }
 
-  loop ICE candidates
-    B->>S: { type: "candidate", … }
-    S->>P: forward via tunnel WS
-    P->>S: { type: "candidate", … } via tunnel WS
-    S->>B: forward
+  loop ICE candidates, as each side finds them
+    B->>S: offer with one candidate more
+    S->>P: offers
+    P->>S: answers with one candidate more
+    S->>B: answer
   end
 
   Note over B,P: P2P data channel opens (STUN-assisted)
   B-->>P: WebRTC data channel (direct, no server relay)
+  B->>S: offer {} (taken back)
+  S->>P: offers without it
 ```
 
-#### A proxy without a tunnel
+The media connection and the control connection each have an offer and a socket of their own. A socket carries two stores: `connecting.sync`, which the page writes (`public/domain/transport/signalling-session.js`), and `signalling.sync`, which the server writes (`services/page-stores.js`). What is in a store is what was said last, so nobody sends anything again.
 
-After a restart a proxy measures its host for tens of seconds before it opens its tunnel. The server keeps no browser signal for a proxy without an open tunnel (`services/proxy-tunnel-server.js`, `routes/ws/browser-signal/get.js`):
+**An attempt survives its socket.** When the socket closes before the connection is made, the page opens another with the same offer and the same peer, until the attempt's deadline: at once after 1012 (another server has taken over and serves), otherwise after 2 s, again and again. 1008 and 1013 end the attempt. An answer with another description for the same offer is of a proxy that restarted, and ends it too.
 
-- An `offer` for it is answered `{ type: "proxy-offline", waiting }`, with the offer's `connectionId` when it has one. `waiting` is `true` when the server recorded that proxy leaving (an entry of `departures`) and then holds one listener for the browser's socket; a later offer on the socket replaces it and the socket's close removes it. For an id the server never recorded as departed `waiting` is `false` and nothing is kept. A `candidate` for such a proxy is dropped with no reply.
-- When the proxy's tunnel registers, each waiting browser gets `{ type: "proxy-connected" }` once. The page keeps the offer and the candidates it sent until the answer is applied and sends them again, in order, on the same socket within the same attempt (`public/domain/transport/signalling-session.js`); the attempt's timer is unchanged.
+**A proxy without a tunnel.** After a restart a proxy measures its host for tens of seconds before it opens its tunnel. The offer waits in the page's store; the server says `proxyConnected: false`, and gives the offer to the proxy when its tunnel registers. A page gets an answer only while an open tunnel of the proxy carries the store the answer is in, which the first `proxy.sync` of the tunnel names: an answer of a process that is gone is given to nobody, and one of a proxy that comes back with the same store is given at that event.
 
-Log lines: `[signal] session <id8> told proxy <id8> connected <ms> ms after its offer found no tunnel` (server, `console.log`); `[signal] waiting listener for proxy <id8> failed: <message>` (server, when a listener throws); `[signal] proxy <id8> has no tunnel yet (waiting: <true|false>)`, `[signal] proxy <id8> connected, offer and <k> candidate(s) sent again <ms> ms after it had no tunnel` and `[signal] proxy <id8> connected but the signalling socket is closed; the attempt ends when the socket closes` (page, `console.debug`). Every id is written with `JSON.stringify(id.slice(0, 8))`, so one id gives one line.
+**Bounds.**
+
+| What | Bound | What happens beyond it |
+|---|---|---|
+| Open offers to one proxy | 32 | the socket closes with 1013 `proxy full`; the page asks for another proxy, and without one says "Every video source is busy right now. Try again." with Retry |
+| One offer, as JSON text | 4,000 bytes | 1008 `offer too large`; the page leaves out candidates before that, the newest of its own network first |
+| Offers of one socket | one id to one proxy | 1008 `another offer` |
+| The time an offer stays open | 30 s, the page's own deadline | 1008 `attempt over` |
+| Bytes queued on a page socket when the server has an event for it | 65,536 | the event is not sent and the socket is ended without a close frame: the page does not take what is sent in time. When the server closes a page socket that has bytes queued, it ends it without a close frame too, whatever code is named here, and so it does with a socket that the WebSocket library is already closing by itself |
+
+Lines of the server: `[signal] refused: proxy full proxy=<id8> open=<n> limit=32`, `[signal] attempt over proxy=<id8>`, `[signal] page-<id8>: not reading, queued=<n> limit=65536` and, at each change of the number of proxies or page sockets, `[sync] stores proxies=<n> sockets=<n> questions=<n> offers=<n> heap=<bytes>`. Lines of the page (`console.debug`): `[signal] socket closed code=<n>; another in <0 or 2000> ms`, `[signal] socket open again <ms> ms after it closed`, `[signal] proxy <id8> has no tunnel`, `[signal] proxy <id8> connected <ms> ms after it had no tunnel`, `[signal] candidates left out host=<n> other=<n>`.
 
 ### Health Poll Flow
 

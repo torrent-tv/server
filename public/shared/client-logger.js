@@ -41,11 +41,11 @@ const original = {
 };
 
 /**
- * The WebRTC signalling session id the page is currently using, as assigned by
- * the server and logged by the proxy as `[webrtc] Session <id>`. Set via
- * `window.__ttvClientLogger.setSignalSession(id)` from the WebRTC transport;
- * attached to every batch so a proxy-side session id greps straight to this
- * client's lines. A reconnect replaces it (its own log line marks the switch).
+ * The id of the WebRTC offer of the connection the page is currently using,
+ * made by the page and written by the proxy in its lines about that connection.
+ * Set via `window.__ttvClientLogger.setSignalSession(id)` from the WebRTC
+ * transport; attached to every batch so an id in the proxy's log greps straight
+ * to this client's lines. A reconnect replaces it (its own log line marks the switch).
  * @type {string}
  */
 let currentSignalSession = "";

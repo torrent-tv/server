@@ -52,9 +52,7 @@ function setup(t) {
   const makeServer = () => {
     const tunnelServer = createProxyTunnelServer();
     const clientsStore = createProxyClientsStore();
-    const signals = [];
     const endpoints = [];
-    tunnelServer.setSignalHandler((sessionId, signal) => { signals.push({ sessionId, signal }); });
     tunnelServer.setEndpointHandler((proxyId, endpoint) => { endpoints.push({ proxyId, endpoint }); });
     const connect = (id = ID) => {
       const socket = fakeSocket();
@@ -62,7 +60,7 @@ function setup(t) {
         { tunnelServer, clientsStore, serverToken: "", publicHost: HOST });
       return socket;
     };
-    return { tunnelServer, clientsStore, signals, endpoints, connect };
+    return { tunnelServer, clientsStore, endpoints, connect };
   };
   return { ...makeServer(), makeServer, lines, contractLines: () => warnings.filter((line) => line.startsWith("[contract]")) };
 }
@@ -129,6 +127,7 @@ const BAD_MESSAGES = [
   ["the old state", () => ({ type: "proxy-state", metrics: { cpuLoad: 0.9 }, holds: [] }), "type=proxy-state reason=type path=/type"],
   ["the old address", () => ({ type: "proxy-endpoint", endpoint: { externalIp: null, externalPort: 9090, protocol: "TCP" } }),
     "type=proxy-endpoint reason=type path=/type"],
+  ["the old signal", () => ({ type: "signal", sessionId: "s1", signal: { type: "answer", sdp: "v=0" } }), "type=signal reason=type path=/type"],
   ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "can-serve-response", { requestId: "r", offer: null }),
     "type=courses.webauth.can-serve-response reason=type path=/type"],
   ["a kind still in today's form with a specversion", () => ({ specversion: "1.0", type: "can-serve-response", requestId: "r", offer: null }),
@@ -149,7 +148,7 @@ const BAD_MESSAGES = [
 
 for (const [name, make, refusal] of BAD_MESSAGES) {
   test(`${name} on a tunnel leaves one line and changes nothing, and the next message is handled`, { ...BOUND }, async (t) => {
-    const { tunnelServer, signals, endpoints, socket, lines, contractLines } = await measured(t);
+    const { tunnelServer, endpoints, socket, lines, contractLines } = await measured(t);
     const before = tunnelServer.stateOf(ID);
     const sentBefore = socket.sent.length;
     const linesBefore = lines.length;
@@ -159,7 +158,7 @@ for (const [name, make, refusal] of BAD_MESSAGES) {
     assert.equal(contractLines().length, 1, "the line is a warning");
     assert.deepEqual(tunnelServer.stateOf(ID), before);
     assert.equal(socket.sent.length, sentBefore, "nothing is answered");
-    assert.deepEqual([signals, endpoints, socket.closes], [[], [], []]);
+    assert.deepEqual([endpoints, socket.closes], [[], []]);
 
     socket.receive(eventFrom(PROXY, "link.ping", {}));
     assert.equal(eventsOf(socket.sent.slice(sentBefore), "link.probe").length, 1, "the next link.ping is answered");
@@ -201,16 +200,13 @@ test("a link.echo on a connection that was replaced does not change the round tr
   assert.equal(tunnelServer.stateOf(ID).rttMs, 25);
 });
 
-test("the kinds still in today's form are handled in it without a line", BOUND, async (t) => {
-  const { tunnelServer, signals, connect, contractLines } = setup(t);
+test("an answer to a question, the kind still in today's form, is handled in it without a line", BOUND, async (t) => {
+  const { tunnelServer, connect, contractLines } = setup(t);
   const socket = connect();
-  const signal = { type: "answer", sdp: "v=0" };
-  socket.receive({ type: "signal", sessionId: "s1", signal });
   const answer = tunnelServer.requestCanServe(ID, {});
   const offer = { copy: [720], transcode: [] };
   socket.receive({ type: "can-serve-response", requestId: socket.sent.find(({ type }) => type === "can-serve-request").requestId, offer });
   assert.deepEqual((await answer).offer, offer);
-  assert.deepEqual(signals, [{ sessionId: "s1", signal }]);
   assert.deepEqual(contractLines(), []);
 });
 
@@ -317,17 +313,16 @@ test("the challenge and the probes of every connection have one sender, and anot
   assert.notEqual(sourceOfProbe(other), challenge.source);
 });
 
-test("the kinds still in today's form are discarded without a line before the proof, and the proof registers the proxy", BOUND, (t) => {
-  const { tunnelServer, signals, endpoints, connect, contractLines } = setup(t);
+test("the kind still in today's form is discarded without a line before the proof, and the proof registers the proxy", BOUND, (t) => {
+  const { tunnelServer, endpoints, connect, contractLines } = setup(t);
   const identity = makeIdentity();
   const socket = connect(identity.id);
-  socket.receive({ type: "signal", sessionId: "s1", signal: { type: "answer", sdp: "v=0" } });
   socket.receive({ type: "can-serve-response", requestId: "r1", offer: null });
   assert.deepEqual(contractLines(), []);
   assert.equal(tunnelServer.isConnected(identity.id), false);
   socket.receive(identity.proofFor(socket));
   assert.equal(tunnelServer.isConnected(identity.id), true);
-  assert.deepEqual([signals, endpoints, socket.closes], [[], [], []]);
+  assert.deepEqual([endpoints, socket.closes], [[], []]);
 });
 
 test("a proxy.sync before the proof is dropped with one line and nothing of it is kept, and the proof registers the proxy", BOUND, async (t) => {

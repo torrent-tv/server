@@ -25,3 +25,8 @@ export async function settled() {
     quiet = underWay === 0 ? quiet + 1 : 0;
   }
 }
+
+/** Every message under way has arrived; it takes no turn when there is none. */
+export async function delivered() {
+  while (underWay > 0) await new Promise((resolve) => { nextTurn(resolve); });
+}

@@ -253,7 +253,7 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
     connect();
     const socket = connect();
     socket.emit("message", Buffer.from("{}"));
-    socket.emit("message", Buffer.from('{"type":"signal"}'));
+    socket.emit("message", Buffer.from('{"type":"can-serve-response"}'));
     const proxy = new TunnelProxy({ id });
     proxy.write({ endpoint: { externalIp: "no-address", externalPort: 9090, protocol: "TCP" } });
     proxy.joins(socket);
@@ -266,7 +266,7 @@ test("each line of a tunnel's life holds the proxy id escaped and cut", { ...BOU
       connected,
       `[tunnel] Proxy ${written} replaced its connection (previous: no proof, new: no proof)`,
       `[contract] dropped type=- reason=type path=/type from=${written}`,
-      `[tunnel] ${written}: message dropped ("signal": sessionId)`,
+      `[tunnel] ${written}: message dropped ("can-serve-response": requestId)`,
       `[reachability] ${written}: endpoint refused (externalIp)`,
       `[tunnel] Proxy disconnected: ${written} (code 1000, "shutdown")`
     ]);

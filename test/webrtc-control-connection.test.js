@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 
 const PROXY = proxySource("fake-proxy");
 
@@ -67,20 +69,7 @@ function setup(t, options) {
     }
     connected() { this.connectionState = "connected"; this.dispatchEvent(new Event("connectionstatechange")); }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() { super(); sockets.push(this); }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
+  const globals = { RTCPeerConnection: Peer, WebSocket: pageSocketClass(sockets),
     location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
   const previousGlobals = {};
   for (const [key, value] of Object.entries(globals)) {
@@ -99,22 +88,15 @@ function setup(t, options) {
 async function connect(t, { controlFirst = null, beforeControlOpens = null, ...options } = {}) {
   const state = setup(t, options);
   const ready = state.proxy.connect();
-  state.sockets[0].receive({ type: "session", sessionId: "session" });
-  await flush();
-  state.sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
-  state.sockets[1].receive({ type: "session", sessionId: "control-session" });
-  await flush();
+  await settled();
+  state.sockets[0].answers("media-answer");
+  await settled();
   state.peers[0].connected();
   const media = state.peers[0].channels.find(channel => channel.label === "proxy");
   if (!controlFirst) media.open();
   const control = state.peers[1].channels[0];
-  const connectionId = state.sockets[1].sent.find(message => message.type === "offer" && message.connectionId).connectionId;
-  state.sockets[1].receive({ type: "candidate", connectionId, candidate: "candidate:test 1 udp 1 203.0.113.1 1000 typ host", mid: "0" });
-  await flush();
-  assert.deepEqual(state.peers[1].candidates, [], "control candidates wait for their own answer");
-  state.sockets[1].receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
+  state.sockets[1].answers("control-answer", [candidateOf("candidate:test 1 udp 1 203.0.113.1 1000 typ host")]);
+  await settled();
   assert.equal(state.peers[1].remote.sdp, "control-answer");
   assert.equal(state.peers[1].candidates.length, 1);
   assert.deepEqual(state.peers[0].candidates, [], "control candidates never reach the media peer");
@@ -131,10 +113,10 @@ async function connect(t, { controlFirst = null, beforeControlOpens = null, ...o
 test("control answers arrive while media is outstanding, using the same proxy and distinct peers", async t => {
   const { proxy, media, control, peers, sockets, debugLines } = await connect(t);
   assert.equal(peers.length, 2);
-  const offers = sockets.flatMap(socket => socket.sent).filter(message => message.type === "offer");
-  assert.ok(offers.every(offer => offer.proxyId === "fake-proxy" && !offer.sdp.includes("sctp-init")));
-  assert.equal(offers[0].connectionId, undefined);
-  assert.ok(offers[1].connectionId);
+  const offers = sockets.flatMap(socket => socket.offers);
+  assert.ok(offers.every(offer => offer.proxyId === "fake-proxy" && !offer.description.sdp.includes("sctp-init")));
+  assert.deepEqual(offers.map(({ role }) => role), ["media", "control"]);
+  assert.notEqual(offers[0].id, offers[1].id);
   const film = held(proxy.fetch("/transcode/output/seg0.m4s"));
   const forecast = held(proxy.fetch("/api/viewers/viewer/forecast"));
   await flush();
@@ -166,7 +148,7 @@ test("control loss rejects its requests, preserves media and reconnects without 
   const plan = proxy.fetch("/api/playback-plan", { method: "POST" });
   const refused = assert.rejects(plan, { code: "CONTROL_ENDED", message: /Control data channel closed/ });
   await flush();
-  const oldId = sockets[1].sent.find(message => message.connectionId)?.connectionId;
+  const oldId = sockets[1].offers[0].id;
   control.close();
   await refused;
   await flush();
@@ -175,10 +157,12 @@ test("control loss rejects its requests, preserves media and reconnects without 
   assert.equal(peers.length, 3);
   assert.equal(media.readyState, "open");
   const replacement = peers[2].channels[0];
-  sockets[2].receive({ type: "session", sessionId: "replacement-control-session" });
-  sockets[2].receive({ type: "candidate", connectionId: oldId, candidate: "late", mid: "0" });
-  await flush();
-  assert.deepEqual(peers[2].candidates, []);
+  await settled();
+  assert.equal(sockets[2].offer?.role, "control");
+  assert.notEqual(sockets[2].offer.id, oldId);
+  sockets[2].answers("late", [candidateOf("candidate:late")], oldId);
+  await settled();
+  assert.deepEqual([peers[2].remote, peers[2].candidates], [undefined, []]);
   replacement.open();
   await flush();
   assert.deepEqual(replacement.requests, []);
@@ -302,16 +286,15 @@ test("speed samples, subtitle files and covers use media while subtitle selectio
 
 test("initial connection waits for control and cancellation closes both peers", async t => {
   const { proxy, peers, sockets } = setup(t);
-  let settled = false;
+  let isOver = false;
   const ready = proxy.connect();
-  const refused = assert.rejects(ready, { name: "AbortError" }).then(() => { settled = true; });
-  sockets[0].receive({ type: "session", sessionId: "session" });
-  await flush();
-  sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
+  const refused = assert.rejects(ready, { name: "AbortError" }).then(() => { isOver = true; });
+  await settled();
+  sockets[0].answers("media-answer");
+  await settled();
   peers[0].channels[0].open();
   await flush();
-  assert.equal(settled, false);
+  assert.equal(isOver, false);
   proxy.close();
   await refused;
   assert.deepEqual(peers.map(peer => peer.closed), [1, 1]);
@@ -330,18 +313,19 @@ test("cancelling control preparation sends no request and does not interrupt med
   assert.equal(peers[0].closed, 0);
 });
 
-test("lost signalling does not stop playback and control recovery gets a fresh signalling session", async t => {
+test("lost signalling does not stop playback and control recovery makes an offer of its own over a new socket", async t => {
   const { proxy, peers, sockets, media, control } = await connect(t);
-  sockets[0].close();
-  sockets[1].close();
+  sockets[0].drops(1006);
+  sockets[1].drops(1012, "server restart");
+  await settled();
+  assert.equal(sockets.length, 2, "a connected page opens no socket again");
   assert.equal(control.readyState, "open");
   assert.equal(media.readyState, "open");
   control.close();
   await flush();
   assert.equal(sockets.length, 3);
-  sockets[2].receive({ type: "session", sessionId: "after-server-release" });
-  await flush();
-  assert.equal(sockets[2].sent.find(message => message.type === "offer").proxyId, "fake-proxy");
+  await settled();
+  assert.equal(sockets[2].offer?.proxyId, "fake-proxy");
   peers[2].channels[0].open();
   const response = held(proxy.fetch("/healthz"));
   await flush();

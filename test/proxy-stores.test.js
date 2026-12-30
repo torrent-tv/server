@@ -17,7 +17,9 @@ import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/heal
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { offerTo } from "./fixtures/connecting-page.js";
 import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { until } from "./fixtures/signalling-wire.js";
 import { TunnelProxy, stateOf, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
 
@@ -113,7 +115,8 @@ test("a proxy with a key gets nothing of a store before its proof, and its state
 test("the pair of a proxy ends with its last tunnel, with one line", { ...BOUND }, async (t) => {
   const { tunnelServer, connect, linesOf } = setup(t);
   const proxy = new TunnelProxy({ id: "proxy-with-a-long-id" });
-  proxy.write({ state: stateOf() });
+  const state = stateOf({ holds: Array.from({ length: 20 }, () => ({ infoHash: FILM, progress: 1, bytes: 1 })) });
+  proxy.write({ state });
   const older = await connect(proxy);
   const newer = await connect(proxy);
   older.ends(1000, "replaced");
@@ -125,6 +128,8 @@ test("the pair of a proxy ends with its last tunnel, with one line", { ...BOUND 
   const dropped = linesOf("[sync] store dropped");
   assert.equal(dropped.length, 1, dropped.join("\n"));
   assert.match(dropped[0], /^\[sync\] store dropped proxy=proxy-wi bytes=[1-9]\d*$/);
+  // The replica is counted too, with what the proxy said.
+  assert.ok(Number(dropped[0].split("bytes=")[1]) > JSON.stringify(state).length, dropped[0]);
   assert.equal(tunnelServer.stateOf(proxy.id), null);
 });
 
@@ -288,6 +293,18 @@ test("the second tunnel of a proxy that is proven while the server leaves reads 
   assert.equal(tunnelServer.isConnected(proxy.id), true);
 });
 
+test("a proxy that registers anew before the server has written the offers keeps its new stores", { ...BOUND }, async (t) => {
+  const { tunnelServer, connect, linesOf } = setup(t);
+  const socket = await connect();
+  tunnelServer.offersChanged("proxy-1");
+  socket.ends();
+  const next = new TunnelProxy();
+  next.write({ state: stateOf() });
+  await connect(next);
+  assert.deepEqual(tunnelServer.stateOf("proxy-1")?.metrics, stateOf().metrics);
+  assert.equal(linesOf("[sync] store dropped").length, 1);
+});
+
 // A client that does not read.
 
 const notReading = (queued) => new RegExp(`^\\[tunnel\\] Proxy "?proxy-1"?: not reading, queued=${queued} limit=${MAX_QUEUED}$`);
@@ -319,6 +336,39 @@ for (const [what, send] of [
     assert.equal(linesOf("[sync] store dropped").length, 1);
   });
 }
+
+test("a proxy whose client does not read is ended while its queue is within the bound and one message", { timeout: 30_000 }, async (t) => {
+  const { tunnelServer, linesOf } = setup(t);
+  // The offers of 32 pages: one message of some 120 000 bytes at each change.
+  const offers = new Map(Array.from({ length: 32 }, () => offerTo("proxy-1", { description: { type: "offer", sdp: "x".repeat(3_500) } }))
+    .map((offer) => [offer.id, offer]));
+  tunnelServer.setPageStores({ offersFor: () => offers, offered() {}, full() {}, answered() {}, proxyChanged() {}, count: () => ({ sockets: 0, offers: 0 }) });
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  t.after(() => { for (const socket of server.clients) socket.terminate(); server.close(); });
+  await once(server, "listening");
+  const accepted = once(server, "connection");
+  const proxy = new TunnelProxy();
+  const client = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+  t.after(() => { client.terminate(); });
+  client.on("error", () => {});
+  proxy.uses(client);
+  const [socket] = await accepted;
+  tunnelServer.registerConnection("proxy-1", socket);
+  await until(() => Object.keys(proxy.facts.offers ?? {}).length === offers.size, "the offers at the proxy");
+
+  client.pause();
+  const [first] = offers.values();
+  for (let change = 1; change <= 500 && socket.readyState === WebSocket.OPEN; change += 1) {
+    offers.set(first.id, { ...first, candidates: [{ candidate: `candidate:${change}`, sdpMid: "0" }] });
+    tunnelServer.offersChanged("proxy-1");
+    for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
+    assert.ok(socket.bufferedAmount <= MAX_QUEUED + MAX_MESSAGE_BYTES, `the queue has ${socket.bufferedAmount} bytes`);
+  }
+  await until(() => !tunnelServer.isConnected("proxy-1"), "the end of the tunnel");
+  const lines = linesOf("[tunnel] Proxy").filter((line) => line.includes("not reading"));
+  assert.equal(lines.length, 1, lines.join("\n"));
+  assert.match(lines[0], notReading("[1-9]\\d*"));
+});
 
 // One tunnel has one store of the proxy.
 

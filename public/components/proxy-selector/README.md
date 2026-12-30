@@ -1,16 +1,17 @@
 # Proxy Selector Component
 
-This component encapsulates proxy discovery and scoring.
+This component connects the page to a proxy of the pool.
 
 ## Responsibilities
 
-- Fetch available proxy clients from `/api/proxy-clients`.
-- Probe each proxy via `/health`.
-- Build a weighted score from latency and reported free CPU/bandwidth.
-- Return the best proxy base URL for playback preparation.
-- Store proxy diagnostics in `window.__TORRENT_TV_DEBUG__.proxies`.
+- Ask the server which proxy to connect to (`POST /api/proxy-clients/choose`), naming the film and the proxies already tried. The server chooses.
+- Connect to that proxy and prove with a ping that the connection carries data.
+- Ask for the next one when that fails, except on the viewer's own network, where the error is the cue for the local-network permission.
+- Pass over a proxy that is full (`PROXY_FULL`) on every network. When no other is left the viewer reads "Every video source is busy right now. Try again." with Retry.
+- Ask whether another proxy is better once the film is known, and connect again to the same proxy after a loss.
+- Store the diagnostics of a choice in `window.__TORRENT_TV_DEBUG__.proxies`.
 
 ## Notes
 
-- Proxy registration/heartbeat/de-registration are handled on the backend (`torrent-online` server and proxy-client), not in browser UI components.
+- Proxies register with the server by their tunnel, not from the browser.
 - This helper is consumed by `loading` only; cross-component coordination remains event-driven via `public/shared/events.js`.

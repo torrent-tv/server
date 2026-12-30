@@ -18,12 +18,12 @@ proof SHALL be refused.
 
 #### Scenario: Before the proof
 - **WHEN** a fake proxy socket has connected and not yet sent a proof
-- **THEN** `GET /api/proxy-clients` does not list its id and a signal for that
-  id is not relayed to it
+- **THEN** `GET /api/proxy-clients` does not list its id and an offer to that
+  id is not given to it
 
 #### Scenario: Valid proof
 - **WHEN** the proof is valid
-- **THEN** the proxy is listed and receives signals
+- **THEN** the proxy is listed and receives the offers of the pages
 
 #### Scenario: Host not configured
 - **WHEN** `SERVER_PUBLIC_HOST` is unset or empty and a `k1-` proxy sends a valid

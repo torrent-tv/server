@@ -6,6 +6,8 @@ import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, TORRENT_EVENTS } from "../public/shared/events.js";
 import { bodyFrame, eventFrom, isEvent, proxySource, readFrame } from "./fixtures/contract-events.js";
 import { ViewingProcess } from "./fixtures/viewing-proxy.js";
+import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 4_000 };
 const SINGLE = "d4:infod6:lengthi64e4:name11:fixture.mp412:piece lengthi64e6:pieces20:00000000000000000000ee";
@@ -283,31 +285,17 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
     async getStats() { return new Map(); }
     close() { this.connectionState = "closed"; }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() {
-      super();
-      this.index = sockets.push(this) - 1;
-      if (autoConnect) queueMicrotask(() => this.receive({ type: "session", sessionId: `private-session-${this.index}` }));
-    }
-    send(raw) {
-      const message = JSON.parse(raw);
-      this.sent.push(message);
-      if (message.type !== "offer") return;
-      const peer = peers[this.index];
-      peer.proxyId = message.proxyId;
-      if (!autoConnect) return;
-      queueMicrotask(() => {
-        this.receive({ type: "answer", sdp: "private-answer", connectionId: message.connectionId,
-          ...(message.openingTrace === true ? { openingTraceId: `fixture-nonce-${this.index}` } : {}) });
-        peer.channels[0].open();
-      });
-    }
-    receive(body) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(body) })); }
-    close() { this.readyState = 3; this.dispatchEvent(new Event("close")); }
-  }
+  const answered = new Set();
+  /** Each socket is of the peer made with it. */
+  const Socket = pageSocketClass(sockets, { onOffer: (socket, offer) => {
+    const peer = peers[sockets.indexOf(socket)];
+    peer.proxyId = offer.proxyId;
+    if (!autoConnect || answered.has(offer.id)) return;
+    answered.add(offer.id);
+    socket.answers("private-answer");
+    // The channel opens once the page has applied the answer.
+    void settled().then(() => { peer.channels[0].open(); });
+  } });
   const echo = (channel, ping = channel.sent.find(message => isEvent(message, "link.ping"))) => {
     assert.ok(ping, "the real selector sent a liveness request");
     peerMessage(channel, eventFrom(proxySource(channel.peer.proxyId), "link.echo", {}, { causationid: ping.id }));
@@ -435,7 +423,7 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
       return next(media, pair => pair[0] === "load" && pair[1] === url &&
         media.filter(row => row[0] === "load" && row[1] === url).indexOf(pair) === nth);
     },
-    settle: () => new Promise(resolve => setImmediate(resolve)),
+    settle: settled,
     /** Until no store frame is on its way, so that what a frame makes the page do has happened. */
     async exchanged() {
       do await this.settle(); while (inFlight > 0);
@@ -465,25 +453,21 @@ const FILES_PATH = "/api/sources/private-source/files";
 const STATS_PATH = "/api/sources/private-source/stats";
 const PLAN_PATH = "/api/playback-plan";
 
-async function openMedia(s, sessionId = "private-media-session") {
-  await s.settle();
-  s.sockets.at(-1).receive({ type: "session", sessionId });
+async function openMedia(s) {
   await s.settle();
   const media = s.peers.at(-1);
   return { peer: media, channel: media.channels[0], socket: s.sockets.at(-1) };
 }
 
-async function openControl(s, media, sessionId = "private-control-session") {
-  media.socket.receive({ type: "answer", sdp: "private-media-answer", separateControl: 2 });
+/** The media peer gets its answer, with these candidates, and then the control peer its own. */
+async function openControl(s, media, ...candidates) {
+  media.socket.answers("private-media-answer", candidates.map(candidate => candidateOf(candidate)));
   await s.settle();
   const socket = s.sockets.at(-1);
   assert.notEqual(socket, media.socket);
-  socket.receive({ type: "session", sessionId });
-  await s.settle();
+  assert.equal(socket.offer?.role, "control");
   const peer = s.peers.at(-1);
-  const offer = socket.sent.find(message => message.type === "offer");
-  assert.ok(offer?.connectionId);
-  socket.receive({ type: "answer", sdp: "private-control-answer", connectionId: offer.connectionId });
+  socket.answers("private-control-answer");
   await s.settle();
   return { peer, channel: peer.channels[0], socket };
 }
@@ -501,11 +485,7 @@ test("an opening during preconnect holds media but waits for the real control ch
     const s = await scene(t, { request: (_item, u) => u.pathname === FILES_PATH ? deferred().promise : undefined });
     s.at(50);
     const media = await openMedia(s);
-    media.socket.receive({ type: "candidate", candidate: PRIVATE });
-    media.socket.receive({ type: "candidate", candidate: PUBLIC });
-    await s.settle();
-    assert.deepEqual(media.peer.candidates, []);
-    const control = await openControl(s, media);
+    const control = await openControl(s, media, PRIVATE, PUBLIC);
     assert.deepEqual(media.peer.candidates.map(item => item.candidate), [PUBLIC]);
     s.at(80);
     media.channel.open();
@@ -768,8 +748,7 @@ test("dead public ping waits for denied permission to be rechecked before a loca
     s.permission("prompt");
     s.at(50);
     const publicLink = await openMedia(s);
-    publicLink.socket.receive({ type: "candidate", candidate: PRIVATE });
-    const publicControl = await openControl(s, publicLink);
+    const publicControl = await openControl(s, publicLink, PRIVATE);
     await sourceReady(s, 100, PACK);
     s.at(140);
     publicLink.channel.open();
@@ -798,8 +777,7 @@ test("dead public ping waits for denied permission to be rechecked before a loca
     s.permission("granted");
     s.action.dispatchEvent(new Event("click"));
     const localLink = await openMedia(s);
-    localLink.socket.receive({ type: "candidate", candidate: PRIVATE });
-    const localControl = await openControl(s, localLink);
+    const localControl = await openControl(s, localLink, PRIVATE);
     assert.deepEqual(publicLink.peer.candidates.map(candidate => candidate.candidate), []);
     assert.deepEqual(localLink.peer.candidates.map(candidate => candidate.candidate), [PRIVATE]);
     s.at(6110);
@@ -841,11 +819,11 @@ test("a holder recommendation is distinct from the connection actually adopted a
     s.echo(initialControl.channel);
     await s.request("/api/link-probe");
     await sourceReady(s, 100, PACK);
-    const next = await openMedia(s, "private-replacement-session");
+    const next = await openMedia(s);
     assert.notEqual(next.peer, initial.peer);
-    assert.equal(next.socket.sent.find(row => row.type === "offer")?.proxyId, "adopted-proxy");
+    assert.equal(next.socket.offer?.proxyId, "adopted-proxy");
     s.at(200);
-    const nextControl = await openControl(s, next, "private-replacement-control-session");
+    const nextControl = await openControl(s, next);
     s.at(300);
     next.channel.open();
     nextControl.channel.open();
@@ -959,12 +937,8 @@ async function pairedCuts(t) {
   s.at(30);
   const media = await openMedia(s);
   s.at(40);
-  media.socket.receive({ type: "candidate", candidate: PRIVATE });
-  media.socket.receive({ type: "candidate", candidate: PUBLIC });
-  await s.settle();
-  assert.deepEqual(media.peer.candidates, []);
   s.at(50);
-  const control = await openControl(s, media);
+  const control = await openControl(s, media, PRIVATE, PUBLIC);
   assert.deepEqual(media.peer.candidates.map(item => item.candidate), [PUBLIC]);
   const gathering = Object.assign(new Event("icecandidate"), { candidate: null });
   media.peer.dispatchEvent(gathering);
@@ -1359,7 +1333,7 @@ test("a real capacity refusal changes the attempt and route without changing the
     assert.ok(!s.opening("opening-witness", "A4").some(row => row.phase === "adopt" && row.request === refusal.scope?.request));
   });
 
-test("the browser binds relay answers and candidate outcomes to their real signalling session",
+test("the browser binds answers and candidate outcomes to the offer they belong to",
   { ...BOUND }, async t => {
     const s = await scene(t, { request: (_item, u) => u.pathname === FILES_PATH ? json(files(true)) : undefined });
     s.at(50);
@@ -1367,31 +1341,22 @@ test("the browser binds relay answers and candidate outcomes to their real signa
     s.at(100);
     await sourceReady(s, 100, PACK);
     await s.settle();
-    s.at(110);
-    media.socket.receive({ type: "candidate", candidate: PRIVATE });
-    media.socket.receive({ type: "candidate", candidate: PUBLIC });
-    await s.settle();
-    assert.deepEqual(media.peer.candidates, []);
     s.at(120);
-    media.socket.receive({ type: "answer", sdp: "private-media-answer", separateControl: 2, openingTraceId: "media-nonce" });
+    media.socket.answers("private-media-answer", [candidateOf(PRIVATE), candidateOf(PUBLIC)]);
     await s.settle();
     assert.deepEqual(media.peer.candidates.map(item => item.candidate), [PUBLIC]);
     s.at(130);
-    media.socket.receive({ type: "candidate", candidate: PUBLIC, mid: "1" });
+    media.socket.answers("private-media-answer", [candidateOf(PRIVATE), candidateOf(PUBLIC), candidateOf(PUBLIC, "1")]);
     await s.settle();
     assert.deepEqual(media.peer.candidates.map(item => item.sdpMid), ["0", "1"]);
     const controlSocket = s.sockets.at(-1);
-    controlSocket.receive({ type: "session", sessionId: "private-control-session" });
-    await s.settle();
-    const controlOffer = controlSocket.sent.find(item => item.type === "offer");
     const control = s.peers.at(-1);
-    controlSocket.receive({ type: "answer", sdp: "private-crossed-answer", connectionId: "other-role",
-      openingTraceId: "crossed-nonce" });
+    const [mediaOffer] = media.socket.offers, [controlOffer] = controlSocket.offers;
+    controlSocket.answers("private-crossed-answer", [], mediaOffer.id);
     await s.settle();
     assert.equal(control.remote, undefined);
     s.at(140);
-    controlSocket.receive({ type: "answer", sdp: "private-control-answer", connectionId: controlOffer.connectionId,
-      openingTraceId: "control-nonce" });
+    controlSocket.answers("private-control-answer");
     await s.settle();
     assert.equal(control.remote.sdp, "private-control-answer");
     s.at(160);
@@ -1402,17 +1367,17 @@ test("the browser binds relay answers and candidate outcomes to their real signa
     await s.event(LOADING_EVENTS.FILE_CHOICE_READY);
 
     const signals = s.opening("opening-witness", "Signal").filter(row => row.phase === "signal-accept");
-    assert.deepEqual(signals.map(row => [row.link, row.at]), [["media-nonce", 120], ["control-nonce", 140]],
-      "only the answers accepted by their own session and role become witness edges");
+    assert.deepEqual(signals.map(row => [row.link, row.at]), [[mediaOffer.id, 120], [controlOffer.id, 140]],
+      "only the answer to a peer's own offer becomes a witness edge, named by that offer's id");
     assert.notEqual(signals[0].peer, signals[1].peer, "media and control remain separate physical peers");
-    for (const packet of [media.socket.sent.find(item => item.type === "offer"), controlOffer]) {
+    for (const packet of [mediaOffer, controlOffer]) {
       assert.equal(packet.openingTrace, true);
       assert.ok(!["page", "scope", "action", "openingTraceId"].some(key => Object.hasOwn(packet, key)));
     }
     assert.deepEqual(OP(s, "A2.2.4").filter(row => ["candidate-filtered", "candidate-applied"].includes(row.mark))
-      .map(row => [row.mark, row.at]), [["candidate-filtered", 110], ["candidate-applied", 120], ["candidate-applied", 130]]);
+      .map(row => [row.mark, row.at]), [["candidate-filtered", 120], ["candidate-applied", 120], ["candidate-applied", 130]]);
     const serialized = JSON.stringify(s.records.filter(row => row.event?.startsWith("opening-")));
-    for (const privateValue of [PUBLIC, PRIVATE, "private-media-session", "private-control-session", "private-crossed-answer"]) {
+    for (const privateValue of [PUBLIC, PRIVATE, "private-media-answer", "private-control-answer", "private-crossed-answer"]) {
       assert.ok(!serialized.includes(privateValue));
     }
   });
@@ -1449,8 +1414,8 @@ test("the existing client logger delivers the production early cut without raw i
     assert.ok(received.every((row, index) => index === 0 || received[index - 1].sequence < row.sequence),
       "flattened log receipts preserve the producer's increasing insertion sequence across existing batch boundaries");
     const serialized = JSON.stringify(trace.filter(row => row.event?.startsWith("opening-")));
-    for (const value of ["fixture.torrent", "private-source", "private-session-", "192.168.10.20"]) {
-      assert.ok(!serialized.includes(value), "no private source, file, signal session or address enters typed evidence");
+    for (const value of ["fixture.torrent", "private-source", "private-answer", "192.168.10.20"]) {
+      assert.ok(!serialized.includes(value), "no private source, file, signal or address enters typed evidence");
     }
   });
 
@@ -1486,8 +1451,8 @@ for (const cancel of [false, true]) {
         if (u.pathname === FILES_PATH) return json(files(true));
         return undefined;
       } });
-    const first = await openMedia(s, "fixture-first-connection");
-    const firstControl = await openControl(s, first, "fixture-first-control");
+    const first = await openMedia(s);
+    const firstControl = await openControl(s, first);
     first.channel.open();
     firstControl.channel.open();
     await s.settle();
@@ -1498,10 +1463,10 @@ for (const cancel of [false, true]) {
 
     s.at(200);
     refusal.resolve(json({ outcome: "no-capacity", reason: "capacity-refused" }, 409));
-    const replacement = await openMedia(s, "fixture-replacement-connection");
+    const replacement = await openMedia(s);
     assert.notEqual(replacement.peer, first.peer);
-    assert.equal(replacement.socket.sent.find(row => row.type === "offer")?.proxyId, "proxy-b");
-    const replacementControl = await openControl(s, replacement, "fixture-replacement-control");
+    assert.equal(replacement.socket.offer?.proxyId, "proxy-b");
+    const replacementControl = await openControl(s, replacement);
     const waiting = s.opening("opening-retry", "A16").slice();
     assert.equal(s.requests.filter(row => row.path === "/api/sources").length, 1);
 
@@ -1809,12 +1774,8 @@ async function heldWebseed(t) {
   s.at(30);
   const media = await openMedia(s);
   s.at(40);
-  media.socket.receive({ type: "candidate", candidate: PRIVATE });
-  media.socket.receive({ type: "candidate", candidate: PUBLIC });
-  await s.settle();
-  assert.deepEqual(media.peer.candidates, []);
   s.at(50);
-  const control = await openControl(s, media);
+  const control = await openControl(s, media, PRIVATE, PUBLIC);
   assert.deepEqual(media.peer.candidates.map(item => item.candidate), [PUBLIC]);
   media.peer.dispatchEvent(Object.assign(new Event("icecandidate"), { candidate: null }));
   s.at(60);
@@ -1993,9 +1954,9 @@ test("the next native direct source with the same visible name and raw proxy key
     const distinctBytes = WEBSEED.replace("00000000000000000000", "11111111111111111111");
     assert.notEqual(distinctBytes, WEBSEED);
     await sourceReady(s, 500, distinctBytes);
-    const otherMedia = await openMedia(s, "second-source-media");
+    const otherMedia = await openMedia(s);
     assert.notEqual(otherMedia.peer, media.peer, "the current source cannot use the physically closed holder");
-    const otherControl = await openControl(s, otherMedia, "second-source-control");
+    const otherControl = await openControl(s, otherMedia);
     assert.notEqual(otherControl.channel, control.channel);
     otherMedia.channel.open();
     otherControl.channel.open();
