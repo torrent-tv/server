@@ -69,7 +69,7 @@ const STORE_EVENTS = ["viewer.sync", "viewing.sync", "material.sync"];
 /** Those a proxy sends in frames when one is longer than a message. */
 const FRAMED_EVENTS = ["material.sync"];
 /** The kinds a proxy still sends in the form without `specversion`. */
-const LEGACY_KINDS = ["subtitle-cues", "chapters-changed"];
+const LEGACY_KINDS = ["subtitle-cues"];
 
 // How often the browser writes its transport counters to the log. The proxy
 // samples its own on the same cadence, so the two lines can be subtracted.
@@ -349,7 +349,6 @@ export class WebRtcProxy {
    *   cursor: number | null }) => void) | null}
    */
   onSubtitleCues = null;
-  onChaptersChanged = null;
 
   /**
    * Fire onConnectionLost once, only for losses of an established connection.
@@ -1358,10 +1357,6 @@ export class WebRtcProxy {
    * @param {{ type: string }} msg - One of `LEGACY_KINDS`; its fields are not checked by the contract.
    */
   #dispatchLegacyMessage(msg) {
-    if (msg.type === "chapters-changed") {
-      try { this.onChaptersChanged?.(msg); } catch (error) { console.warn("[webrtc-proxy] chapter notification failed:", error); }
-      return;
-    }
     if (msg.type === "subtitle-cues") {
       try {
         this.onSubtitleCues?.({

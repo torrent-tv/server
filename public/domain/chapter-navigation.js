@@ -149,10 +149,10 @@ export function currentSectionId(sections, currentTime, duration) {
   return active?.id ?? null;
 }
 
-/** Return the localized display title used by the chapter list and timeline. */
+/** Return the display title used by the chapter list and timeline. */
 export function sectionTitle(section) {
-  const title = section?.titles?.find((entry) => typeof entry?.text === "string" && entry.text.trim());
-  return title?.text.trim() || "Untitled chapter";
+  const title = typeof section?.title === "string" ? section.title.trim() : "";
+  return title || "Untitled chapter";
 }
 
 /** Return a readable chapter label that does not rely on segment color. */

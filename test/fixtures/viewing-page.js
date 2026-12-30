@@ -11,7 +11,9 @@ import Hls from "hls.js";
 import { APP_EVENT } from "../../public/domain/app-state.js";
 import { stopNetReporter } from "../../public/domain/net-report.js";
 import { noteViewerStopped, pauseWithoutIntent } from "../../public/domain/playback-intent.js";
-import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS, signalApp } from "../../public/shared/events.js";
+import { ChapterTimeline } from "../../public/components/player/chapter-timeline.js";
+import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS, signalApp } from "../../public/shared/events.js";
+import { clickChapter, PanelElement, panelTexts } from "./chapter-panel.js";
 import { Network, PROXY_ID } from "./viewing-network.js";
 import { FakeTrackElement, FakeVideo } from "./subtitle-playback.js";
 
@@ -414,6 +416,11 @@ export class ViewingPage {
   #canServeHeld = null;
   /** By how much the first frame of the film's first fragment comes after the position asked for. */
   firstFrameAfterSeconds = 0;
+  /** Each snapshot of the chapters the page gave its components, and the chapters on the timeline after each. */
+  chapterSnapshots = [];
+  timelines = [];
+  #range = { mediaChaptersCues: [] };
+  #panel = new PanelElement("ul");
   #controller = new FakeElement();
   #frameEndpoint = null;
   #t;
@@ -432,6 +439,7 @@ export class ViewingPage {
     page.#install(t, search);
     pages += 1;
     await import(`../../public/components/torrent-tv/torrent-tv.js?page=${pages}`);
+    await import(`../../public/components/chapters/chapters.js?page=${pages}`);
     const { Loading } = await import(`../../public/components/loading/loading.js?page=${pages}`);
     page.messages = Loading.MESSAGES;
     page.#listen();
@@ -449,10 +457,17 @@ export class ViewingPage {
     const document = Object.assign(new EventTarget(), {
       readyState: "complete", visibilityState: "visible", hidden: false, title: "", pictureInPictureElement: null, fullscreenElement: null,
       documentElement: new FakeElement(), body: new FakeElement(), head: new FakeElement(), cookie: "",
-      querySelector: (selector) => (selector === "#player__video" ? this.video : new FakeElement()),
+      querySelector: (selector) => {
+        if (selector === "#player__video") return this.video;
+        return selector === "#chapters" ? this.#panel : new FakeElement();
+      },
       querySelectorAll: () => [],
       getElementById: () => this.#controller,
-      createElement: (name) => (name === "track" ? new FakeTrackElement() : new FakeElement()),
+      createElement: (name) => {
+        if (name === "track") return new FakeTrackElement();
+        return ["audio", "video"].includes(name) ? new FakeElement() : new PanelElement(name);
+      },
+      createElementNS: (_namespace, name) => new PanelElement(name),
       contains: () => true
     });
     const window = Object.assign(new EventTarget(), {
@@ -541,6 +556,16 @@ export class ViewingPage {
     document.addEventListener(LOADING_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "overlay", text: detail?.status }); });
     document.addEventListener(LOADING_EVENTS.PLAYBACK_FAILED, ({ detail }) => { this.shown.push({ kind: "failure", ...detail }); });
     document.addEventListener(ERROR_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "error screen", ...detail }); });
+    // The part of the player component that draws the chapters.
+    const timeline = new ChapterTimeline(video, this.#range, new FakeElement());
+    video.addEventListener("loadedmetadata", () => { timeline.setDuration(video.duration); });
+    document.addEventListener(MEDIA_INFO_EVENTS.CHAPTERS, ({ detail }) => {
+      this.chapterSnapshots.push(detail);
+      timeline.setSnapshot(detail);
+      this.timelines.push(this.timeline);
+    });
+    // The part of the player component that takes a chapter's seek to the control.
+    document.addEventListener(PLAYER_EVENTS.REQUEST_SEEK, ({ detail }) => { void this.seek(detail.positionSeconds); });
     // The part of the player component that a wait depends on: it plays while the state asks for a moving picture.
     document.addEventListener(APP_EVENTS.STATE_CHANGED, ({ detail }) => {
       this.states.push(detail.state);
@@ -552,7 +577,16 @@ export class ViewingPage {
   #dispatch(name, detail) { document.dispatchEvent(new CustomEvent(name, { detail })); }
 
   get proxy() { return this.network.process; }
+  /** The chapters on the timeline now, and what the chapter panel says: titles, or its message. */
+  get timeline() { return this.#range.mediaChaptersCues.map(({ text }) => text); }
+  get panel() { return panelTexts(this.#panel); }
   get state() { return this.states.at(-1); }
+  /** The viewer clicks the chapter of this title in the panel. False when the panel has none. */
+  async clickChapter(title) {
+    const isThere = clickChapter(this.#panel, title);
+    await settled();
+    return isThere;
+  }
   /** Whether the error screen with Retry is what the viewer sees: nothing has covered it since. */
   get isRetryOffered() {
     const last = this.shown.findLast(({ kind }) => kind === "error screen" || kind === "overlay");

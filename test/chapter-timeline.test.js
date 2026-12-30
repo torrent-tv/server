@@ -18,7 +18,7 @@ class FakeTextTrack {
   removeCue(cue) { this.cues.splice(this.cues.indexOf(cue), 1); }
 }
 
-test("chapter timeline keeps one hidden track, updates cues, and clears stale state", () => {
+test("chapter timeline keeps one hidden track, updates cues, and clears stale state (AC 4.1)", () => {
   const track = new FakeTextTrack();
   const video = {
     currentTime: 2,
@@ -36,8 +36,8 @@ test("chapter timeline keeps one hidden track, updates cues, and clears stale st
 
   assert.equal(track.mode, "hidden");
   timeline.setSnapshot({ state: "available", sections: [
-    { id: "one", startSeconds: 0, displayEndSeconds: 5, titles: [{ text: "A & <B>" }] },
-    { id: "two", startSeconds: 5, endSeconds: 12, type: "credits", titles: [{ text: "End" }] }
+    { id: "one", startSeconds: 0, displayEndSeconds: 5, title: "A & <B>" },
+    { id: "two", startSeconds: 5, endSeconds: 12, type: "credits", title: "End" }
   ] });
   timeline.setDuration(video.duration);
 
@@ -48,11 +48,11 @@ test("chapter timeline keeps one hidden track, updates cues, and clears stale st
   ]);
   assert.equal(currentDisplay.textContent, "A & <B>");
 
-  timeline.setSnapshot({ state: "available", sections: [{ id: "next", startSeconds: 0, endSeconds: 12, titles: [{ text: "Next source" }] }] });
+  timeline.setSnapshot({ state: "available", sections: [{ id: "next", startSeconds: 0, endSeconds: 12, title: "Next source" }] });
   assert.equal(track.cues.length, 1);
   assert.equal(track.cues[0].text, "Next source");
   assert.equal(currentDisplay.textContent, "Next source");
-  timeline.setSnapshot({ state: "available", sections: [{ id: "next", startSeconds: 0, endSeconds: 12, titles: [{ text: "Updated title" }] }] });
+  timeline.setSnapshot({ state: "available", sections: [{ id: "next", startSeconds: 0, endSeconds: 12, title: "Updated title" }] });
   assert.equal(currentDisplay.textContent, "Updated title");
 
   timeline.setSnapshot(null);
@@ -61,7 +61,7 @@ test("chapter timeline keeps one hidden track, updates cues, and clears stale st
   assert.equal(currentDisplay.textContent, "");
 });
 
-test("unsupported chapter metadata clears the timeline", () => {
+test("unsupported chapter metadata clears the timeline (AC 4.1)", () => {
   const track = new FakeTextTrack();
   const video = {
     currentTime: 10,
@@ -73,16 +73,16 @@ test("unsupported chapter metadata clears the timeline", () => {
   const currentDisplay = { textContent: "" };
   const timeline = new ChapterTimeline(video, range, currentDisplay);
   timeline.setDuration(video.duration);
-  timeline.setSnapshot({ state: "available", sections: [{ id: "one", startSeconds: 0, endSeconds: 60, titles: [{ text: "Opening" }] }] });
+  timeline.setSnapshot({ state: "available", sections: [{ id: "one", startSeconds: 0, endSeconds: 60, title: "Opening" }] });
   assert.equal(currentDisplay.textContent, "Opening");
 
-  timeline.setSnapshot({ state: "unsupported", sections: [{ id: "one", startSeconds: 0, endSeconds: 60, titles: [{ text: "Opening" }] }] });
+  timeline.setSnapshot({ state: "unsupported", sections: [{ id: "one", startSeconds: 0, endSeconds: 60, title: "Opening" }] });
   assert.equal(track.cues.length, 0);
   assert.deepEqual(range.mediaChaptersCues, []);
   assert.equal(currentDisplay.textContent, "");
 });
 
-test("chapter timeline hides the current label when its title is empty", () => {
+test("chapter timeline hides the current label when its title is empty (AC 4.1)", () => {
   const video = {
     currentTime: 10,
     duration: 120,
@@ -97,7 +97,7 @@ test("chapter timeline hides the current label when its title is empty", () => {
     id: "untitled",
     startSeconds: 0,
     endSeconds: 120,
-    titles: [{ text: "  " }]
+    title: "  "
   }] });
 
   assert.equal(currentDisplay.textContent, "");
@@ -106,7 +106,7 @@ test("chapter timeline hides the current label when its title is empty", () => {
     id: "named",
     startSeconds: 0,
     endSeconds: 120,
-    titles: [{ text: "Named chapter" }]
+    title: "Named chapter"
   }] });
 
   assert.equal(currentDisplay.textContent, "Named chapter");

@@ -8,8 +8,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { stopNetReporter } from "../public/domain/net-report.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
-import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { settled, ViewingPage } from "./fixtures/viewing-page.js";
+import { filmProxy, PATHS } from "./fixtures/viewing-paths.js";
 
 const SEGMENT_SECONDS = 4;
 /** The reporter writes the place at this period, so the last report is at most this old. */
@@ -19,19 +19,6 @@ const RESTATEMENTS = /^POST \/api\/(playback-plan|subtitles)$/;
 const PROGRESS = /^GET .*\/progress$/;
 /** Two embedded tracks, of which the file opens with the first. */
 const WITH_SUBTITLES = { subtitleTracks: [{ index: 0, textBased: true, language: "eng", isDefault: true }, { index: 1, textBased: true, language: "ger" }] };
-
-/** A process of a proxy with the film. Its forecast names the subtitle choice it was made with, as a proxy's does. */
-function filmProxy({ subtitleTracks = [], hasSession = false } = {}) {
-  const process = new ProxyProcess();
-  process.film.subtitleTracks = subtitleTracks;
-  if (hasSession) process.sessions.add(process.sessionId);
-  const { playbackReadiness } = process.progress;
-  process.progress = { get playbackReadiness() {
-    const { subtitles } = process.viewing.facts;
-    return { ...playbackReadiness, subtitles: subtitles && !subtitles.off ? { ...subtitles, ready: true } : null };
-  } };
-  return process;
-}
 
 /** A page whose reporter ends with its test: the interval is the module's, and the next test has another clock. */
 async function loadPage(t, process) {
@@ -58,34 +45,6 @@ async function playing(t, options) {
 
 const plays = (page) => page.state === "ADVANCING" && page.video.readyState >= 2;
 
-/** The three ways the page keeps the player on a new connection. Each gives the process it got to. */
-const PATHS = [
-  { path: "a reconnect that keeps the player", run: async (page, options) => {
-    const next = filmProxy({ ...options, hasSession: true });
-    await page.lose(next);
-    await page.until(() => page.linesOf(/seamless resume/).length === 1, "the reconnect is done");
-    return next;
-  } },
-  { path: "the move to a second connection", run: async (page, options) => {
-    const next = filmProxy({ ...options, hasSession: true });
-    page.network.process = next;
-    // A connection counts as stalled only while a request waits on it, so the player has to ask for its next segment soon.
-    await page.until(() => page.video.buffered.end(0) - page.video.currentTime < page.players.at(-1).aheadSeconds + 1,
-      "the player's next request is due", 90_000);
-    // Only the control connection still delivers: the page raises a second connection beside the first.
-    for (const channel of page.network.peers.flatMap(({ channels }) => channels)) {
-      if (channel.label !== "proxy-control") channel.isSilent = true;
-    }
-    await page.until(() => page.linesOf(/moved to a second connection/).length === 1, "the page moves to it", 60_000);
-    return next;
-  } },
-  { path: "a session made again under the kept player", run: async (page, options) => {
-    const next = filmProxy(options);
-    await page.lose(next);
-    await page.until(() => page.linesOf(/recreated under the kept player/).length === 1, "the session is made again");
-    return next;
-  } }
-];
 const [{ run: reconnect }] = PATHS;
 
 for (const { path, run } of PATHS) {

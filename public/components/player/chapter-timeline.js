@@ -21,8 +21,7 @@ export class ChapterTimeline {
   }
 
   setSnapshot(snapshot) {
-    const unsupported = snapshot?.state === "unsupported" || snapshot?.capability === "unsupported";
-    this.#sections = unsupported ? [] : navigableSections(snapshot?.sections);
+    this.#sections = snapshot?.state === "unsupported" ? [] : navigableSections(snapshot?.sections);
     this.#render();
     this.setCurrentTime(this.#video.currentTime);
   }
@@ -69,7 +68,7 @@ export class ChapterTimeline {
 }
 
 function hasSectionTitle(section) {
-  return section?.titles?.some((entry) => typeof entry?.text === "string" && entry.text.trim()) ?? false;
+  return typeof section?.title === "string" && section.title.trim() !== "";
 }
 
 function escapeCueText(text) {

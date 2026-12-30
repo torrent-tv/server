@@ -36,6 +36,7 @@ import { requestHeaders } from "../../shared/request-headers.js";
 import { createWebRtcHlsLoader } from "../../domain/webrtc-hls-loader.js";
 import { RECONNECT_BACKOFF_MS } from "../../domain/transport/delivery-deadline.js";
 import { createViewingStore, SeekRefusedError } from "../../domain/viewing-store.js";
+import { createMaterialReplicas } from "../../domain/material-replicas.js";
 import { queryLocalNetworkPermission, probeLocalNetwork } from "../../domain/local-network-permission.js";
 import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, SESSION_EVENTS, signalApp } from "../../shared/events.js";
 import {
@@ -68,7 +69,6 @@ import { requestSnapshotAgeRange, hasCaptureClock } from "../../domain/progress-
 import { mediaTrackLanguageInfo, trackLanguageTag, trackLanguageCode } from "../../domain/track-language.js";
 import { SubtitlePlayback } from "./SubtitlePlayback.js";
 import { subtitleStartHold } from "../../domain/subtitle-start.js";
-import { ChapterMetadata } from "../../domain/chapter-metadata.js";
 import { mediaInfoHintFromFilename } from "../../domain/release-hints.js";
 import { categoryOfTorrent } from "../../domain/torrent-category.js";
 
@@ -484,7 +484,6 @@ export class Loading extends StateDerivedView {
   #audioInventoryKnown = false;
   #audioInventoryPending = false;
   #subtitlePlayback;
-  #chapters = new ChapterMetadata((snapshot) => document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHAPTERS, { detail: snapshot })));
   /** @type {number} The height of the rung the player is playing, as hls.js last switched to (0 = not known yet). */
   #playingHeight = 0;
   // The height an automatic move is being made to right now, so a request
@@ -735,6 +734,7 @@ export class Loading extends StateDerivedView {
   #viewing = createViewingStore({
     createWriter,
     createReader,
+    createMaterialReplicas,
     log: (line) => console.debug(line),
     now: () => Date.now(),
     randomUUID: () => crypto.randomUUID(),
@@ -1363,7 +1363,6 @@ export class Loading extends StateDerivedView {
         this.#onPlaybackSignalForBuffering(name, pauseCause);
         // Explicit controls own viewer intent; recovery preserves that decision.
         if (name === "playing") {
-          this.#chapters.activate();
           noteElementRecovered(videoElement);
         }
         this.#reportSeekIntent(name, videoElement);
@@ -2853,7 +2852,6 @@ export class Loading extends StateDerivedView {
     this.#audioPreparation?.abort();
     this.#rotation?.cancel();
     this.#playbackTasks.invalidate();
-    this.#chapters.clear();
     this.#cancelRequested = true;
     this.#retireOpeningWaits();
     this.#retireOpeningPrerequisites();
@@ -2919,6 +2917,10 @@ export class Loading extends StateDerivedView {
     // The proxy's quality advice and the sessions that have ended, as its store tells them, never polled for.
     this.#viewing.onAdvice = (advice) => this.#onViewingAdvice(advice);
     this.#viewing.onSessionsEnded = (ids) => { for (const id of ids) this.#onSessionGone(id); };
+    // The chapters of the open file, as the proxy's store of them has them.
+    this.#viewing.onChapters = (snapshot) => {
+      document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHAPTERS, { detail: snapshot }));
+    };
     this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
     waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null,
       generation: this.#playbackEpoch }));
@@ -3169,7 +3171,6 @@ export class Loading extends StateDerivedView {
     this.#playbackEpoch += 1;
     this.#session.abortPendingRequests();
     this.#session.releaseActiveTranscodeSessions({ reason: "cancel" });
-    this.#chapters.clear();
     this.#hlsPlayer.clear();
     this.#subtitlePlayback.clear();
     if (this.#videoElement instanceof HTMLVideoElement) {
@@ -3228,7 +3229,6 @@ export class Loading extends StateDerivedView {
       this.#hlsPlayer.clear();
       this.#subtitlePlayback.clear();
       this.#session.clear();
-      this.#chapters.clear();
       const opening = waitTrace.opening;
       const owner = opening?.inputOwner(meta);
       const install = opening?.op("A1", { resource: owner?.resource });
@@ -3888,7 +3888,6 @@ export class Loading extends StateDerivedView {
       this.#hlsPlayer.clear();
       this.#subtitlePlayback.clear();
       this.#session.clear();
-      this.#chapters.clear();
       const opening = waitTrace.opening;
       const owner = opening?.owner();
       const magnet = opening?.op("Magnet", { role: "envelope" });
@@ -4560,7 +4559,6 @@ export class Loading extends StateDerivedView {
    * @returns {Promise<void>}
    */
   async #switchToVideoFile(fileIndex) {
-    this.#chapters.clear();
     if (!(this.#videoElement instanceof HTMLVideoElement)) {
       throw new Error(Loading.MESSAGES.playerNotReady);
     }
@@ -4612,6 +4610,9 @@ export class Loading extends StateDerivedView {
     if (!file || file.isVideo !== true) {
       throw viewerError(Loading.MESSAGES.selectedFileNotFound);
     }
+    // Another file: the store of the one before ends here, with its chapters and lines, and not only when the new file is
+    // registered, which waits for a proxy. The same file, resumed or opened again, keeps its store.
+    if (this.#viewing.openFileIndex !== fileIndex) this.#closeViewing();
     onOpeningRestart?.();
     const waitStartedAt = this.#pendingOriginalWaitStartedAt ?? this.#pendingChoiceStartedAt ?? performance.now();
     this.#pendingChoiceStartedAt = null;
@@ -4665,8 +4666,6 @@ export class Loading extends StateDerivedView {
     }
 
     if (hasWebseed) {
-      // Played without a proxy, so nobody is told of the viewer.
-      this.#closeViewing();
       const evidence = waitTrace.opening;
       const demand = evidence?.capture();
       const native = evidence?.op("Webseed", { demand, lane: "direct" });
@@ -4687,6 +4686,8 @@ export class Loading extends StateDerivedView {
       }
       try {
         await this.#ensureVideoReady();
+        // Played without a proxy, so nobody is told of the viewer.
+        this.#closeViewing();
         this.#setActiveMediaFile(fileIndex);
         if (native && output?.mode === "webseed" && epoch === this.#playbackEpoch && evidence.isCurrent(demand)) {
           native.end("success");
@@ -4870,7 +4871,6 @@ export class Loading extends StateDerivedView {
         sequence: audioMetadataRefreshSeq
       });
     }
-    this.#chapters.select({ sourceKey: prepared.sourceKey, fileIndex, transport, defer: true });
     this.#subtitlePlayback.setPlan({
       subtitleTracks: Array.isArray(prepared.subtitleTracks) ? prepared.subtitleTracks : [],
       // The files BESIDE this picture that belong to it, paired and read by the
@@ -6155,8 +6155,6 @@ export class Loading extends StateDerivedView {
     // Subtitle cues, pushed as the proxy reads them off its own download —
     // never polled for. See `SubtitlePlayback.onCues`.
     proxy.onSubtitleCues = (event) => this.#subtitlePlayback.onCues(event);
-    proxy.onChaptersChanged = (event) => this.#chapters.changed(event);
-    if (this.#chapters.selection) void this.#chapters.refresh();
     // Stamp the forwarded log with the connection that is about to carry the
     // session. The connection announces itself as soon as it has an id, which
     // is what covers the connect phase; this is the correction, for the case

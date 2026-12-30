@@ -12,7 +12,8 @@
  * have ended without an answer.
  *
  * The proxy's store also holds its quality advice and the sessions it has. The page is told of both from the connection in
- * use: a changed advice, and the ids that a value of `sessions` no longer has.
+ * use: a changed advice, and the ids that a value of `sessions` no longer has. And it names the stores of the open file,
+ * which `material-replicas.js` reads over every connection that names them.
  */
 
 import { logText } from "@torrent-tv/contract/envelope.js";
@@ -53,11 +54,17 @@ const cancelled = () => new DOMException("The wait for the seek's answer was can
 
 /**
  * @param {{
- *   createWriter: Function, createReader: Function, log: (line: string) => void, now: () => number,
- *   randomUUID: () => string, setTimer: (run: () => void, ms: number) => unknown, clearTimer: (timer: unknown) => void
+ *   createWriter: Function, createReader: Function, createMaterialReplicas: Function, log: (line: string) => void,
+ *   now: () => number, randomUUID: () => string, setTimer: (run: () => void, ms: number) => unknown,
+ *   clearTimer: (timer: unknown) => void
  * }} options
  */
-export function createViewingStore({ createWriter, createReader, log, now, randomUUID, setTimer, clearTimer }) {
+export function createViewingStore({ createWriter, createReader, createMaterialReplicas, log, now, randomUUID, setTimer, clearTimer }) {
+  const material = createMaterialReplicas({
+    createReader, log, now,
+    onChapters: (snapshot) => { store.onChapters(snapshot && { sourceKey: file.sourceKey, fileIndex: file.fileIndex, ...snapshot }); },
+    onTrack: () => {}
+  });
   /** The open file: `{ sourceKey, fileIndex, writer, seek }`, or null. */
   let file = null;
   /** Whether the reconnects have ended without a connection; the next opening of the file ends that. */
@@ -180,7 +187,13 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
     }
   }
 
-  /** Take what a connection has to say: about the present seek, and the proxy's facts when it is the one in use. */
+  /** The stores of the open file that the proxy of this connection names. */
+  function readMaterial(link) {
+    const named = trusted(link)?.getValue("material");
+    if (named) material.named(link.connection, named, link === inUse);
+  }
+
+  /** Take what a connection has to say: about the present seek, the file's stores, and the proxy's facts when it is the one in use. */
   function look(link) {
     if (!file || !links.has(link)) return;
     const { seek } = file;
@@ -193,6 +206,7 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
     }
     arm(link);
     settleAsks();
+    readMaterial(link);
     if (link === inUse) tellFacts(link);
   }
 
@@ -319,6 +333,11 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       else write();
     },
 
+    /** The index of the open file, or null. */
+    get openFileIndex() {
+      return file?.fileIndex ?? null;
+    },
+
     /** @returns {{ id: string, positionSeconds: number, state: "waiting" | "answered" | "refused" | "given-up" } | null} */
     get present() {
       if (!file) return null;
@@ -421,6 +440,7 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       link.reader?.disconnected(connection);
       link.reader = null;
       file?.writer.detach(connection);
+      material.disconnected(connection);
       if (!whole) return;
       disarm(link);
       links.delete(link);
@@ -433,7 +453,7 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       const link = linkOf(connection);
       if (!link) return;
       if (event.type.endsWith("viewer.sync")) file?.writer.receive(connection, event);
-      // A `material.sync` has no reader yet; this one would take it for a new store of the proxy.
+      else if (event.type.endsWith("material.sync")) material.receive(connection, event);
       else if (event.type.endsWith("viewing.sync")) link.reader?.receive(connection, event);
       if (link.isOverdue && isOwed(link)) void judge(link, file.seek);
     },
@@ -469,6 +489,7 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
         link.answeredId = null;
         link.refusal = null;
       }
+      material.closeFile();
       settleAsks();
     },
 
@@ -492,12 +513,21 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
      *
      * @type {(ids: string[]) => void}
      */
-    onSessionsEnded: () => {}
+    onSessionsEnded: () => {},
+
+    /**
+     * The chapters shown for the open file have changed; null when the file is closed.
+     *
+     * @type {(snapshot: { sourceKey: string, fileIndex: number, state: string, complete?: boolean, reason?: string,
+     *   sections: object[] } | null) => void}
+     */
+    onChapters: () => {}
   };
 
   /** The page plays over this connection, or over none. An answer another connection gave does not count for it. */
   function useLink(link) {
     inUse = link;
+    material.use(link?.connection ?? null);
     if (file?.seek.state === "answered" && link?.answeredId !== file.seek.id) beginWait(file.seek);
     tellFacts(link);
   }

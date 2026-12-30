@@ -146,9 +146,8 @@ test("null, nothing and a string carry no forecast", () => {
   }
 });
 
-// AC-1: no other page code reads the forecast's version. The chapter answer
-// has a contract version of its own and is not this forecast.
-test("only the readiness gate reads the forecast's version", () => {
+// AC-1: no other page code reads the forecast's version.
+test("only the readiness gate reads the forecast's version (AC 4.1)", () => {
   const root = fileURLToPath(new URL("../public/", import.meta.url));
   const files = [];
   const walk = dir => {
@@ -164,7 +163,6 @@ test("only the readiness gate reads the forecast's version", () => {
   walk(root);
   const matching = files
     .map(path => relative(root, path).split("\\").join("/"))
-    .filter(path => path !== "domain/chapter-metadata.js")
     .filter(path => /version [!=]== 1/.test(readFileSync(join(root, path), "utf8")));
   assert.deepEqual(matching, ["domain/readiness-gate.js"]);
 });

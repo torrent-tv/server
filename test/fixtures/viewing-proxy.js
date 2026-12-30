@@ -1,12 +1,14 @@
 /**
  * @file The proxy's side of the viewer's two stores, for the tests of the page (torrent-tv/meta#574, stage 3): a replica of
  * `viewer.sync` and a store of `viewing.sync`, both made by the contract's own `createReader` and `createWriter`. One object
- * is one process: a restarted proxy is a new object. It keeps no torrent and opens no connection of its own.
+ * is one process: a restarted proxy is a new object. It has the stores of the open file as well (stage 4), which a test makes
+ * with `material-stores.js`. It keeps no torrent and opens no connection of its own.
  */
 
 import assert from "node:assert/strict";
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { eventFrom, proxySource } from "./contract-events.js";
+import { namesOf } from "./material-stores.js";
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -28,6 +30,8 @@ export class ViewingProcess {
   #writer;
   #reader;
   #onChange;
+  /** The stores of the file that every connection is given, by their ids. */
+  #stores = new Map();
 
   /**
    * @param {{ id?: string, answers?: boolean, now?: () => number, onChange?: (facts: string[]) => void }} [options]
@@ -60,12 +64,16 @@ export class ViewingProcess {
   /** @param {{ send: (event: object) => void, close: () => void }} connection - The proxy's end of one control channel. */
   connected(connection) {
     const end = {
-      send: ({ type, subject, data }) => { connection.send(this.#spoiled(eventFrom(this.source, type, data, { subject }))); },
+      send: ({ type, subject, data }) => {
+        const event = eventFrom(this.source, type, data, { subject });
+        connection.send(this.#stores.get(subject)?.sent(event) ?? this.#spoiled(event));
+      },
       close: () => { connection.close(); }
     };
     this.#ends.set(connection, end);
     this.#reader.connected(end);
     this.#writer.attach(end);
+    for (const store of this.#stores.values()) store.attach(end);
   }
 
   disconnected(connection) {
@@ -74,6 +82,7 @@ export class ViewingProcess {
     this.#ends.delete(connection);
     this.#reader.disconnected(end);
     this.#writer.detach(end);
+    for (const store of this.#stores.values()) store.detach(end);
   }
 
   receive(connection, event) {
@@ -81,6 +90,7 @@ export class ViewingProcess {
     if (!end) return;
     if (event.type.endsWith("viewer.sync")) this.#reader.receive(end, event);
     else if (event.type.endsWith("viewing.sync")) this.#writer.receive(end, event);
+    else if (event.type.endsWith("material.sync")) this.#stores.get(event.subject)?.receive(end, event);
   }
 
   /** Answers a seek, the present one unless `id` names another. */
@@ -97,6 +107,18 @@ export class ViewingProcess {
     this.#writer.together(() => {
       for (const [fact, value] of Object.entries(facts)) assert.equal(this.#writer.set(fact, value), true, `the contract takes ${fact}`);
     });
+  }
+
+  /**
+   * Names these stores of the file, and none when there are none: `{ chapters, tracks: { 0: store } }`. Each is attached to
+   * every connection before it is named; one that is named no longer goes on being written.
+   */
+  names(stores = {}) {
+    for (const store of [stores.chapters, ...Object.values(stores.tracks ?? {})].filter(Boolean)) {
+      this.#stores.set(store.id, store);
+      for (const end of this.#ends.values()) store.attach(end);
+    }
+    this.write({ material: namesOf(stores) });
   }
 
   close() {

@@ -30,8 +30,9 @@ export class Chapters {
 
   #onSnapshot = (event) => {
     const snapshot = event instanceof CustomEvent ? event.detail : null;
-    if (!snapshot || snapshot.sourceKey !== this.#snapshot?.sourceKey || snapshot.fileIndex !== this.#snapshot?.fileIndex ||
-      snapshot.generation !== this.#snapshot?.generation) this.#expandedSectionIds.clear();
+    if (!snapshot || snapshot.sourceKey !== this.#snapshot?.sourceKey || snapshot.fileIndex !== this.#snapshot?.fileIndex) {
+      this.#expandedSectionIds.clear();
+    }
     this.#snapshot = snapshot;
     this.#sections = navigableSections(this.#snapshot?.sections);
     this.#render();
