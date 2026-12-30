@@ -1,3 +1,5 @@
+import { observeDelivery, reportKey } from "./delivery-trace.js";
+import { waitTrace } from "./wait-trace.js";
 /**
  * @file Viewer net reporter: what the page says of the viewer and of the link.
  *
@@ -345,10 +347,30 @@ export function startNetReporter({
       fragmentService: newestSamples(fragmentService.snapshot(appendSnapshotNow)),
       requestDemand: requestDemandOf(requestStreams, transport, appendSnapshotNow)
     }));
+    const delivery = waitTrace.delivery;
+    const deliveryScope = delivery?.capture();
+    const capture = deliveryScope?.scope.seekId === report.seekId
+      ? delivery.op("C2", "report-capture", deliveryScope) : null;
+    capture?.edge("begin", {});
+    capture?.edge("begin", whole.requestDemand?.available === true ? {} : { reason: "demand-unavailable" },
+      "demand-snapshot", "Demand");
+    const owner = capture && viewing.reportReplicaOwner;
+    const publish = (value, mode) => {
+      const key = capture && observeDelivery(() => reportKey(value));
+      const unstage = key && observeDelivery(() => delivery.stageReport(owner, key, capture, mode));
+      try {
+        const written = viewing.set("report", value);
+        if (written && key) observeDelivery(() => delivery.publishReport(owner, key, capture, mode, value.requestDemand));
+        return written;
+      } finally {
+        if (unstage) observeDelivery(unstage);
+      }
+    };
     timed("net-report:write", () => {
       // The store leaves out a fact above its bound. The place must not age for
       // the sake of the lists beside it, so it is written again without them.
-      if (!viewing.set("report", whole)) viewing.set("report", report);
+      const published = publish(whole, "full") || publish(report, "reduced");
+      if (!published) capture?.edge("discard", { outcome: "refused", reason: "refused" }, "report-published");
       // The quality is always the automatic choice (roadmap item 98): the page has no manual one.
       viewing.set("picture", { mode: "auto", ...(playingHeight > 0 ? { height: playingHeight } : {}),
         ...(visiblePicture ? { visible: visiblePicture } : {}) });

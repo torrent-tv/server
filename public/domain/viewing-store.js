@@ -327,6 +327,11 @@ export function createViewingStore({ createWriter, createReader, createMaterialR
     /** Write one of the other facts. @returns {boolean} False when it was left out, or no file is open. */
     set: (fact, value) => file?.writer.set(fact, value) ?? false,
 
+    /** The actual replica subject used for this open file's published report. */
+    get reportReplicaOwner() {
+      return file?.writer.id;
+    },
+
     /** Write several facts as one change. */
     together(write) {
       if (file) file.writer.together(write);

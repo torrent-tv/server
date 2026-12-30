@@ -1,5 +1,6 @@
 import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
 import { actualSnapshotAge } from "./progress-snapshot-age.js";
+import { DeliveryTrace } from "./delivery-trace.js";
 import { VIEWER_ID } from "./viewer-id.js";
 
 const OPENING_REQUEST_ROWS = new Set(["A4", "A6", "A11", "A12"]);
@@ -375,6 +376,7 @@ export class ActualActionTrace {
   #enabled;
   #stream;
   #opening;
+  #delivery;
   #now;
   #input = null;
   #inputProductOrigin;
@@ -405,6 +407,18 @@ export class ActualActionTrace {
     if (!this.#enabled() || this.#closed) return null;
     return this.#opening ??= new OpeningTrace(this.#stream, () => this.capture(), this.#now,
       response => this.#responses.get(response)?.opening);
+  }
+
+  get delivery() {
+    if (!this.#enabled() || this.#closed) return null;
+    return this.#delivery ??= new DeliveryTrace(
+      (event, fields) => this.#enabled() && !this.#closed ? this.#stream.write(event, fields) : undefined,
+      () => {
+        const captured = this.capture() ?? (this.#lastAction && { ...this.#lastAction, ...this.#viewer() });
+        if (!captured) return null;
+        return { ...captured, originAt: this.#input?.originAt ?? captured.originAt };
+      },
+      this.#now);
   }
 
   setViewer(readViewer) {

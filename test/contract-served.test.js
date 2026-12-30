@@ -113,14 +113,15 @@ for (const [name, path] of Object.entries(IMPORT_MAP).filter(([key]) => !key.end
 }
 
 test("the page's own modules find every import and load exactly the expected contract modules",
-  BOUND, async () => {
+  { ...BOUND }, async () => {
   const { html, imports } = await servedPage();
   const entries = [...html.matchAll(/<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/g)].map((match) => address(match[1]));
   assert.ok(entries.length > 0, "the page has no module script");
   const asked = await loadModules(entries, imports);
   assert.ok(asked.includes("/domain/webrtc-proxy.js"), "the search did not reach the page's transport");
   assert.deepEqual(asked.filter((path) => path.startsWith("/vendor/contract/")).sort(),
-    ["/vendor/contract/actual-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
+    ["/vendor/contract/actual-trace.js", "/vendor/contract/delivery-trace-replay.js", "/vendor/contract/delivery-trace.js",
+      "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
       "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
 });
 

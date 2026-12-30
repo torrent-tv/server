@@ -62,3 +62,50 @@ test("already cancelled preparation does not accept cached media", async () => {
   video.readyState = 2;
   await assert.rejects(waitForMediaReady(video, { signal: controller.signal }), { name: "AbortError" });
 });
+
+for (const disposition of ["success", "error", "abort"]) {
+  test(`review closure: an asynchronous metadata observer cannot change ${disposition} or leak wait listeners`,
+    { timeout: 4_000 }, async () => {
+      const native = { readyState: 0, error: null, listeners: new Map(),
+        addEventListener(name, run) { this.listeners.set(name, run); },
+        removeEventListener(name, run) { if (this.listeners.get(name) === run) this.listeners.delete(name); },
+        event(name) { this.listeners.get(name)?.(); }
+      };
+      const abortListeners = new Map();
+      const cause = new Error("the real preparation was aborted");
+      const signal = {
+        aborted: false,
+        reason: cause,
+        addEventListener(name, run) { abortListeners.set(name, run); },
+        removeEventListener(name, run) { if (abortListeners.get(name) === run) abortListeners.delete(name); }
+      };
+      const observerFault = new Error("fixture diagnostic sink failed");
+      const seen = [];
+      const result = waitForMediaReady(native, {
+        signal, requirePicture: false, unsupportedMessage: "Unsupported source",
+        onObservation(error) { seen.push(error); throw observerFault; }
+      }).then(() => "ready", error => error);
+      const satisfy = () => {
+        if (disposition === "success") {
+          native.readyState = 1;
+          native.event("loadedmetadata");
+        } else if (disposition === "error") {
+          native.error = { code: 4 };
+          native.event("error");
+        } else {
+          signal.aborted = true;
+          abortListeners.get("abort")();
+        }
+      };
+
+      assert.doesNotThrow(satisfy, "a diagnostic exception must not escape the native settlement callback");
+      assert.equal(seen.length, 1, "the actual settlement exercised the throwing observer");
+      const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+      assert.notEqual(outcome, "pending", "the readiness promise must settle in the observed event turn");
+      if (disposition === "success") assert.equal(outcome, "ready");
+      else if (disposition === "error") assert.equal(outcome.message, "Unsupported source");
+      else assert.equal(outcome, cause);
+      assert.equal(native.listeners.size, 0);
+      assert.equal(abortListeners.size, 0);
+    });
+}

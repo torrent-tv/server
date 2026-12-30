@@ -28,9 +28,10 @@
  * Use `transport.isHttp` to distinguish the two kinds.
  */
 
+import { deliveryObservationForResponse, observeDelivery, observeDeliveryRequest, rememberDeliveryResponse } from "./delivery-trace.js";
 import { requestDemand } from "./request-demand.js";
 import { waitTrace } from "./wait-trace.js";
-import { OPENING_GENERATION_HEADER } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, OPENING_GENERATION_HEADER, readActualContext, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
 /** @import { WebRtcProxy } from './webrtc-proxy.js' */
 
 /**
@@ -49,6 +50,25 @@ import { OPENING_GENERATION_HEADER } from "@torrent-tv/contract/envelope.js";
  * @property {ProxyFetchFn} fetchFn - Transport-specific fetch implementation.
  * @property {string}       baseUrl - Base URL used by `url()` for path expansion.
  */
+
+function noteLedgerDisposition(operation, outcome) {
+  const reason = { cancelled: "aborted", failed: "failed", replaced: "transport-lost" }[outcome];
+  operation.edge(outcome === "completed" ? "end" : "discard", {
+    outcome: { completed: "success", replaced: "superseded" }[outcome] ?? outcome,
+    ...(reason ? { reason } : {})
+  });
+}
+
+function reissuedDeliveryContext(actual, deliveryRequest) {
+  const original = deliveryRequest?.reissuedFrom?.scope;
+  const current = deliveryRequest?.captured?.scope;
+  const previous = actual?.context;
+  if (!original || !current || !previous || !["page", "action", "revision", "consumer", "seekId"]
+      .every(key => original[key] === previous[key]) || current.page !== original.page || current.consumer !== original.consumer ||
+      current.seekId === original.seekId || readOpeningGeneration(JSON.stringify(current.generation)) === null) return null;
+  const { page, action, revision, consumer, seekId } = current;
+  return readActualContext({ page, action, revision, consumer, seekId, request: previous.request });
+}
 
 export class ProxyTransport {
   /** @type {ProxyFetchFn} */
@@ -118,21 +138,25 @@ export class ProxyTransport {
    * @returns {Promise<Response>}
    */
   fetch(path, options = {}) {
-    const { waitProcess = null, actualTraceScope = undefined, openingDemand = undefined, onOpeningDispatch, ...fetchOptions } = options;
+    const { waitProcess = null, actualTraceScope = undefined, openingDemand = undefined, onOpeningDispatch, deliveryRequest, ...fetchOptions } = options;
     const method = options.method ?? "GET";
     // The log sender's request is in the ledger (it takes the control link) but writes no
     // line: the client logger copies the line into this request, which would log itself.
     const logLine = waitTrace.enabled && !path.startsWith("/api/client-logs");
     const handle = requestDemand.open({ method, path, now: performance.now() });
-    const { id, demand } = handle;
+    const { id, attempt, demand } = handle;
     if (logLine) console.debug(`[torrent-tv][demand] opened ${id}`);
     const { signal } = fetchOptions;
     let isClosed = false;
+    const ledgerTrace = this.#webRtcProxy && logLine && waitTrace.delivery ? {} : null;
     const close = (outcome) => {
       if (isClosed) return;
       isClosed = true;
       signal?.removeEventListener("abort", cancel);
-      requestDemand.close(handle, outcome, performance.now());
+      if (requestDemand.close(handle, outcome, performance.now()) && ledgerTrace) {
+        ledgerTrace.outcome = outcome;
+        if (ledgerTrace.operation) observeDelivery(() => noteLedgerDisposition(ledgerTrace.operation, outcome));
+      }
       if (logLine) console.debug(`[torrent-tv][demand] closed ${id} ${outcome}`);
     };
     // The request is closed in the step that cancels it: its rejection is heard later, after the report of a new seek.
@@ -141,7 +165,7 @@ export class ProxyTransport {
     else signal?.addEventListener("abort", cancel, { once: true });
     let request;
     try {
-      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch);
+      request = this.#fetchWithTrace(path, { ...fetchOptions, demand }, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch, deliveryRequest, attempt, ledgerTrace);
     } catch (error) {
       close("failed");
       throw error;
@@ -155,9 +179,31 @@ export class ProxyTransport {
     });
   }
 
-  #fetchWithTrace(path, fetchOptions, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch) {
+  #fetchWithTrace(path, fetchOptions, options, waitProcess, actualTraceScope, openingDemand, onOpeningDispatch, deliveryRequest, attempt, ledgerTrace) {
     if (!waitTrace.enabled || path.startsWith("/api/client-logs")) return this.#fetchFn(path, fetchOptions);
-    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess, actualTraceScope, openingDemand);
+    const recorder = waitTrace.delivery;
+    // An explicitly unobserved demand (null) cannot borrow the current action.
+    const captured = deliveryRequest?.captured === undefined ? recorder?.capture() : deliveryRequest.captured;
+    const trace = waitTrace.request(path, options.method ?? "GET", waitProcess,
+      actualTraceScope === undefined && captured && !waitTrace.actual.capture() ? captured.scope : actualTraceScope, openingDemand);
+    const progress = /\/api\/session-progress(?:[/?]|$)|\/api\/transcode-sessions\/[^/]+\/progress(?:[/?]|$)/.test(path);
+    const describe = deliveryRequest?.describe ?? (progress
+      ? { row: "B2", kind: "progress-poll", traffic: "progress" }
+      : { row: "Drain", kind: "request-dispatch", traffic: "control" });
+    // The original legacy job keeps its own action and dependency. Only an
+    // actual adopted replacement gate can independently scope this physical
+    // request's wire witness; a mismatched or absent original locator cannot.
+    const physical = observeDelivery(() => reissuedDeliveryContext(trace.actual, deliveryRequest));
+    const observation = recorder && observeDelivery(() => observeDeliveryRequest(
+      recorder, physical ? { context: physical } : trace.actual, captured, { ...describe, attempt }, deliveryRequest?.dispatch));
+    if (observation && ledgerTrace) observeDelivery(() => {
+      const op = recorder.op("Demand", "demand-release", captured, { request: observation.request, attempt });
+      if (!op) return;
+      ledgerTrace.operation = op;
+      op.edge("release");
+      if (ledgerTrace.outcome) noteLedgerDisposition(op, ledgerTrace.outcome);
+    });
+    if (deliveryRequest) observeDelivery(() => deliveryRequest.observe(observation));
     const opening = trace.actual?.opening;
     const actualTraceOpening = opening ? {
       dispatch: lane => {
@@ -167,9 +213,10 @@ export class ProxyTransport {
     } : undefined;
     const headers = Object.fromEntries(new Headers(fetchOptions.headers ?? {}).entries());
     Object.assign(headers, trace.headers);
+    if (physical) headers[ACTUAL_TRACE_HEADER] = JSON.stringify(physical);
     // Only the existing same-proxy path carries this optional observation.
     // Native Fetch and generic registry fetches do not receive private hooks.
-    const generation = trace.actual?.openingGeneration;
+    const generation = physical ? captured.scope.generation : trace.actual?.openingGeneration;
     if (generation !== undefined && /^\/(?![/\\])/.test(path)) {
       try {
         if (new URL(path, this.#baseUrl).origin === new URL(this.#baseUrl).origin) {
@@ -180,14 +227,20 @@ export class ProxyTransport {
       }
     }
     try {
+      if (observation && !this.#webRtcProxy && !fetchOptions.signal?.aborted) observeDelivery(() => observation.dispatch());
       return this.#fetchFn(path, { ...fetchOptions, headers,
+        ...(observation && this.#webRtcProxy ? { deliveryObservation: observation } : {}),
         ...(trace.actual && !this.isHttp ? { actualTraceWire: trace.actual.wire } : {}),
         ...(actualTraceOpening ? { actualTraceOpening } : {}) }).then(response => {
+        if (progress) observation?.edge("receive");
+        if (observation && !deliveryObservationForResponse(response)) rememberDeliveryResponse(response, observation);
         trace.end({ outcome: "response", status: response.status, bodyComplete: !this.isHttp });
         trace.actual?.end("success", response);
         return response;
       }, error => {
-        trace.actual?.end(error?.name === "AbortError" || error?.name === "TransportReplacedError" ? "cancelled" : "failed");
+        const aborted = error?.name === "AbortError" || error?.name === "TransportReplacedError";
+        if (aborted) observation?.cancel(error?.name === "AbortError" ? "aborted" : "transport-lost");
+        trace.actual?.end(aborted ? "cancelled" : "failed");
         trace.end({ outcome: error?.name === "AbortError" ? "cancelled" : "error", error: String(error?.message ?? error) });
         throw error;
       });
@@ -278,7 +331,7 @@ export class ProxyTransport {
         const effectiveSignal = options.signal !== undefined ? options.signal : signal;
         const observingHandoff = actualTraceOpening && !effectiveSignal?.aborted;
         const response = fetch(url.toString(), { ...options, signal: effectiveSignal });
-        if (observingHandoff) actualTraceOpening.dispatch("direct");
+        if (observingHandoff) observeDelivery(() => actualTraceOpening.dispatch("direct"));
         return response;
       }
     });
