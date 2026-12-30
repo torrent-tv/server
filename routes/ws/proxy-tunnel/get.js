@@ -57,10 +57,10 @@ function headerOf(req, name) {
  * Each proxy client connects here once on startup and keeps the
  * connection open for the lifetime of the process.
  *
- * A proxy is stored and registered from its tunnel connection alone (the
- * register route writes nothing). A proxy whose id starts with `k1-` is
- * stored and registered only after a valid proof of its key over
- * `publicHost`; any other id is accepted as legacy without a proof.
+ * A proxy is stored and registered from its tunnel connection alone. A proxy
+ * whose id starts with `k1-` is stored and registered only after a valid proof
+ * of its key over `publicHost`; any other id is accepted as legacy without a
+ * proof.
  *
  * @param {import("ws").WebSocket} socket - The WebSocket connection from the proxy.
  * @param {import("fastify").FastifyRequest} req

@@ -151,7 +151,7 @@ test("an instance that stands by answers health 200 however its path is written,
   const server = await startServer(t, /: standby\n/, await startPeer(t, "999.0.0"));
   const health = [...waysToWrite("/health"), ...waysToWrite("/healthz")];
   assert.deepEqual(await answers(health, server.get), each(health, 200));
-  const others = [...otherPaths("/health"), ...otherPaths("/healthz"), "/", "/api/proxy-clients"];
+  const others = [...otherPaths("/health"), ...otherPaths("/healthz"), "/", "/api/proxy-clients/health"];
   assert.deepEqual(await answers(others, server.get), each(others, 503));
 });
 

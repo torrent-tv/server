@@ -14,8 +14,6 @@ import { fileURLToPath } from "node:url";
 import { createProxyClientsStore } from "./store/proxy-clients-store.js";
 import { createProxyTunnelServer } from "./services/proxy-tunnel-server.js";
 import { createReachabilityProber } from "./services/reachability-prober.js";
-import { handleApiProxyClientsRegisterPost } from "./routes/api/proxy-clients/register/post.js";
-import { handleApiProxyClientsGet } from "./routes/api/proxy-clients/get.js";
 import { handleApiProxyClientsHealthGet } from "./routes/api/proxy-clients/health/get.js";
 import { handleApiProxyClientsChoosePost } from "./routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsSeenPost } from "./routes/api/proxy-clients/seen/post.js";
@@ -230,12 +228,6 @@ app.get("/ws/browser-signal", { websocket: true }, (socket, req) =>
   handleWsBrowserSignal(socket, req, { pageStores })
 );
 
-app.post("/api/proxy-clients/register", async (req, reply) =>
-  handleApiProxyClientsRegisterPost(req, reply)
-);
-app.get("/api/proxy-clients", async (req, reply) =>
-  handleApiProxyClientsGet(req, reply, { clientsStore, tunnelServer })
-);
 app.get("/api/proxy-clients/health", async (req, reply) =>
   handleApiProxyClientsHealthGet(req, reply, { clientsStore, tunnelServer })
 );
