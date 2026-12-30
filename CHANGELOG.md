@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.73.1
+
+### Patch Changes
+
+- Record when a proxy refuses to start a video without changing how playback retries.
+
 ## 0.73.0
 
 ### Minor Changes

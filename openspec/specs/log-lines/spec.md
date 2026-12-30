@@ -116,6 +116,12 @@ delivery records.
 - **AND** same-stream reuse SHALL require evidence for the same still-valid item/selection lifetime.
 - **AND** a delayed soundtrack notification SHALL complete a diagnostic choice only when its actual event owner matches the current group and track, not a reused numeric slot. Ordinary playback callbacks SHALL remain unchanged.
 
+#### Scenario: The current allocation attempt receives a terminal refusal
+- **WHEN** the browser observes a terminal answer to the actual allocation POST
+- **THEN** the opt-in trace SHALL capture a terminal cut after the refusal, naming the same operation, request, scope and original input time
+- **AND** a retryable answer or warmup SHALL NOT emit a terminal cut, and the cut SHALL NOT establish allocation readiness or media work
+- **AND** the ordinary rejection and any caller-level recovery policy SHALL remain unchanged.
+
 ### Requirement: Browser evidence distinguishes delivery, clock, parse and buffer execution
 
 The page SHALL distinguish actual transfer acceptance from parse, missing and

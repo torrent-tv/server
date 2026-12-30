@@ -72,6 +72,11 @@ current seek, but the new request has its own operation, wire and channel.
 | `delivery-range` | Actual `SourceBuffer.buffered` read at creation, matched acknowledgement, removal, or a current seek retaining the same selection and native buffer. The observed target must be inside a half-open track range. A snapshot of up to 128 ranges is emitted in slices of at most 32 pairs that fit the exact encoded byte limit, or it remains unavailable. A read of the video's aggregate buffer is not a substitute. |
 | `delivery-cut` | A concrete browser owner observation at one scoped instant, retaining the original input/action time. Future remote observations, timer dues and another rendition cannot improve that earlier cut. |
 
+A terminal allocation refusal records a cut at the exact refused POST, not at
+metadata or playback. A retryable answer keeps its own refusal and does not
+produce a terminal cut. A later allocation, including a change of proxy,
+belongs to its own operation and cannot turn the earlier refusal into readiness.
+
 The pinned hls.js adapter observes the audio cache owner, the actual MAIN
 fragment or part and chunk that produced a MAIN clock, the clock actually
 taken by the audio cache or used directly by the audio parser, and independent
