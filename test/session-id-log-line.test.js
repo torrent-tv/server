@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { stopNetReporter } from "../public/domain/net-report.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
+import { SESSION_EVENTS } from "../public/shared/events.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
 // The session id is the proxy's answer, so it is untrusted input (torrent-tv/meta#247, AC-49; AGENTS.md "Security"
 // rules 1 and 5). Each page log line that writes it writes it escaped for a log line: an id holding a line break gives
 // one line, never a second line that reads as the page's own. The production `TorrentSession` runs over a fake transport
-// and a captured console; no proxy, network, browser or torrent is involved.
+// and a captured console, and the whole page over fakes of the browser and the proxy; no torrent is involved.
 const previousGlobals = { document: globalThis.document, HTMLMediaElement: globalThis.HTMLMediaElement };
 globalThis.document = { querySelector: () => null, dispatchEvent: () => true };
 globalThis.HTMLMediaElement = class {};
@@ -71,27 +73,31 @@ test("a session released with an id holding a line break is logged on one line",
   assert.doesNotMatch(released[0], /[\r\n]/);
 });
 
-// The page's handler of the proxy's pushed "session gone" message, cut out of the page whole, over the session above.
-const page = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-function pageMethod(name) {
-  const start = new RegExp(`^  ${name}\\(`, "m").exec(page);
-  assert.ok(start, name);
-  return page.slice(start.index, page.indexOf("\n  }\n", start.index) + 4);
+/** A process whose session id holds a line break, in addresses that are free of it. */
+function forgingProcess() {
+  const process = new ProxyProcess();
+  process.sessionId = FORGED;
+  const root = `/transcode/${encodeURIComponent(FORGED)}`;
+  process.answerWith(/^POST \/api\/transcode-sessions$/, ({ body }) => {
+    process.sessions.add(encodeURIComponent(FORGED));
+    return { status: 200, body: JSON.stringify({ sessionId: FORGED, playlistPath: `${root}/v/720/index.m3u8`, masterPath: `${root}/master.m3u8`,
+      variantHeight: 720, offeredHeights: [720], lookaheadSeconds: 30, fileIndex: JSON.parse(body).fileIndex, tracks: { video: true, audio: true } }) };
+  });
+  return process;
 }
 
-test("a pushed session-gone message for an active session with an id holding a line break is logged on one line",
-  BOUND, async t => {
-    const { session, logged } = await forgedSession(t);
-    const Handler = new Function("document", "CustomEvent", "SESSION_EVENTS", "console", `return class {
-      #session;
-      constructor(session) { this.#session = session; }
-      ${pageMethod("#onSessionGone")}
-      ${pageMethod("#logEvt")}
-      gone(message) { this.#onSessionGone(message); }
-    }`)({ dispatchEvent: () => true }, class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-      { GONE: "session:gone" }, console);
-    new Handler(session).gone({ sessionId: FORGED });
-    const gone = logged.filter(line => line.includes("transcode-session gone"));
-    assert.equal(gone.length, 1, "the gone session was logged");
-    assert.doesNotMatch(gone[0], /[\r\n]/);
-  });
+test("a session that leaves the proxy's store with an id holding a line break is logged on one line", BOUND, async t => {
+  const proxy = forgingProcess();
+  const page = await ViewingPage.load(t, proxy);
+  const gone = [];
+  document.addEventListener(SESSION_EVENTS.GONE, ({ detail }) => { gone.push(detail); });
+  await page.play();
+  proxy.viewing.write({ sessions: [FORGED] });
+  await page.pass(500);
+  proxy.viewing.write({ sessions: [] });
+  await page.pass(500);
+  assert.deepEqual(gone, [{ sessionId: FORGED }]);
+  const lines = page.linesOf(/transcode-session gone/);
+  assert.equal(lines.length, 1, "the gone session was logged");
+  assert.doesNotMatch(lines[0], /[\r\n]/);
+});

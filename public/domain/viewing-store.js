@@ -10,6 +10,9 @@
  * A seek is `waiting` until the connection in use has the answer with its id, then `answered` until the media connection is
  * replaced, `refused` by an answer that says so or when the store leaves the seek out, and `given-up` once the reconnects
  * have ended without an answer.
+ *
+ * The proxy's store also holds its quality advice and the sessions it has. The page is told of both from the connection in
+ * use: a changed advice, and the ids that a value of `sessions` no longer has.
  */
 
 import { logText } from "@torrent-tv/contract/envelope.js";
@@ -68,6 +71,13 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
   let inUse = null;
   /** Who waits for an answer: `{ verdict, settle }`. */
   const asks = new Set();
+  /** The advice last told, as `{ subject, json }` with the id of the proxy's store, or null. */
+  let toldAdvice = null;
+  /**
+   * The sessions of the proxy's store last read, as `{ subject, json, ids }`, or null. `ids` are those whose end is still to
+   * be told. A lost connection leaves it, so that an end during the loss is seen at the next synchronization.
+   */
+  let heardSessions = null;
 
   const linkOf = (connection) => [...links].find((link) => link.connection === connection) ?? null;
 
@@ -133,14 +143,44 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
 
   // --- the answers of the connections --------------------------------------------------------------------------------
 
+  /** The replica of a connection once it has caught up and speaks of the open file's store, or null. */
+  function trusted(link) {
+    const reader = link?.reader;
+    if (!file || !reader?.synchronized || reader.replica?.getValue("viewing") !== file.writer.id) return null;
+    return reader.replica;
+  }
+
   /** The answer this connection has to the present seek, or null. */
-  function answerOn({ reader }) {
-    if (!reader?.synchronized || reader.replica?.getValue("viewing") !== file.writer.id) return null;
-    const answer = reader.replica.getValue("seekAnswer");
+  function answerOn(link) {
+    const answer = trusted(link)?.getValue("seekAnswer");
     return answer?.id === file.seek.id ? answer : null;
   }
 
-  /** Take what a connection has to say about the present seek. */
+  /**
+   * Tell the page what has changed in the proxy's facts. A session has ended when one value of `sessions` has its id and a
+   * later value of the same store has not; another store says nothing about the sessions of the one before. An unchanged
+   * value is not read again, so an id the page released does not come back.
+   */
+  function tellFacts(link) {
+    const replica = trusted(link);
+    if (!replica) return;
+    const { subject } = link.reader;
+    const ids = replica.getValue("sessions");
+    const sessionsJson = JSON.stringify(ids);
+    if (ids !== undefined && (heardSessions?.subject !== subject || heardSessions.json !== sessionsJson)) {
+      const ended = heardSessions?.subject === subject ? heardSessions.ids.filter((id) => !ids.includes(id)) : [];
+      heardSessions = { subject, json: sessionsJson, ids };
+      if (ended.length > 0) store.onSessionsEnded(ended);
+    }
+    const advice = replica.getValue("advice");
+    const adviceJson = JSON.stringify(advice);
+    if (advice !== undefined && (toldAdvice?.subject !== subject || toldAdvice.json !== adviceJson)) {
+      toldAdvice = { subject, json: adviceJson };
+      store.onAdvice(advice);
+    }
+  }
+
+  /** Take what a connection has to say: about the present seek, and the proxy's facts when it is the one in use. */
   function look(link) {
     if (!file || !links.has(link)) return;
     const { seek } = file;
@@ -153,6 +193,7 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
     }
     arm(link);
     settleAsks();
+    if (link === inUse) tellFacts(link);
   }
 
   function fail(link, reason) {
@@ -294,6 +335,16 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       return file?.writer.store.getValue("soundtrack") ?? null;
     },
 
+    /** The advice the connection in use has for the open file, or null. */
+    get advice() {
+      return trusted(inUse)?.getValue("advice") ?? null;
+    },
+
+    /** The page has let go of its sessions itself: their leaving the proxy's store is no end to tell. */
+    sessionsReleased() {
+      if (heardSessions) heardSessions.ids = [];
+    },
+
     /** Where the viewer is in this file: the last report's place once it names the present seek, that seek's until then. */
     place(fileIndex) {
       if (!file || file.fileIndex !== fileIndex) return null;
@@ -409,6 +460,8 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
       const { seek, writer } = file;
       if (seek?.state === "waiting") endWait(seek, "superseded", "superseded");
       file = null;
+      toldAdvice = null;
+      heardSessions = null;
       for (const link of links) {
         disarm(link);
         writer.detach(link.connection);
@@ -423,13 +476,29 @@ export function createViewingStore({ createWriter, createReader, log, now, rando
      *
      * @type {(connection: ViewingConnection, reason: string) => void}
      */
-    onConnectionFailed: () => {}
+    onConnectionFailed: () => {},
+
+    /**
+     * The proxy's advice on the output of a session has changed.
+     *
+     * @type {(advice: { sessionId: string, requestedHeight: number, requestedUrgent: boolean,
+     *   minimumBufferSeconds?: number, servingVerdict?: object }) => void}
+     */
+    onAdvice: () => {},
+
+    /**
+     * Sessions have left the proxy's store.
+     *
+     * @type {(ids: string[]) => void}
+     */
+    onSessionsEnded: () => {}
   };
 
   /** The page plays over this connection, or over none. An answer another connection gave does not count for it. */
   function useLink(link) {
     inUse = link;
     if (file?.seek.state === "answered" && link?.answeredId !== file.seek.id) beginWait(file.seek);
+    tellFacts(link);
   }
 
   return store;

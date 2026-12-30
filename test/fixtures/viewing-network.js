@@ -182,9 +182,14 @@ function filmAnswers(process) {
     [/^POST \/api\/transcode-sessions$/, ({ body }) => {
       const { fileIndex } = JSON.parse(body);
       process.sessions.add(process.sessionId);
+      process.tellSessions();
       const root = `/transcode/${process.sessionId}`;
       return json({ sessionId: process.sessionId, playlistPath: `${root}/v/720/index.m3u8`, masterPath: `${root}/master.m3u8`,
         variantHeight: 720, offeredHeights: [720], lookaheadSeconds: 30, fileIndex, tracks: { video: true, audio: true } });
+    }],
+    [/^POST \/api\/transcode-sessions\/[^/]+\/release$/, ({ path }) => {
+      if (process.sessions.delete(path.split("/")[3])) process.tellSessions();
+      return json({ ok: true });
     }],
     [/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ path, seekId }) => (process.sessions.has(path.split("/")[3])
       ? json({ state: "running", playlistReady: true, ...process.progress, ...(process.namesSeek && { seekId }) })
@@ -214,6 +219,8 @@ export class ProxyProcess {
     preparedSegments: 10, subtitles: null } };
   /** Whether a progress answer names a seek: the one this process had when the request came. */
   namesSeek = true;
+  /** Whether its store says at once which sessions it has. */
+  tellsSessions = true;
   /** Whether it sends probes. */
   probes = true;
   film = {
@@ -290,20 +297,20 @@ export class ProxyProcess {
     }, PROBE_EVERY_MS));
   }
 
-  /** Tells the page that a session has gone. */
+  /** Writes the sessions it has into its store. */
+  tellSessions() {
+    if (this.tellsSessions) this.viewing.write({ sessions: [...this.sessions] });
+  }
+
+  /** Ends every session it has. */
   dropSessions() {
     this.sessions.clear();
-    this.#push({ type: "session-gone" });
+    this.tellSessions();
   }
 
   /** Asks the page to move to another quality at once, as a proxy does by itself; 0 takes the question back. */
-  asksForHeight(requestedHeight) {
-    this.#push({ type: "viewing-advice", requestedHeight, requestedUrgent: true, minimumBufferSeconds: 0, servingVerdict: { verdict: "carrying" } });
-  }
-
-  #push(message) {
-    const channel = [...this.#probing.keys()].findLast(({ label }) => label === "proxy-control");
-    channel.deliver(JSON.stringify({ ...message, sessionId: this.sessionId }));
+  asksForHeight(requestedHeight, sessionId = this.sessionId) {
+    this.viewing.write({ advice: { sessionId, requestedHeight, requestedUrgent: true, minimumBufferSeconds: 0, servingVerdict: { verdict: "fits" } } });
   }
 
   channelClosed(channel) {

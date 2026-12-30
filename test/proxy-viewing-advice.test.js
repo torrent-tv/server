@@ -2,303 +2,222 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
 import { SESSION_EVENTS } from "../public/shared/events.js";
+import { ProxyProcess } from "./fixtures/viewing-network.js";
+import { ViewingPage } from "./fixtures/viewing-page.js";
 
-// The proxy tells the page its advice by message instead of the page asking
-// every half minute (torrent-tv/meta#539). Three things are checked: the
-// connection hands `viewing-advice` and `session-gone` to the page, the page
-// acts on them for the sessions it holds, and a held session sends no request
-// to `/progress` on a timer.
+// The proxy tells the page its advice and the sessions it has in its store, and the page asks for neither
+// (torrent-tv/meta#539, torrent-tv/meta#574). Two things are checked: the whole page, over fakes of the browser and of the
+// proxy, acts on both for the sessions it holds, and a held session sends no request to `/progress` on a timer.
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const WARM = /^GET \/transcode\/.*\/warm$/;
+const adviceLines = page => page.linesOf(/proxy advice/);
+const goneLines = page => page.linesOf(/transcode-session gone/);
+const PLAYING = "the film plays";
+const plays = page => page.state === "ADVANCING" && page.video.readyState >= 2;
 
-/** A connection to a fake proxy: the real `WebRtcProxy` over fake sockets and channels. */
-async function connect(t) {
-  t.mock.method(console, "debug", () => {});
-  const peers = [];
-  const sockets = [];
-  class Channel extends EventTarget {
-    readyState = "connecting";
-    sent = [];
-    bufferedAmount = 0;
-    constructor(label) { super(); this.label = label; }
-    send(raw) { this.sent.push(typeof raw === "string" ? JSON.parse(raw) : raw); }
-    open() { this.readyState = "open"; this.dispatchEvent(new Event("open")); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === "closed") return;
-      this.readyState = "closed";
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-  class Peer extends EventTarget {
-    channels = [];
-    connectionState = "new";
-    iceConnectionState = "new";
-    constructor() { super(); peers.push(this); }
-    createDataChannel(label) { const channel = new Channel(label); this.channels.push(channel); return channel; }
-    async createOffer() { return { type: "offer", sdp: "sdp" }; }
-    async setLocalDescription() {}
-    async setRemoteDescription() {}
-    async addIceCandidate() {}
-    async getStats() { return new Map(); }
-    close() {
-      this.connectionState = "closed";
-      for (const channel of this.channels) channel.close();
-      this.dispatchEvent(new Event("connectionstatechange"));
-    }
-    connected() { this.connectionState = "connected"; this.dispatchEvent(new Event("connectionstatechange")); }
-  }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() { super(); sockets.push(this); }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() { this.readyState = 3; this.dispatchEvent(new Event("close")); }
-  }
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
-    location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
-  const previousGlobals = {};
-  for (const [key, value] of Object.entries(globals)) {
-    previousGlobals[key] = globalThis[key];
-    globalThis[key] = value;
-  }
-  const proxy = new WebRtcProxy("fake-proxy");
-  t.after(() => {
-    proxy.close();
-    for (const [key, value] of Object.entries(previousGlobals)) globalThis[key] = value;
-  });
-  const ready = proxy.connect();
-  sockets[0].receive({ type: "session", sessionId: "session" });
-  await flush();
-  sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
-  sockets[1].receive({ type: "session", sessionId: "control-session" });
-  await flush();
-  peers[0].connected();
-  const media = peers[0].channels.find(channel => channel.label === "proxy");
-  media.open();
-  const control = peers[1].channels[0];
-  const connectionId = sockets[1].sent.find(message => message.type === "offer" && message.connectionId).connectionId;
-  sockets[1].receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
-  control.open();
-  await ready;
-  return { proxy, media, control };
+/** The page with the film playing at 100 s, in its first quality of three, and each `SESSION_EVENTS.GONE` it dispatched. */
+async function playing(t, { tellsSessions = true } = {}) {
+  const proxy = new ProxyProcess();
+  const page = await ViewingPage.load(t, proxy);
+  page.heights = [720, 480, 360];
+  const gone = [];
+  document.addEventListener(SESSION_EVENTS.GONE, ({ detail }) => { gone.push(detail); });
+  await page.play({ currentTime: 100 });
+  proxy.tellsSessions = tellsSessions;
+  return { page, proxy, gone };
 }
 
-const advice = (sessionId, fields = {}) => ({
-  type: "viewing-advice",
-  sessionId,
-  requestedHeight: 0,
-  requestedUrgent: false,
-  minimumBufferSeconds: 0,
-  servingVerdict: { verdict: "carrying" },
-  ...fields
+test("the page prepares the quality the proxy asks for, at the place the film plays", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.asksForHeight(480);
+  await page.pass(1_000);
+  const [{ output, position }, ...more] = proxy.preparations;
+  assert.deepEqual([output, more], ["v/480", []]);
+  assert.ok(Math.abs(position - page.video.currentTime) < 2, `prepared at ${position}, played at ${page.video.currentTime}`);
 });
 
-// The page. `loading.js` assigns the proxy's callbacks in `#adoptProxy`; the
-// statements it assigns run here, in a class holding the page members they
-// name, over a real `TorrentSession` and a real `WebRtcProxy`.
-const loadingSource = readFileSync(new URL("../public/components/loading/loading.js", import.meta.url), "utf8")
-  .replaceAll("\r\n", "\n");
+test("advice that says no more than the height and its urgency is followed", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.viewing.write({ advice: { sessionId: proxy.sessionId, requestedHeight: 480, requestedUrgent: true } });
+  await page.pass(1_000);
+  assert.deepEqual(proxy.preparations.map(({ output }) => output), ["v/480"]);
+});
 
-function memberSource(name) {
-  const at = new RegExp(`^  (?:async )?${name}\\b`, "m").exec(loadingSource);
-  assert.ok(at, `public/components/loading/loading.js has no member ${name}`);
-  if (loadingSource[at.index + at[0].length] === "(") {
-    return loadingSource.slice(at.index, loadingSource.indexOf("\n  }\n", at.index) + 4);
-  }
-  return statementFrom(loadingSource, at.index);
-}
+test("the page drops the move it prepares when the proxy takes the question back", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.hold(WARM);
+  proxy.asksForHeight(480);
+  await page.pass(1_000);
+  assert.equal(proxy.preparations.length, 1, "the move is being prepared");
+  proxy.asksForHeight(0);
+  await page.pass(500);
+  assert.equal(page.linesOf(/no longer asks for 480p; dropping the move/).length, 1);
+  proxy.release();
+  await page.pass(5_000);
+  assert.deepEqual(proxy.segments.length > 0 && proxy.media.filter(({ path }) => /\/v\/480\/segment/.test(path)), []);
+});
 
-/** The text from `start` to the end of the first complete statement, or null. */
-function statementFrom(text, start) {
-  for (let end = text.indexOf(";", start); end >= 0; end = text.indexOf(";", end + 1)) {
-    const candidate = text.slice(start, end + 1);
-    try {
-      new Function(candidate.replaceAll("#", "$"));
-      return candidate;
-    } catch {
-      // not complete yet: the `;` was inside the statement
-    }
-  }
-  return null;
-}
+test("the page takes the proxy's judgement of the output from the advice", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.viewing.write({ advice: { sessionId: proxy.sessionId, requestedHeight: 0, requestedUrgent: false, servingVerdict: { verdict: "does not fit" } } });
+  await page.pass(500);
+  assert.equal(page.linesOf(/the proxy judged this output "does not fit"/).length, 1);
+});
 
-function adoptedStatement(callback) {
-  const body = memberSource("#adoptProxy");
-  const at = body.indexOf(`proxy.${callback} =`);
-  assert.ok(at >= 0, `#adoptProxy does not assign proxy.${callback}`);
-  const statement = statementFrom(body, at);
-  assert.ok(statement, `#adoptProxy: proxy.${callback} is not assigned by one complete statement`);
-  return statement;
-}
+test("advice that changed while the control connection was away is followed once it is back, without a request for it", async t => {
+  const { page, proxy } = await playing(t);
+  page.network.opensControl = false;
+  page.network.loseControl();
+  await page.pass(500);
+  proxy.asksForHeight(480);
+  await page.pass(500);
+  assert.deepEqual(proxy.preparations, []);
+  const asked = proxy.progressReads.length;
+  page.network.opensControl = true;
+  await page.until(() => proxy.preparations.length > 0, "the quality is prepared");
+  assert.deepEqual(proxy.preparations.map(({ output }) => output), ["v/480"]);
+  assert.equal(proxy.progressReads.length, asked);
+});
 
-// Members the page statements may use that are replaced by recorders.
-const REPLACED = new Set(["#session", "#minimumBufferSeconds", "#noteServingVerdict", "#followQualityRequest"]);
+test("advice for a session the page does not hold changes nothing", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.asksForHeight(480, "another-session");
+  await page.pass(1_000);
+  assert.deepEqual(proxy.preparations, []);
+  assert.deepEqual(adviceLines(page), []);
+});
 
-function membersUsedBy(statements) {
-  const found = new Map([["#noteEffectiveQuality", null], ["#logEvt", null]]);
-  const queue = [...statements];
-  for (const name of found.keys()) queue.push(memberSource(name));
-  while (queue.length > 0) {
-    for (const [, name] of queue.shift().matchAll(/this\.(#\w+)/g)) {
-      if (REPLACED.has(name) || found.has(name)) continue;
-      found.set(name, null);
-      queue.push(memberSource(name));
-    }
-  }
-  return [...found.keys()].map(memberSource).join("\n");
-}
+test("each change of the advice is logged once, also over a control connection that is made again", async t => {
+  const { page, proxy } = await playing(t);
+  proxy.asksForHeight(480);
+  await page.pass(500);
+  assert.equal(adviceLines(page).length, 1);
+  page.network.loseControl();
+  await page.pass(3_000);
+  assert.ok(page.network.open("control").length > 0, "the control connection is back");
+  assert.equal(adviceLines(page).length, 1);
+  proxy.asksForHeight(0);
+  await page.pass(500);
+  assert.equal(adviceLines(page).length, 2);
+});
 
-/**
- * The page holding the given sessions, with the proxy's callbacks assigned as
- * `#adoptProxy` assigns them. Records what reached the quality-following code
- * and the `SESSION_EVENTS.GONE` events.
- */
-function pageHolding(t, heldIds, proxy, callbacks) {
-  const document = Object.assign(new EventTarget(), { querySelector: () => null, visibilityState: "visible" });
-  const previousDocument = globalThis.document;
-  globalThis.document = document;
-  t.after(() => { if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument; });
-  const session = new TorrentSession(() => {});
-  for (const id of heldIds) session.activeTranscodeSessions.set(id, { fetch: async () => { throw new Error("no request expected"); } });
-  const page = { session, followed: [], verdicts: [], gone: [] };
-  document.addEventListener(SESSION_EVENTS.GONE, event => page.gone.push(event.detail));
-  const statements = callbacks.map(adoptedStatement);
-  const Page = new Function("document", "CustomEvent", "SESSION_EVENTS", "nowHms", "page", `
-    return class {
-      #session = page.session;
-      #minimumBufferSeconds = null;
-      #noteServingVerdict(verdict) { page.verdicts.push(verdict); }
-      #followQualityRequest(height, urgent) { page.followed.push({ height, urgent }); }
-      ${membersUsedBy(statements)}
-      adopt(proxy) { ${statements.join("\n")} }
-    };`)(document, CustomEvent, SESSION_EVENTS, () => "00:00:00", page);
-  new Page().adopt(proxy);
-  return page;
-}
+test("advice given before the page has its session is taken once it has", async t => {
+  const proxy = new ProxyProcess();
+  proxy.hold(/^POST \/api\/transcode-sessions$/);
+  const page = await ViewingPage.load(t, proxy);
+  await page.open({ currentTime: 100 });
+  await page.until(() => proxy.held.length === 1, "the session is asked for");
+  proxy.asksForHeight(480);
+  await page.pass(500);
+  assert.deepEqual(adviceLines(page), [], "the page holds no session yet");
+  proxy.release();
+  await page.until(() => plays(page), PLAYING);
+  assert.equal(adviceLines(page).length, 1);
+  assert.match(adviceLines(page)[0], /"requestedHeight":480/);
+});
 
-for (const [label, channelOf] of [["media", ({ media }) => media], ["control", ({ control }) => control]]) {
-  test(`a viewing-advice message on the ${label} channel reaches onViewingAdvice with the four fields`, async t => {
-    const connection = await connect(t);
-    const received = [];
-    connection.proxy.onViewingAdvice = message => received.push(message);
-    channelOf(connection).receive(advice("session-1", {
-      requestedHeight: 720, requestedUrgent: true, minimumBufferSeconds: 12, servingVerdict: { verdict: "behind" }
-    }));
-    assert.equal(received.length, 1);
-    assert.equal(received[0].sessionId, "session-1");
-    assert.equal(received[0].requestedHeight, 720);
-    assert.equal(received[0].requestedUrgent, true);
-    assert.equal(received[0].minimumBufferSeconds, 12);
-    assert.deepEqual(received[0].servingVerdict, { verdict: "behind" });
-  });
+test("advice given while an ended session is started again after a reconnect is followed once it is", async t => {
+  const { page, proxy } = await playing(t);
+  await page.lose();
+  proxy.dropSessions();
+  proxy.hold(/^POST \/api\/transcode-sessions$/);
+  page.network.arrive(proxy);
+  await page.until(() => proxy.held.length === 1, "the session is started again");
+  proxy.asksForHeight(480);
+  await page.pass(500);
+  assert.deepEqual(proxy.preparations, [], "the page holds no session");
+  proxy.release();
+  await page.until(() => proxy.preparations.length > 0, "the quality is prepared");
+  assert.equal(proxy.preparations[0].output, "v/480");
+});
 
-  test(`a session-gone message on the ${label} channel reaches onSessionGone with the session id`, async t => {
-    const connection = await connect(t);
-    const received = [];
-    connection.proxy.onSessionGone = message => received.push(message);
-    channelOf(connection).receive({ type: "session-gone", sessionId: "session-1" });
-    assert.equal(received.length, 1);
-    assert.equal(received[0].sessionId, "session-1");
+test("a held session that leaves the proxy's store is forgotten with one GONE and rebuilt where the film was", async t => {
+  const { page, proxy, gone } = await playing(t);
+  const [, ...before] = proxy.sessionStarts;
+  assert.deepEqual(before, []);
+  const at = page.video.currentTime;
+  proxy.dropSessions();
+  await page.until(() => proxy.sessionStarts.length === 2, "the session is started again");
+  await page.until(() => plays(page), PLAYING);
+  assert.deepEqual(gone, [{ sessionId: proxy.sessionId }]);
+  assert.ok(page.video.currentTime >= at && page.video.currentTime < at + 5, `${page.video.currentTime} after ${at}`);
+  assert.equal(goneLines(page).length, 1);
+  assert.match(goneLines(page)[0], new RegExp(`transcode-session gone id="${proxy.sessionId.slice(0, 8)}"$`));
+});
+
+test("another session that leaves the proxy's store ends nothing on the page", async t => {
+  const { page, proxy, gone } = await playing(t);
+  proxy.viewing.write({ sessions: [proxy.sessionId, "another-session"] });
+  await page.pass(500);
+  proxy.viewing.write({ sessions: [proxy.sessionId] });
+  await page.pass(2_000);
+  assert.deepEqual(gone, []);
+  assert.equal(proxy.sessionStarts.length, 1);
+});
+
+// AC 4.1
+test("a held session that ends together with another one is told gone and rebuilt", async t => {
+  const { page, proxy, gone } = await playing(t);
+  proxy.viewing.write({ sessions: ["another-session", proxy.sessionId] });
+  await page.pass(500);
+  proxy.viewing.write({ sessions: [] });
+  await page.until(() => proxy.sessionStarts.length === 2, "the session is started again");
+  assert.deepEqual(gone, [{ sessionId: proxy.sessionId }]);
+});
+
+for (const [what, lose] of [
+  ["the control connection", page => { page.network.loseControl(); }],
+  ["the whole connection", page => page.lose()]
+]) {
+  test(`a session that ended while ${what} was away is told gone once and rebuilt when it is back`, async t => {
+    const { page, proxy, gone } = await playing(t);
+    page.network.opensControl = false;
+    await lose(page);
+    await page.pass(500);
+    proxy.dropSessions();
+    await page.pass(500);
+    assert.deepEqual(gone, []);
+    page.network.opensControl = true;
+    page.network.arrive(proxy);
+    await page.until(() => proxy.sessionStarts.length === 2, "the session is started again");
+    await page.until(() => plays(page), PLAYING);
+    await page.pass(3_000);
+    assert.deepEqual(gone, [{ sessionId: proxy.sessionId }]);
+    assert.equal(proxy.sessionStarts.length, 2);
   });
 }
 
-test("a callback of the proxy's messages that throws is reported by a warning and the next message still arrives", async t => {
-  const connection = await connect(t);
-  const warnings = [];
-  t.mock.method(console, "warn", (...values) => warnings.push(values));
-  let calls = 0;
-  connection.proxy.onViewingAdvice = () => { calls += 1; if (calls === 1) throw new Error("handler broke"); };
-  connection.proxy.onSessionGone = () => { throw new Error("gone handler broke"); };
-  const seen = [];
-  connection.proxy.onChaptersChanged = message => seen.push(message);
-  connection.media.receive(advice("session-1"));
-  connection.media.receive({ type: "session-gone", sessionId: "session-1" });
-  connection.media.receive(advice("session-1", { requestedHeight: 480 }));
-  connection.media.receive({ type: "chapters-changed" });
-  assert.equal(calls, 2, "the second advice arrives after the first callback threw");
-  assert.equal(warnings.filter(values => values.some(value => value instanceof Error && value.message === "handler broke")).length, 1);
-  assert.equal(warnings.filter(values => values.some(value => value instanceof Error && value.message === "gone handler broke")).length, 1);
-  assert.equal(seen.length, 1, "the connection keeps delivering other messages");
+test("a restarted proxy whose store has not the held session is asked for its progress, and nothing is told gone", async t => {
+  const { page, gone } = await playing(t);
+  const next = new ProxyProcess();
+  next.tellSessions();
+  await page.lose(next);
+  await page.until(() => next.sessionStarts.length === 1, "the session is started again");
+  await page.until(() => plays(page), PLAYING);
+  assert.deepEqual(gone, []);
+  assert.ok(next.journal.indexOf(`GET /api/transcode-sessions/${next.sessionId}/progress`) >= 0 &&
+    next.progressReads[0].at <= next.sessionStarts[0].at, "the progress is asked for before the start");
 });
 
-test("the proxy asks for 720 and then drops the ask: the page follows the 720 and then the drop", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["session-1"], connection.proxy, ["onViewingAdvice"]);
-  connection.media.receive(advice("session-1", { requestedHeight: 720, requestedUrgent: true }));
-  assert.deepEqual(page.followed, [{ height: 720, urgent: true }]);
-  connection.media.receive(advice("session-1", { requestedHeight: 0 }));
-  assert.deepEqual(page.followed, [{ height: 720, urgent: true }, { height: 0, urgent: false }]);
-});
-
-test("a viewing-advice message gives the page the serving verdict it carries", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["session-1"], connection.proxy, ["onViewingAdvice"]);
-  connection.media.receive(advice("session-1", { servingVerdict: { verdict: "behind" } }));
-  assert.deepEqual(page.verdicts, [{ verdict: "behind" }]);
-});
-
-test("a viewing-advice message for a session the page does not hold changes nothing", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["session-1"], connection.proxy, ["onViewingAdvice"]);
-  connection.media.receive(advice("session-2", { requestedHeight: 480, requestedUrgent: true, servingVerdict: { verdict: "behind" } }));
-  assert.deepEqual(page.followed, []);
-  assert.deepEqual(page.verdicts, []);
-  assert.deepEqual([...page.session.activeTranscodeSessions.keys()], ["session-1"]);
-});
-
-test("a repeated viewing-advice message is logged once and a changed one is logged again", async t => {
-  const connection = await connect(t);
-  const debugLines = [];
-  t.mock.method(console, "debug", (...values) => debugLines.push(values.join(" ")));
-  pageHolding(t, ["session-1"], connection.proxy, ["onViewingAdvice"]);
-  const logged = () => debugLines.filter(line => line.includes("proxy advice")).length;
-  connection.media.receive(advice("session-1", { requestedHeight: 720 }));
-  connection.media.receive(advice("session-1", { requestedHeight: 720 }));
-  assert.equal(logged(), 1);
-  connection.media.receive(advice("session-1", { requestedHeight: 0 }));
-  assert.equal(logged(), 2);
-});
-
-test("session-gone for a held session forgets it and dispatches GONE once with its id", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["gone-session", "other-session"], connection.proxy, ["onSessionGone"]);
-  connection.media.receive({ type: "session-gone", sessionId: "gone-session" });
-  assert.deepEqual([...page.session.activeTranscodeSessions.keys()], ["other-session"]);
-  assert.deepEqual(page.gone, [{ sessionId: "gone-session" }]);
-});
-
-test("a repeated session-gone dispatches GONE only once", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["gone-session"], connection.proxy, ["onSessionGone"]);
-  connection.media.receive({ type: "session-gone", sessionId: "gone-session" });
-  connection.media.receive({ type: "session-gone", sessionId: "gone-session" });
-  assert.equal(page.gone.length, 1);
-});
-
-test("session-gone for a session the page does not hold dispatches nothing and keeps the held one", async t => {
-  const connection = await connect(t);
-  const page = pageHolding(t, ["held-session"], connection.proxy, ["onSessionGone"]);
-  connection.media.receive({ type: "session-gone", sessionId: "unknown-session" });
-  assert.deepEqual(page.gone, []);
-  assert.deepEqual([...page.session.activeTranscodeSessions.keys()], ["held-session"]);
-});
-
-test("session-gone says in the log which session is gone", async t => {
-  const connection = await connect(t);
-  const debugLines = [];
-  t.mock.method(console, "debug", (...values) => debugLines.push(values.join(" ")));
-  const page = pageHolding(t, ["abcdef0123456789"], connection.proxy, ["onSessionGone"]);
-  connection.media.receive({ type: "session-gone", sessionId: "abcdef0123456789" });
-  assert.equal(page.gone.length, 1);
-  assert.equal(debugLines.filter(line => /^\[evt\] .*transcode-session gone id="abcdef01"$/.test(line)).length, 1, debugLines.join("\n"));
+test("a session the page released and started again under the same id is not taken for ended by a late value", async t => {
+  const { page, proxy, gone } = await playing(t, { tellsSessions: false });
+  await page.failPlayer();
+  await page.until(() => page.isRetryOffered, "Retry is offered");
+  await page.retry();
+  await page.until(() => proxy.sessionStarts.length === 2 && plays(page), PLAYING);
+  assert.ok(page.linesOf(/transcode-session release/).length > 0, "the page released the first one");
+  proxy.viewing.write({ sessions: [] });
+  await page.pass(500);
+  proxy.viewing.write({ sessions: [proxy.sessionId] });
+  await page.pass(2_000);
+  assert.deepEqual(gone, []);
+  assert.equal(proxy.sessionStarts.length, 2);
+  proxy.viewing.write({ sessions: [] });
+  await page.pass(500);
+  assert.deepEqual(gone, [{ sessionId: proxy.sessionId }], "the end of the one it holds is told");
 });
 
 /** A transport that answers a session create and a playlist and records every request. */
@@ -327,7 +246,7 @@ test("a held session sends no request to /progress while the clock runs twenty m
   const requests = [];
   // A viewer whose seek is answered: nothing the session asks for waits.
   const viewing = { present: { id: "seek-1", positionSeconds: 0, state: "answered" }, set: () => true, place: () => 0,
-    whenAnswered: async () => {}, untilAnswered: async () => {} };
+    whenAnswered: async () => {}, untilAnswered: async () => {}, sessionsReleased() {} };
   const session = new TorrentSession(() => {}, { viewing });
   let reports = 0;
   t.after(() => {

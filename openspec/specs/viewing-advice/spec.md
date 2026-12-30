@@ -5,35 +5,6 @@ TBD - created by archiving change proxy-advice-replaces-keepalive. Update Purpos
 
 ## Requirements
 
-### Requirement: The page follows the proxy's advice from its messages
-
-The page SHALL receive `{ type: "viewing-advice", sessionId, requestedHeight, requestedUrgent, minimumBufferSeconds,
-servingVerdict }` on its proxy connection and SHALL give those fields to the code that follows the proxy's quality request
-(`#noteEffectiveQuality`). It SHALL ignore the message for a session it does not hold.
-
-#### Scenario: The proxy asks for a lower height
-
-- **GIVEN** a playing session in automatic quality
-- **WHEN** the connection delivers a `viewing-advice` message with `requestedHeight: 720` for that session
-- **THEN** the page prepares the 720 variant as it did for the same value read from a progress answer
-- **WHEN** a message arrives with `requestedHeight: 0`
-- **THEN** the page drops the move it was preparing
-
-#### Scenario: A message for another session
-
-- **WHEN** a message names a session the page does not hold
-- **THEN** nothing changes
-
-### Requirement: The page rebuilds a session the proxy says is gone
-
-The page SHALL, on `{ type: "session-gone", sessionId }` for a session it holds, forget the session and rebuild playback
-at the same position, as it did on a `404` of the keepalive.
-
-#### Scenario: The proxy disposes the session
-
-- **WHEN** the connection delivers `session-gone` for the held session
-- **THEN** `SESSION_EVENTS.GONE` is dispatched once and the held session is forgotten
-
 ### Requirement: The page sends no periodic progress request in playback or pause
 
 While a session is held, the page SHALL NOT send a progress request on a timer. Progress requests are sent only by the start
@@ -231,3 +202,52 @@ proxy refuses later.
 #### Scenario: Values that are none (AC 3.4)
 - **WHEN** the plan has `cannotServe: 5` or `""`, or `mediaInfoForOffer: "x"` or an array
 - **THEN** the file opens on that proxy as without them, and a later refusal asks the pool nothing
+
+### Requirement: The page follows the proxy's advice from its store
+
+The page SHALL read `advice` from the `viewing.sync` replica of the connection in use, once that replica is synchronized and names the open file's store, and SHALL give a changed one to the code that follows the proxy's quality request
+(`#noteEffectiveQuality`). It SHALL ignore the advice for a session it does not hold.
+
+#### Scenario: The proxy asks for a lower height (AC 4.1)
+- **GIVEN** a playing session in automatic quality
+- **WHEN** `advice` for that session has `requestedHeight: 720`
+- **THEN** the page prepares the 720 variant as it does for the same value read from a progress answer
+- **WHEN** `advice` has `requestedHeight: 0`
+- **THEN** the page drops the move it was preparing
+
+#### Scenario: The advice changes while the page is away (AC 4.1)
+- **WHEN** the control connection is lost, `advice` changes, and the connection is made again
+- **THEN** the page follows the present advice, with no request of its own for it
+
+#### Scenario: Another session (AC 4.1)
+- **WHEN** `advice` names a session the page does not hold
+- **THEN** nothing changes
+
+### Requirement: The page rebuilds a session that has left the proxy's store
+
+The page SHALL take a session for ended when one value of `sessions` has its id and a later value of the same store has not. For a session it holds it SHALL then forget it and rebuild playback at the same position. A store with another id SHALL
+conclude nothing about the sessions of the one before. A session the page released itself SHALL not be taken for ended.
+
+#### Scenario: The proxy disposes the session (AC 4.1)
+- **WHEN** the held session leaves `sessions`
+- **THEN** `SESSION_EVENTS.GONE` is dispatched once and the held session is forgotten
+
+#### Scenario: It ends while the page is away (AC 4.1)
+- **WHEN** the control connection is lost, the proxy disposes the session, and the connection is made again
+- **THEN** the same happens at the synchronization
+
+#### Scenario: A restarted proxy (AC 4.1)
+- **WHEN** a new store has `sessions` without the held one
+- **THEN** nothing is concluded from it, and the page's request for the session's progress decides
+
+#### Scenario: Released and started again (AC 4.1)
+- **WHEN** the page releases a session and starts one that gets the same id
+- **THEN** a value of `sessions` without the id that arrives late ends nothing
+
+#### Scenario: An unchanged value after a release (AC 4.1)
+- **WHEN** the page releases a session, and `sessions` is read again unchanged, after another fact changed or the control connection was made again
+- **THEN** the released id is not held again by what the page reads, and its later absence ends nothing
+
+#### Scenario: Limit, started again with no value between
+- **WHEN** an id is released and started again with no value of `sessions` between, and then ends
+- **THEN** `sessions` does not tell it; the 404 of its next piece finds it

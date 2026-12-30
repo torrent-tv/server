@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.4
+
+### Patch Changes
+
+- After a short loss of the connection to the video source, the picture goes to the quality the source last asked for, and playback that the source ended meanwhile is restored at once.
+
 ## 0.72.3
 
 ### Patch Changes

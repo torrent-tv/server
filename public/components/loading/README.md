@@ -13,6 +13,7 @@ This component renders processing progress while playback is being prepared and 
   - start direct playback or HLS transcode (`audio-only` or `video+audio`).
 - Handle `PLAYER:SELECT_MEDIA_FILE` to switch playback to a specific file index from playlist.
 - Validate decoded video frames before reporting playback ready.
+- Follow the proxy's quality advice, and rebuild playback when a session it holds has ended. Both come from the proxy's store (`public/domain/viewing-store.js`).
 - Stop and release active playback/transcode sessions on reset, errors, and page close (`pagehide`/`beforeunload`).
 - Show loading dialog and update UI with:
   - `LOADING:SET_STATUS`

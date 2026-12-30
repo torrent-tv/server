@@ -1,6 +1,7 @@
 /**
  * @file The viewer's store of the page and the wait for the answer to a seek (torrent-tv/meta#574, stage 3): each exit of
  * `whenAnswered`, `untilAnswered` and `ended`, over the contract's own stores on both sides, fake connections and a fake clock.
+ * And what the page is told of the proxy's facts (stage 4): the advice, and the sessions that have ended.
  */
 
 import assert from "node:assert/strict";
@@ -65,6 +66,9 @@ class Page {
   clock = new FakeClock();
   lines = [];
   failed = [];
+  /** Each advice the page was told, and each list of ended sessions. */
+  advised = [];
+  ended = [];
   leavesOutSeeks = false;
   #links = [];
 
@@ -85,6 +89,8 @@ class Page {
       clearTimer: this.clock.clearTimer
     });
     this.store.onConnectionFailed = (connection, reason) => { this.failed.push({ connection, reason }); };
+    this.store.onAdvice = (advice) => { this.advised.push(advice); };
+    this.store.onSessionsEnded = (ids) => { this.ended.push([...ids]); };
     t.after(() => { for (const link of this.#links) link.lose(); });
   }
 
@@ -946,4 +952,288 @@ test("a fact above the store's bound is left out and leaves the one before it", 
   await settled();
   assert.equal(proxy.facts.report.positionSeconds, 10);
   assert.equal(page.store.place(FILM.fileIndex), 10);
+});
+
+// --- the proxy's facts: the advice and the sessions that have ended -----------------------------------------------------
+
+const OTHER_FILM = { sourceKey: "torrent:abc", fileIndex: 3 };
+const LOWER = { sessionId: "s1", requestedHeight: 720, requestedUrgent: true };
+const LOWEST = { sessionId: "s1", requestedHeight: 480, requestedUrgent: false, minimumBufferSeconds: 12, servingVerdict: { verdict: "does not fit" } };
+const CONTENT = { sessionId: "s1", requestedHeight: 0, requestedUrgent: false };
+
+async function writes(process, facts) {
+  process.write(facts);
+  await settled();
+}
+
+/** The page with the film open over a process that adopts each seek and has written these facts. */
+async function watching(t, facts = {}) {
+  const page = new Page(t);
+  const proxy = answering(t, page.clock);
+  const link = await page.connect(proxy);
+  page.open(0);
+  await settled();
+  await writes(proxy, facts);
+  return { page, proxy, link };
+}
+
+test("the advice is told once, as it was written, and again when it changes", async (t) => {
+  const { page, proxy } = await watching(t, { advice: LOWER });
+  assert.deepEqual(page.advised, [LOWER]);
+  page.seek(500);
+  await settled();
+  assert.deepEqual(page.advised, [LOWER], "another fact has changed");
+  await writes(proxy, { advice: LOWEST });
+  assert.deepEqual(page.advised, [LOWER, LOWEST]);
+});
+
+const LOSSES = [
+  { name: "the control connection", whole: false },
+  { name: "the whole connection", whole: true }
+];
+
+for (const { name, whole } of LOSSES) {
+  test(`advice that changed while ${name} was away is told once with the next one, the present advice alone`, async (t) => {
+    const { page, proxy, link } = await watching(t, { advice: LOWER });
+    link.lose({ whole });
+    await writes(proxy, { advice: CONTENT });
+    await writes(proxy, { advice: LOWEST });
+    assert.deepEqual(page.advised, [LOWER]);
+    await page.connect(proxy, { mediaReplaced: whole });
+    assert.deepEqual(page.advised, [LOWER, LOWEST]);
+  });
+
+  test(`advice that has not changed while ${name} was away is not told again`, async (t) => {
+    const { page, proxy, link } = await watching(t, { advice: LOWER });
+    link.lose({ whole });
+    await page.connect(proxy, { mediaReplaced: whole });
+    assert.deepEqual(page.advised, [LOWER]);
+  });
+
+  test(`the sessions that ended while ${name} was away are told once with the next one`, async (t) => {
+    const { page, proxy, link } = await watching(t, { sessions: ["s1", "s2", "s3"] });
+    link.lose({ whole });
+    await writes(proxy, { sessions: ["s3"] });
+    assert.deepEqual(page.ended, []);
+    await page.connect(proxy, { mediaReplaced: whole });
+    assert.deepEqual(page.ended, [["s1", "s2"]]);
+    await writes(proxy, { advice: LOWER });
+    assert.deepEqual(page.ended, [["s1", "s2"]], "told once");
+  });
+
+  test(`a session released before ${name} was lost, and gone from the store meanwhile, is not told as ended`, async (t) => {
+    const { page, proxy, link } = await watching(t, { sessions: ["s1"] });
+    page.store.sessionsReleased();
+    link.lose({ whole });
+    await writes(proxy, { sessions: [] });
+    await page.connect(proxy, { mediaReplaced: whole });
+    assert.deepEqual(page.ended, []);
+  });
+}
+
+test("advice is told only once the proxy's store names the store of the open file", async (t) => {
+  const page = new Page(t);
+  const proxy = silent(t, page.clock);
+  await page.connect(proxy);
+  page.open(0);
+  await settled();
+  await writes(proxy, { advice: LOWER });
+  assert.deepEqual(page.advised, [], "it names no store");
+  proxy.answer({ viewing: randomUUID() });
+  await settled();
+  assert.deepEqual(page.advised, [], "it names another store");
+  proxy.answer();
+  await settled();
+  assert.deepEqual(page.advised, [LOWER]);
+});
+
+test("a session that leaves the store is told as ended, once and alone", async (t) => {
+  const { page, proxy } = await watching(t, { sessions: ["s1", "s2"] });
+  await writes(proxy, { sessions: ["s2"] });
+  assert.deepEqual(page.ended, [["s1"]]);
+  await writes(proxy, { sessions: ["s2", "s3"] });
+  assert.deepEqual(page.ended, [["s1"]]);
+});
+
+test("a session that takes the place of another one is no end of its own", async (t) => {
+  const { page, proxy } = await watching(t, { sessions: [] });
+  await writes(proxy, { sessions: ["s1"] });
+  assert.deepEqual(page.ended, []);
+  await writes(proxy, { sessions: ["s2"] });
+  assert.deepEqual(page.ended, [["s1"]]);
+});
+
+for (const whole of [false, true]) {
+  test(`a restarted proxy whose clock is 10 minutes behind ends no session, and its advice is told${whole ? "" : ", over the control connection alone"}`, async (t) => {
+      const { page, proxy, link } = await watching(t, { advice: LOWER, sessions: ["s1"] });
+      link.lose({ whole });
+      proxy.close();
+      const restarted = new ViewingProcess({ now: () => page.clock.now() - 600_000 });
+      t.after(() => { restarted.close(); });
+      restarted.write({ advice: LOWER, sessions: [] });
+      await page.connect(restarted, { mediaReplaced: whole });
+      assert.deepEqual(page.advised, [LOWER, LOWER], "the advice of another store is told although it is the same");
+      assert.deepEqual(page.ended, []);
+      await writes(restarted, { advice: LOWEST, sessions: ["s1"] });
+      await writes(restarted, { sessions: [] });
+      assert.deepEqual(page.advised, [LOWER, LOWER, LOWEST]);
+      assert.deepEqual(page.ended, [["s1"]], "a session of the new store ends as any other");
+    });
+}
+
+// AC 4.1
+test("a restarted proxy that has the same sessions as the one before tells the end of one of them", async (t) => {
+  const { page, proxy, link } = await watching(t, { sessions: ["s1"] });
+  link.lose();
+  proxy.close();
+  const restarted = answering(t, page.clock);
+  restarted.write({ sessions: ["s1"] });
+  await page.connect(restarted);
+  await writes(restarted, { sessions: [] });
+  assert.deepEqual(page.ended, [["s1"]]);
+});
+
+// AC 4.1
+test("a restarted proxy that has no sessions yet tells the end of one it has later", async (t) => {
+  const { page, proxy, link } = await watching(t, { sessions: ["s1"] });
+  link.lose();
+  proxy.close();
+  const restarted = answering(t, page.clock);
+  await page.connect(restarted);
+  await writes(restarted, { sessions: ["s2"] });
+  assert.deepEqual(page.ended, []);
+  await writes(restarted, { sessions: [] });
+  assert.deepEqual(page.ended, [["s2"]]);
+});
+
+test("a session the page released and started again under the same id is told as ended only when that one ends", async (t) => {
+  const { page, proxy } = await watching(t, { sessions: ["s1"] });
+  page.store.sessionsReleased();
+  await writes(proxy, { sessions: [] });
+  await writes(proxy, { sessions: ["s1"] });
+  assert.deepEqual(page.ended, [], "the page's own release");
+  await writes(proxy, { sessions: [] });
+  assert.deepEqual(page.ended, [["s1"]]);
+});
+
+for (const [what, change] of [
+  ["another fact changes", async ({ page }) => { page.seek(500); await settled(); }],
+  ["the control connection comes back", async ({ page, proxy, link }) => {
+    link.lose({ whole: false });
+    await page.connect(proxy, { mediaReplaced: false });
+  }]
+]) {
+  test(`a released session is not told as ended when ${what} before the store has lost it`, async (t) => {
+    const { page, proxy, link } = await watching(t, { sessions: ["s1"] });
+    page.store.sessionsReleased();
+    await change({ page, proxy, link });
+    await writes(proxy, { sessions: [] });
+    await writes(proxy, { sessions: ["s1", "s2"] });
+    assert.deepEqual(page.ended, []);
+    await writes(proxy, { sessions: ["s1"] });
+    assert.deepEqual(page.ended, [["s2"]]);
+  });
+}
+
+test("the facts of a second connection are told once the page has moved to it, and end no session of the first", async (t) => {
+  const { page } = await watching(t, { advice: LOWER, sessions: ["s1"] });
+  const second = answering(t, page.clock);
+  second.write({ advice: LOWEST, sessions: ["s8", "s9"] });
+  const trial = await page.connect(second, { mediaReplaced: false });
+  await writes(second, { sessions: ["s9"] });
+  assert.deepEqual([page.advised, page.ended], [[LOWER], []], "while it is tried");
+  page.store.adopted(trial.connection);
+  await settled();
+  assert.deepEqual([page.advised, page.ended], [[LOWER, LOWEST], []], "at the move");
+  await writes(second, { sessions: [] });
+  assert.deepEqual(page.ended, [["s9"]]);
+});
+
+test("after the move to a second connection the first one's facts are told no more", async (t) => {
+  const { page, proxy } = await watching(t, { advice: LOWER, sessions: ["s1"] });
+  const second = answering(t, page.clock);
+  second.write({ advice: LOWEST, sessions: ["s1"] });
+  const trial = await page.connect(second, { mediaReplaced: false });
+  page.store.adopted(trial.connection);
+  await settled();
+  await writes(proxy, { advice: CONTENT, sessions: [] });
+  assert.deepEqual([page.advised, page.ended], [[LOWER, LOWEST], []]);
+});
+
+test("the move to a second connection of the same proxy tells nothing again", async (t) => {
+  const { page, proxy } = await watching(t, { advice: LOWER, sessions: ["s1", "s2"] });
+  const trial = await page.connect(proxy, { mediaReplaced: false });
+  await writes(proxy, { sessions: ["s2"] });
+  page.store.adopted(trial.connection);
+  await settled();
+  assert.deepEqual([page.advised, page.ended], [[LOWER], [["s1"]]]);
+});
+
+test("another file ends no session of the one before it, and has the advice given for itself alone", async (t) => {
+  const { page, proxy } = await watching(t, { advice: LOWER, sessions: ["s1"] });
+  proxy.answers = false;
+  page.open(0, OTHER_FILM);
+  await settled();
+  await writes(proxy, { advice: LOWEST, sessions: [] });
+  assert.deepEqual([page.advised, page.ended], [[LOWER], []], "the proxy still speaks of the file before");
+  proxy.answer();
+  await settled();
+  assert.deepEqual([page.advised, page.ended], [[LOWER, LOWEST], []]);
+});
+
+test("another file is told the advice its proxy has, though it is the one of the file before", async (t) => {
+  const { page } = await watching(t, { advice: LOWER });
+  page.open(0, OTHER_FILM);
+  await settled();
+  assert.deepEqual(page.advised, [LOWER, LOWER]);
+});
+
+test("the present advice can be asked for while the connection in use has it for the open file", async (t) => {
+  const { page, proxy } = await watching(t, { advice: LOWER });
+  assert.deepEqual(page.store.advice, LOWER);
+  await writes(proxy, { advice: LOWEST });
+  assert.deepEqual(page.store.advice, LOWEST);
+  proxy.answers = false;
+  page.open(0, OTHER_FILM);
+  await settled();
+  assert.equal(page.store.advice ?? null, null, "the proxy still speaks of the file before");
+  page.store.closeFile();
+  assert.equal(page.store.advice ?? null, null, "no file is open");
+});
+
+test("the present advice is that of the connection in use, not of one beside it", async (t) => {
+  const { page } = await watching(t, { advice: LOWER });
+  const second = answering(t, page.clock);
+  second.write({ advice: LOWEST });
+  const trial = await page.connect(second, { mediaReplaced: false });
+  assert.deepEqual(page.store.advice, LOWER);
+  page.store.adopted(trial.connection);
+  assert.deepEqual(page.store.advice, LOWEST);
+});
+
+test("a proxy that writes every fact of the contract has its seek adopted and keeps its connection", async (t) => {
+  const page = new Page(t);
+  const proxy = silent(t, page.clock);
+  await page.connect(proxy);
+  page.open(0);
+  const seek = page.seek(500);
+  await settled();
+  await writes(proxy, { advice: LOWEST, sessions: ["s1"], material: { chapters: randomUUID(), tracks: { 0: randomUUID() } } });
+  proxy.answer();
+  await settled();
+  assert.equal(seek.ended.value, "adopted");
+  assert.deepEqual(page.failed, []);
+});
+
+test("a proxy that writes only its answers has its seek adopted, keeps its connection and tells nothing", async (t) => {
+  const page = new Page(t);
+  const proxy = silent(t, page.clock);
+  await page.connect(proxy);
+  page.open(0);
+  const seek = page.seek(500);
+  await settled();
+  proxy.answer();
+  await settled();
+  assert.equal(seek.ended.value, "adopted");
+  assert.deepEqual([page.failed, page.advised, page.ended, page.store.advice ?? null], [[], [], [], null]);
 });

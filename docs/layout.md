@@ -22,6 +22,10 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   reconnect, `untilAnswered` for the hls.js loader. `loading.js` opens it with the
   file and closes it when the viewer leaves the file; an error screen, a lost
   connection and Retry keep it, so the next proxy reads the same facts from it.
+  It also tells `loading.js` what the proxy's store of the connection in use holds
+  besides: a changed `advice` (`onAdvice`), and the ids that have left `sessions`
+  (`onSessionsEnded`); `torrent-session.js` says when the page released its
+  sessions itself.
   Log lines: `[seek] waits`, `[seek] wait … ended=`, `[seek] unanswered`.
 - `domain/seek-position.js` — the order of a seek: stop the loading, write the seek
   and a report, wait for the answer, report again, load at the new place.
@@ -106,9 +110,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   numeric. Repeated and replacement responses cannot multiply the timer.
 - `domain/webrtc-proxy.js` — the WebRTC connection to a proxy and its
   data-channel fetch; it records the proxy's LAN probe URL (`lanProbeUrl`) once
-  a private candidate is seen. It hands the proxy's pushed `viewing-advice` and
-  `session-gone` messages to `components/loading/loading.js`
-  (`onViewingAdvice`, `onSessionGone`); wire format in the proxy's
+  a private candidate is seen. It hands the proxy's pushed `subtitle-cues` and
+  `chapters-changed` messages to `components/loading/loading.js`
+  (`onSubtitleCues`, `onChaptersChanged`); wire format in the proxy's
   [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md).
   Every message goes through `read` of `@torrent-tv/contract` before use
   (README, "Data Channel Wire Protocol"). Signalling is

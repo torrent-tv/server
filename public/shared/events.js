@@ -158,9 +158,9 @@ export function signalApp(event, context = {}) {
 
 /**
  * The proxy no longer has the transcode session the player is using — it was
- * disposed after the browser was away, or the proxy restarted. The proxy says so
- * in a `session-gone` message. The player rebuilds a session for the same
- * file and continues from where it was.
+ * disposed after the browser was away, or the proxy stopped it. The session then
+ * leaves `sessions` of the proxy's store. The player rebuilds a session for the
+ * same file and continues from where it was.
  */
 export const SESSION_EVENTS = {
   GONE: "session:gone"

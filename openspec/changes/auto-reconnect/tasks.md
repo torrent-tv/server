@@ -38,7 +38,7 @@ read the code regions listed at the top of design.md.
 - [x] 3.2 `#autoReconnect(resume)` implemented (cycle guard + stability
       timer, freeze via stopLoad + drop dead proxy while KEEPING the
       transport/player, seamless same-proxy attempts with a live-session
-      probe, session-gone → rebuild on the same channel, reselect rebuild,
+      probe, a session the proxy no longer has → rebuild on the same channel, reselect rebuild,
       offline wait, `[torrent-tv]` logging, final PLAYBACK_FAILED).
       Refinement vs the pseudocode: on a good swap but expired transcode
       session, rebuild on the already-connected proxy instead of wasting a

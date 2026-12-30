@@ -318,6 +318,7 @@ export class TorrentSession {
     }
     const sessions = Array.from(this.activeTranscodeSessions.entries());
     this.activeTranscodeSessions.clear();
+    this.#viewing?.sessionsReleased();
     for (const [sessionId, transport] of sessions) {
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
       // The id is the proxy's answer, untrusted: escaped for a log line.

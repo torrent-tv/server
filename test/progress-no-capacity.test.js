@@ -348,7 +348,7 @@ async function rotateRead(error) {
           return null;
         } }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
     api: "rotate(from) { return this.#rotateTransport(from); }"
-  }, scopeOf(Object.assign(harness, { trial, from })), { recorded: new Set(["#onViewingAdvice", "#onSessionGone"]) });
+  }, scopeOf(Object.assign(harness, { trial, from })), { recorded: new Set() });
   await new Page().rotate(from);
   return harness;
 }
@@ -363,49 +363,6 @@ test("a refusal of the progress probe on a second connection counts as an answer
 test("any other failed probe on a second connection does not adopt it", async () => {
   const harness = await rotateRead(new Error("unreadable"));
   assert.equal(harness.adopted ?? 0, 0);
-});
-
-// --- the second connection hears the proxy's pushes from the moment it is open ---
-
-const adviceMessage = { type: "viewing-advice", sessionId: "session-1", requestedHeight: 720, requestedUrgent: false,
-  minimumBufferSeconds: 0, servingVerdict: { verdict: "carrying" } };
-const goneMessage = { type: "session-gone", sessionId: "session-1" };
-
-/** A second connection whose proxy pushes a message to it while the page proves it, before it is adopted. */
-async function rotateWithPush() {
-  const harness = newHarness();
-  const trial = connectionWith({});
-  const from = {};
-  const Page = pageClass(["#rotationLive", "#rotateTransport"], {
-    names: ["#rotation", "#proxy", "#cancelRequested", "#session", "#proxySelector", "#lastProxyDescriptor", "#videoElement", "#sleep",
-      "#subtitlePlayback", "#logEvt", "#isAbortError"],
-    text: `#rotation = null; #cancelRequested = false; #lastProxyDescriptor = {}; #videoElement = null; #proxy = harness.from;
-      #logEvt() {} #isAbortError() { return false; } #sleep() { return Promise.resolve(); }
-      // Whatever else the page asks of its subtitles or its session after the move is answered with nothing.
-      #subtitlePlayback = new Proxy({ onTransportReconnected() {} }, { get: (fake, name) => fake[name] ?? (async () => {}) });
-      #proxySelector = { reconnectTo: async () => harness.trial };
-      #session = new Proxy({ consumerId: "viewer",
-        fetchActiveTranscodeProgressVia: async (_via, { onEnded } = {}) => {
-          harness.trial.onViewingAdvice?.(harness.advice);
-          harness.trial.onSessionGone?.(harness.gone);
-          onEnded?.("done");
-          return {};
-        } }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
-    api: "rotate(from) { return this.#rotateTransport(from); }"
-  }, scopeOf(Object.assign(harness, { trial, from, advice: adviceMessage, gone: goneMessage })),
-  { recorded: new Set(["#onViewingAdvice", "#onSessionGone", "#adoptProxy"]) });
-  await new Page().rotate(from);
-  return harness;
-}
-
-test("advice the proxy sends to a second connection reaches the page before the connection is adopted", async () => {
-  const harness = await rotateWithPush();
-  assert.deepEqual(calledNames(harness, "#onViewingAdvice").map(call => call.args[0]), [adviceMessage]);
-});
-
-test("a session-gone the proxy sends to a second connection reaches the page before the connection is adopted", async () => {
-  const harness = await rotateWithPush();
-  assert.deepEqual(calledNames(harness, "#onSessionGone").map(call => call.args[0]), [goneMessage]);
 });
 
 // --- the move to another proxy, from a stall wait and from a seek hold ---
@@ -673,7 +630,7 @@ async function startWaitRefused(move) {
     names: ["#session", "#encodingTracks", "#transport", "#resumeAskedFor", "#pendingCurrentTime", "#playbackEpoch", "#stopOutcomes", "#videoElement"],
     text: `#encodingTracks = null; #transport = { isHttp: true }; #resumeAskedFor = null; #pendingCurrentTime = null; #playbackEpoch = 0;
       #stopOutcomes = null; #videoElement = {};
-      #session = { streamFileToVideoWithAudioTranscode: async () => {}, consumerId: "viewer" };
+      #session = { streamFileToVideoWithAudioTranscode: async () => {}, activeTranscodeSessions: new Map(), consumerId: "viewer" };
       setStatus() {}`,
     api: "open(fileIndex) { return this.#playWithProxyTranscode(fileIndex, { transcodeAudio: false }); }"
   }, Object.assign(scopeOf(harness), {

@@ -92,6 +92,13 @@ export class ViewingProcess {
     });
   }
 
+  /** Writes facts of its own beside the answers, as one change. The contract must take each. */
+  write(facts) {
+    this.#writer.together(() => {
+      for (const [fact, value] of Object.entries(facts)) assert.equal(this.#writer.set(fact, value), true, `the contract takes ${fact}`);
+    });
+  }
+
   close() {
     for (const connection of [...this.#ends.keys()]) this.disconnected(connection);
   }
