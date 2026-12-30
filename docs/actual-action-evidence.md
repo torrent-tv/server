@@ -58,9 +58,10 @@ request when a native send was observed. Association and channel aliases are
 local to their owner; matching labels or simultaneous clocks do not join two
 sides. Direct Fetch handoff does not establish an RTC channel or incoming
 payload counters. A physically received response remains on its original wire
-and native channel after cancellation. Sampled ordinary frames identify the
-encoded frame size and cumulative receive prefix; distinguish the header bytes
-from the binary frames without inventing a transmitted ordinal. Native payload
+and native channel after cancellation. Ordinary response frame witnesses use
+the same sparse ordered body-frame checkpoints as the proxy: the first and
+powers of two. They record the encoded frame size and cumulative receive
+prefix, with the header and final marker observed independently. Native payload
 acceptance needs a matching header, final frame and body validation for that attempt. A
 connection replacement can retry the same logical HLS load after waiting on the
 current seek, but the new request has its own operation, wire and channel.
@@ -68,7 +69,7 @@ current seek, but the new request has its own operation, wire and channel.
 | Event | Meaning |
 | --- | --- |
 | `delivery-edge` | An owner boundary in the delivery inventory. Allocation records the adopted seek used for the POST and the later position consumed by playback, never another seek POST. Retry arms and actual wakeups are distinct. Report capture, full/reduced publication, coalescence before send and the actual replica packet are separate facts. A sent packet is not remote adoption. A ledger release and disposition use the request's own attempt, independently of the loader's response judgement. |
-| `delivery-counter` | Cumulative bytes in one layer, direction and local association/channel epoch. Encoded event/frame bytes, arriving body payload and validated payload are separate measures, not added together. Incoming body counters retain the first frame, first post-cancel observation, 256 KiB cumulative steps and terminal frame; quantities between sampled boundaries are unknown. |
+| `delivery-counter` | Cumulative bytes in one layer, direction and local association/channel epoch. Encoded event/frame bytes, arriving body payload and validated payload are separate measures, not added together. Incoming body counters include the common frame checkpoints and terminal frame; an extra first post-cancel payload count does not assert a paired frame. Quantities between sampled boundaries are unknown. |
 | `delivery-range` | Actual `SourceBuffer.buffered` read at creation, matched acknowledgement, removal, or a current seek retaining the same selection and native buffer. The observed target must be inside a half-open track range. A snapshot of up to 128 ranges is emitted in slices of at most 32 pairs that fit the exact encoded byte limit, or it remains unavailable. A read of the video's aggregate buffer is not a substitute. |
 | `delivery-cut` | A concrete browser owner observation at one scoped instant, retaining the original input/action time. Future remote observations, timer dues and another rendition cannot improve that earlier cut. |
 
@@ -76,6 +77,12 @@ A terminal allocation refusal records a cut at the exact refused POST, not at
 metadata or playback. A retryable answer keeps its own refusal and does not
 produce a terminal cut. A later allocation, including a change of proxy,
 belongs to its own operation and cannot turn the earlier refusal into readiness.
+
+A source-only buffering statistics read has no viewer action claim. A late HLS
+body still records its physical acceptance under the entered scope but does
+not publish a cut after that scope changes. Before a current media buffer cut,
+the HLS observer reads the actual selected audio inventory, once per scope and
+inventory signature.
 
 The pinned hls.js adapter observes the audio cache owner, the actual MAIN
 fragment or part and chunk that produced a MAIN clock, the clock actually

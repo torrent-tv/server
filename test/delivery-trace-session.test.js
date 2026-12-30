@@ -367,3 +367,34 @@ test("R5 browser replay a delayed old-group audio notification cannot complete t
     assert.ok(applied.selection);
     assert.equal(page.players.length, 1, "the real application switched without a player rebuild");
   });
+
+test("R8 source-only buffering stats travel without an action claim while owned stats retain theirs", { ...BOUND }, async t => {
+  const proxy = new ProxyProcess();
+  const stats = /^GET \/api\/sources\/[^/]+\/stats$/;
+  const received = [];
+  const original = proxy.receive.bind(proxy);
+  proxy.receive = (channel, raw) => {
+    if (typeof raw === "string") {
+      const { type, data } = JSON.parse(raw);
+      if (type.endsWith("http.request") && stats.test(`${data.method} ${data.path}`)) {
+        received.push({ query: new URLSearchParams(data.query), headers: new Headers(data.headers) });
+      }
+    }
+    original(channel, raw);
+  };
+  proxy.answerWith(stats, () => fakeJson({ numPeers: 4, downloadSpeed: 1_700_000, resumeNeededBytes: 9_000,
+    resumeDownloadedBytes: 1_000 }));
+  const { page } = await pageWithTrace(t, proxy);
+  await page.open();
+  await page.until(() => received.some(e => !e.query.has("consumer")) &&
+    received.some(e => e.query.has("consumer") && e.headers.has("x-ttv-actual-context")),
+  "the real page invokes both source-only and context-bearing viewer stats");
+  await page.until(() => page.state === "ADVANCING" && page.video.readyState >= 2, "the ordinary media path advances");
+  const sourceReads = received.filter(e => !e.query.has("consumer"));
+  assert.ok(sourceReads.every(e => e.query.get("fileIndex") === "2" && [...e.query.keys()].every(key => key === "fileIndex")),
+    "source-only statistics remain ordinary per-file reads, without a fabricated viewer");
+  const viewer = received.find(e => e.query.has("consumer") && e.headers.has("x-ttv-actual-context"));
+  assert.equal(JSON.parse(viewer.headers.get("x-ttv-actual-context")).consumer, viewer.query.get("consumer"));
+  assert.ok(sourceReads.every(e => !e.headers.has("x-ttv-actual-context")),
+    "a source-only statistics request must not claim ownership by the current viewer action");
+});

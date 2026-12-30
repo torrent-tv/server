@@ -1089,3 +1089,68 @@ test("R5 browser replay joins the current loader item to its exact independent l
       assert.deepEqual(projected.demand, { state: "unknown", reason: "missing-row-evidence", evidence: [] }, meaning);
     }
   });
+
+test("R8 native receive witnesses share the sparse ordinary frame cadence and separate final marker", { ...WIRE_BOUND }, async t => {
+  const trace = delivery(t, { installTimers: true });
+  const { proxy, media } = await connect(t);
+  const transport = ProxyTransport.fromWebRtc(proxy);
+  const Loader = createWebRtcHlsLoader(transport, "fixture-viewer");
+  const pending = await loadFromPeer(new Loader(), nativeMedia(transport, "/transcode/r8-cadence/segment.m4s"));
+  const { id: wire } = media.lastRequest;
+  const packet = new Uint8Array(65_536);
+  new DataView(packet.buffer).setUint32(0, packet.length);
+  packet.set([102, 114, 101, 101], 4);
+  const encoded = bodyFrame(0, wire, packet).byteLength;
+  const header = eventFrom(PROXY, "http.response", { status: 200, headers: {} }, { causationid: wire });
+  media.receive(header);
+
+  for (let ordinal = 1; ordinal <= 8; ordinal++) {
+    trace.at(20 + ordinal);
+    media.receiveFrame(0, wire, packet);
+  }
+  assert.ok(!trace.edges("Drain", "done-marker").some(e => e.wire === wire));
+  assert.ok(!trace.tape("delivery-counter").some(e => requestCounter(e, wire, "body-accepted")));
+  trace.at(40);
+  media.receiveFrame(1, wire, new Uint8Array(0));
+  const { success } = await pending.promise;
+  assert.equal(success.data.byteLength, 8 * packet.length);
+  const receipts = trace.edges("Drain", "response-receive").filter(e => e.wire === wire);
+  assert.equal(receipts.filter(e => e.frameKind === "header").length, 1);
+  assert.equal(trace.edges("Drain", "done-marker").filter(e => e.wire === wire && e.at === 40).length, 1);
+  assert.ok(trace.tape("delivery-counter").some(e => requestCounter(e, wire, "body-accepted") && e.bytes === 8 * packet.length));
+  const dispatch = witnessed(trace.edges("Drain", "request-dispatch"), e => e.wire === wire, "the real request dispatched");
+  const body = receipts.filter(e => e.frameKind === "body");
+  assert.ok(body.every(e => e.lane === dispatch.lane && e.association === dispatch.association && e.sizeBytes === encoded));
+  assert.deepEqual(body.map(e => e.at), [21, 22, 24, 28], "only the ordinary body frames sampled by both owners are exact peer witnesses");
+});
+
+test("R8 an admitted old body keeps its exact receipt but publishes no cut after a real action revision", { ...WIRE_BOUND }, async t => {
+  const trace = delivery(t, { installTimers: true });
+  const { proxy, media } = await connect(t);
+  const transport = ProxyTransport.fromWebRtc(proxy);
+  const Loader = createWebRtcHlsLoader(transport, "fixture-viewer");
+  trace.action("fixture-action", 3, 10);
+  const late = await loadFromPeer(new Loader(), nativeMedia(transport, "/transcode/r8-stale/old.m4s"));
+  const oldWire = media.lastRequest.id;
+  media.respond(oldWire);
+  trace.at(20);
+  trace.action("fixture-action", 4, 10);
+  const current = await loadFromPeer(new Loader(), nativeMedia(transport, "/transcode/r8-stale/current.m4s"));
+  const newWire = media.lastRequest.id;
+  media.respond(newWire);
+  trace.at(25);
+  media.receiveFrame(1, oldWire, OK_MEDIA);
+  assert.deepEqual(new Uint8Array((await late.promise).success.data), OK_MEDIA);
+  trace.at(30);
+  media.receiveFrame(1, newWire, OK_MEDIA);
+  assert.deepEqual(new Uint8Array((await current.promise).success.data), OK_MEDIA);
+  const old = witnessed(trace.edges("Drain", "transfer-accepted"), e => e.wire === oldWire && e.scope.revision === 3,
+    "late physical acceptance retains its entered scope");
+  const next = witnessed(trace.edges("Drain", "transfer-accepted"), e => e.wire === newWire && e.scope.revision === 4,
+    "the current physical acceptance remains distinct");
+  const revising = witnessed(trace.tape("action"), e => e.phase === "revise" && e.revision === 4, "the real action revised");
+  assert.ok(revising.sequence < old.sequence);
+  const cuts = trace.tape("delivery-cut").filter(e => e.kind === "body-accepted");
+  assert.ok(cuts.some(e => e.request === next.request && e.scope.revision === 4 && e.sequence > next.sequence));
+  assert.ok(!cuts.some(e => e.request === old.request), "a late old-revision physical receipt cannot publish a current-action cut");
+});

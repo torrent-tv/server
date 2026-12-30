@@ -1707,3 +1707,41 @@ test("R5 HLS a real audio part with different continuity still waits at its emit
   assert.equal(wait.state, "blocked");
   assert.ok(!replay.rows.AudioClock.operations.some(e => e.item === block.item && e.state === "completed"));
 });
+
+test("R8 each current media ACK cut observes actual separate audio after revision and seek", { ...BOUND }, async t => {
+  const s = scene(t, { schedule: false, preferredHeight: 360,
+    playlistAnswer: url => url.includes("index.m3u8") ? R4_GROUP_MASTER : null });
+  s.source.open();
+  await settled();
+  useR4Level(s, 0);
+  assert.equal(s.hls.audioTracks[0]?.groupId, "A");
+  s.action("fixture-open", 3, 10, "open");
+  s.emit("BUFFER_CODECS", { video: s.codec("video"), audio: s.codec("audio") });
+  const video = new Map(s.buffers()).get("video");
+  const audio = new Map(s.buffers()).get("audio");
+  assert.ok(video && audio);
+  const initial = witnessed(s.edges("AudioList", "inventory"), e => e.audioState === "separate" && e.scope.action === "fixture-open" &&
+    e.scope.revision === 3, "the actual HLS owner initially knows the separate selected audio group");
+  const cuts = [];
+  for (const [sn, at, action, revision] of [[0, 20, "fixture-open", 3], [1, 40, "fixture-open", 4], [15, 60, "fixture-seek", 1]]) {
+    s.at(at);
+    if (action === "fixture-seek") { s.viewing.seekId = action; s.viewing.generation++; }
+    s.action(action, revision, action === "fixture-seek" ? at : 10, action === "fixture-seek" ? "seek" : "open");
+    const frag = fragOf("main", { sn, start: sn * 4 });
+    append(s, "video", frag, chunkOf(frag, sn + 1));
+    s.at(at + 5);
+    video.finish([[sn * 4, sn * 4 + 4]]);
+    assert.equal(s.appended.at(-1)?.frag, frag);
+    assert.equal(new Map(s.buffers()).get("audio"), audio, "the same actually selected audio buffer is still live");
+    const ack = witnessed(s.tape("delivery-range"), e => e.phase === "ack" && e.trackType === "video" &&
+      e.scope.action === action && e.scope.revision === revision && e.at === at + 5, "the current native video append owns an ACK");
+    const cut = witnessed(s.tape("delivery-cut"), e => e.kind === "buffer-observed" && e.op === ack.op && e.sequence > ack.sequence,
+      "the native ACK yields a cut, not an invented buffer sample");
+    cuts.push(cut);
+  }
+  const inventory = s.edges("AudioList", "inventory");
+  assert.deepEqual(cuts.map(cut => inventory.some(e => e.audioState === "separate" && e.selection === initial.selection &&
+    e.player === cut.player && e.scope.action === cut.scope.action && e.scope.revision === cut.scope.revision &&
+    e.scope.generation === cut.scope.generation && e.scope.seekId === cut.scope.seekId && e.sequence < cut.sequence)),
+  [true, true, true], "each fresh media cut must witness the currently selected separate inventory, not reuse an old scope");
+});
