@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.72.8
+
+### Patch Changes
+
+- Keep the browser and proxy aligned when recording what was still waiting before playback.
+
 ## 0.72.7
 
 ### Patch Changes
