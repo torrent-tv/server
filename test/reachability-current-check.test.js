@@ -13,6 +13,7 @@ import test from "node:test";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createReachabilityProber } from "../services/reachability-prober.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
+import { offerTo } from "./fixtures/connecting-page.js";
 import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
 
@@ -222,6 +223,18 @@ test("the round stores its result for an address stored before, while the new st
   s.round();
   await s.end(1, FIRST, 503);
   assert.deepEqual(s.stored(), { endpoint: FIRST, reachable: false });
+});
+
+test("a check that ends after the proxy left is not stored while an offer to it keeps its stores", { ...BOUND }, async (t) => {
+  const s = setup(t);
+  const offer = offerTo("proxy-1");
+  s.tunnelServer.setPageStores({ offersFor: () => new Map([[offer.id, offer]]), offered() {}, full() {}, answered() {},
+    proxyChanged() {}, count: () => ({ sockets: 1, offers: 1 }) });
+  const proxy = await s.connect();
+  await proxy.report(FIRST);
+  proxy.socket.ends();
+  await s.end(0, FIRST, 200);
+  assert.deepEqual(s.stored(), NOTHING);
 });
 
 test("the round stores its result after a restart although the old process had reported another address", { ...BOUND }, async (t) => {

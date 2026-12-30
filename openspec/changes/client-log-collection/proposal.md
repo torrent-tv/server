@@ -22,15 +22,14 @@ loading.js, console-only HLS errors) — they just never leave the device.
   `pagehide` delivers the tail when the tab closes or the device drops.
   Delivery failures never affect playback; the buffer is bounded either way.
 - **Correlation**: every batch carries a per-page `clientId`
-  (`crypto.randomUUID()`) and the signalling `sessionId`s the page has been
-  assigned (currently received and discarded in webrtc-proxy.js) — the same
-  IDs the proxy prints as `[webrtc] Session <id>`. The first batch also
+  (`crypto.randomUUID()`) and the id of the WebRTC offer of the connection the
+  page uses — the same id the proxy prints as `[webrtc] Session <id>`. The first batch also
   carries `window.env.version`, the user agent, viewport size and
   `navigator.connection?.effectiveType`.
 - **Server ingestion** (`routes/api/client-logs/post.js`): validates and
   bounds the payload (body size, entries per batch, per-IP rate), then emits
   one structured, prefixed line per entry to stdout — readable on the
-  droplet via `docker logs`, greppable by `clientId`/`sessionId`. No storage
+  droplet via `docker logs`, greppable by `clientId`/offer id. No storage
   subsystem; a persistent volume is a possible later upgrade (design.md).
 - **Enabled by default** for all viewers — POC-stage decision: testers will
   not opt in manually, and the point is capturing sessions we did not
@@ -47,8 +46,8 @@ loading.js, console-only HLS errors) — they just never leave the device.
 
 - `public/domain/client-log.js` (new) — buffer, console interception, flush
   loop, sendBeacon tail.
-- `public/domain/webrtc-proxy.js` — keep the signalling `sessionId` and
-  expose it for correlation (today `_sessionId` is dropped).
+- `public/domain/webrtc-proxy.js` — expose the id of its offer for
+  correlation.
 - `index.html` — load the logger early (before the app modules) so startup
   errors are captured.
 - `routes/api/client-logs/post.js` (new) + `server.js` wiring — ingestion

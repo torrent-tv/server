@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.75.0
+
+### Minor Changes
+
+- A connection to a video source that is being made is no longer lost when the site is updated at that moment. When a source has no room for another viewer, the next one is taken.
+
 ## 0.74.0
 
 ### Minor Changes

@@ -15,7 +15,8 @@ import { VIEWER_ID } from "../public/domain/viewer-id.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 import { fragment } from "./fixtures/mp4-fragment.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
-
+import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 import { delivery, globals, openViewing, witnessed } from "./fixtures/delivery-observation.js";
 import { Network, ProxyProcess } from "./fixtures/viewing-network.js";
 
@@ -83,20 +84,7 @@ function setup(t) {
     }
     connected() { this.connectionState = "connected"; this.dispatchEvent(new Event("connectionstatechange")); }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() { super(); sockets.push(this); }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
+  const globals = { RTCPeerConnection: Peer, WebSocket: pageSocketClass(sockets),
     location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
   const previousGlobals = {};
   for (const [key, value] of Object.entries(globals)) {
@@ -116,22 +104,16 @@ async function connect(t, state = setup(t), proxy = state.proxy) {
   const socketAt = state.sockets.length;
   const peerAt = state.peers.length;
   const ready = proxy.connect();
-  state.sockets[socketAt].receive({ type: "session", sessionId: "session" });
-  await flush();
-  state.sockets[socketAt].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
-  state.sockets[socketAt + 1].receive({ type: "session", sessionId: "control-session" });
-  await flush();
+  await settled();
+  state.sockets[socketAt].answers("media-answer");
+  await settled();
   state.peers[peerAt].connected();
   const media = state.peers[peerAt].channels.find(channel => channel.label === "proxy");
   media.open();
   const control = state.peers[peerAt + 1].channels[0];
-  const connectionId = state.sockets[socketAt + 1].sent.find(message => message.type === "offer" && message.connectionId).connectionId;
-  state.sockets[socketAt + 1].receive({ type: "candidate", connectionId, candidate: "candidate:test 1 udp 1 203.0.113.1 1000 typ host", mid: "0" });
-  await flush();
   assert.deepEqual(state.peers[peerAt + 1].candidates, [], "control candidates wait for their own answer");
-  state.sockets[socketAt + 1].receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
+  state.sockets[socketAt + 1].answers("control-answer", [candidateOf("candidate:test 1 udp 1 203.0.113.1 1000 typ host")]);
+  await settled();
   assert.equal(state.peers[peerAt + 1].remote.sdp, "control-answer");
   assert.equal(state.peers[peerAt + 1].candidates.length, 1);
   assert.deepEqual(state.peers[peerAt].candidates, [], "control candidates never reach the media peer");
@@ -584,14 +566,11 @@ test("a rebuilt control wire uses native channel identity even when its label is
   const nextPeer = peers.length, nextSocket = sockets.length;
   control.close();
   assert.equal(media.readyState, "open", "independent rebuild did not replace the media transport");
-  await flush();
+  await settled();
   const peer = peers[nextPeer], socket = sockets[nextSocket];
   assert.ok(peer && socket, "actual independent control rebuild created a replacement endpoint");
-  socket.receive({ type: "session", sessionId: "control-rebuilt" });
-  await flush();
-  const connectionId = socket.sent.find(e => e.type === "offer" && e.connectionId).connectionId;
-  socket.receive({ type: "answer", sdp: "control-rebuilt-answer", connectionId });
-  await flush();
+  socket.answers("control-rebuilt-answer");
+  await settled();
   const replacement = peer.channels[0];
   assert.notEqual(replacement, control);
   assert.equal(replacement.label, control.label);

@@ -7,6 +7,7 @@ import fastifyHelmet from "@fastify/helmet";
 import fastifyStatic from "@fastify/static";
 import fastifyWebsocket from "@fastify/websocket";
 import { MAX_MESSAGE_BYTES } from "@torrent-tv/contract/envelope.js";
+import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import getPort from "get-port";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +23,7 @@ import { handleApiProxyClientsCanServePost } from "./routes/api/proxy-clients/ca
 import { handleApiClientLogsPost } from "./routes/api/client-logs/post.js";
 import { handleWsProxyTunnel, judgePublicHost, publicHostProblem } from "./routes/ws/proxy-tunnel/get.js";
 import { handleWsBrowserSignal } from "./routes/ws/browser-signal/get.js";
-import { createSignalHub } from "./services/signal-hub.js";
+import { createPageStores } from "./services/page-stores.js";
 import { createInstanceRole } from "./services/instance-role.js";
 import { publishRelease } from "./services/static-release.js";
 import { CONNECT_TIMEOUT_MS } from "./public/domain/connect-deadline.js";
@@ -78,7 +79,17 @@ const shutdownState = {
 
 const clientsStore = createProxyClientsStore();
 const tunnelServer = createProxyTunnelServer();
-const signalHub = createSignalHub();
+// The stores of the pages that connect, and between them and the proxies the tunnels' stores.
+const pageStores = createPageStores({
+  createReader,
+  createWriter,
+  log: (line) => console.log(line),
+  now: () => Date.now(),
+  isConnected: (proxyId) => tunnelServer.isConnected(proxyId),
+  onOffersChanged: (proxyId) => tunnelServer.offersChanged(proxyId),
+  onSocketsChanged: () => tunnelServer.noteStores()
+});
+tunnelServer.setPageStores(pageStores);
 const cacheMiB = Number(process.env.SERVER_CACHE_MIB ?? 1024);
 if (!Number.isSafeInteger(cacheMiB) || cacheMiB < 16 || cacheMiB > 16384) throw new Error("SERVER_CACHE_MIB must be an integer from 16 to 16384");
 const reserveMiB = Number(process.env.SERVER_CACHE_RESERVE_MIB ?? 256);
@@ -107,7 +118,7 @@ const role = createInstanceRole({
   version,
   peerUrl: process.env.SERVER_PEER ? `ws://${process.env.SERVER_PEER}/internal/hand-over` : null,
   tunnelServer,
-  signalHub,
+  signalHub: pageStores,
   connectDeadlineMs: CONNECT_TIMEOUT_MS,
   async onServe() {
     await diskCache?.start();
@@ -125,11 +136,6 @@ const role = createInstanceRole({
 });
 tunnelServer.setConnectionHandler((proxyId, connected) => {
   role.onProxyConnection(proxyId, connected);
-});
-
-// Wire up signal routing: proxy → tunnelServer → signalHub → browser
-tunnelServer.setSignalHandler((sessionId, signal) => {
-  signalHub.forwardToBrowser(sessionId, signal);
 });
 
 // Dial-back reachability probe: when a proxy writes its UPnP-mapped endpoint,
@@ -218,7 +224,7 @@ app.get("/ws/proxy-tunnel", { websocket: true }, (socket, req) =>
 );
 
 app.get("/ws/browser-signal", { websocket: true }, (socket, req) =>
-  handleWsBrowserSignal(socket, req, { signalHub, tunnelServer })
+  handleWsBrowserSignal(socket, req, { pageStores })
 );
 
 app.post("/api/proxy-clients/register", async (req, reply) =>

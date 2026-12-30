@@ -237,6 +237,8 @@ for (const { player, prepare, players } of [
     const { page } = await playing(t);
     const first = withoutPlaylist(new ProxyProcess());
     await page.lose(first);
+    // The attempt has found the player with its picture and starts the session again under it.
+    await page.until(() => first.sessionStarts.length > 0, "the session is started again");
     prepare(page);
     await page.until(() => first.asked(PLAYLIST).length >= 2, "the playlist is asked for again");
     const next = new ProxyProcess();

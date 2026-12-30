@@ -85,7 +85,7 @@ for a stabilisation period resets that count.
 Every attempt (number, same-proxy vs re-selection, seamless vs rebuild,
 failure reason) SHALL be logged on the `[torrent-tv]`-prefixed console
 channel, so the client-log pipeline delivers reconnect cycles to the server
-log correlated with the signalling session ids. The seamless path SHALL
+log correlated with the ids of the WebRTC offers. The seamless path SHALL
 produce no user-facing output — console/log only.
 
 #### Scenario: Post-hoc session debugging

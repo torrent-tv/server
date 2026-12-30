@@ -5,6 +5,8 @@ import { requestDemand } from "../public/domain/request-demand.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { bodyFrame, eventFrom, eventsOf, isEvent, proxySource, readFrame } from "./fixtures/contract-events.js";
+import { pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 
 const PATH = "/api/sources";
 const PROXY = proxySource("fake-proxy");
@@ -88,22 +90,7 @@ async function connect(t) {
       this.dispatchEvent(new Event("connectionstatechange"));
     }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-
-    constructor() { super(); sockets.push(this); }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
+  const globals = { RTCPeerConnection: Peer, WebSocket: pageSocketClass(sockets),
     location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
   const globalsBefore = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) {
@@ -128,20 +115,17 @@ async function connect(t) {
 
   async function prepareControl(index) {
     const socket = sockets[index], channel = peers[index].channels[0];
-    socket.receive({ type: "session", sessionId: `control-session-${index}` });
-    await checkpoint();
-    const connectionId = socket.sent.find(message => message.type === "offer")?.connectionId;
-    assert.ok(connectionId, "control has its own existing signalling offer");
-    socket.receive({ type: "answer", sdp: "control-answer", connectionId });
-    await checkpoint();
+    await settled();
+    assert.equal(socket.offer?.role, "control", "control has an offer of its own");
+    socket.answers("control-answer");
+    await settled();
     return channel;
   }
 
   const ready = held(proxy.connect());
-  sockets[0].receive({ type: "session", sessionId: "media-session" });
-  await checkpoint();
-  sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await checkpoint();
+  await settled();
+  sockets[0].answers("media-answer");
+  await settled();
   const media = peers[0].channels[0], control = await prepareControl(1);
   peers[0].connectionState = "connected";
   peers[0].dispatchEvent(new Event("connectionstatechange"));

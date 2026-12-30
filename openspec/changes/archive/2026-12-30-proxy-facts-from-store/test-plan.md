@@ -35,7 +35,7 @@ Added after the second review of the change:
 
 | Case | File | AC |
 |---|---|---|
-| a change of a store and a probe at the bound of the queue and one byte above it | `proxy-stores` | 5.1 |
+| a change of a store and a probe at the bound of the queue and one byte above it; a real `ws` client that does not read | `proxy-stores` | 5.1 |
 | a further `proxy.sync` of the same store on a tunnel, then one with another `subject`; two tunnels of one process and a restart are the existing cases | `proxy-stores` | 5.1 |
 | each close of a registered tunnel with 0 and with 1 byte queued; a real `ws` client that does not read, replaced | `proxy-stores` | 5.1 |
 | a tunnel that `ws` is closing, ended in each way, over a fake socket; a real one for a close frame of the client, a protocol error and a message over the limit, replaced | `library-closing-tunnel` | 5.1 |

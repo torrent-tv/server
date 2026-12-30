@@ -10,6 +10,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { bodyFrame, eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const PROXY = proxySource("fake-proxy");
@@ -68,20 +70,7 @@ function setup(t) {
     }
     connected() { this.connectionState = "connected"; this.dispatchEvent(new Event("connectionstatechange")); }
   }
-  class Socket extends EventTarget {
-    static OPEN = 1;
-    readyState = 1;
-    sent = [];
-    constructor() { super(); sockets.push(this); }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
-    receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-    close() {
-      if (this.readyState === 3) return;
-      this.readyState = 3;
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket,
+  const globals = { RTCPeerConnection: Peer, WebSocket: pageSocketClass(sockets),
     location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
   const previousGlobals = {};
   for (const [key, value] of Object.entries(globals)) {
@@ -100,25 +89,21 @@ function setup(t) {
 async function connect(t) {
   const state = setup(t);
   const ready = state.proxy.connect();
-  state.sockets[0].receive({ type: "session", sessionId: "session" });
-  await flush();
-  state.sockets[0].receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
-  state.sockets[1].receive({ type: "session", sessionId: "control-session" });
-  await flush();
+  await settled();
+  state.sockets[0].answers("media-answer");
+  await settled();
   state.peers[0].connected();
   const media = state.peers[0].channels.find((channel) => channel.label === "proxy");
   media.open();
   const control = state.peers[1].channels[0];
-  const connectionId = state.sockets[1].sent.find((message) => message.type === "offer" && message.connectionId).connectionId;
-  state.sockets[1].receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
+  state.sockets[1].answers("control-answer");
+  await settled();
   control.open();
   await ready;
   return { ...state, media, control };
 }
 
-test("the hint is exactly one link.tunnel-unseen event on the open control channel, and nothing is awaited", BOUND, async (t) => {
+test("the hint is exactly one link.tunnel-unseen event on the open control channel, and nothing is awaited", { ...BOUND }, async (t) => {
   const { proxy, media, control } = await connect(t);
   const mediaBefore = media.sent.length;
   const controlBefore = control.sent.length;
@@ -131,7 +116,7 @@ test("the hint is exactly one link.tunnel-unseen event on the open control chann
   assert.equal(media.sent.length, mediaBefore);
 });
 
-test("the hint arms no timer", BOUND, async (t) => {
+test("the hint arms no timer", { ...BOUND }, async (t) => {
   const { proxy } = await connect(t);
   const calls = [];
   for (const name of ["setTimeout", "setInterval"]) {
@@ -142,7 +127,7 @@ test("the hint arms no timer", BOUND, async (t) => {
   assert.deepEqual(calls, []);
 });
 
-test("a request in flight on the control channel still completes after the hint", BOUND, async (t) => {
+test("a request in flight on the control channel still completes after the hint", { ...BOUND }, async (t) => {
   const { proxy, control } = await connect(t);
   const forecast = proxy.fetch("/api/viewers/viewer/forecast");
   forecast.catch(() => {});
@@ -155,7 +140,7 @@ test("a request in flight on the control channel still completes after the hint"
   assert.equal(await (await forecast).text(), "ok");
 });
 
-test("a closed control channel gets no hint and the call does not throw", BOUND, async (t) => {
+test("a closed control channel gets no hint and the call does not throw", { ...BOUND }, async (t) => {
   const { proxy, media, control, debugLines } = await connect(t);
   control.close();
   const mediaBefore = media.sent.length;
@@ -173,7 +158,7 @@ test("a connection that never opened gets no hint and the call does not throw", 
   assert.deepEqual(sockets.flatMap((socket) => socket.sent), []);
 });
 
-test("a send that throws is caught and debug-logged, and the call does not throw", BOUND, async (t) => {
+test("a send that throws is caught and debug-logged, and the call does not throw", { ...BOUND }, async (t) => {
   const { proxy, media, control, debugLines } = await connect(t);
   control.send = () => { throw new Error("send refused"); };
   const mediaBefore = media.sent.length;

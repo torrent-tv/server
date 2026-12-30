@@ -8,7 +8,7 @@ TBD - created by archiving change proxy-endpoint-check. Update Purpose after arc
 
 ### Requirement: Every message received on a WebSocket is checked before its use
 
-Whatever message a WebSocket of the server receives (the proxy tunnel and the page's signalling socket), the server SHALL go
+Whatever message a WebSocket of the server receives (the proxy tunnel), the server SHALL go
 on serving every other connection, and no message SHALL act on another connection's state by a wrong type. A text that is no
 JSON object with a text `type` SHALL be dropped. On the tunnel `message-contract` states how a text is read, how an event (`link.*`,
 `identity.*`, the stores) is checked, and the lines about a text that is unreadable, of an unknown type or an event that is not accepted; what
@@ -27,23 +27,11 @@ is accepted absent but not null, unless null is named:
 | tunnel | `can-serve-response` | `requestId` | text; one nobody waits for is ignored without a line |
 | tunnel | `can-serve-response` | `offer` | object, null, or absent |
 | tunnel | `can-serve-response` | `offer.copy`, `offer.transcode` | array of numbers |
-| tunnel | `signal` | `sessionId` | text |
-| tunnel | `signal` | `signal` | object |
-| tunnel | `signal` | `signal.type` | text |
-| tunnel | `signal` | `signal.sdp` | text; absent only when `signal.type` is not `answer` |
-| tunnel | `signal` | `signal.candidate` | text; absent only when `signal.type` is not `candidate` |
-| tunnel | `signal` | `signal.mid`, `signal.connectionId` | text, or absent |
-| page | `offer`, `candidate` | `proxyId` | text that is not empty |
-| page | `offer` | `sdp` | text |
-| page | `candidate` | `candidate` | text |
-| page | `candidate` | `mid` | text, or absent |
-| page | `offer`, `candidate` | `connectionId` | text, or absent |
 
 A message of any other type SHALL be dropped. Of `offer` only `copy`
 and `transcode` SHALL be kept, so that nothing else a proxy sends is in an answer to a page.
 
-The line is `[tunnel] <proxy id>: message dropped (<reason>)` or `[signal] session <id8>: message dropped (<reason>)`, `<id8>`
-the first 8 characters of the session id. `<reason>` is `no type`, `<type>: unknown type` or `<type>: <field>`, `<type>`
+The line is `[tunnel] <proxy id>: message dropped (<reason>)`. `<reason>` is `no type`, `<type>: unknown type` or `<type>: <field>`, `<type>`
 through `JSON.stringify` and `<field>` as the table names it; on the tunnel only the last of the three occurs. A failure of a handler writes
 `<the same beginning>: message failed (<type>: <error message>)`, the error message through `JSON.stringify` too, once for each
 connection and counted apart from the dropped messages.
@@ -119,22 +107,3 @@ sender.
 #### Scenario: Compression (AC-2.5)
 - **WHEN** a client that offers compression sends a message of 262,145 bytes
 - **THEN** its socket is closed with the code 1009, whether or not the server agreed to compression
-
-### Requirement: Optional opening diagnostics do not change signalling routing
-
-The relay MAY assign an opaque opening nonce on a forwarded offer whose browser sets `openingTrace: true`. The relay SHALL strip malformed or browser-assigned diagnostics and SHALL send the nonce in the answer only after matching the exact browser socket, current tunnel and connection role. The old offer SHALL NOT be queued when a proxy is offline. The diagnostic match SHALL NOT decide whether to route the ordinary offer or answer.
-
-#### Scenario: A browser resends after proxy recovery
-
-- **WHEN** the browser sends a new offer after the existing reconnection notification
-- **THEN** the actual forward gets a new nonce and the preceding offline attempt is not a forward
-
-#### Scenario: An answer carries a crossed, stale or already consumed nonce
-
-- **WHEN** the sender does not own that nonce's current browser, tunnel and connection role
-- **THEN** the ordinary answer follows the existing route without the nonce or a diagnostic match
-
-#### Scenario: An untraced offer replaces the current traced offer
-
-- **WHEN** the relay accepts a replacement offer for the same browser session and role, even if its target is offline
-- **THEN** the old diagnostic association SHALL be retired without changing the ordinary routing, and invalid messages SHALL NOT retire an association.

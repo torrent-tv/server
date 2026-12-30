@@ -60,16 +60,16 @@ code exists.
 
 ### 3. Case coverage
 
-1. AC-2: no listing, no stored record, no relayed signal in either direction
+1. AC-2: no listing, no stored record, no offer or answer given on
    before the proof; a valid proof lists the proxy, stores its base URL,
-   and signals flow both ways; the challenge is 32 random bytes in base64url;
+   and offers and answers flow; the challenge is 32 random bytes in base64url;
    a `proxy.sync` sent before the proof is neither stored nor relayed, the
    connection stays open, and a valid proof after it registers the proxy; a
    socket closed before its proof, or refused, logs no "connected" or
    "disconnected" line for its id; request values in log lines are written with
    `JSON.stringify`.
 2. AC-3: another key with the id of a verified proxy: newcomer closed 1008
-   `identity proof failed`, first stays open and receives signals; key of one
+   `identity proof failed`, first stays open and receives offers; key of one
    id presented for another id; same key reconnecting replaces as `replaced`;
    the replaced-connection line (AC-3): exact text for verified over verified,
    verified over unverified and unverified over unverified; `JSON.stringify` of

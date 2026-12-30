@@ -18,6 +18,8 @@ import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { bodyFrame, eventFrames, eventFrom, eventsOf, isEvent, proxySource, readFrame } from "./fixtures/contract-events.js";
+import { pageSocketClass } from "./fixtures/page-socket.js";
+import { settled } from "./fixtures/turns.js";
 
 const BOUND = { timeout: 5_000 };
 const PROXY = proxySource("fake-proxy");
@@ -96,29 +98,14 @@ class Peer extends EventTarget {
   connected() { this.connectionState = "connected"; this.dispatchEvent(new Event("connectionstatechange")); }
 }
 
-class Socket extends EventTarget {
-  static OPEN = 1;
-  static made = [];
-  readyState = 1;
-  sent = [];
-  constructor() { super(); Socket.made.push(this); }
-  send(raw) { this.sent.push(JSON.parse(raw)); }
-  receive(message) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) })); }
-  close() {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    this.dispatchEvent(new Event("close"));
-  }
-}
-
 /** The page's globals as fakes, and every warning it writes. */
 function setup(t) {
   Peer.made = [];
-  Socket.made = [];
+  const sockets = [];
   const warnings = [];
   t.mock.method(console, "debug", () => {});
   t.mock.method(console, "warn", (...values) => { warnings.push(values.join(" ")); });
-  const globals = { RTCPeerConnection: Peer, WebSocket: Socket, location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
+  const globals = { RTCPeerConnection: Peer, WebSocket: pageSocketClass(sockets), location: { protocol: "https:", host: "test.invalid" }, window: globalThis };
   const previous = Object.fromEntries(Object.keys(globals).map((key) => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
   const proxies = [];
@@ -126,38 +113,35 @@ function setup(t) {
     for (const proxy of proxies) proxy.close();
     Object.assign(globalThis, previous);
   });
-  return { proxies, warnings };
+  return { proxies, sockets, warnings };
 }
 
 /** A new connection to a proxy, its media, probe and control channels open. */
 async function connectTo(world, proxyId = "fake-proxy", { viewing = null, controlFirst = async () => {} } = {}) {
   const firstPeer = Peer.made.length;
-  const firstSocket = Socket.made.length;
+  const { sockets } = world;
+  const firstSocket = sockets.length;
   const proxy = new WebRtcProxy(proxyId, null, true, { viewing });
   world.proxies.push(proxy);
   const ready = proxy.connect();
-  const [mediaSocket] = Socket.made.slice(firstSocket);
-  mediaSocket.receive({ type: "session", sessionId: "session" });
-  await flush();
-  mediaSocket.receive({ type: "answer", sdp: "media-answer", separateControl: 2 });
-  await flush();
+  await settled();
+  sockets[firstSocket].answers("media-answer");
+  await settled();
   const mediaPeer = Peer.made[firstPeer];
-  const early = await controlFirst(Peer.made[firstPeer + 1], Socket.made[firstSocket + 1]);
+  const early = await controlFirst(Peer.made[firstPeer + 1], sockets[firstSocket + 1]);
   mediaPeer.connected();
   const channelOf = (label) => mediaPeer.channels.find((channel) => channel.label === label);
   channelOf("proxy").open();
   channelOf("proxy-fast").open();
-  const control = early ?? await openControl(Peer.made[firstPeer + 1], Socket.made[firstSocket + 1]);
+  const control = early ?? await openControl(Peer.made[firstPeer + 1], sockets[firstSocket + 1]);
   await ready;
-  return { proxy, media: channelOf("proxy"), fast: channelOf("proxy-fast"), control, warnings: world.warnings };
+  return { proxy, sockets, media: channelOf("proxy"), fast: channelOf("proxy-fast"), control, warnings: world.warnings };
 }
 
 async function openControl(peer, socket) {
-  socket.receive({ type: "session", sessionId: "control-session" });
-  await flush();
-  const { connectionId } = socket.sent.find((message) => message.type === "offer");
-  socket.receive({ type: "answer", sdp: "control-answer", connectionId });
-  await flush();
+  await settled();
+  socket.answers("control-answer");
+  await settled();
   const [control] = peer.channels;
   control.open();
   return control;
@@ -273,7 +257,7 @@ const BAD_MESSAGES = [
 
 for (const on of ["media", "control"]) {
   for (const [name, make, refusal] of BAD_MESSAGES) {
-    test(`${name} on the ${on} channel leaves one line, ends no request and counts no probe, and the next message is handled`, BOUND, async (t) => {
+    test(`${name} on the ${on} channel leaves one line, ends no request and counts no probe, and the next message is handled`, { ...BOUND }, async (t) => {
       const wait = fakeClock(t);
       const scene = await connect(t);
       const waiting = await waitingRequests(scene);
@@ -304,7 +288,7 @@ for (const on of ["media", "control"]) {
 }
 
 for (const on of ["media", "control"]) {
-  test(`the old message about chapters on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, BOUND, async (t) => {
+  test(`the old message about chapters on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, { ...BOUND }, async (t) => {
     const scene = await connectWithStore(t);
     const pushed = [];
     for (const handler of OLD_HANDLERS) scene.proxy[handler] = () => { pushed.push(handler); };
@@ -313,7 +297,7 @@ for (const on of ["media", "control"]) {
     assert.deepEqual([scene.given, pushed], [[], []]);
   });
 
-  test(`the old message with the lines of a track on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, BOUND, async (t) => {
+  test(`the old message with the lines of a track on the ${on} channel leaves one line and is given to nobody (AC 4.1)`, { ...BOUND }, async (t) => {
     const scene = await connectWithStore(t);
     const pushed = [];
     for (const handler of OLD_HANDLERS) scene.proxy[handler] = () => { pushed.push(handler); };
@@ -323,13 +307,13 @@ for (const on of ["media", "control"]) {
   });
 }
 
-test("a message that is not of the contract on the probe channel leaves one line", BOUND, async (t) => {
+test("a message that is not of the contract on the probe channel leaves one line", { ...BOUND }, async (t) => {
   const { fast, warnings } = await connect(t);
   fast.receive(probe(9, "/proxies/other"));
   assert.deepEqual(warnings, [`[contract] dropped type=link.probe reason=source path=/source ${FROM}`]);
 });
 
-test("a proxy whose id has characters a URL escapes is known by its escaped id", BOUND, async (t) => {
+test("a proxy whose id has characters a URL escapes is known by its escaped id", { ...BOUND }, async (t) => {
   const { proxy, control, warnings } = await connectTo(setup(t), "living room/é");
   const answered = held(proxy.ping());
   await flush();
@@ -341,7 +325,7 @@ test("a proxy whose id has characters a URL escapes is known by its escaped id",
 });
 
 for (const [name, id, from] of [["a line break", "a\n[dc] forged", "a\\u000a[dc]\\u0020f"], ["U+0085", "a\u0085[dc] forged", "a\\u0085[dc]\\u0020f"]]) {
-  test(`${name} in a proxy's id is an escape in the one line about its message`, BOUND, async (t) => {
+  test(`${name} in a proxy's id is an escape in the one line about its message`, { ...BOUND }, async (t) => {
     const { media, warnings } = await connectTo(setup(t), id);
     media.receiveRaw("{");
     assert.deepEqual(warnings, [`[contract] dropped type=- reason=json path=- from=${from}`]);
@@ -358,7 +342,7 @@ const FRAMES = [
 ];
 
 for (const [name, make] of FRAMES) {
-  test(`a frame with ${name} is dropped as a frame and adds nothing to the answer`, BOUND, async (t) => {
+  test(`a frame with ${name} is dropped as a frame and adds nothing to the answer`, { ...BOUND }, async (t) => {
     const { proxy, media, warnings } = await connect(t);
     const request = proxy.fetch("/stream");
     const outcome = outcomeOf(request);
@@ -376,7 +360,7 @@ for (const [name, make] of FRAMES) {
 
 for (const [name, flags] of [["bit 2 of its flags set", 4], ["bit 2 set beside those of an event", 7], ["the highest bit of its flags set", 128]]) {
   for (const on of ["media", "control"]) {
-    test(`a frame with ${name} on the ${on} channel is dropped as a frame`, BOUND, async (t) => {
+    test(`a frame with ${name} on the ${on} channel is dropped as a frame`, { ...BOUND }, async (t) => {
       const scene = await connectWithStore(t);
       scene[on].receiveRaw(bodyFrame(flags, randomUUID(), JSON.stringify(materialEvent())));
       assert.deepEqual(scene.warnings, [`[contract] dropped type=- reason=frame path=- ${FROM}`]);
@@ -386,7 +370,7 @@ for (const [name, flags] of [["bit 2 of its flags set", 4], ["bit 2 set beside t
 }
 
 for (const on of ["media", "fast"]) {
-  test(`a frame of an event is dropped as a frame on the ${on} channel, which carries no store`, BOUND, async (t) => {
+  test(`a frame of an event is dropped as a frame on the ${on} channel, which carries no store`, { ...BOUND }, async (t) => {
     const scene = await connectWithStore(t);
     for (const frame of eventFrames(materialEvent())) scene[on].receiveRaw(frame);
     assert.deepEqual(scene.warnings, [`[contract] dropped type=- reason=frame path=- ${FROM}`]);
@@ -394,7 +378,7 @@ for (const on of ["media", "fast"]) {
   });
 }
 
-test("an event of a store of the file is given on, in one message and in frames, in the order of arrival", BOUND, async (t) => {
+test("an event of a store of the file is given on, in one message and in frames, in the order of arrival", { ...BOUND }, async (t) => {
   const { control, given, warnings } = await connectWithStore(t);
   const [short, long, last] = [materialEvent(), materialEvent({ bytes: 531_313 }), materialEvent()];
   control.receive(short);
@@ -404,7 +388,7 @@ test("an event of a store of the file is given on, in one message and in frames,
   assert.deepEqual(given, [short, long, last].map(asRead));
 });
 
-test("a store of the file that speaks before the connection is ready is given on once it is, in its place", BOUND, async (t) => {
+test("a store of the file that speaks before the connection is ready is given on once it is, in its place", { ...BOUND }, async (t) => {
   const events = [materialEvent({ type: "viewing.sync" }), materialEvent({ bytes: 300_000 }), materialEvent({ type: "viewing.sync" }), materialEvent()];
   const { given, warnings } = await connectWithStore(t, { controlFirst: async (peer, socket) => {
     const control = await openControl(peer, socket);
@@ -417,7 +401,7 @@ test("a store of the file that speaks before the connection is ready is given on
   assert.deepEqual(given, events.map(asRead));
 });
 
-test("the bytes of an event of the bound's length are read, and those of one above it are dropped by their size", BOUND, async (t) => {
+test("the bytes of an event of the bound's length are read, and those of one above it are dropped by their size", { ...BOUND }, async (t) => {
   const { control, given, warnings } = await connectWithStore(t);
   const [whole, above, next] = [materialEvent({ bytes: MAX_FRAMED_EVENT_BYTES }), materialEvent({ bytes: MAX_FRAMED_EVENT_BYTES + 1 }), materialEvent()];
   for (const event of [whole, above, next]) for (const frame of eventFrames(event)) control.receiveRaw(frame);
@@ -426,7 +410,7 @@ test("the bytes of an event of the bound's length are read, and those of one abo
   assert.equal(control.readyState, "open");
 });
 
-test("a framed event that begins before the one before it ended leaves one line, and the first and the third are given on", BOUND, async (t) => {
+test("a framed event that begins before the one before it ended leaves one line, and the first and the third are given on", { ...BOUND }, async (t) => {
   const { control, given, warnings } = await connectWithStore(t);
   const [first, second, third] = [materialEvent({ bytes: 300_000 }), materialEvent({ bytes: 300_000 }), materialEvent({ bytes: 300_000 })];
   const [begin, ...rest] = eventFrames(first);
@@ -437,7 +421,7 @@ test("a framed event that begins before the one before it ended leaves one line,
   assert.deepEqual(given.map(({ id }) => id), [first.id, third.id]);
 });
 
-test("an answer whose body comes between the frames of an event is settled, and the event is whole", BOUND, async (t) => {
+test("an answer whose body comes between the frames of an event is settled, and the event is whole", { ...BOUND }, async (t) => {
   const { proxy, control, given, warnings } = await connectWithStore(t);
   const event = materialEvent({ bytes: 300_000 });
   const request = proxy.fetch("/healthz");
@@ -454,7 +438,7 @@ test("an answer whose body comes between the frames of an event is settled, and 
   assert.deepEqual([given, warnings], [[asRead(event)], []]);
 });
 
-test("a fact of the viewing between the frames of an event is given on before it", BOUND, async (t) => {
+test("a fact of the viewing between the frames of an event is given on before it", { ...BOUND }, async (t) => {
   const { control, given } = await connectWithStore(t);
   const [event, answer] = [materialEvent({ bytes: 300_000 }), materialEvent({ type: "viewing.sync" })];
   const frames = eventFrames(event);
@@ -465,7 +449,7 @@ test("a fact of the viewing between the frames of an event is given on before it
   assert.deepEqual(given, [answer, event].map(asRead));
 });
 
-test("frames of an event without bytes leave one line of a bad frame, and the next event is given on (AC 4.1)", BOUND, async (t) => {
+test("frames of an event without bytes leave one line of a bad frame, and the next event is given on (AC 4.1)", { ...BOUND }, async (t) => {
   const { control, given, warnings } = await connectWithStore(t);
   const event = materialEvent();
   for (let sent = 0; sent < 3; sent += 1) control.receiveRaw(bodyFrame(2, event.id));
@@ -476,7 +460,7 @@ test("frames of an event without bytes leave one line of a bad frame, and the ne
   assert.deepEqual(given, [asRead(next)]);
 });
 
-test("a frame of an event never reaches the request it names", BOUND, async (t) => {
+test("a frame of an event never reaches the request it names", { ...BOUND }, async (t) => {
   const { proxy, control, given, warnings } = await connectWithStore(t);
   const request = proxy.fetch("/healthz");
   const outcome = outcomeOf(request);
@@ -492,11 +476,11 @@ test("a frame of an event never reaches the request it names", BOUND, async (t) 
   assert.equal(await (await request).text(), "ok");
 });
 
-test("the end of the control channel lets go of an unfinished event, and the next channel begins with none", BOUND, async (t) => {
-  const { control, given, warnings } = await connectWithStore(t);
+test("the end of the control channel lets go of an unfinished event, and the next channel begins with none", { ...BOUND }, async (t) => {
+  const { control, sockets, given, warnings } = await connectWithStore(t);
   control.receiveRaw(eventFrames(materialEvent({ bytes: 300_000 }))[0]);
   control.close();
-  const replacement = await openControl(Peer.made.at(-1), Socket.made.at(-1));
+  const replacement = await openControl(Peer.made.at(-1), sockets.at(-1));
   const event = materialEvent({ bytes: 300_000 });
   for (const frame of eventFrames(event)) replacement.receiveRaw(frame);
   assert.deepEqual(given, [asRead(event)]);
@@ -511,7 +495,7 @@ for (const [name, framed, refusal] of [
   ["that is broken JSON", () => "{", "type=- reason=json path=-"],
   ["whose bytes are no UTF-8", null, "type=- reason=json path=-"]
 ]) {
-  test(`a framed event ${name} leaves one line and is given to nobody, and the next one is given on`, BOUND, async (t) => {
+  test(`a framed event ${name} leaves one line and is given to nobody, and the next one is given on`, { ...BOUND }, async (t) => {
     const { proxy, control, given, warnings } = await connectWithStore(t);
     const pushed = [];
     for (const handler of OLD_HANDLERS) proxy[handler] = () => { pushed.push(handler); };
@@ -524,7 +508,7 @@ for (const [name, framed, refusal] of [
   });
 }
 
-test("the lines about one peer connection are bounded over its channels, and its end says how many more there were", BOUND, async (t) => {
+test("the lines about one peer connection are bounded over its channels, and its end says how many more there were", { ...BOUND }, async (t) => {
   const { proxy, media, fast, control, warnings } = await connect(t);
   const contractLines = () => warnings.filter((line) => line.startsWith("[contract]"));
   for (let sent = 0; sent < MAX_DROP_LINES; sent += 1) media.receiveRaw("{");
@@ -537,14 +521,14 @@ test("the lines about one peer connection are bounded over its channels, and its
 });
 
 // AC 4.1
-test("the line of a bad frame on the control channel is one of the control connection's", BOUND, async (t) => {
+test("the line of a bad frame on the control channel is one of the control connection's", { ...BOUND }, async (t) => {
   const { media, control, warnings } = await connect(t);
   for (let sent = 0; sent < MAX_DROP_LINES; sent += 1) media.receiveRaw("{");
   control.receiveRaw(bodyFrame(4, randomUUID(), "bad"));
   assert.equal(warnings.filter((line) => line.startsWith("[contract]")).length, MAX_DROP_LINES + 1);
 });
 
-test("a lost media connection says once how many more lines there were", BOUND, async (t) => {
+test("a lost media connection says once how many more lines there were", { ...BOUND }, async (t) => {
   const { proxy, media, warnings } = await connect(t);
   for (let sent = 0; sent < MAX_DROP_LINES + 1; sent += 1) media.receiveRaw("{");
   media.close();
@@ -552,13 +536,13 @@ test("a lost media connection says once how many more lines there were", BOUND, 
   assert.deepEqual(warnings.filter((line) => line.startsWith("[contract] dropped more=")), [`[contract] dropped more=1 ${FROM}`]);
 });
 
-test("a control connection that is built again has its own lines", BOUND, async (t) => {
-  const { control, warnings } = await connect(t);
+test("a control connection that is built again has its own lines", { ...BOUND }, async (t) => {
+  const { control, sockets, warnings } = await connect(t);
   const contractLines = () => warnings.filter((line) => line.startsWith("[contract]"));
   for (let sent = 0; sent < MAX_DROP_LINES + 1; sent += 1) control.receiveRaw("{");
   control.close();
   assert.equal(contractLines().at(-1), `[contract] dropped more=1 ${FROM}`);
-  const replacement = await openControl(Peer.made.at(-1), Socket.made.at(-1));
+  const replacement = await openControl(Peer.made.at(-1), sockets.at(-1));
   replacement.receiveRaw("{");
   assert.equal(contractLines().at(-1), `[contract] dropped type=- reason=json path=- ${FROM}`);
 });
@@ -571,7 +555,7 @@ for (const [name, seqOf, seen] of [
 ]) {
   // Two probes give a connection its rhythm, and a delivery later than the rhythm is stalled. Without a rhythm no delivery is
   // late, and only the 60 s in which nothing arrives end the connection.
-  test(`probes ${name} make no delivery late, and nothing is lost within 55 s`, BOUND, async (t) => {
+  test(`probes ${name} make no delivery late, and nothing is lost within 55 s`, { ...BOUND }, async (t) => {
     const wait = fakeClock(t);
     const { scene, waiting, seenOf } = await probed(t, wait, seqOf);
     for (let step = 0; step < 110; step += 1) await wait(500);
@@ -582,7 +566,7 @@ for (const [name, seqOf, seen] of [
   });
 
   test(`a connection with probes ${name} is lost once nothing has arrived for 60 s, without a late delivery before`,
-    BOUND, async (t) => {
+    { ...BOUND }, async (t) => {
       const wait = fakeClock(t);
       const { scene, waiting } = await probed(t, wait, seqOf);
       for (let step = 0; step < 130; step += 1) await wait(500);
@@ -592,13 +576,13 @@ for (const [name, seqOf, seen] of [
     });
 }
 
-test("a link.probe without a seq is an event of the contract and leaves no line", BOUND, async (t) => {
+test("a link.probe without a seq is an event of the contract and leaves no line", { ...BOUND }, async (t) => {
   const { media, control, warnings } = await connect(t);
   for (const channel of [media, control]) channel.receive(eventFrom(PROXY, "link.probe", { sentAt: 1 }));
   assert.deepEqual(warnings, []);
 });
 
-test("every event of a page load names one viewer, over reconnects, proxies and channels, and it is the session's consumer id", BOUND, async (t) => {
+test("every event of a page load names one viewer, over reconnects, proxies and channels, and it is the session's consumer id", { ...BOUND }, async (t) => {
   const wait = fakeClock(t);
   const world = setup(t);
   const { consumerId } = new TorrentSession(() => {});
@@ -632,7 +616,7 @@ test("all sessions of a page load have one consumer id, and another page load ha
   assert.notEqual(other, first);
 });
 
-test("everything the page sends passes the reader of the contract, its measured report included", BOUND, async (t) => {
+test("everything the page sends passes the reader of the contract, its measured report included", { ...BOUND }, async (t) => {
   const { read } = await import("@torrent-tv/contract/envelope.js");
   const wait = fakeClock(t);
   const { proxy, media, control } = await connect(t);
@@ -661,7 +645,7 @@ test("everything the page sends passes the reader of the contract, its measured 
   for (const channel of [media, control]) assert.deepEqual(lastReport(channel).report.channels, { [channel.label]: { messages: 2, bytes: null } });
 });
 
-test("a ping is one link.ping on the control channel, and only the link.echo that answers it ends it", BOUND, async (t) => {
+test("a ping is one link.ping on the control channel, and only the link.echo that answers it ends it", { ...BOUND }, async (t) => {
   const { proxy, control, media, warnings } = await connect(t);
   const ping = proxy.ping();
   const outcome = outcomeOf(ping);
@@ -683,7 +667,7 @@ for (const [name, receive] of [
   ["a frame", (channel, id) => channel.receiveRaw(bodyFrame(0, id, "some"))],
   ["a last frame", (channel, id) => channel.receiveRaw(bodyFrame(1, id, "all"))]
 ]) {
-  test(`${name} that names a ping is ignored without a line, and the ping goes on waiting for its link.echo`, BOUND, async (t) => {
+  test(`${name} that names a ping is ignored without a line, and the ping goes on waiting for its link.echo`, { ...BOUND }, async (t) => {
     const { proxy, control, warnings } = await connect(t);
     const ping = held(proxy.ping());
     const outcome = outcomeOf(ping);
@@ -699,7 +683,7 @@ for (const [name, receive] of [
   });
 }
 
-test("a link.echo that names a request does not end it", BOUND, async (t) => {
+test("a link.echo that names a request does not end it", { ...BOUND }, async (t) => {
   const { proxy, control, warnings } = await connect(t);
   const request = proxy.fetch("/healthz");
   const outcome = outcomeOf(request);
@@ -713,7 +697,7 @@ test("a link.echo that names a request does not end it", BOUND, async (t) => {
   assert.equal(await (await request).text(), "ok");
 });
 
-test("a request without a body is one http.request and no frame", BOUND, async (t) => {
+test("a request without a body is one http.request and no frame", { ...BOUND }, async (t) => {
   const { proxy, control } = await connect(t);
   for (const body of [undefined, null, ""]) {
     control.sent.length = 0;
@@ -727,7 +711,7 @@ test("a request without a body is one http.request and no frame", BOUND, async (
   }
 });
 
-test("a body of 10 bytes is one last frame right behind its http.request on the control channel, whatever is buffered", BOUND, async (t) => {
+test("a body of 10 bytes is one last frame right behind its http.request on the control channel, whatever is buffered", { ...BOUND }, async (t) => {
   const { proxy, media, control } = await connect(t);
   const order = [];
   const send = control.send;
@@ -752,7 +736,7 @@ for (const [bytes, on, sizes] of [
   [MEDIA_BODY_BYTES, "control", [FRAME_BYTES, FRAME_BYTES]],
   [MEDIA_BODY_BYTES + 1, "media", [FRAME_BYTES, FRAME_BYTES, 1]]
 ]) {
-  test(`a body of ${bytes} bytes goes as ${sizes.length} frame(s) behind its request on the ${on} channel, the last one marked`, BOUND, async (t) => {
+  test(`a body of ${bytes} bytes goes as ${sizes.length} frame(s) behind its request on the ${on} channel, the last one marked`, { ...BOUND }, async (t) => {
     const scene = await connect(t);
     const body = "abcdefghijklm".repeat(Math.ceil(bytes / 13)).slice(0, bytes);
     scene.proxy.fetch("/api/sources", { method: "POST", body }).catch(() => {});
@@ -771,12 +755,12 @@ for (const [bytes, on, sizes] of [
 
 for (const [name, controlOf] of [
   ["the control channel", ({ control }) => control],
-  ["a control channel built again", async ({ control }) => {
+  ["a control channel built again", async ({ control, sockets }) => {
     control.close();
-    return openControl(Peer.made.at(-1), Socket.made.at(-1));
+    return openControl(Peer.made.at(-1), sockets.at(-1));
   }]
 ]) {
-  test(`a body longer than a frame waits for the buffer of ${name}, down to the mark the media channel has`, BOUND, async (t) => {
+  test(`a body longer than a frame waits for the buffer of ${name}, down to the mark the media channel has`, { ...BOUND }, async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
     const scene = await connect(t);
     const control = await controlOf(scene);
@@ -792,7 +776,7 @@ for (const [name, controlOf] of [
   });
 }
 
-test("a refusal with a problem body is an answer that is not ok, with its status, headers and body", BOUND, async (t) => {
+test("a refusal with a problem body is an answer that is not ok, with its status, headers and body", { ...BOUND }, async (t) => {
   const { proxy, control } = await connect(t);
   const request = proxy.fetch("/api/nowhere");
   const outcome = outcomeOf(request);
@@ -809,7 +793,7 @@ test("a refusal with a problem body is an answer that is not ok, with its status
   assert.deepEqual(await response.json(), problem);
 });
 
-test("an answer without a body ends with an empty last frame", BOUND, async (t) => {
+test("an answer without a body ends with an empty last frame", { ...BOUND }, async (t) => {
   const { proxy, control } = await connect(t);
   const request = held(proxy.fetch("/healthz"));
   await flush();
@@ -818,7 +802,7 @@ test("an answer without a body ends with an empty last frame", BOUND, async (t) 
   assert.deepEqual([response.ok, response.status, await response.text()], [true, 204, ""]);
 });
 
-test("an http.cancel after the status and some frames rejects with its reason, and what follows it is ignored", BOUND, async (t) => {
+test("an http.cancel after the status and some frames rejects with its reason, and what follows it is ignored", { ...BOUND }, async (t) => {
   const { proxy, media, warnings } = await connect(t);
   const refused = held(assert.rejects(proxy.fetch("/stream"), { name: "Error", message: "boom" }));
   const { id } = media.lastRequest;
@@ -832,7 +816,7 @@ test("an http.cancel after the status and some frames rejects with its reason, a
   assert.deepEqual(eventsOf(media.sent, "http.cancel"), [], "a cancelled request is not cancelled back");
 });
 
-test("an http.cancel without a reason, before any status, rejects with the page's own words", BOUND, async (t) => {
+test("an http.cancel without a reason, before any status, rejects with the page's own words", { ...BOUND }, async (t) => {
   const { proxy, control } = await connect(t);
   const refused = held(assert.rejects(proxy.fetch("/healthz"), { name: "Error", message: "Proxy cancelled the response." }));
   await flush();
@@ -840,7 +824,7 @@ test("an http.cancel without a reason, before any status, rejects with the page'
   await refused;
 });
 
-test("an http.response and an http.cancel for a request the page does not have are ignored without a line", BOUND, async (t) => {
+test("an http.response and an http.cancel for a request the page does not have are ignored without a line", { ...BOUND }, async (t) => {
   const scene = await connect(t);
   const waiting = await waitingRequests(scene);
   for (const { channel } of Object.values(waiting)) {
@@ -857,7 +841,7 @@ test("an http.response and an http.cancel for a request the page does not have a
 });
 
 for (const [on, bytes] of [["media", 200_000], ["control", 100_000]]) {
-  test(`an abort while the body is being sent on the ${on} channel sends one http.cancel and no further frame`, BOUND, async (t) => {
+  test(`an abort while the body is being sent on the ${on} channel sends one http.cancel and no further frame`, { ...BOUND }, async (t) => {
     const scene = await connect(t);
     const channel = scene[on];
     const abort = new AbortController();
@@ -886,7 +870,7 @@ for (const [name, status, endBy] of [
   ["an http.cancel of the proxy", null, (channel, id) => channel.receive(eventFrom(PROXY, "http.cancel", { reason: "boom" }, { causationid: id }))]
 ]) {
   for (const [on, bytes] of [["media", 200_000], ["control", 100_000]]) {
-    test(`${name} while the body is being sent on the ${on} channel ends the request, and nothing more of it is sent`, BOUND, async (t) => {
+    test(`${name} while the body is being sent on the ${on} channel ends the request, and nothing more of it is sent`, { ...BOUND }, async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout"] }); // so that only the buffer ends the wait
       const scene = await connect(t);
       const channel = scene[on];
@@ -908,7 +892,7 @@ for (const [name, status, endBy] of [
     });
   }
 
-  test(`an abort after ${name} sends nothing: the request has ended`, BOUND, async (t) => {
+  test(`an abort after ${name} sends nothing: the request has ended`, { ...BOUND }, async (t) => {
     const { proxy, control } = await connect(t);
     const abort = new AbortController();
     const outcome = outcomeOf(proxy.fetch("/healthz", { signal: abort.signal }));
@@ -921,7 +905,7 @@ for (const [name, status, endBy] of [
   });
 }
 
-test("a request the caller has aborted before it starts rejects with AbortError and is not sent", BOUND, async (t) => {
+test("a request the caller has aborted before it starts rejects with AbortError and is not sent", { ...BOUND }, async (t) => {
   const { proxy, media, control } = await connect(t);
   for (const path of ["/stream", "/healthz"]) {
     const outcome = outcomeOf(proxy.fetch(path, { signal: AbortSignal.abort() }));
@@ -931,7 +915,7 @@ test("a request the caller has aborted before it starts rejects with AbortError 
   assert.deepEqual([media.sent, control.sent], [[], []]);
 });
 
-test("a media request the proxy refuses is not retried by the player, as before", BOUND, async (t) => {
+test("a media request the proxy refuses is not retried by the player, as before", { ...BOUND }, async (t) => {
   const { proxy, media } = await connect(t);
   const Loader = createWebRtcHlsLoader(proxy);
   const failed = new Promise((resolve, reject) => {
@@ -945,7 +929,7 @@ test("a media request the proxy refuses is not retried by the player, as before"
   assert.deepEqual([details.canRetry, details.status], [false, 502]);
 });
 
-test("actual evidence identifies the real HTTP request sent over the data channel", BOUND, async t => {
+test("actual evidence identifies the real HTTP request sent over the data channel", { ...BOUND }, async t => {
   const { proxy, control } = await connect(t);
   const actual = [];
   const request = held(proxy.fetch("/api/sources", { actualTraceWire: id => actual.push(id) }));

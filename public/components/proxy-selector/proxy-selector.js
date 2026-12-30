@@ -15,6 +15,15 @@ import { WebRtcProxy } from "../../domain/webrtc-proxy.js";
 // their srflx / port-prediction path genuinely needs it.
 const SAME_NETWORK_PUBLIC_CONNECT_TIMEOUT_MS = 5000;
 
+/** The code of the error of a proxy that has no place for another connection (`transport/signalling-session.js`). */
+const PROXY_FULL = "PROXY_FULL";
+
+/**
+ * A proxy that is not to be chosen again, with its error; `code` when it was full.
+ *
+ * @typedef {{ id: string, error: string, code?: "PROXY_FULL" }} TriedProxy
+ */
+
 /**
  * A proxy as `POST /api/proxy-clients/choose` names it.
  *
@@ -135,9 +144,10 @@ export class ProxySelector {
    * proxy on the viewer's own network that cannot be reached by public
    * addresses is not a reason to try another proxy, it is the cue for the
    * local-network permission flow, so its error (with `error.lanProbeUrl`) is
-   * thrown as it was.
+   * thrown as it was. A proxy that is full was reached, so another is asked for
+   * on every network.
    *
-   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, tried?: { id: string, error: string }[], onUnreachable?: (proxy: { id: string, error: string }) => void, signal?: AbortSignal }} [options]
+   * @param {{ allowPrivateCandidates?: boolean, connectTimeoutMs?: number, onConnecting?: (proxyId: string) => void, infoHash?: string, torrent?: { bodyBytes: number, values: number } | null, onlyIds?: string[] | null, tried?: TriedProxy[], onUnreachable?: (proxy: TriedProxy) => void, signal?: AbortSignal }} [options]
    *   `allowPrivateCandidates: false` = public-only attempt: the proxy's
    *   local-address candidates are dropped, so the browser never asks for the
    *   local-network permission (same-LAN connects via router hairpin when
@@ -163,25 +173,28 @@ export class ProxySelector {
     openingResource,
     openingRetry
   } = {}) {
-    /** @type {Array<{ id: string, error: string }>} */
+    /** @type {TriedProxy[]} */
     const tried = [...triedBefore];
     for (;;) {
       const { chosen } = await this.#choose({ infoHash, torrent, onlyIds, tried, waitForConnection: true, signal, openingResource });
       if (!chosen) {
-        // Said to the viewer: no proxy is connected to the pool at all, or
-        // none of them could be reached from here — a fact about now and not
-        // about the film.
-        const error = viewerError("No video source is available right now. Try again later.");
+        // Said to the viewer: no proxy is connected to the pool at all, none of
+        // them could be reached from here, or one had no place for another
+        // connection — a fact about now and not about the film.
+        const error = tried.some((one) => one.code === PROXY_FULL)
+          ? viewerError("Every video source is busy right now. Try again.", { canRetry: true })
+          : viewerError("No video source is available right now. Try again later.");
         error.code = "NO_PROXY_AVAILABLE";
         throw error;
       }
       try {
         return await this.#connect(chosen, { allowPrivateCandidates, connectTimeoutMs, onConnecting, openingResource });
       } catch (error) {
-        if (chosen.sameNetwork) {
+        const isFull = error?.code === PROXY_FULL;
+        if (chosen.sameNetwork && !isFull) {
           throw error;
         }
-        tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error) });
+        tried.push({ id: chosen.id, error: error instanceof Error ? error.message : String(error), ...(isFull && { code: PROXY_FULL }) });
         onUnreachable?.(tried.at(-1));
         openingRetry?.();
         console.warn(`[proxy-selector] could not connect to ${chosen.id}; asking for another (${tried.at(-1).error})`);

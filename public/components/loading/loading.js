@@ -2670,7 +2670,10 @@ export class Loading extends StateDerivedView {
       if (this.#isAbortError(error)) return;
       const message = error instanceof Error ? error.message : String(error);
       console.error("[torrent-tv] playback failed:", message, error);
-      if (epoch === this.#playbackEpoch && error instanceof SeekRefusedError) this.#armRetryOfOpenFile();
+      if (epoch === this.#playbackEpoch) {
+        if (error instanceof SeekRefusedError) this.#armRetryOfOpenFile();
+        else if (error?.code === "NO_PROXY_AVAILABLE" && error.canRetry) this.#armRetryOfConnection();
+      }
       this.#failWith(epoch, error);
     });
   }
@@ -4558,6 +4561,11 @@ export class Loading extends StateDerivedView {
     return true;
   }
 
+  /** Arm Retry after a connection that had no place: for the file being opened or, before one is chosen, for the source. */
+  #armRetryOfConnection() {
+    if (!this.#armRetryOfOpenFile()) this.#resumeState = { restartSource: this.#sourceFlow };
+  }
+
   /**
    * @param {number} fileIndex
    * @returns {Promise<void>}
@@ -6161,7 +6169,7 @@ export class Loading extends StateDerivedView {
     proxy.onDeliveryStalled = () => this.#onDeliveryStalled(proxy);
     proxy.onDeliveryResumed = () => this.#onDeliveryResumed(proxy);
     // Stamp the forwarded log with the connection that is about to carry the
-    // session. The connection announces itself as soon as it has an id, which
+    // session. The connection announces itself as soon as its offer has an id, which
     // is what covers the connect phase; this is the correction, for the case
     // where the one that got there first is not the one being used.
     if (proxy.signalSessionId) {

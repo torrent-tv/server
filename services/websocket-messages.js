@@ -1,11 +1,11 @@
 /**
  * @file How a WebSocket of this server takes a message: the text is read, its
  * fields are checked against the table of its socket, and only then is it
- * handed on (`openspec/specs/websocket-messages`). The page's signalling
- * socket (`signal-hub.js`) and the handover between two instances
- * (`instance-role.js`) hold their own tables. The proxy tunnel
- * (`proxy-tunnel-server.js`) reads by the contract and has a table only for the
- * kinds the contract has no schema for.
+ * handed on (`openspec/specs/websocket-messages`). The handover between two
+ * instances (`instance-role.js`) holds its own tables. The page's signalling
+ * socket (`page-stores.js`) and the proxy tunnel (`proxy-tunnel-server.js`)
+ * read by the contract, and the tunnel has a table only for the kind the
+ * contract has no schema for.
  */
 
 /** How much of an unknown type a log line holds (`openspec/specs/websocket-messages`). */

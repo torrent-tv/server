@@ -46,7 +46,7 @@ Normative with torrent-tv/meta#475 ("How" 2, 4, 5, 6). Read before coding:
    - no valid proof within the timer: close 1008 `identity proof required`.
    - the socket closes first: clear the timer.
    Messages that arrive before the valid proof never reach `onMessage`, so no
-   signal is relayed and nothing is stored.
+   offer or answer is given on and nothing is stored.
 4. The challenge state is per connection (closure); nothing is stored, so a
    restarted server or the other server slot verifies the same way.
 

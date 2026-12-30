@@ -14,7 +14,8 @@ and subtitle searches. Video flows browser ↔ proxy and never through here.
 - `routes/<path>/<method>.js` — one folder per URL path, one file per method,
   exporting `handle<Name><Method>(req, reply, deps)`. Follow this pattern.
 - `services/` — proxy choice and tunnel, the stores shared with each proxy
-  (`proxy-stores.js`), signalling hub, reachability probe,
+  (`proxy-stores.js`), and with each connecting page (`page-stores.js`), the
+  hand-over between the two server instances (`instance-role.js`), reachability probe,
   metadata (`METADATA.md`), subtitles and the server cache (`SUBTITLES.md`).
 - `public/` — the browser app: plain ES modules, no bundler. `components/`
   never import each other; they talk through events named in

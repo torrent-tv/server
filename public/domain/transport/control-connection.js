@@ -1,5 +1,5 @@
 import { CONNECT_TIMEOUT_MS } from "../connect-deadline.js";
-import { SignallingSession } from "./signalling-session.js";
+import { PAGE_PARTS, SignallingSession } from "./signalling-session.js";
 import { silenceVerdict } from "./delivery-deadline.js";
 
 /** A control-only SCTP association with independently renewable signalling. */
@@ -16,8 +16,7 @@ export class ControlConnection {
 
   get channel() { return this.#current?.channel ?? null; }
   get peer() { return this.#current?.pc ?? null; }
-  get connectionId() { return this.#current?.id ?? null; }
-  get signalSessionId() { return this.#current?.signalling.sessionId ?? null; }
+  get signalSessionId() { return this.#current?.signalling.offerId ?? null; }
   /**
    * When the last attempt to build the association again started, by `performance.now()`; `-Infinity` while the first
    * one, which builds it, is the only one there was.
@@ -66,7 +65,7 @@ export class ControlConnection {
     let rejectReady;
     const ready = new Promise((yes, no) => { resolve = yes; rejectReady = no; });
     const current = {
-      id: crypto.randomUUID(), pc, channel, signalling: null, ready, resolve, reject: rejectReady,
+      pc, channel, signalling: null, ready, resolve, reject: rejectReady,
       opened: false, timer: null, deliveryTimer: null, arrivalAt: performance.now(), handled: 0, candidateRefusals: 0
     };
     const opening = this.#options.opening;
@@ -77,14 +76,13 @@ export class ControlConnection {
         demand: null, peer: openingPeer });
     }
     const reject = (error) => this.#reject(current, error);
-    // Signalling can disappear during a server release after the data channel
-    // is established. Keep that channel; its next replacement gets a new socket.
     current.signalling = new SignallingSession({
+      ...PAGE_PARTS,
+      role: "control",
       proxyId: this.#options.proxyId,
       opening, openingPeer, openingResource: this.#options.openingResource,
-      connectionId: current.id,
-      createPeer: sessionId => {
-        console.debug(`[ice-control] session=${sessionId} connectionId=${current.id}`);
+      createPeer: offerId => {
+        console.debug(`[ice-control] offer=${offerId}`);
         return pc;
       },
       acceptCandidate: candidate => this.#options.acceptCandidate(candidate),
@@ -92,10 +90,7 @@ export class ControlConnection {
         // Cap the diagnostic and omit the candidate's private address.
         if (++current.candidateRefusals <= 3) console.debug(`[ice-control] candidate refused (${error.name})`);
       },
-      onUnreadable: reject,
-      onFail: reject,
-      onSocketClosed: () => { if (!current.opened) reject(new Error("Control signalling closed before connection.")); },
-      onSocketError: () => { if (!current.opened) reject(new Error("Control signalling failed.")); }
+      onFail: reject
     });
     try {
       current.signalling.open();
@@ -112,6 +107,7 @@ export class ControlConnection {
       if (this.#current !== current) return;
       clearTimeout(current.timer);
       current.opened = true;
+      current.signalling.connected();
       // A silence is counted from the moment there was something to deliver on.
       current.arrivalAt = performance.now();
       this.#armDeliveryCheck(current);
@@ -130,7 +126,7 @@ export class ControlConnection {
     channel.addEventListener("close", () => reject(new Error("Control data channel closed.")));
     channel.addEventListener("error", () => reject(new Error("Control data channel failed.")));
     pc.addEventListener("connectionstatechange", () => {
-      console.debug(`[ice-control] ${current.id} state=${pc.connectionState}`);
+      console.debug(`[ice-control] ${current.signalling.offerId} state=${pc.connectionState}`);
       if (pc.connectionState === "failed" || pc.connectionState === "closed") reject(new Error("Control peer connection failed."));
     });
     pc.addEventListener("icecandidate", event => {
@@ -150,10 +146,7 @@ export class ControlConnection {
           current.openingGatherDone = true;
         }
       }
-      if (!event.candidate) return;
-      if (!current.signalling.sendCandidate(event.candidate) && !current.opened) {
-        reject(new Error("Control signalling is not open."));
-      }
+      current.signalling.addLocalCandidate(event.candidate);
     });
     return ready;
   }

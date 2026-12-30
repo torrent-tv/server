@@ -34,7 +34,7 @@ full the oldest entries are dropped first.
 ### Requirement: Log entries are correlatable across browser, server and proxy
 
 Every batch SHALL carry a per-page-load `clientId`, and entries SHALL be
-associated with the signalling `sessionId`s assigned to the page — the same
+associated with the ids of the page's WebRTC offers — the same
 identifiers the proxy logs as `[webrtc] Session <id>`. The first batch of a
 page load SHALL also carry the app version, user agent, viewport size and
 coarse connection type. Entry timestamps SHALL be monotonic within the page
@@ -43,15 +43,15 @@ load and mappable to absolute time.
 #### Scenario: Joining the three views of one session
 - **WHEN** a tester reports a bad session and the proxy log shows
   `[webrtc] Session abc12345`
-- **THEN** filtering the server's client-log output by that sessionId yields
+- **THEN** filtering the server's client-log output by that id yields
   the browser-side lines of the same session, and its clientId yields the
-  full page timeline including reconnects under other sessionIds
+  full page timeline including reconnects under other offer ids
 
 ### Requirement: The server ingests batches within strict bounds
 
 The server SHALL accept log batches on a dedicated route and emit one
 structured, prefixed line per entry to its standard output, preserving
-clientId, sessionId, timestamp, level and message. It SHALL enforce a body
+clientId, offer id, timestamp, level and message. It SHALL enforce a body
 size limit, a maximum number of entries per batch, a per-entry message
 length cap, and a per-IP rate limit; violating requests are rejected without
 side effects on the rest of the service.
