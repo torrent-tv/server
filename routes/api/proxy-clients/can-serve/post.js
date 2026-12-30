@@ -38,6 +38,7 @@
 
 import { isTorrentSize, refusesTorrent } from "../../../../services/proxy-choice.js";
 import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -48,15 +49,15 @@ import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
 export async function handleApiProxyClientsCanServePost(req, reply, { clientsStore, tunnelServer }) {
   const mediaInfo = req.body?.mediaInfo;
   if (!Number.isFinite(mediaInfo?.width) || !Number.isFinite(mediaInfo?.height)) {
-    return reply.code(400).send({ error: "mediaInfo is required, with a numeric width and height." });
+    return replyProblem(reply, 400, { detail: "mediaInfo is required, with a numeric width and height." });
   }
   const torrent = req.body?.torrent ?? null;
   if (torrent !== null && !isTorrentSize(torrent)) {
-    return reply.code(400).send({ error: "torrent must be { bodyBytes, values }, integers from 0." });
+    return replyProblem(reply, 400, { detail: "torrent must be { bodyBytes, values }, integers from 0." });
   }
   const current = req.body?.current ?? null;
   if (current !== null && (typeof current !== "string" || current.length > MAX_PROXY_ID_LENGTH)) {
-    return reply.code(400).send({ error: "current must be a proxy id." });
+    return replyProblem(reply, 400, { detail: "current must be a proxy id." });
   }
   // The one that refused. Asking it again would cost a round trip to be told
   // what we already know.
@@ -96,7 +97,7 @@ export async function handleApiProxyClientsCanServePost(req, reply, { clientsSto
 
   // Nobody has said anything of the file, and a moment later somebody might.
   if (clients.every((client) => !client.isAsked) && clients.some((client) => client.isFull)) {
-    return reply.code(503).send({ error: "Every proxy has too many open questions." });
+    return replyProblem(reply, 503, { detail: "Every proxy has too many open questions." });
   }
 
   return reply.send({

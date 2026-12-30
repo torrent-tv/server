@@ -9,9 +9,9 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
 import test from "node:test";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket } from "ws";
 import { eventFrom, isEvent, proxySource } from "./fixtures/contract-events.js";
-import { silentPeer, startServerProcess } from "./fixtures/server-process.js";
+import { silentPeer, startPeer, startServerProcess } from "./fixtures/server-process.js";
 
 const WIRE_BOUND = { timeout: 60_000 };
 
@@ -83,24 +83,6 @@ async function startServer(t, ready, peer) {
   };
 }
 
-/** A peer that serves the version `version` and answers nothing after its state. */
-async function startPeer(t, version) {
-  const peer = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  t.after(() => {
-    for (const client of peer.clients) client.terminate();
-    peer.close();
-  });
-  peer.on("connection", (socket) => {
-    socket.on("message", (data) => {
-      if (JSON.parse(String(data)).type === "hello") {
-        socket.send(JSON.stringify({ type: "state", state: "serving", slot: "a", version }));
-      }
-    });
-  });
-  await once(peer, "listening");
-  return `127.0.0.1:${peer.address().port}`;
-}
-
 const SERVES = /\] serving v/;
 const HANDOVER = "/internal/hand-over";
 const TUNNEL = "/ws/proxy-tunnel";
@@ -118,7 +100,7 @@ async function answers(targets, ask) {
 const each = (targets, answer) => Object.fromEntries(targets.map((target) => [target, answer]));
 
 for (const header of ["x-forwarded-for", "x-real-ip"]) {
-  test(`a handover request with ${header} is answered 404 however its path is written`, { ...WIRE_BOUND }, async (t) => {
+  test(`a handover request with ${header} is answered 404 however its path is written`, WIRE_BOUND, async (t) => {
     const server = await startServer(t, SERVES, await silentPeer(t));
     const targets = waysToWrite(HANDOVER);
     assert.deepEqual(
@@ -128,7 +110,7 @@ for (const header of ["x-forwarded-for", "x-real-ip"]) {
   });
 }
 
-test("an instance without a peer answers a handover request 404 however its path is written", { ...WIRE_BOUND }, async (t) => {
+test("an instance without a peer answers a handover request 404 however its path is written", WIRE_BOUND, async (t) => {
   const server = await startServer(t, SERVES);
   const targets = waysToWrite(HANDOVER);
   assert.deepEqual(await answers(targets, (target) => server.ask(target, hello)), each(targets, { status: 404, answer: null }));
@@ -147,7 +129,7 @@ test("a path the router does not accept for the handover does not reach it", { .
   }
 });
 
-test("an instance that stands by answers health 200 however its path is written, and no other path", { ...WIRE_BOUND }, async (t) => {
+test("an instance that stands by answers health 200 however its path is written, and no other path", WIRE_BOUND, async (t) => {
   const server = await startServer(t, /: standby\n/, await startPeer(t, "999.0.0"));
   const health = [...waysToWrite("/health"), ...waysToWrite("/healthz")];
   assert.deepEqual(await answers(health, server.get), each(health, 200));
@@ -155,7 +137,7 @@ test("an instance that stands by answers health 200 however its path is written,
   assert.deepEqual(await answers(others, server.get), each(others, 503));
 });
 
-test("an instance taking over accepts a proxy's tunnel however its path is written, and no page", { ...WIRE_BOUND }, async (t) => {
+test("an instance taking over accepts a proxy's tunnel however its path is written, and no page", WIRE_BOUND, async (t) => {
   const server = await startServer(t, /: take-over\n/, await startPeer(t, "0.0.1"));
   const targets = waysToWrite(TUNNEL);
   assert.deepEqual(
@@ -165,7 +147,7 @@ test("an instance taking over accepts a proxy's tunnel however its path is writt
   assert.equal(await server.get("/"), 503);
 });
 
-test("an instance handing over answers a proxy's tunnel 503 however its path is written, and takes pages", { ...WIRE_BOUND }, async (t) => {
+test("an instance handing over answers a proxy's tunnel 503 however its path is written, and takes pages", WIRE_BOUND, async (t) => {
   const server = await startServer(t, SERVES, await silentPeer(t));
   // No proxy has to move, so the instance says `serve` at once and hands over until it is told `serving`.
   assert.equal((await server.ask(HANDOVER, { type: "take-over", slot: "a" }, {}, { stay: true })).answer, "serve");

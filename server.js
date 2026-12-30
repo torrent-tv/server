@@ -31,6 +31,7 @@ import { handleHealthzGet } from "./routes/healthz/get.js";
 import { handleEnvGet } from "./routes/env/get.js";
 import { handleVendorHlsGet } from "./routes/vendor/hls/get.js";
 import { boundUnitReads } from "./utils/hls-js-file.js";
+import { replyError, replyNotFound, replyProblem } from "./utils/reply-problem.js";
 import { createMetadata } from "./services/metadata/create-metadata.js";
 import { DiskCache } from "./services/cache/DiskCache.js";
 import { MetadataCache } from "./services/metadata/MetadataCache.js";
@@ -68,8 +69,14 @@ const serverToken = process.env.PROXY_TOKEN ?? "";
 const publicHost = process.env.SERVER_PUBLIC_HOST ?? "";
 
 const app = Fastify({
-  bodyLimit: 10 * 1024 * 1024
+  bodyLimit: 10 * 1024 * 1024,
+  // An address that cannot be decoded reaches no route and not the error handler below.
+  frameworkErrors: replyError,
+  // While it closes, Fastify would answer every request itself, health too, in a form of its own; the hook below answers instead.
+  return503OnClosing: false
 });
+app.setErrorHandler(replyError);
+app.setNotFoundHandler(replyNotFound);
 const shutdownTimeoutMs = 10_000;
 const shutdownState = {
   isShuttingDown: false
@@ -192,7 +199,11 @@ app.addHook("onRequest", (req, reply, done) => {
       done();
       return;
     }
-    reply.code(404).send({ error: "Not found." });
+    replyNotFound(req, reply);
+    return;
+  }
+  if (shutdownState.isShuttingDown) {
+    replyProblem(reply, 503, { detail: "This server is shutting down." });
     return;
   }
   const accepted = route === "/ws/proxy-tunnel" ? role.acceptsTunnels() : role.acceptsPages();
@@ -200,10 +211,13 @@ app.addHook("onRequest", (req, reply, done) => {
     done();
     return;
   }
-  reply.code(503).send({ error: "This server instance is not serving.", instance: role.describe() });
+  replyProblem(reply, 503, { detail: "This server instance is not serving." });
 });
 
-app.get("/internal/hand-over", { websocket: true }, (socket) => role.acceptPeer(socket));
+// A route of a WebSocket. Asked without an upgrade it is no route, which the plugin would answer without a problem.
+const webSocketRoute = (url, wsHandler) => app.route({ method: "GET", url, wsHandler, handler: replyNotFound });
+
+webSocketRoute("/internal/hand-over", (socket) => role.acceptPeer(socket));
 
 await app.register(fastifyHelmet, {
   contentSecurityPolicy: {
@@ -222,16 +236,21 @@ await app.register(fastifyHelmet, {
     }
   }
 });
+// OPTIONS without both headers of a preflight is none (Fetch, "CORS-preflight request"): it goes on to the plugin's own route,
+// which answers it as an address without a route. The plugin's `strictPreflight` would answer it 400 as plain text.
 await app.register(fastifyCors, {
-  origin: true,
-  methods: ["GET", "POST", "OPTIONS"]
+  delegator: (req, done) => done(null, {
+    origin: true,
+    methods: ["GET", "POST", "OPTIONS"],
+    preflight: Boolean(req.headers.origin && req.headers["access-control-request-method"])
+  })
 });
 
-app.get("/ws/proxy-tunnel", { websocket: true }, (socket, req) =>
+webSocketRoute("/ws/proxy-tunnel", (socket, req) =>
   handleWsProxyTunnel(socket, req, { tunnelServer, clientsStore, serverToken, publicHost })
 );
 
-app.get("/ws/browser-signal", { websocket: true }, (socket, req) =>
+webSocketRoute("/ws/browser-signal", (socket, req) =>
   handleWsBrowserSignal(socket, req, { pageStores })
 );
 

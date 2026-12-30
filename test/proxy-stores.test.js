@@ -10,7 +10,6 @@ import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { once } from "node:events";
 import test from "node:test";
 import { MAX_MESSAGE_BYTES } from "@torrent-tv/contract/envelope.js";
-import Fastify from "fastify";
 import { WebSocket, WebSocketServer } from "ws";
 import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
@@ -19,6 +18,7 @@ import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { offerTo } from "./fixtures/connecting-page.js";
 import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 import { until } from "./fixtures/signalling-wire.js";
 import { TunnelProxy, stateOf, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
@@ -41,10 +41,9 @@ function setup(t) {
   const tunnelServer = createProxyTunnelServer();
   const clientsStore = createProxyClientsStore();
   const deps = { tunnelServer, clientsStore };
-  const app = Fastify();
+  const app = routeApp(t);
   app.get("/health", async (req, reply) => handleApiProxyClientsHealthGet(req, reply, deps));
   app.post("/choose", async (req, reply) => handleApiProxyClientsChoosePost(req, reply, deps));
-  t.after(() => app.close());
   return {
     tunnelServer,
     lines,

@@ -1,4 +1,5 @@
 import { statfs } from "node:fs/promises";
+import { replyProblem } from "../../utils/reply-problem.js";
 
 /**
  * Basic liveness check used by load balancers and orchestrators.
@@ -20,11 +21,7 @@ import { statfs } from "node:fs/promises";
  */
 export async function handleHealthGet(_req, reply, { shutdownState, version, role, diskDirectory = null, diskReserveBytes = 0 }) {
   if (shutdownState.isShuttingDown) {
-    return reply.code(503).send({
-      ok: false,
-      status: "shutting_down",
-      version
-    });
+    return replyProblem(reply, 503, { detail: "This server is shutting down.", ok: false, version });
   }
 
   return reply.send({

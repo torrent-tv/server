@@ -7,7 +7,6 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import Fastify from "fastify";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
@@ -15,6 +14,7 @@ import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { MAX_PROXY_ID_LENGTH } from "../utils/proxy-id.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
 
@@ -40,11 +40,10 @@ async function setup(t, ids = ["proxy-1", "proxy-2"], takes = {}) {
   const clientsStore = createProxyClientsStore();
   const tunnelServer = createProxyTunnelServer();
   const deps = { clientsStore, tunnelServer };
-  const app = Fastify();
+  const app = routeApp(t);
   app.get("/health", async (req, reply) => handleApiProxyClientsHealthGet(req, reply, deps));
   app.post("/choose", async (req, reply) => handleApiProxyClientsChoosePost(req, reply, deps));
   app.post("/can-serve", async (req, reply) => handleApiProxyClientsCanServePost(req, reply, deps));
-  t.after(() => app.close());
   const proxies = [];
   const { takesBodyBytes, takesValues, ...otherMetrics } = STATE.metrics;
   for (const id of ids) {
@@ -142,7 +141,7 @@ for (const [what, torrent] of [
   ["a text", "torrent"],
   ["false", false]
 ]) {
-  test(`a torrent stated as ${what} is answered 400`, { ...BOUND }, async (t) => {
+  test(`a torrent stated as ${what} is answered 400`, BOUND, async (t) => {
     const { app } = await setup(t);
     assert.equal(await statusOf(app, torrent), 400);
   });
@@ -205,7 +204,7 @@ for (const [what, more] of [["no torrent", {}], ["a null torrent", { torrent: nu
 }
 
 test("a can-serve question with a torrent that is not two whole numbers from 0 is answered 400",
-  { ...BOUND }, async (t) => {
+  BOUND, async (t) => {
     const { app } = await setup(t);
     const wrong = [
       { bodyBytes: -1, values: 1 }, { bodyBytes: 1.5, values: 1 }, { bodyBytes: 2 ** 53, values: 1 },
@@ -253,7 +252,7 @@ const canServeStatus = async (app, current) =>
   (await app.inject({ method: "POST", url: "/can-serve", payload: { mediaInfo: MEDIA_INFO, current } })).statusCode;
 
 test("a can-serve question whose proxy in hand is not an id is answered 400",
-  { ...BOUND }, async (t) => {
+  BOUND, async (t) => {
     const { app } = await setup(t);
     const codes = [];
     const wrong = [5, false, {}, ["proxy-1"], "x".repeat(MAX_PROXY_ID_LENGTH + 1)];

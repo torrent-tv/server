@@ -26,6 +26,7 @@
 import { chooseProxy, isTorrentSize } from "../../../../services/proxy-choice.js";
 import { contactOf, proxyCandidates, requesterPublicIp } from "../../../../services/proxy-candidates.js";
 import { MAX_PROXY_ID_LENGTH } from "../../../../utils/proxy-id.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 const INFO_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
 
@@ -60,7 +61,7 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
   const body = req.body ?? {};
   const infoHash = typeof body.infoHash === "string" ? body.infoHash.trim() : "";
   if (infoHash !== "" && !INFO_HASH.test(infoHash)) {
-    return reply.code(400).send({ error: "infoHash must be 40 or 64 hex digits." });
+    return replyProblem(reply, 400, { detail: "infoHash must be 40 or 64 hex digits." });
   }
   const tried = Array.isArray(body.tried) ? body.tried : [];
   const onlyIds = Array.isArray(body.onlyIds) ? body.onlyIds : null;
@@ -68,11 +69,11 @@ export async function handleApiProxyClientsChoosePost(req, reply, { clientsStore
       !tried.every((one) => typeof one?.id === "string" && one.id.length <= MAX_PROXY_ID_LENGTH && typeof (one.error ?? "") === "string") ||
       !(onlyIds ?? []).every((id) => typeof id === "string" && id.length <= MAX_PROXY_ID_LENGTH) ||
       (body.current != null && typeof body.current !== "string")) {
-    return reply.code(400).send({ error: `tried must be { id, error } and onlyIds ids, at most ${MAX_IDS} each.` });
+    return replyProblem(reply, 400, { detail: `tried must be { id, error } and onlyIds ids, at most ${MAX_IDS} each.` });
   }
   const torrent = body.torrent ?? null;
   if (torrent !== null && !isTorrentSize(torrent)) {
-    return reply.code(400).send({ error: "torrent must be { bodyBytes, values }, integers from 0." });
+    return replyProblem(reply, 400, { detail: "torrent must be { bodyBytes, values }, integers from 0." });
   }
   for (const { id, error } of tried) {
     // Which proxy a viewer could not use, and why: the only record here of a

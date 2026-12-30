@@ -10,7 +10,7 @@ import { startSignalling } from "./fixtures/signalling-wire.js";
 
 const BOUND = { timeout: 30_000 };
 
-test("the list of the proxies and their registration are answered 404, and the connected proxy stays in the health answer as it was", { ...BOUND }, async (t) => {
+test("the list of the proxies and their registration are answered 404, and the connected proxy stays in the health answer as it was", BOUND, async (t) => {
   const wire = await startSignalling(t);
   const site = `http://127.0.0.1:${wire.port}/api/proxy-clients`;
   const clients = async () => (await (await fetch(`${site}/health`)).json()).clients;

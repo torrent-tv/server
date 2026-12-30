@@ -6,12 +6,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import Fastify from "fastify";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { offerTo } from "./fixtures/connecting-page.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 import { TunnelProxy, tunnelSocket } from "./fixtures/tunnel-proxy.js";
 import { settled } from "./fixtures/turns.js";
 
@@ -32,9 +32,8 @@ function setup(t) {
   for (const level of ["debug", "log", "info", "warn", "error"]) t.mock.method(console, level, (...args) => { lines.push(args.join(" ")); });
   const tunnelServer = createProxyTunnelServer();
   const deps = { tunnelServer, clientsStore: createProxyClientsStore() };
-  const app = Fastify();
+  const app = routeApp(t);
   app.post("/can-serve", async (req, reply) => handleApiProxyClientsCanServePost(req, reply, deps));
-  t.after(() => app.close());
   return {
     tunnelServer,
     storeLines: () => lines.filter((line) => line.startsWith("[sync] stores ")),
@@ -194,7 +193,7 @@ test("a verdict on a question of another proxy ends nothing", { ...BOUND }, asyn
   assert.deepEqual(question.reply, { status: 200, asked: 2, clients: [{ id: "proxy-1" }] });
 });
 
-test("a proxy with 32 open questions is asked no other, with one line, and the page gets 503 when it is the only one", { ...BOUND }, async (t) => {
+test("a proxy with 32 open questions is asked no other, with one line, and the page gets 503 when it is the only one", BOUND, async (t) => {
   const { connect, asks, linesOf } = setup(t);
   const proxy = new TunnelProxy({ id: "proxy-with-a-long-id" });
   await connect(proxy);
@@ -218,7 +217,7 @@ test("a proxy with 32 open questions is asked no other, with one line, and the p
   assert.deepEqual(next.reply, served(proxy.id));
 });
 
-test("a proxy at its bound counts as one that did not answer while another can be asked, and two at theirs give 503", { ...BOUND }, async (t) => {
+test("a proxy at its bound counts as one that did not answer while another can be asked, and two at theirs give 503", BOUND, async (t) => {
   const { connect, asks } = setup(t);
   const full = new TunnelProxy({ id: "proxy-full" });
   await connect(full);
@@ -253,7 +252,7 @@ test("a question above 4 000 bytes is not asked, and the proxy counts as one tha
   assert.deepEqual((await asks()).reply, served("proxy-1"), "the next question is asked");
 });
 
-test("a description without a width and a height that are numbers is answered 400, and nobody is asked", { ...BOUND }, async (t) => {
+test("a description without a width and a height that are numbers is answered 400, and nobody is asked", BOUND, async (t) => {
   const { connect, asks } = setup(t);
   const proxy = new TunnelProxy({ verdict: CAN });
   await connect(proxy);

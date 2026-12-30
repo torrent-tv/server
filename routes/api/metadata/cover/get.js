@@ -9,6 +9,7 @@
  */
 
 import { MetadataUnavailableError } from "../../../../services/metadata/RequestGate.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -19,11 +20,11 @@ import { MetadataUnavailableError } from "../../../../services/metadata/RequestG
 export async function handleApiMetadataCoverGet(req, reply, { covers }) {
   try {
     const answer = await covers.fetch(String(req.params?.source ?? ""), String(req.params?.id ?? ""));
-    if (!answer) return reply.code(404).send({ error: "No such cover." });
+    if (!answer) return replyProblem(reply, 404, { detail: "No such cover." });
     return reply.code(answer.status).headers(answer.headers).send(answer.body);
   } catch (error) {
     if (error instanceof MetadataUnavailableError) {
-      return reply.code(502).header("cache-control", "no-store").send({ error: error.reason });
+      return replyProblem(reply.header("cache-control", "no-store"), 502, { detail: error.reason });
     }
     throw error;
   }

@@ -10,6 +10,8 @@
  * from the proxy list and from the signalling socket.
  */
 
+import { replyProblem } from "../../../../utils/reply-problem.js";
+
 /** Longest id accepted, as in the choice route. */
 const MAX_ID_LENGTH = 200;
 
@@ -22,7 +24,7 @@ const MAX_ID_LENGTH = 200;
 export async function handleApiProxyClientsSeenPost(req, reply, { tunnelServer }) {
   const id = req.body?.id;
   if (typeof id !== "string" || id.length === 0 || id.length > MAX_ID_LENGTH) {
-    return reply.code(400).send({ error: `id must be a string of 1 to ${MAX_ID_LENGTH} characters.` });
+    return replyProblem(reply, 400, { detail: `id must be a string of 1 to ${MAX_ID_LENGTH} characters.` });
   }
   return reply.send({ seen: tunnelServer.isConnected(id) });
 }

@@ -11,6 +11,7 @@
 
 import { MetadataUnavailableError } from "../../../../services/metadata/RequestGate.js";
 import { IMAGE_FILE, IMAGE_SIZES } from "../../../../services/metadata/ImageFetcher.js";
+import { replyProblem } from "../../../../utils/reply-problem.js";
 
 /**
  * @param {import("fastify").FastifyRequest} req
@@ -22,7 +23,7 @@ export async function handleApiMetadataImageGet(req, reply, { images }) {
   const size = String(req.params?.size ?? "");
   const file = String(req.params?.file ?? "");
   if (!IMAGE_SIZES.has(size) || !IMAGE_FILE.test(file)) {
-    return reply.code(404).send({ error: "No such image." });
+    return replyProblem(reply, 404, { detail: "No such image." });
   }
   try {
     const answer = await images.fetch(size, file, {
@@ -34,7 +35,7 @@ export async function handleApiMetadataImageGet(req, reply, { images }) {
   } catch (error) {
     if (error instanceof MetadataUnavailableError) {
       // Not cacheable: the next request should try again.
-      return reply.code(502).header("cache-control", "no-store").send({ error: error.reason });
+      return replyProblem(reply.header("cache-control", "no-store"), 502, { detail: error.reason });
     }
     throw error;
   }

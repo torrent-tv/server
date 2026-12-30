@@ -10,13 +10,13 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import test, { mock } from "node:test";
-import Fastify from "fastify";
 import { handleApiProxyClientsChoosePost } from "../routes/api/proxy-clients/choose/post.js";
 import { handleApiProxyClientsHealthGet } from "../routes/api/proxy-clients/health/get.js";
 import { handleWsProxyTunnel } from "../routes/ws/proxy-tunnel/get.js";
 import { createProxyTunnelServer } from "../services/proxy-tunnel-server.js";
 import { createProxyClientsStore } from "../store/proxy-clients-store.js";
 import { eventFrom, eventsOf, proxySource } from "./fixtures/contract-events.js";
+import { routeApp } from "./fixtures/problem-answers.js";
 import { TunnelProxy } from "./fixtures/tunnel-proxy.js";
 import { later, settled } from "./fixtures/turns.js";
 
@@ -178,8 +178,7 @@ test("a k1 proxy that sends no name is stored only after its proof, then listed"
 
 test("a k1 proxy that sends no name can be chosen after its proof and not before", BOUND, async (t) => {
   const { clientsStore, tunnelServer, connect } = setup(t);
-  const app = Fastify();
-  t.after(() => app.close());
+  const app = routeApp(t);
   app.post("/choose", async (req, reply) => handleApiProxyClientsChoosePost(req, reply, { clientsStore, tunnelServer }));
   const chosen = async () => (await app.inject({ method: "POST", url: "/choose", payload: {} })).json().chosen;
   const identity = makeIdentity();
