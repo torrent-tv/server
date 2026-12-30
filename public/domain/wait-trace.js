@@ -5,6 +5,8 @@ export class WaitTrace {
   #actual;
   #actualNow;
 
+  get delivery() { return this.enabled ? this.actual.delivery : null; }
+
   get opening() { return this.enabled ? this.actual.opening : null; }
 
   get actual() {
@@ -205,6 +207,12 @@ if (waitTrace.enabled && typeof PerformanceObserver === "function") {
   try {
     const observer = new PerformanceObserver(list => {
       for (const entry of list.getEntries()) {
+        const endedAt = entry.startTime + entry.duration;
+        if (Number.isFinite(entry.startTime) && entry.startTime >= 0 && Number.isFinite(endedAt) &&
+            endedAt >= entry.startTime && endedAt <= waitTrace.now()) {
+          waitTrace.delivery?.op("R6", "long-task")?.edge("end",
+            { startedAt: entry.startTime, endedAt, outcome: "success" });
+        }
         waitTrace.event("R6.long-task", { process: "R6", phase: "event", startedAt: entry.startTime,
           durationMs: entry.duration, taskName: entry.name });
       }

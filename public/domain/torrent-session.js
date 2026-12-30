@@ -10,6 +10,7 @@ import { NoCapacityError, OutputUnavailableError } from "./proxy-outcome.js";
 import { pictureSizeOf } from "./visible-picture.js";
 import { FrameForecastEvidence } from "./frame-forecast-evidence.js";
 import { VIEWER_ID } from "./viewer-id.js";
+import { deliveryObservationForResponse, reference } from "./delivery-trace.js";
 import { waitTrace } from "./wait-trace.js";
 
 /** The longest the page waits, in ms, before it asks again for what the proxy is still making. A chosen number. */
@@ -550,6 +551,10 @@ export class TorrentSession {
     // A control can choose a new position while the start is in flight, so the
     // place is read after it. The proxy has that seek from the store.
     const startPosition = options.getStartPositionSeconds?.() ?? options.startPositionSeconds ?? 0;
+    if (Number.isFinite(startPosition) && startPosition >= 0) {
+      const position = waitTrace.delivery?.op("B4.alloc", "position");
+      if (position?.edge("end", { value: startPosition, outcome: "success" })) position.cut("allocation-ready");
+    }
     this.onLog(`Streaming via HLS audio transcode from proxy: ${new URL(transport.baseUrl).origin}`);
     console.debug("[torrent-tv] HLS transcode playback", {
       fileIndex,
@@ -824,11 +829,24 @@ export class TorrentSession {
     // carries the track and its mode itself.
     this.writeSoundtrack(audioTrackIndex, transcodeAudio);
     let attempt = 0;
-    let response = null;
+    let response = null, allocation, retry;
     while (true) {
       this.abortController.signal.throwIfAborted();
       await this.#viewing?.whenAnswered(this.abortController.signal);
+      const recorder = waitTrace.delivery;
+      const captured = recorder?.capture();
+      const adopted = this.#viewing && recorder?.op("B4.alloc", "allocation-seek", captured);
+      const seek = adopted?.edge("end", { outcome: "success", reason: "seek-answer" });
+      const deliveryRequest = captured ? { captured,
+        describe: { row: "B1", kind: "allocation", traffic: "control", ...(seek ? { predecessor: reference(seek) } : {}) },
+        observe: value => { allocation = value; },
+        dispatch: value => {
+          if (retry) recorder.op("SessionRetry", "retry-dispatch", captured)?.edge("dispatch",
+            { predecessor: reference(retry), request: value.request });
+        }
+      } : undefined;
       response = await transport.fetch("/api/transcode-sessions", {
+        deliveryRequest,
         method: "POST",
         timeoutMs: 0,
         headers: {
@@ -868,6 +886,7 @@ export class TorrentSession {
         })
       });
 
+      allocation?.edge("receive");
       if (response.ok) {
         break;
       }
@@ -898,6 +917,7 @@ export class TorrentSession {
         // JSON has still answered.
       }
       if (unavailable) {
+        allocation?.edge("end", { outcome: "refused", reason: "terminal-response" });
         throw unavailable;
       }
 
@@ -905,21 +925,36 @@ export class TorrentSession {
         response.status === 500 && /HLS playlist is still warming up/i.test(details);
       if (isWarmupError && !terminal) {
         attempt += 1;
-        await delay(nextAskMs(null, attempt), this.abortController.signal);
+        const refused = allocation?.edge("end", { outcome: "refused", reason: "retryable-response" });
+        retry = await delay(nextAskMs(null, attempt), this.abortController.signal,
+          retryTimer("SessionRetry", "retryable-response", refused));
         continue;
       }
 
+      allocation?.edge("end", { outcome: "refused", reason: "terminal-response" });
       const suffix = details ? `: ${details}` : "";
       const refusal = new Error(`Transcode session request failed (${response.status})${suffix}`);
       refusal.canRetry = !terminal && response.status === 503;
       throw refusal;
     }
 
-    const payload = await response.json();
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      allocation?.edge("end", { outcome: "failed", reason: "malformed" });
+      throw error;
+    }
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
     const playlistPath = typeof payload?.playlistPath === "string" ? payload.playlistPath.trim() : "";
     if (!playlistPath) {
+      allocation?.edge("end", { outcome: "failed", reason: "malformed" });
       throw new Error("Proxy did not return transcode playlist path.");
+    }
+    if (allocation?.edge("end", { outcome: "success" })) {
+      // The answer is usable for setup, even if the actual playlist or a
+      // newly chosen position is still pending.
+      allocation.cut("allocation-ready", { request: allocation.request });
     }
     // A master playlist when this session has quality variants to offer. Given
     // one, the player changes quality by fetching another variant and appending
@@ -1256,7 +1291,7 @@ function nextAskMs(retryAfter, attempt) {
  *   `code` is `TRANSPORT_LOST`. A later seek does not end the wait: the list is the same for every place of the film.
  */
 export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
-  let attempt = 0;
+  let attempt = 0, retry;
   let lastProgressPollMs = 0;
   const progressUrl =
     typeof telemetry.progressUrl === "string" ? telemetry.progressUrl.trim() : "";
@@ -1284,12 +1319,27 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
       lastProgressPollMs = now;
     }
 
+    let poll;
     try {
-      const response = await fetchFn(playlistUrl, { cache: "no-store", signal: signal ?? undefined });
+      const recorder = waitTrace.delivery;
+      const captured = recorder?.capture();
+      const deliveryRequest = captured ? { captured,
+        describe: { row: "B3", kind: "playlist-poll", traffic: "playlist" },
+        observe: value => { poll = value; },
+        dispatch: value => {
+          if (retry) recorder.op("PlaylistRetry", "retry-dispatch", captured)?.edge("dispatch",
+            { predecessor: reference(retry), request: value.request });
+        }
+      } : undefined;
+      const response = await fetchFn(playlistUrl, { cache: "no-store", signal: signal ?? undefined,
+        ...(deliveryRequest ? { deliveryRequest } : {}) });
+      poll?.edge("receive");
+      const again = (ms, reason) => delay(ms, signal, retryTimer("PlaylistRetry", reason,
+        poll?.edge("end", { outcome: "refused", reason })));
       if (response.status === 202) {
         const backoffMs = nextAskMs(response.headers.get("Retry-After"), attempt);
         attempt += 1;
-        await delay(backoffMs, signal);
+        retry = await again(backoffMs, "producer-pending");
         continue;
       }
       if (response.ok) {
@@ -1298,6 +1348,7 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
         // entire transcode is complete. Start playback as soon as the first
         // segment is present (#EXTINF:), which means buffering can begin immediately.
         if (body.includes("#EXTM3U") && (body.includes("#EXTINF:") || body.includes("#EXT-X-ENDLIST"))) {
+          poll?.edge("end", { outcome: "success" }, "playlist-valid");
           return;
         }
         // A master playlist has neither of those and never will: it lists
@@ -1307,11 +1358,12 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
         // re-encodes video. Say so rather than wait: whoever passed it here
         // meant the media playlist.
         if (body.includes("#EXT-X-STREAM-INF")) {
+          poll?.edge("end", { outcome: "success" }, "master-only");
           console.warn("[torrent-tv] waited on a master playlist; it lists variants, not segments");
           return;
         }
         attempt += 1;
-        await delay(nextAskMs(null, attempt), signal);
+        retry = await again(nextAskMs(null, attempt), "incomplete-playlist");
         continue;
       } else if (response.status >= 400) {
         let details = "";
@@ -1327,9 +1379,10 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
         }
         if (retryable) {
           attempt += 1;
-          await delay(nextAskMs(response.headers.get("Retry-After"), attempt), signal);
+          retry = await again(nextAskMs(response.headers.get("Retry-After"), attempt), "retryable-response");
           continue;
         }
+        poll?.edge("end", { outcome: "refused", reason: "terminal-response" });
         const suffix = details ? `: ${details}` : "";
         // The wait ENDS here, so the line says that rather than "still
         // waiting": a 500 on this route means the session is in its failed
@@ -1357,7 +1410,8 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
       // Playlist can be temporarily unavailable while ffmpeg is warming up.
     }
     attempt += 1;
-    await delay(nextAskMs(null, attempt), signal);
+    retry = await delay(nextAskMs(null, attempt), signal, retryTimer("PlaylistRetry", "unobserved",
+      poll?.edge("end", { outcome: "failed", reason: "unobserved" })));
   }
 }
 
@@ -1376,12 +1430,15 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
  */
 async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, presentSeekId = () => null,
   onRefused = null, frameEvidence = null, frameRequest = null, isLeftBehind = null, onEnded = null) {
+  let observation;
   try {
     const askedUnder = presentSeekId();
     const requestStartedAt = performance.now();
     const requestStartedAtBrowser = performance.timeOrigin + requestStartedAt;
     const response = await fetchFn(progressUrl, { cache: "no-store", signal: signal ?? undefined });
+    observation = waitTrace.enabled ? deliveryObservationForResponse(response) : null;
     if (response.status === 409) {
+      observation?.edge("end", { outcome: "refused", reason: "refused" });
       // This proxy cannot take the wait the page is in: the same answer the
       // opening raises, so the page can move the viewer. Any other 409 is
       // dropped, and said when the seek of the request is still the present one.
@@ -1396,6 +1453,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       return null;
     }
     if (!response.ok) {
+      observation?.edge("end", { outcome: "failed", reason: "terminal-response" });
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, `the proxy answered ${response.status}`);
       if (response.status === 404) onEnded?.("no-session");
@@ -1409,13 +1467,17 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       { current: seekId === askedUnder && (seekId === null || payload?.seekId === seekId) &&
         (!frameRequest || frameEvidence.current(frameRequest)) });
     if (!payload || typeof payload !== "object") {
+      observation?.edge("end", { outcome: "failed", reason: "malformed" });
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, "the answer was not an object");
       return null;
     }
     onEnded?.("done");
     // An answer names the seek it was made for. One to an earlier seek says nothing of the place the viewer is at now.
-    if (seekId !== null && payload.seekId !== seekId) return null;
+    if (seekId !== null && payload.seekId !== seekId) {
+      observation?.edge("discard", { outcome: "superseded", reason: "stale" });
+      return null;
+    }
     progressComplainedAbout.delete(progressUrl);
     const timing = payload.snapshotTransport;
     const ageRange = hasCaptureClock(timing?.clockEpoch, timing?.snapshotClockEpoch)
@@ -1426,7 +1488,10 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       requestClockEpoch: timing?.clockEpoch, snapshotClockEpoch: timing?.snapshotClockEpoch }) : null;
     if (ageRange) payload.snapshotAgeRangeMs = ageRange;
     else delete payload.snapshotAgeRangeMs;
-    if (frameRequest && !frameEvidence.current(frameRequest)) return null;
+    if (frameRequest && !frameEvidence.current(frameRequest)) {
+      observation?.edge("discard", { outcome: "superseded", reason: "stale" });
+      return null;
+    }
     const frame = frameRequest ? frameEvidence.receive(frameRequest, payload.frameForecast, ageRange,
       ageRange ? { clockEpoch: timing.clockEpoch, completedAt: timing.snapshotAtProxyMs,
         delayStatedAt: timing.delayStatedAtProxyMs } : null) : null;
@@ -1480,6 +1545,8 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
         buffer: browserAge(captures.buffer)
       };
     }
+    if (seekId === askedUnder) observation?.edge("end", { outcome: "success" }, "progress-adopted");
+    else observation?.edge("discard", { outcome: "superseded", reason: "seek-changed" });
     return payload;
   } catch (error) {
     if (isAbortError(error) || error instanceof NoCapacityError) {
@@ -1549,13 +1616,26 @@ function describeProgressUrl(progressUrl) {
   return match ? `session ${match[1].slice(0, 8)}` : progressUrl.slice(0, 80);
 }
 
-function delay(ms, signal) {
+function retryTimer(row, reason, cause) {
+  const recorder = waitTrace.delivery;
+  const op = recorder?.op(row, "retry-timer");
+  if (!op) return null;
+  return {
+    arm: ms => op.edge("queue", { reason, dueAt: recorder.now() + ms, ...(cause ? { predecessor: reference(cause) } : {}) }),
+    wake: () => op.edge("release", { reason: "retry-timer" }),
+    cancel: () => op.edge("discard", { outcome: "cancelled", reason: "aborted" })
+  };
+}
+
+function delay(ms, signal, observation = null) {
   return new Promise((resolve, reject) => {
     const cleanup = () => signal?.removeEventListener("abort", cancelled);
-    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    observation?.arm(ms);
+    const timer = setTimeout(() => { cleanup(); resolve(observation?.wake()); }, ms);
     const cancelled = () => {
       clearTimeout(timer);
       cleanup();
+      observation?.cancel();
       reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
     };
     signal?.addEventListener("abort", cancelled, { once: true });

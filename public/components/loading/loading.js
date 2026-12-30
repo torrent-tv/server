@@ -1,6 +1,7 @@
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame } from "../../domain/first-advancing-frame.js";
 import { waitForMediaReady } from "../../domain/media-ready.js";
+import { deliveryId, sameDeliveryScope } from "../../domain/delivery-trace.js";
 import { waitTrace } from "../../domain/wait-trace.js";
 import { createHlsPlayer } from "../../domain/hls-player.js";
 import { SeekPosition } from "../../domain/seek-position.js";
@@ -517,6 +518,8 @@ export class Loading extends StateDerivedView {
    * queueing behind it.
    */
   #audioPickSeq = 0;
+  #deliveryQualityChoice = null;
+  #deliveryAudioChoice = null;
   #audioPreparation = null;
   /**
    * Which pick the picture is being held for, or null when it is not held. A
@@ -4863,13 +4866,17 @@ export class Loading extends StateDerivedView {
     this.#audioRequired = prepared.audioTracksPending === true || this.#audioTracks.length > 0 ||
       (typeof prepared.audioCodec === "string" && prepared.audioCodec.length > 0);
     this.#refreshFrameEndpoint();
+    const inventory = waitTrace.delivery?.op("AudioList", "inventory");
+    const audioState = this.#audioInventoryPending || this.#audioRequired || !Array.isArray(prepared.audioTracks) ? "unknown" : "absent";
+    inventory?.edge(this.#audioInventoryPending ? "block" : "end", { audioState, trackCount: this.#audioTracks.length,
+      ...(audioState === "unknown" ? { reason: "audio-unknown" } : { outcome: "success" }) });
     const audioMetadataRefreshSeq = ++this.#audioMetadataRefreshSeq;
     if (prepared.audioTracksPending) {
       void this.#refreshAudioTrackMetadata({
         fileIndex,
         sourceKey: prepared.sourceKey,
         transport,
-        sequence: audioMetadataRefreshSeq
+        sequence: audioMetadataRefreshSeq, inventory
       });
     }
     this.#subtitlePlayback.setPlan({
@@ -6542,6 +6549,24 @@ export class Loading extends StateDerivedView {
    * @param {{ urgent?: boolean }} [options]
    * @returns {Promise<void>}
    */
+  #deliveryChoice(row, kind, signal, fields = {}) {
+    const trace = waitTrace.delivery;
+    if (!trace) return null;
+    const operation = trace.op(row, kind, undefined, { change: deliveryId(), ...fields });
+    if (!operation) return null;
+    operation.edge("begin", { startedAt: trace.now() });
+    let settled = false;
+    const finish = (outcome, reason, extra = {}) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", superseded);
+      operation.edge(outcome === "superseded" ? "discard" : "end", { outcome, ...(reason ? { reason } : {}), ...extra });
+    };
+    const superseded = () => finish("superseded", "replaced");
+    signal.addEventListener("abort", superseded, { once: true });
+    return { operation, finish };
+  }
+
   async #switchQualityLevel(level, height, { urgent = false } = {}) {
     // Which pick this is. Warming waits on the proxy, so two picks in quick
     // succession are two waits that finish in whatever order the rungs happen
@@ -6553,6 +6578,9 @@ export class Loading extends StateDerivedView {
     this.#qualityPreparation?.abort();
     const preparation = new AbortController();
     this.#qualityPreparation = preparation;
+    this.#deliveryQualityChoice?.observation.finish("superseded", "replaced");
+    this.#deliveryQualityChoice = null;
+    const observation = this.#deliveryChoice("Quality", "picture-quality", preparation.signal, { level: level.index });
     try {
     // Prepare at the PLAYHEAD, and let the run cover everything after it.
     //
@@ -6589,6 +6617,7 @@ export class Loading extends StateDerivedView {
     // playing; nobody is waiting on a move they did not ask for, so it is said
     // in the log only.
     if (unavailable) {
+      observation?.finish("refused", "terminal-response");
       this.#logEvt(
         `quality: ${height}p is not available for this link — ${unavailable.reason} ` +
         `${JSON.stringify(unavailable.figures)}`
@@ -6603,6 +6632,7 @@ export class Loading extends StateDerivedView {
     // itself. The viewer keeps what they were watching; the proxy asks again
     // if it still wants the move.
     if (!ready) {
+      observation?.finish("refused", "producer-pending");
       this.#logEvt(`quality: ${height}p is not ready; staying on the current one rather than emptying the buffer`);
       return;
     }
@@ -6612,11 +6642,22 @@ export class Loading extends StateDerivedView {
     }
     this.#logEvt(`quality: ${height}p is ready, switching${urgent ? " at once — the buffer would run dry first" : ""}`);
     this.#actualQualityPending = { stoppedAt: null };
+    if (observation) {
+      this.#deliveryQualityChoice = { observation, height, level: level.index, pick };
+      // A successful loading choice does not mean its picture is advancing.
+      observation.operation.edge("dispatch", { reason: "unobserved" });
+    }
     if (!this.#hlsPlayer.switchLevel(level.index)) {
+      if (this.#deliveryQualityChoice?.observation === observation) this.#deliveryQualityChoice = null;
       this.#actualQualityPending = null;
+      observation?.finish("refused", "refused");
       this.#logEvt(`quality: the player refused the switch to ${height}p`);
     }
     } finally {
+      if (this.#deliveryQualityChoice?.observation !== observation) {
+        observation?.finish(preparation.signal.aborted ? "superseded" : "no-change",
+          preparation.signal.aborted ? "replaced" : "unobserved");
+      }
       if (this.#qualityPreparation === preparation) this.#qualityPreparation = null;
     }
   }
@@ -6736,6 +6777,9 @@ export class Loading extends StateDerivedView {
     const preparation = new AbortController();
     const epoch = this.#playbackEpoch;
     this.#audioPreparation = preparation;
+    this.#deliveryAudioChoice?.observation.finish("superseded", "replaced");
+    this.#deliveryAudioChoice = null;
+    const observation = this.#deliveryChoice("AudioChange", "soundtrack", preparation.signal);
     // Every way out of this handler releases the hold, including the ones that
     // return before it was ever taken and the ones that throw. A hold nothing
     // releases is a picture the viewer cannot restart, so it is released in one
@@ -6807,6 +6851,10 @@ export class Loading extends StateDerivedView {
         this.#frameAudioSwitchPending = true;
         this.#renewFrameAttempt();
       }
+      if (observation && prepared && this.#hlsPlayer.audioTracks().length > 1) {
+        this.#deliveryAudioChoice = { observation, trackIndex, pick };
+        observation.operation.edge("dispatch", { audioState: "separate" });
+      }
       if (prepared && this.#hlsPlayer.audioTracks().length > 1 && this.#hlsPlayer.switchAudioTrack(trackIndex)) {
         // What the PLAYER settled on, not what was asked for. Assigning a track
         // is a request: hls.js applies it asynchronously and can decline it or
@@ -6838,6 +6886,8 @@ export class Loading extends StateDerivedView {
       // of its own and shows the waiting view. The hold belongs to a picture
       // that is going away, so it is released before the rebuild is asked for:
       // afterwards the machine is in OPENING, where releasing it means nothing.
+      if (this.#deliveryAudioChoice?.observation === observation) this.#deliveryAudioChoice = null;
+      observation?.finish("no-change", "restart");
       this.#releaseAudioHold(pick);
       const fileIndex = this.#activeFileIndex;
       const position =
@@ -6866,6 +6916,10 @@ export class Loading extends StateDerivedView {
         this.#failWith(epoch, error);
       }
     } finally {
+      if (this.#deliveryAudioChoice?.observation !== observation) {
+        observation?.finish(preparation.signal.aborted ? "superseded" : "no-change",
+          preparation.signal.aborted ? "replaced" : "not-reached");
+      }
       if (this.#audioPreparation === preparation) this.#audioPreparation = null;
       this.#releaseAudioHold(pick);
     }
@@ -7946,8 +8000,17 @@ export class Loading extends StateDerivedView {
               this.#frameAudioSwitchPending = true;
               if (!this.#frameAttemptSuspended) this.#renewFrameAttempt();
             },
-            onAudioSwitched: (track) => {
+            onAudioSwitched: (track, selected) => {
               if (track !== this.#hlsPlayer.currentAudioTrack()) return;
+              const choice = this.#deliveryAudioChoice;
+              if (choice && choice.pick === this.#audioPickSeq && choice.trackIndex === track) {
+                if (selected) {
+                  choice.observation.finish("success", null, selected);
+                  this.#deliveryAudioChoice = null;
+                } else {
+                  choice.observation.operation.edge("observe", { reason: "missing-identity" });
+                }
+              }
               this.#frameAudioSwitchPending = false;
               if (!this.#frameAttemptSuspended) this.#renewFrameAttempt();
             },
@@ -8529,8 +8592,8 @@ export class Loading extends StateDerivedView {
   /**
    * @param {{ requireDecodedFrame?: boolean, signal?: AbortSignal }} [options]
    *   When `requireDecodedFrame` is false, readiness is satisfied once metadata
-   *   and non-zero dimensions are known, without waiting for a *presented*
-   *   video frame. This is required for the HLS/transcode path on iOS: the
+   *   is known, without waiting for dimensions or a *presented* video frame.
+   *   This is required for the HLS/transcode path on iOS: the
    *   player view is still occluded by the modal loading dialog at this point,
    *   and iOS never presents a frame for an off-screen video, so waiting for
    *   `requestVideoFrameCallback` would deadlock (player won't show until a
@@ -8544,10 +8607,26 @@ export class Loading extends StateDerivedView {
     if (!(videoElement instanceof HTMLVideoElement)) {
       throw new Error(Loading.MESSAGES.playerNotReady);
     }
+    const tracePlayer = options?.requireDecodedFrame === false ? this.#hlsPlayer.deliveryPlayer?.() : null;
+    const metadata = tracePlayer ? waitTrace.delivery?.op("B11", "metadata", undefined, { player: tracePlayer }) : null;
+    metadata?.edge("begin", {});
+    const signal = options.signal ?? this.#session.abortController.signal;
     await waitForMediaReady(videoElement, {
-      signal: options.signal ?? this.#session.abortController.signal,
+      signal,
       requirePicture: options?.requireDecodedFrame !== false,
-      unsupportedMessage: Loading.MESSAGES.selectedFileUnsupported
+      unsupportedMessage: Loading.MESSAGES.selectedFileUnsupported,
+      ...(metadata ? { onObservation: error => {
+        if (this.#videoElement !== videoElement || this.#hlsPlayer.deliveryPlayer?.() !== tracePlayer ||
+            !sameDeliveryScope(metadata.captured, waitTrace.delivery?.capture())) {
+          metadata.edge("discard", { outcome: "superseded", reason: "stale" });
+        } else if (error && (signal.aborted || error.name === "AbortError")) {
+          metadata.edge("discard", { outcome: "cancelled", reason: "aborted" });
+        } else if (error) {
+          metadata.edge("end", { outcome: "failed", reason: error.canRetry ? "failed" : "unsupported" });
+        } else {
+          metadata.edge("end", { outcome: "success", readyState: videoElement.readyState });
+        }
+      } } : {})
     });
   }
   /**
@@ -9013,6 +9092,12 @@ export class Loading extends StateDerivedView {
 
   #onHlsLevelSwitched(height) {
     if (height > 0) {
+      const selected = this.#deliveryQualityChoice;
+      if (selected?.height === height && selected.pick === this.#qualityPickSeq) {
+        const applied = this.#hlsPlayer.deliverySelection?.("main", selected.level);
+        selected.observation.finish(applied ? "success" : "failed", applied ? null : "missing-identity", applied);
+        this.#deliveryQualityChoice = null;
+      }
       if (this.#actualQualityPending?.stoppedAt == null) this.#actualQualityPending = null;
       if (height !== this.#playingHeight) {
         this.#frameTailSamples = [];
@@ -9200,6 +9285,8 @@ export class Loading extends StateDerivedView {
     if (this.#autoQualityRequestHeight > 0 && height !== this.#autoQualityRequestHeight) {
       this.#logEvt(`quality: the proxy no longer asks for ${this.#autoQualityRequestHeight}p; dropping the move`);
       this.#autoQualityRequestHeight = 0;
+      this.#deliveryQualityChoice?.observation.finish("superseded", "replaced");
+      this.#deliveryQualityChoice = null;
       this.#qualityPreparation?.abort();
       this.#qualityPickSeq = (this.#qualityPickSeq ?? 0) + 1;
     }
@@ -9323,7 +9410,7 @@ export class Loading extends StateDerivedView {
     );
   }
 
-  async #refreshAudioTrackMetadata({ fileIndex, sourceKey, transport, sequence }) {
+  async #refreshAudioTrackMetadata({ fileIndex, sourceKey, transport, sequence, inventory }) {
     while (
       sequence === this.#audioMetadataRefreshSeq &&
       this.#session.current &&
@@ -9331,7 +9418,10 @@ export class Loading extends StateDerivedView {
     ) {
       try {
         const refreshed = await this.#session.refreshProxyAudioTracks(fileIndex, sourceKey, transport);
-        if (sequence !== this.#audioMetadataRefreshSeq) return;
+        if (sequence !== this.#audioMetadataRefreshSeq) {
+          inventory?.edge("discard", { outcome: "superseded", reason: "stale" });
+          return;
+        }
         const currentByIndex = new Map(this.#audioTracks.map((track) => [track?.index, track]));
         let changed = false;
         for (const incoming of refreshed.audioTracks) {
@@ -9362,11 +9452,18 @@ export class Loading extends StateDerivedView {
           this.#audioInventoryPending = false;
           this.#audioInventoryKnown = true;
           this.#audioRequired = this.#audioTracks.length > 0 || refreshed.audioTracks.length > 0;
+          inventory?.edge("end", { audioState: this.#audioRequired ? "unknown" : "absent",
+            trackCount: this.#audioRequired ? Math.max(this.#audioTracks.length, refreshed.audioTracks.length) : 0,
+            ...(this.#audioRequired ? { reason: "audio-unknown" } : { outcome: "success" }) });
           this.#refreshFrameEndpoint();
           return;
         }
       } catch (error) {
-        if (this.#isAbortError(error) || sequence !== this.#audioMetadataRefreshSeq) return;
+        if (this.#isAbortError(error) || sequence !== this.#audioMetadataRefreshSeq) {
+          inventory?.edge("discard", { outcome: "cancelled", reason: "aborted" });
+          return;
+        }
+        inventory?.edge("end", { outcome: "failed", reason: "audio-unknown" });
         // Older proxies do not expose this endpoint. Keep playback and the
         // filename-derived labels; this metadata is optional.
         this.#logEvt(`audio track metadata refresh stopped: ${error?.message ?? error}`);

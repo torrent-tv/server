@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.73.0
+
+### Minor Changes
+
+- Optional playback diagnostics now distinguish a received segment from one the browser has processed and buffered.
+
 ## 0.72.8
 
 ### Patch Changes

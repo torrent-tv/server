@@ -62,7 +62,7 @@ export class RequestDemand {
    * Record a request released at `now`.
    *
    * @param {{ method: string, path: string, now: number }} request
-   * @returns {{ id: string, demand: { bytes: number, link: string|null } }}
+   * @returns {{ id: string, attempt: number, demand: { bytes: number, link: string|null } }}
    *   The handle `close` takes; `demand` is filled by `WebRtcProxy` while the request runs.
    */
   open({ method, path, now }) {
@@ -74,7 +74,7 @@ export class RequestDemand {
     const attempt = ++counted.attempt;
     counted.open += 1;
     this.#keys.set(key, counted);
-    const handle = { id: `${key} #${attempt}`, demand: { bytes: 0, link: null } };
+    const handle = { id: `${key} #${attempt}`, attempt, demand: { bytes: 0, link: null } };
     this.#records.set(handle, { handle, key, method, path: demandPath, attempt, openedAt: now, closedAt: null,
       outcome: null, bytes: 0, link: null });
     return handle;
@@ -101,6 +101,7 @@ export class RequestDemand {
     counted.open -= 1;
     counted.closedAt = Math.max(counted.closedAt, now);
     this.#forget(now);
+    return true;
   }
 
   /**

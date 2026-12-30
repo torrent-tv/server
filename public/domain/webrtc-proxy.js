@@ -20,6 +20,7 @@
  * 8. `fetch()` routes media and control separately; `ping()` uses control.
  */
 
+import { deliveryId, observeDelivery, replicaReportKey } from "./delivery-trace.js";
 import { createDropLog, FRAME_EVENT, FRAME_LAST, logText, read, sourceOf, write } from "@torrent-tv/contract/envelope.js";
 import { CONNECT_TIMEOUT_MS } from "./connect-deadline.js";
 import { createFramedEvents } from "./framed-events.js";
@@ -122,6 +123,13 @@ function isBulkPath(path, method) {
     (path.startsWith("/api/sources/") && path.endsWith("/cover"));
 }
 
+// Release an interval on the same host that created its handle.
+function connectionInterval(callback, period) {
+  const host = window;
+  const timer = host.setInterval(callback, period);
+  return () => host.clearInterval(timer);
+}
+
 export class WebRtcProxy {
   /** @type {string} */
   #proxyId;
@@ -139,10 +147,16 @@ export class WebRtcProxy {
   #lanProbeUrl = null;
   /** @type {RTCPeerConnection | null} */
   #pc = null;
+  #deliveryLanes;
+  #deliveryAssociations;
+  // Cancelled wire attempts can still be carrying bytes. Keep identities, not
+  // response bodies, with a bounded diagnostic-only tail.
+  #deliveryCancelled;
+
   /** @type {RTCDataChannel | null} */
   #channel = null;
   /** Handle of the transport-counter sampler; see #startTransportSampling. */
-  #transportSampler = null;
+  #stopSamplerInterval = null;
 
   /**
    * Reliable control messages. This channel lives on an
@@ -220,7 +234,7 @@ export class WebRtcProxy {
    */
   #probeSeenAt = new Map();
   /** Handle of the echo timer; see #startProbeEcho. */
-  #probeEchoTimer = null;
+  #stopProbeEchoInterval = null;
   /**
    * The longest a single channel-message handler has run since the last report.
    * A page that stops draining the channel is one of the two candidate causes
@@ -230,7 +244,7 @@ export class WebRtcProxy {
   /** Event-loop lag, measured by a timer that knows when it should have fired. */
   #loopLagMs = 0;
   /** Handle of the loop-lag probe. */
-  #loopLagTimer = null;
+  #stopLoopLagInterval = null;
   /** When the loop-lag probe was due to fire next. */
   #loopLagExpectedAt = null;
   /**
@@ -429,6 +443,35 @@ export class WebRtcProxy {
    */
   get signalSessionId() {
     return this.#signalSessionId;
+  }
+
+  #deliveryLane(channel) {
+    if (!channel) return;
+    let lane = this.#deliveryLanes?.get(channel);
+    if (!lane) {
+      const peer = channel === this.#controlChannel && this.#controlLink ? this.#controlLink.peer : this.#pc;
+      if (!peer) return;
+      let association = this.#deliveryAssociations?.get(peer);
+      if (!association) {
+        association = deliveryId();
+        (this.#deliveryAssociations ??= new WeakMap()).set(peer, association);
+      }
+      lane = { association, lane: deliveryId() };
+      (this.#deliveryLanes ??= new WeakMap()).set(channel, lane);
+    }
+    return lane;
+  }
+
+  #retireDelivery(id, observation, channel, reason) {
+    if (!observation) return;
+    observeDelivery(() => observation.cancel(reason));
+    const tail = this.#deliveryCancelled ??= new Map();
+    if (tail.size === 128) {
+      const oldest = tail.keys().next().value;
+      observeDelivery(() => tail.get(oldest).deliveryObservation.lose());
+      tail.delete(oldest);
+    }
+    tail.set(id, { deliveryObservation: observation, channel });
   }
 
   /**
@@ -733,7 +776,7 @@ export class WebRtcProxy {
       });
       this.#fastChannel.binaryType = "arraybuffer";
       this.#fastChannel.addEventListener("message", (event) => {
-        this.#onChannelMessage(event.data, "proxy-fast");
+        this.#onChannelMessage(event.data, "proxy-fast", event.currentTarget);
       });
       this.#fastChannel.addEventListener("close", () => {
         this.#fastChannel = null;
@@ -772,7 +815,7 @@ export class WebRtcProxy {
     });
 
     this.#channel.addEventListener("message", (event) => {
-      this.#onChannelMessage(event.data, "proxy");
+      this.#onChannelMessage(event.data, "proxy", event.currentTarget);
     });
 
     this.#channel.addEventListener("close", () => {
@@ -882,12 +925,25 @@ export class WebRtcProxy {
       early: [],
       send: ({ type, subject, data }) => {
         if (channel.readyState !== "open") return;
+        let packet;
         try {
-          channel.send(write(type, SOURCE, data, { subject }).text);
+          packet = write(type, SOURCE, data, { subject });
+          channel.send(packet.text);
         } catch (error) {
           console.warn(`[dc-control] could not send ${type}: ${error instanceof Error ? error.message : String(error)}`);
           channel.close();
+          return;
         }
+        const trace = type === "viewer.sync" && waitTrace.delivery;
+        if (trace) observeDelivery(() => {
+          const key = replicaReportKey(data);
+          const lane = this.#deliveryLane(channel);
+          if (key && lane) observeDelivery(() => trace.wireReport(key, {
+            ...lane, wire: packet.id, direction: "up", traffic: "report", replicaOwner: subject
+          }));
+          if (lane) trace.write("delivery-counter", { ...lane, counter: deliveryId(), traffic: key ? "report" : "control",
+            direction: "up", layer: "application-admitted", mark: "terminal", bytes: new TextEncoder().encode(packet.text).byteLength });
+        });
       },
       close: () => { channel.close(); },
       messagesWaiting: () => this.#controlLink.messagesWaiting(channel),
@@ -921,7 +977,7 @@ export class WebRtcProxy {
         const ip = WebRtcProxy.#extractCandidateIp(candidate.candidate);
         return this.#allowPrivateCandidates || !ip || !WebRtcProxy.#isLocalAddress(ip);
       },
-      onMessage: raw => this.#onChannelMessage(raw, "proxy-control"),
+      onMessage: (raw, channel) => this.#onChannelMessage(raw, "proxy-control", channel),
       onOpen: channel => {
         waitTrace.event("A2.control-open", { connection: this.#signalSessionId }, this.#traceContext);
         this.#traceControlEnd?.({ outcome: "open" });
@@ -1091,14 +1147,15 @@ export class WebRtcProxy {
    *
    * @param {string | ArrayBuffer} raw
    * @param {string} label - The channel it arrived on.
+   * @param {RTCDataChannel} channel - The actual native receiver, even after replacement.
    */
-  #onChannelMessage(raw, label = "proxy") {
+  #onChannelMessage(raw, label = "proxy", channel) {
     // How long this side spends handling one message. A page that has stopped
     // draining the channel is one of the two candidate causes of a delivery
     // freeze, and the proxy cannot see it at all; this is the reading that can.
     const handlerStartedAt = performance.now();
     if (this.#controlLink && label === "proxy-control") {
-      this.#dispatchChannelMessage(raw, label);
+      this.#dispatchChannelMessage(raw, label, channel);
       return;
     }
     // A delivery, whatever it carries: it ends any silence.
@@ -1114,7 +1171,7 @@ export class WebRtcProxy {
       }
     }
     try {
-      this.#dispatchChannelMessage(raw, label);
+      this.#dispatchChannelMessage(raw, label, channel);
     } finally {
       const elapsed = performance.now() - handlerStartedAt;
       if (elapsed > this.#handlerMaxMs) {
@@ -1248,9 +1305,10 @@ export class WebRtcProxy {
   retire() {
     const error = new Error("Data channel replaced by another connection.");
     error.name = "TransportReplacedError";
-    const waiting = [...this.#pending.values()];
+    const waiting = [...this.#pending];
     this.#pending.clear();
-    for (const entry of waiting) {
+    for (const [id, entry] of waiting) {
+      this.#retireDelivery(id, entry.deliveryObservation, entry.channel, "transport-lost");
       entry.reject(error);
     }
     this.close();
@@ -1263,14 +1321,15 @@ export class WebRtcProxy {
    *
    * @param {string | ArrayBuffer} raw
    * @param {string} label - The channel it arrived on.
+   * @param {RTCDataChannel} channel - The actual native receiver.
    */
-  #dispatchChannelMessage(raw, label) {
+  #dispatchChannelMessage(raw, label, channel) {
     // Binary messages carry frames of response bodies and of long events (see wire protocol).
     if (raw instanceof ArrayBuffer) {
-      this.#onResponseBinaryChunk(new Uint8Array(raw), label);
+      this.#onResponseBinaryChunk(new Uint8Array(raw), label, channel);
       return;
     }
-    this.#dispatchText(raw, label, { types: PROXY_EVENTS });
+    this.#dispatchText(raw, label, { types: PROXY_EVENTS }, channel);
   }
 
   /**
@@ -1279,8 +1338,9 @@ export class WebRtcProxy {
    * @param {string} raw
    * @param {string} label - The channel it arrived on.
    * @param {{ types: string[], framed?: boolean }} expected - As `read` of the contract takes it.
+   * @param {RTCDataChannel} [channel] - The native receiver of an HTTP response header.
    */
-  #dispatchText(raw, label, expected) {
+  #dispatchText(raw, label, expected, channel) {
     const result = read(raw, { source: sourceOf("proxies", this.#proxyId), ...expected });
     if (result.reason) {
       const drops = label === "proxy-control" ? this.#controlDrops : this.#drops;
@@ -1320,6 +1380,12 @@ export class WebRtcProxy {
     // or a ping where a request is meant or the reverse, is ignored.
     const id = event.causationid;
     const entry = this.#pending.get(id);
+    if (channel && event.type === "http.response") {
+      const candidate = entry ?? this.#deliveryCancelled?.get(id);
+      if (candidate?.channel === channel && candidate.deliveryObservation) {
+        observeDelivery(() => candidate.deliveryObservation.headers(new TextEncoder().encode(raw).byteLength, event.data.status));
+      }
+    }
     if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo")) return;
     if (event.type === "link.echo") {
       this.#pending.delete(id);
@@ -1342,7 +1408,7 @@ export class WebRtcProxy {
    * @param {Uint8Array} bytes
    * @param {string} label - The channel it arrived on.
    */
-  #onResponseBinaryChunk(bytes, label) {
+  #onResponseBinaryChunk(bytes, label, channel) {
     const [flags, idLen] = bytes;
     const isOfEvent = (flags & FRAME_EVENT) !== 0;
     if (bytes.length < 2 || flags > (FRAME_LAST | FRAME_EVENT) || bytes.length < 2 + idLen ||
@@ -1359,6 +1425,13 @@ export class WebRtcProxy {
     }
 
     const entry = this.#pending.get(requestId);
+    const candidate = entry ?? this.#deliveryCancelled?.get(requestId);
+    if (channel && candidate?.channel === channel) {
+      if (candidate.deliveryObservation) {
+        observeDelivery(() => candidate.deliveryObservation.bytes(payload.length, bytes.length, flags === FRAME_LAST));
+      }
+      if (!entry && flags === FRAME_LAST) this.#deliveryCancelled?.delete(requestId);
+    }
     if (!entry || entry.isPing) return;
 
     if (payload.length > 0) {
@@ -1511,7 +1584,8 @@ export class WebRtcProxy {
       path,
       firstByteAt: undefined,
       channel,
-      demand
+      demand,
+      deliveryObservation: options.deliveryObservation
     });
     // Somebody is waiting now: a silence from here on means something.
     this.#armDeliveryCheck();
@@ -1519,6 +1593,7 @@ export class WebRtcProxy {
     if (signal) {
       onAbort = () => {
         this.#pending.delete(requestId);
+        this.#retireDelivery(requestId, options.deliveryObservation, channel);
         cleanup();
         try {
           channel.send(write("http.cancel", SOURCE, {}, { causationid: requestId }).text);
@@ -1535,10 +1610,17 @@ export class WebRtcProxy {
     const opening = options.actualTraceOpening;
     try {
       channel.send(request);
-      opening?.dispatch("transport");
+      if (options.deliveryObservation) observeDelivery(() => {
+        const lane = this.#deliveryLane(channel);
+        options.deliveryObservation.dispatch(lane && { ...lane, wire: requestId },
+          new TextEncoder().encode(request).byteLength, payload.length > 0);
+      });
+      if (opening) observeDelivery(() => opening.dispatch("transport"));
       if (payload.length > 0 && payload.length <= REQUEST_CHUNK_BYTES) {
-        channel.send(WebRtcProxy.#buildBodyFrame(true, requestId, payload));
-        opening?.bodyAccepted?.(payload.length, payload.length);
+        const body = WebRtcProxy.#buildBodyFrame(true, requestId, payload);
+        channel.send(body);
+        if (options.deliveryObservation) observeDelivery(() => options.deliveryObservation.upload(body.byteLength, true));
+        if (opening?.bodyAccepted) observeDelivery(() => opening.bodyAccepted(payload.length, payload.length));
       }
     } catch (err) {
       // channel.send() can throw if the channel transitions to closing/closed
@@ -1555,7 +1637,7 @@ export class WebRtcProxy {
     if (payload.length > REQUEST_CHUNK_BYTES) {
       const frames = Math.ceil(payload.length / REQUEST_CHUNK_BYTES);
       console.debug(`[dc] request chunked ${method} ${url.pathname} body=${payload.length}B frames=${frames}`);
-      void this.#sendBody(channel, requestId, payload, opening?.bodyAccepted);
+      void this.#sendBody(channel, requestId, payload, opening?.bodyAccepted, options.deliveryObservation);
     }
 
     return responsePromise;
@@ -1591,14 +1673,17 @@ export class WebRtcProxy {
    * @param {(done: number, total: number) => void} [bodyAccepted]
    * @returns {Promise<void>}
    */
-  async #sendBody(channel, requestId, payload, bodyAccepted) {
+  async #sendBody(channel, requestId, payload, bodyAccepted, delivery) {
     try {
       for (let offset = 0; offset < payload.length; offset += REQUEST_CHUNK_BYTES) {
-        await this.#waitForRequestBufferDrain(channel);
+        await this.#waitForRequestBufferDrain(channel, delivery);
         if (!this.#pending.has(requestId)) return;
         const end = offset + REQUEST_CHUNK_BYTES;
-        channel.send(WebRtcProxy.#buildBodyFrame(end >= payload.length, requestId, payload.subarray(offset, end)));
-        bodyAccepted?.(Math.min(end, payload.length), payload.length);
+        const final = end >= payload.length;
+        const body = WebRtcProxy.#buildBodyFrame(final, requestId, payload.subarray(offset, end));
+        channel.send(body);
+        if (delivery) observeDelivery(() => delivery.upload(body.byteLength, final));
+        if (bodyAccepted) observeDelivery(() => bodyAccepted(Math.min(end, payload.length), payload.length));
       }
     } catch (err) {
       // Send failed mid-body (channel closing, etc.). Reject the pending entry
@@ -1620,18 +1705,24 @@ export class WebRtcProxy {
    * @param {RTCDataChannel} channel
    * @returns {Promise<void>}
    */
-  #waitForRequestBufferDrain(channel) {
+  #waitForRequestBufferDrain(channel, delivery) {
     return new Promise((resolve) => {
       if (channel.bufferedAmount <= REQUEST_BUFFERED_HIGH_BYTES) {
         resolve();
         return;
       }
+      if (delivery) observeDelivery(() => delivery.edge("block", { reason: "library-backpressure", direction: "up" }, "backpressure", "Drain"));
       let settled = false;
-      const done = () => {
+      const done = event => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         channel.removeEventListener("bufferedamountlow", done);
+        if (event && channel.bufferedAmount <= REQUEST_BUFFERED_HIGH_BYTES) {
+          if (delivery) observeDelivery(() => delivery.edge("release", { reason: "low-water", direction: "up" }, "low-water", "Drain"));
+        } else {
+          if (delivery) observeDelivery(() => delivery.edge("release", { reason: "generic-notification", direction: "up" }, "backpressure", "Drain"));
+        }
         resolve();
       };
       const timer = setTimeout(done, REQUEST_BUFFER_DRAIN_TIMEOUT_MS);
@@ -1875,7 +1966,7 @@ export class WebRtcProxy {
     this.#stopTransportSampling();
     this.#startProbeEcho();
     let previous = null;
-    this.#transportSampler = window.setInterval(() => {
+    this.#stopSamplerInterval = connectionInterval(() => {
       if (!this.#pc) {
         return;
       }
@@ -1966,7 +2057,7 @@ export class WebRtcProxy {
    */
   #startProbeEcho() {
     this.#stopProbeEcho();
-    this.#loopLagTimer = window.setInterval(() => {
+    this.#stopLoopLagInterval = connectionInterval(() => {
       const expectedAt = this.#loopLagExpectedAt;
       const now = performance.now();
       if (typeof expectedAt === "number") {
@@ -1976,7 +2067,7 @@ export class WebRtcProxy {
       this.#loopLagExpectedAt = now + LOOP_LAG_PROBE_MS;
     }, LOOP_LAG_PROBE_MS);
 
-    this.#probeEchoTimer = window.setInterval(() => {
+    this.#stopProbeEchoInterval = connectionInterval(() => {
       const mediaChannel =
         this.#channel?.readyState === "open"
           ? this.#channel
@@ -2018,22 +2109,22 @@ export class WebRtcProxy {
 
   /** @returns {void} */
   #stopProbeEcho() {
-    if (this.#probeEchoTimer !== null) {
-      window.clearInterval(this.#probeEchoTimer);
-      this.#probeEchoTimer = null;
+    if (this.#stopProbeEchoInterval !== null) {
+      this.#stopProbeEchoInterval();
+      this.#stopProbeEchoInterval = null;
     }
-    if (this.#loopLagTimer !== null) {
-      window.clearInterval(this.#loopLagTimer);
-      this.#loopLagTimer = null;
+    if (this.#stopLoopLagInterval !== null) {
+      this.#stopLoopLagInterval();
+      this.#stopLoopLagInterval = null;
     }
   }
 
   /** @returns {void} */
   #stopTransportSampling() {
     this.#stopProbeEcho();
-    if (this.#transportSampler !== null) {
-      window.clearInterval(this.#transportSampler);
-      this.#transportSampler = null;
+    if (this.#stopSamplerInterval !== null) {
+      this.#stopSamplerInterval();
+      this.#stopSamplerInterval = null;
     }
   }
 

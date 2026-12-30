@@ -1,3 +1,5 @@
+import { observeDelivery } from "./delivery-trace.js";
+
 /**
  * The caller's statement that the browser cannot play this file, written for
  * the viewer (torrent-tv/meta#73).
@@ -10,7 +12,7 @@ function unsupported(message) {
 }
 
 /** Observe loaded media without starting playback or assigning a time limit. */
-export function waitForMediaReady(media, { signal, requirePicture = true, unsupportedMessage } = {}) {
+export function waitForMediaReady(media, { signal, requirePicture = true, unsupportedMessage, onObservation } = {}) {
   return new Promise((resolve, reject) => {
     const events = ["loadedmetadata", "loadeddata", "canplay", "error"];
     const cleanup = () => {
@@ -19,6 +21,7 @@ export function waitForMediaReady(media, { signal, requirePicture = true, unsupp
     };
     const finish = (error) => {
       cleanup();
+      if (onObservation) observeDelivery(() => onObservation(error));
       if (error) reject(error);
       else resolve();
     };

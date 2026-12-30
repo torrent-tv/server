@@ -48,3 +48,55 @@ For the proxy's native statistics GET (P1), route identity comes from the actual
 At successful native Webseed adoption on a revised opening, retain only the same actual source and previously accepted physical transport/control lifetime. Use the registration key captured before the product clears it and the exact earlier validated contents request. Associate held owner effects, preserving separate actually released competing work; do not carry inactive prerequisite guesses into a bypassed plan. Missing or foreign evidence is not replaced by a synthetic remote operation, and no new request is made.
 
 The files retry remains an outstanding observation from its actual timer arm and wake through the replacement request's admission or terminal rejection. A native request-send exception after wake ends that retry without a dispatch. Reset after an accepted send retires that same retry at the reset; a later body cannot admit the old result, rewrite the historical send, or finish a different retry.
+
+## Delivery and browser work
+
+Delivery observations use the same opt-in version 2 stream. The contract's
+delivery validator and offline reader own the event dictionary and its replay.
+The page attaches its existing request locator to the actual CloudEvents
+request when a native send was observed. Association and channel aliases are
+local to their owner; matching labels or simultaneous clocks do not join two
+sides. Direct Fetch handoff does not establish an RTC channel or incoming
+payload counters. A physically received response remains on its original wire
+and native channel after cancellation. Sampled ordinary frames identify the
+encoded frame size and cumulative receive prefix; distinguish the header bytes
+from the binary frames without inventing a transmitted ordinal. Native payload
+acceptance needs a matching header, final frame and body validation for that attempt. A
+connection replacement can retry the same logical HLS load after waiting on the
+current seek, but the new request has its own operation, wire and channel.
+
+| Event | Meaning |
+| --- | --- |
+| `delivery-edge` | An owner boundary in the delivery inventory. Allocation records the adopted seek used for the POST and the later position consumed by playback, never another seek POST. Retry arms and actual wakeups are distinct. Report capture, full/reduced publication, coalescence before send and the actual replica packet are separate facts. A sent packet is not remote adoption. A ledger release and disposition use the request's own attempt, independently of the loader's response judgement. |
+| `delivery-counter` | Cumulative bytes in one layer, direction and local association/channel epoch. Encoded event/frame bytes, arriving body payload and validated payload are separate measures, not added together. Incoming body counters retain the first frame, first post-cancel observation, 256 KiB cumulative steps and terminal frame; quantities between sampled boundaries are unknown. |
+| `delivery-range` | Actual `SourceBuffer.buffered` read at creation, matched acknowledgement, removal, or a current seek retaining the same selection and native buffer. The observed target must be inside a half-open track range. A snapshot of up to 128 ranges is emitted in slices of at most 32 pairs that fit the exact encoded byte limit, or it remains unavailable. A read of the video's aggregate buffer is not a substitute. |
+| `delivery-cut` | A concrete browser owner observation at one scoped instant, retaining the original input/action time. Future remote observations, timer dues and another rendition cannot improve that earlier cut. |
+
+The pinned hls.js adapter observes the audio cache owner, the actual MAIN
+fragment or part and chunk that produced a MAIN clock, the clock actually
+taken by the audio cache or used directly by the audio parser, and independent
+transmux push and flush dispatch/results. A warm use records the actual
+MAIN retained-ready predecessor separately from the alternate audio
+consumption; their independent item and fragment coordinates are not equated. It also observes buffer creation,
+native execution and its exact queue operation. The owner of a remuxed init
+append marks it before queue reentry; a numeric media sequence is not enough
+to classify it. Quota eviction may retry one append with a new attempt.
+An error followed by updateend, a retired buffer, or a change to the
+operation's current generation or selection cannot produce a successful
+current acknowledgement. The rendition used to fetch is distinct from the
+one already playing, and alternate audio groups can have different tracks in
+the same slot. The switched event supplies its own group and track identity
+for diagnostic settlement; the existing playback callback still receives
+its ordinary numeric slot. A native muxed A/V buffer has separate logical memberships on a
+shared physical load and append, with no per-track byte estimate. An append with no observed loader or parser predecessor
+can show its native operation and range, but cannot prove a complete body-to-
+buffer path. If the pin no longer matches each adapter
+anchor, the existing guarded library still plays and private observations
+remain unavailable. None of these observations provides native CPU time.
+
+Use the packet-specific request, operation and range evidence before pricing
+any interval. Audio can be delivered while its picture clock is still
+pending, or parsed while append is queued behind picture coverage. Neither
+wait is remaining transfer work. Long tasks are contention, and transfer,
+parse and append envelopes are not additive processor service. These records
+do not feed the forecast, readiness decision or continuity gate.

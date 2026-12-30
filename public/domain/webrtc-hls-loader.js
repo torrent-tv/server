@@ -23,6 +23,7 @@ import { clearProxyRefusal, noteProxyRefusal } from "./proxy-refusal.js";
 import { fragmentRefusal } from "./proxy-fragment.js";
 import { noteProxyOutcome, outcomeOf } from "./proxy-outcome.js";
 import { playlistRefusal } from "./proxy-playlist.js";
+import { deliveryId, fragmentCoordinates, reference, sameDeliveryScope } from "./delivery-trace.js";
 import { waitTrace } from "./wait-trace.js";
 
 /**
@@ -110,7 +111,8 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
      * @param {object} _config  - HLS.js loader config (unused).
      * @param {{ onSuccess: Function, onError: Function, onTimeout: Function }} callbacks
      */
-    async load(context, _config, callbacks, actualTraceScope) {
+    async load(context, _config, callbacks, actualTraceScope, retryOf) {
+      this._deliveryCancel?.("replaced");
       this._traceEnd?.({ outcome: "cancelled", reason: "replaced" });
       this._abortController?.abort();
       const controller = new AbortController();
@@ -118,6 +120,28 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
       const cancelled = () => controller.signal.aborted || this._abortController !== controller;
       this._aborted = false;
       this.stats.aborted = false;
+      const recorder = waitTrace.delivery;
+      const owner = this.deliveryPlayer;
+      const reissued = retryOf !== undefined;
+      const delivery = recorder && (reissued ? retryOf?.delivery : deliveryLoad(context, owner));
+      const gateScope = recorder?.capture();
+      // A replacement connection retries the same demand. Its actual seek
+      // gate can wait again, but another action's gate cannot own that demand.
+      const gate = viewing && delivery && (!reissued || sameDeliveryScope(gateScope, retryOf?.captured))
+        ? recorder.op(delivery.row, "loader-gate", gateScope, delivery.coordinates) : null;
+      const held = gate?.edge("block", { reason: "seek-answer" });
+      let transfer, finished = false;
+      this._deliveryCancel = recorder && (reason => {
+        if (finished) return;
+        finished = true;
+        const fields = { outcome: reason === "replaced" ? "superseded" : "cancelled", reason };
+        if (transfer) {
+          transfer.cancel(reason);
+          transfer.edge("discard", fields, "loader-cancel", "HlsCancel");
+        } else {
+          gate?.edge("discard", { ...fields, ...(held ? { predecessor: reference(held) } : {}) }, "loader-cancel", "HlsCancel");
+        }
+      });
       if (viewing) {
         try {
           await viewing.untilAnswered(controller.signal);
@@ -128,10 +152,40 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
         if (cancelled()) return;
       }
       // An answer is about the place this load was sent for, however long it is under way.
-      const seekId = viewing?.present?.id ?? null;
-      // Taken after the wait, as the seek is. Null is a scope too, so only a missing one is taken.
-      if (actualTraceScope === undefined) actualTraceScope = waitTrace.actual.capture();
+      const present = viewing?.present;
+      const seekId = present?.id ?? null;
+      // Capture after the first actual wait. A reissue retains the original
+      // logical observation, including null (no action was observed).
+      const liveScope = recorder?.capture();
+      const original = reissued ? retryOf?.captured ?? null : liveScope ?? null;
+      let captured = original;
+      if (actualTraceScope === undefined) actualTraceScope = waitTrace.actual.capture() ?? original?.scope ?? null;
       // The wait for the seek is not the link's time.
+      const released = gate?.edge("release", { reason: "seek-answer" });
+      const changed = released && captured && !sameDeliveryScope(captured, released);
+      let dispatchGate = reissued ? (sameDeliveryScope(liveScope, captured) ? released : null)
+        : changed ? recorder.op(delivery.row, "loader-gate", captured, delivery.coordinates)
+          ?.edge("release", { reason: "seek-changed" }) : released;
+      // The actual viewing-store gate may adopt a different seek before the
+      // same item is dispatched again. Witness that new physical occurrence,
+      // independently of the immutable legacy action attached to the demand.
+      let reissuedFrom;
+      if (reissued && original && liveScope && present?.state === "answered" && seekId !== original.scope.seekId &&
+          seekId === liveScope.scope.seekId && original.scope.page === liveScope.scope.page &&
+          original.scope.consumer === liveScope.scope.consumer) {
+        const adopted = recorder.op(delivery.row, "loader-gate", liveScope, delivery.coordinates)
+          ?.edge("release", { reason: "seek-changed" });
+        if (adopted) {
+          captured = liveScope;
+          dispatchGate = adopted;
+          reissuedFrom = original;
+        }
+      }
+      const deliveryRequest = delivery ? {
+        captured, ...(reissuedFrom ? { reissuedFrom } : {}), describe: { row: delivery.row, kind: delivery.kind, traffic: delivery.playlist ? "playlist" : delivery.init ? "init" : "media",
+          ...(dispatchGate ? { predecessor: reference(dispatchGate) } : {}), ...delivery.coordinates },
+        observe: value => { transfer = value; }
+      } : undefined;
       const startedAt = performance.now();
       this.stats.loading.start = startedAt;
       this.stats.loading.first = startedAt;
@@ -152,8 +206,10 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
       // the exception escaping the loader and causing an internalException.
       let fetchPromise;
       try {
-        fetchPromise = transport.fetch(path, { signal: controller.signal, actualTraceScope });
+        fetchPromise = transport.fetch(path, { signal: controller.signal, actualTraceScope, deliveryRequest });
       } catch (syncErr) {
+        finished = true;
+        transfer?.edge("discard", { outcome: "failed", reason: "refused" }, "loader-refusal", "HlsCancel");
         this._traceEnd?.({ outcome: "error", error: String(syncErr?.message ?? syncErr) });
         this._traceEnd = null;
         // After the abort check, not before it: a load the player itself
@@ -205,6 +261,10 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
               // the status alone still reaches the player.
             }
             if (cancelled()) return;
+            finished = true;
+            const retryable = typeof refusal?.canRetry === "boolean" ? refusal.canRetry : response.status === 503;
+            transfer?.edge("end", { outcome: "refused", status: response.status,
+              reason: retryable ? "retryable-response" : "terminal-response" }, "loader-refusal", "HlsCancel");
             this._traceEnd?.({ outcome: "http-error", status: response.status });
             this._traceEnd = null;
             if (said) {
@@ -241,6 +301,9 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
           // would bring the same body: hls.js is told not to repeat it.
           const refusal = typeof data === "string" ? playlistRefusal(data) : fragmentRefusal(new Uint8Array(data));
           if (refusal !== null) {
+            finished = true;
+            transfer?.edge("end", { outcome: "refused", status: response.status, reason: "malformed" },
+              "loader-refusal", "HlsCancel");
             this._traceEnd?.({ outcome: "refused", status: response.status });
             this._traceEnd = null;
             console.warn(`[torrent-tv][hls-loader] refused ${path}: ${refusal}`);
@@ -303,9 +366,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
           this.stats.loading.end = endedAt;
 
           successCalled = true;
-          callbacks.onSuccess(
-            { data, url: context.url },
-            {
+          const stats = {
               aborted: false,
               retry: 0,
               chunkCount: 0,
@@ -315,10 +376,19 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
               loading: { start: startedAt, first: firstByteAt, end: endedAt },
               parsing: { start: 0, end: 0 },
               buffering: { start: 0, first: 0, end: 0 }
-            },
-            context,
-            null
-          );
+          };
+          if (transfer) {
+            const { coordinates, playlist, init } = delivery;
+            finished = true;
+            const sizeBytes = typeof data === "string" ? new TextEncoder().encode(data).byteLength : byteLength;
+            const admission = transfer.accept(sizeBytes, response.status);
+            const accepted = transfer.edge("end", { outcome: "success", sizeBytes,
+              ...(!coordinates.player && !playlist && !init ? { reason: "missing-identity" } : {}) }, "body-validated");
+            if (admission && accepted) transfer.cut("body-accepted", { item: coordinates.item,
+              ...(coordinates.player ? { player: coordinates.player, selection: coordinates.selection } : {}), request: transfer.request });
+            owner?.accept(context, stats, transfer, accepted, coordinates);
+          }
+          callbacks.onSuccess({ data, url: context.url }, stats, context, null);
         })
         .catch((error) => {
           if (cancelled()) return;
@@ -326,6 +396,9 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
           // HLS.js internals — do not report it as a load error; HLS.js handles
           // it through its own error pipeline.
           if (successCalled) return;
+          finished = true;
+          transfer?.edge("discard", { outcome: "failed", reason: error?.name === "TransportReplacedError" ? "transport-lost" : "failed" },
+            "loader-refusal", "HlsCancel");
           // The connection this went out on was replaced by one that delivers.
           // Nothing failed that the player should hear of: the same request is
           // made again, and the transport now routes it to the new connection.
@@ -333,7 +406,9 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
             this._traceEnd?.({ outcome: "cancelled", reason: "transport-replaced" });
             this._traceEnd = null;
             console.debug(`[torrent-tv][hls-loader] ${path} asked again on the replacement connection`);
-            void this.load(context, _config, callbacks, actualTraceScope);
+            // The gate and physical request run again; the logical demand
+            // keeps its original captures and item, even if the page changed.
+            void this.load(context, _config, callbacks, actualTraceScope, delivery ? { delivery, captured: original } : null);
             return;
           }
           this._traceEnd?.({ outcome: error?.name === "AbortError" ? "cancelled" : "error",
@@ -348,6 +423,7 @@ export function createWebRtcHlsLoader(transport, consumerId = "", viewing = null
     }
 
     abort() {
+      this._deliveryCancel?.("aborted");
       this._aborted = true;
       this._traceEnd?.({ outcome: "cancelled", reason: "aborted" });
       this._traceEnd = null;
@@ -374,6 +450,20 @@ function hlsRequestName(context, path) {
 function hlsRequestProcess(context, path) {
   const name = hlsRequestName(context, path).replace(/\.request$/, "");
   return name.startsWith("B5.") ? "B5" : name;
+}
+
+function deliveryLoad(context, owner, retryOf) {
+  const audio = context.type === "audio" || context.frag?.type === "audio" || context.type === "audioTrack";
+  const init = context.frag?.sn === "initSegment";
+  const playlist = context.responseType === "text";
+  const [row, kind] = playlist
+    ? context.type === "manifest" ? ["B5", "manifest"] : audio ? ["B6.a.p", "audio-playlist"] : ["B5", "level-playlist"]
+    : init ? [audio ? "B6.a.i" : "B6.v", "init-map"] : [audio ? "B7.a" : "B7.v", "fragment"];
+  const coordinates = {
+    ...fragmentCoordinates(context.frag, context.part),
+    ...(owner?.load(context, audio, retryOf) ?? { item: retryOf?.item ?? deliveryId(), stream: audio ? "alt-audio" : "main" })
+  };
+  return { row, kind, playlist, init, coordinates };
 }
 
 function transportFailure(error) {

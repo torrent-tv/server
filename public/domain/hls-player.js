@@ -10,7 +10,9 @@
 /** @import { HlsLoaderClass } from './webrtc-hls-loader.js' */
 
 import { bufferedAheadSeconds, bufferedBehindSeconds, bufferedEndSeconds, MAX_BUFFER_HOLE_SECONDS } from "./buffer-metrics.js";
-import { observeHlsWait } from "./wait-trace.js";
+import { deliveryId, observeDelivery } from "./delivery-trace.js";
+import { createHlsDeliveryObserver } from "./hls-delivery-observer.js";
+import { observeHlsWait, waitTrace } from "./wait-trace.js";
 import { observeHlsAppendService } from "./append-service.js";
 import { observeHlsFragmentService } from "./fragment-service.js";
 import { inFlightStreamsOf } from "./request-demand.js";
@@ -668,6 +670,7 @@ function startToleranceOf({ config }) {
 
 /** Create a stateful HLS player instance. */
 export function createHlsPlayer(onLog) {
+  let deliveryOwner = null, nativeDeliveryPlayer = null;
   let hlsInstance = null;
   /**
    * The periodic reading of the cushion: what was asked for, what is held, and
@@ -1033,6 +1036,8 @@ export function createHlsPlayer(onLog) {
       }
       return true;
     },
+    deliveryPlayer() { return deliveryOwner?.player ?? nativeDeliveryPlayer; },
+    deliverySelection(stream, index) { return deliveryOwner?.selection(stream, index); },
     /** Destroy any active HLS.js instance and release its resources. */
     clear() {
       stopCushionSampler();
@@ -1049,6 +1054,8 @@ export function createHlsPlayer(onLog) {
       }
       desiredLevel = -1;
       attachedMedia = null;
+      deliveryOwner = null;
+      nativeDeliveryPlayer = null;
     },
     /**
      * `true` when an hls.js instance is currently active (i.e. NOT the native
@@ -1117,6 +1124,7 @@ export function createHlsPlayer(onLog) {
         };
       });
       hlsInstance.startLoad(position);
+      if (deliveryOwner && !isEmpty) observeDelivery(() => deliveryOwner.retain(videoElement.currentTime));
       return true;
     },
     resumeLoadAt(position) {
@@ -1209,6 +1217,15 @@ export function createHlsPlayer(onLog) {
         document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.BUFFER_CEILING, {
           detail: { attemptId: options.attemptId, ceilingSeconds: forwardBufferCeiling }
         }));
+        const trace = waitTrace.delivery;
+        const delivery = trace && createHlsDeliveryObserver(trace);
+        deliveryOwner = delivery;
+        const loader = delivery && options.loader ? class extends options.loader {
+          constructor() {
+            super();
+            this.deliveryPlayer = delivery;
+          }
+        } : options.loader;
         const hlsConfig = {
           errorController: fixedOutputErrorController(HlsClass.DefaultConfig.errorController),
           capLevelToPlayerSize: false,
@@ -1217,7 +1234,7 @@ export function createHlsPlayer(onLog) {
           // them for each new one (torrent-tv/meta#588).
           enableEmsgMetadataCues: false,
           enableID3MetadataCues: false,
-          ...(options.loader ? { loader: options.loader } : {}),
+          ...(loader ? { loader } : {}),
           ...loadPolicies,
           // Forward buffer cushion to ride out transient production/delivery
           // dips — the only thing that makes an interruption invisible,
@@ -1276,6 +1293,7 @@ export function createHlsPlayer(onLog) {
           autoStartLoad: false
         };
         const instance = new HlsClass(hlsConfig);
+        delivery?.attach(instance, HlsClass.Events);
         observeHlsWait(instance, HlsClass.Events);
         observeHlsAppendService(instance, HlsClass.Events);
         observeHlsFragmentService(instance, HlsClass.Events);
@@ -1951,7 +1969,14 @@ export function createHlsPlayer(onLog) {
               if (hlsInstance === instance) options.onAudioSwitching?.();
             });
             instance.on(HlsClass.Events.AUDIO_TRACK_SWITCHED, (_event, data) => {
-              if (hlsInstance === instance && data?.id === instance.audioTrack) options.onAudioSwitched?.(data.id);
+              if (hlsInstance === instance && data?.id === instance.audioTrack) {
+                if (deliveryOwner) {
+                  const selected = observeDelivery(() => deliveryOwner.audioSwitched(data));
+                  options.onAudioSwitched?.(data.id, selected);
+                } else {
+                  options.onAudioSwitched?.(data.id);
+                }
+              }
             });
           }
 
@@ -2244,6 +2269,7 @@ export function createHlsPlayer(onLog) {
       // its own bitrate adaptation and there is no way to turn it off from
       // here — and every switch it made would stop one encoder on someone's
       // home machine and cold-start another. So it is never handed a master.
+      if (waitTrace.delivery) nativeDeliveryPlayer = deliveryId();
       videoElement.src = typeof options.nativeManifestUrl === "string" && options.nativeManifestUrl
         ? options.nativeManifestUrl
         : manifestUrl;

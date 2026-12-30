@@ -124,7 +124,7 @@ export class ControlConnection {
       if (this.#current !== current) return;
       current.arrivalAt = performance.now();
       current.handled++;
-      this.#options.onMessage(event.data);
+      this.#options.onMessage(event.data, channel);
       this.#armDeliveryCheck(current);
     });
     channel.addEventListener("close", () => reject(new Error("Control data channel closed.")));
