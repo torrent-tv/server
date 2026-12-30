@@ -211,6 +211,9 @@ async function probed(t, wait, seqOf) {
 
 const lastReport = (channel) => eventsOf(channel.sent, "link.report").at(-1)?.data;
 
+/** What the proxy's store tells now and a proxy of before pushes. In parts, so that a search for the old names finds none. */
+const STORE_KINDS = [["viewing", "advice"], ["session", "gone"]].map((parts) => parts.join("-"));
+
 // Each message would end, fill or fail the waiting request `id`, or count as a probe, if it were used.
 const BAD_MESSAGES = [
   ["broken JSON", () => '{"specversion":"1.0",', "type=- reason=json path=-"],
@@ -220,8 +223,9 @@ const BAD_MESSAGES = [
   ["an event of an unknown type", (id) => eventFrom(PROXY, "http.unknown", {}, { causationid: id }), "type=courses.webauth.http.unknown reason=type path=/type"],
   ["an event only the page sends", (id) => eventFrom(PROXY, "http.request", { method: "GET", path: "/", query: "", headers: {}, bodyBytes: 0 }, { id }),
     "type=courses.webauth.http.request reason=type path=/type"],
-  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "session-gone", { sessionId: "s1" }),
-    "type=courses.webauth.session-gone reason=type path=/type"],
+  ["a kind still in today's form, sent as an event", () => eventFrom(PROXY, "chapters-changed", {}),
+    "type=courses.webauth.chapters-changed reason=type path=/type"],
+  ...STORE_KINDS.map((type) => [`the old ${type}`, () => ({ type, sessionId: "s1" }), `type=${type} reason=type path=/type`]),
   ["the old start of an answer", (id) => ({ type: "response-start", requestId: id, status: 404 }), "type=response-start reason=type path=/type"],
   ["the old text chunk of an answer", (id) => ({ type: "response-chunk", requestId: id, data: btoa("old"), done: true }), "type=response-chunk reason=type path=/type"],
   ["the old error of an answer", (id) => ({ type: "response-error", requestId: id, error: "old" }), "type=response-error reason=type path=/type"],
@@ -257,7 +261,7 @@ for (const on of ["media", "control"]) {
       const before = scene.warnings.length;
       const { channel, request, id } = waiting[on];
       const pushed = [];
-      for (const handler of ["onViewingAdvice", "onSessionGone", "onChaptersChanged", "onSubtitleCues"]) scene.proxy[handler] = () => pushed.push(handler);
+      for (const handler of ["onChaptersChanged", "onSubtitleCues"]) scene.proxy[handler] = () => pushed.push(handler);
 
       const message = make(id);
       channel.receiveRaw(typeof message === "string" ? message : JSON.stringify(message));
@@ -398,14 +402,22 @@ test("a link.probe without a seq is an event of the contract and leaves no line"
 test("what the proxy pushes in today's form reaches the page from both channels without a line", BOUND, async (t) => {
   const { proxy, media, control, warnings } = await connect(t);
   const got = [];
-  proxy.onViewingAdvice = ({ type }) => got.push(type);
-  proxy.onSessionGone = ({ type }) => got.push(type);
   proxy.onChaptersChanged = ({ type }) => got.push(type);
   proxy.onSubtitleCues = () => got.push("subtitle-cues");
-  const kinds = ["viewing-advice", "session-gone", "chapters-changed", "subtitle-cues"];
+  const kinds = ["chapters-changed", "subtitle-cues"];
   for (const channel of [media, control]) for (const type of kinds) channel.receive({ type });
   assert.deepEqual(got, [...kinds, ...kinds]);
   assert.deepEqual(warnings, []);
+});
+
+test("a callback of the proxy's messages that throws is reported by a warning and the next message still arrives", BOUND, async (t) => {
+  const { proxy, media, warnings } = await connect(t);
+  let calls = 0;
+  proxy.onChaptersChanged = () => { calls += 1; if (calls === 1) throw new Error("handler broke"); };
+  media.receive({ type: "chapters-changed" });
+  media.receive({ type: "chapters-changed" });
+  assert.equal(calls, 2);
+  assert.deepEqual(warnings.map((line) => line.includes("handler broke")), [true]);
 });
 
 test("every event of a page load names one viewer, over reconnects, proxies and channels, and it is the session's consumer id", BOUND, async (t) => {

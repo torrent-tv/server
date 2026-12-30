@@ -112,3 +112,15 @@ package names to them before its first module script.
 #### Scenario: Every mapped module is served
 - **WHEN** each address of the import map is requested, with `envelope.js`, `validators.js` and `replica.js` for the contract
 - **THEN** each is answered 200 with a JavaScript content type, and every import inside them resolves through the map or beside the file
+
+### Requirement: The page knows every fact its proxy writes
+
+The pinned contract SHALL have every fact that a proxy in use writes: a server with the contract of a new fact SHALL be served before a proxy that writes it is installed. A fact the proxy does not write SHALL cost only what it says: no connection is closed for its absence.
+
+#### Scenario: A proxy with the new facts (AC 4.1)
+- **WHEN** the proxy writes `advice`, `sessions` and `material` beside `seekAnswer`
+- **THEN** the seek is answered, and no connection is closed for them
+
+#### Scenario: A proxy without them (AC 4.1)
+- **WHEN** the proxy writes `viewing` and `seekAnswer` alone and sends `viewing-advice` and `session-gone` as messages
+- **THEN** the seek is answered, each message is dropped with a log line, and no connection is closed

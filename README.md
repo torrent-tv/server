@@ -68,7 +68,7 @@ graph TB
 
 Minimal [Fastify](https://fastify.dev) server. Its responsibilities are:
 
-- **Messages from the proxy to the page** — the proxy pushes `viewing-advice` (the height and cushion it asks for and its serving verdict, for one session) and `session-gone` (it no longer has the session) on the connection, when they change; in playback and in pause the page does not poll for them, and the waits (the start, a seek, a stall) still read the same fields from the progress answers they ask for. Wire format: the proxy's [browser-proxy contract](https://github.com/torrent-tv/proxy/blob/main/docs/browser-proxy-contract.md). The server itself does not carry them.
+- **What the proxy tells the page** — the proxy writes `advice` (the height and cushion it asks for and its serving verdict, for one session) and `sessions` (the ids of the sessions it has) into its store, `viewing.sync`; in playback and in pause the page does not poll for them, and the waits (the start, a seek, a stall) still read the advice's fields from the progress answers they ask for. Schemas: `@torrent-tv/contract` (`asyncapi.json`). The server itself does not carry them.
 - **Proxy client registry** — proxies are registered by their tunnel connection (after a key proof for a `k1-` id); the store tracks them.
 - **Proxy table and choice** — every proxy sends its state (load, free memory, room for one more encode, the longest body and the most values of a torrent it takes, the films it holds) over its tunnel when it changes; the server keeps it with the tunnel round trip and chooses one proxy per viewer from it (`services/proxy-choice.js`): it prefers, in this order, one that is reachable, one that takes the torrent the page states the size of, one with room for an encode, and one that holds the film. The films a proxy holds are not stated to the page, though `move` and the order of `candidates` in the answer follow from them.
 - **WebRTC signalling hub** — forwards SDP offers/answers and ICE candidates between the browser and the selected proxy, enabling P2P data channel establishment.
@@ -199,7 +199,7 @@ Pure ES Modules — no build step, no bundler.
 | `torrent-parser.js` | Parses `.torrent` binary into structured metadata |
 | `webseed.js` | Builds playback URLs from webseed entries |
 | `torrent-session.js` | Source registration on proxy, stream URL building, HLS session lifecycle, starts a session once the proxy has answered the present seek |
-| `viewing-store.js` | What the viewer wants of the open file, in one store the proxy reads, and the wait for its answer to a seek |
+| `viewing-store.js` | What the viewer wants of the open file, in one store the proxy reads, the wait for its answer to a seek, and its advice and ended sessions |
 | `proxy-transport.js` | Unified `fetch(path)` abstraction over HTTP or WebRTC data channel |
 | `webrtc-proxy.js` | WebRTC peer connection + data channel to proxy (signalling, ping, fetch) |
 | `webrtc-hls-loader.js` | Custom HLS.js loader class that routes all requests through the data channel; it gives hls.js no playlist or fragment that the two checks below refuse |
@@ -247,13 +247,15 @@ Text messages are CloudEvents in JSON, `type` with the prefix `courses.webauth.`
 | Browser → Proxy | `link.tunnel-unseen` | |
 | Browser → Proxy | `link.sample` | `mbps`, `medianMbps`, `startedAt`, `completedAt`, `clockEpoch` |
 | both | `viewer.sync` | a message of the store of the viewer's facts, which the page writes |
-| both | `viewing.sync` | a message of the store of the proxy's answers, which the proxy writes |
+| both | `viewing.sync` | a message of the proxy's store of its answer to a seek, its advice and its sessions, which the proxy writes |
 
-`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. `viewing-advice`, `session-gone`, `subtitle-cues` and `chapters-changed` (from the proxy) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
+`http.response`, `http.cancel` and `link.echo` name the event they answer in `causationid`. Bodies, of requests and of answers, are binary frames (a request's hold at most 64 KiB of the body): `[flags(1)][idLength(1)][id of the http.request][bytes]`, bit 0 of `flags` marks the last one and ends the request or the answer. `subtitle-cues` and `chapters-changed` (from the proxy) still go in their own form without `specversion`. The page drops and logs a message that is not of the contract as the server does (`[contract] dropped`, `reason=frame` for a bad frame), with at most 20 lines for each peer connection.
 
 ### The viewer's intents
 
 The page writes what the viewer wants of the open file into one store (`public/domain/viewing-store.js`): `file`, `seek` with an id of its own, `paused`, `picture`, `subtitles` and `report` (where the viewer is and what the page holds). The store is synchronized with the proxy as `viewer.sync` on every control channel, so a proxy that connects later, or starts anew, reads all of it from there. The proxy answers a seek in its own store, `viewing.sync`: `seekAnswer` with the id of the seek. Nothing of the new place is asked for before that answer.
+
+The same store holds the proxy's `advice` on the output of a session and `sessions`, the ids of the sessions it has. The page reads both from the connection in use: it follows a changed advice, and it rebuilds playback when a session it holds has left `sessions`. What changed while a connection was away is read at its next synchronization.
 
 ```mermaid
 sequenceDiagram
@@ -268,6 +270,7 @@ sequenceDiagram
   PR-->>L: viewing.sync: seekAnswer { id, adopted: true }
   L->>PR: viewer.sync: report
   L->>PR: http.request for the segments of the new place
+  PR-->>L: viewing.sync: advice, sessions (when they change)
   Note over L,PR: the connection is lost and made again
   L->>PR: viewer.sync: the whole store, with the same seek
   PR-->>L: viewing.sync: seekAnswer { id, adopted: true }

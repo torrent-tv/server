@@ -51,7 +51,7 @@ const PAGE = `return class {
   #waitingModel = { update() {}, reset() {} };
   #viewing = { present: null }; #reportedPlace = { loadingStarted() {} };
   #subtitlePlayback = { startSelection: () => ({ state: "none" }), clear() {} };
-  #session = { consumerId: "viewer", current: { sourceType: "torrent" }, abortController: new AbortController(),
+  #session = { consumerId: "viewer", current: { sourceType: "torrent" }, activeTranscodeSessions: new Map(), abortController: new AbortController(),
     abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); },
     fetchActiveTranscodeProgress: () => env.progress(),
     streamFileToVideoWithAudioTranscode: async (_file, video, options) => {

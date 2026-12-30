@@ -64,7 +64,7 @@ const SOURCE = sourceOf("viewers", VIEWER_ID);
 /** The events a proxy sends to the page. */
 const PROXY_EVENTS = ["link.probe", "link.echo", "http.response", "http.cancel", "viewer.sync", "viewing.sync"];
 /** The kinds a proxy still sends in the form without `specversion`. */
-const LEGACY_KINDS = ["viewing-advice", "session-gone", "subtitle-cues", "chapters-changed"];
+const LEGACY_KINDS = ["subtitle-cues", "chapters-changed"];
 
 // How often the browser writes its transport counters to the log. The proxy
 // samples its own on the same cadence, so the two lines can be subtracted.
@@ -343,24 +343,6 @@ export class WebRtcProxy {
    */
   onSubtitleCues = null;
   onChaptersChanged = null;
-
-  /**
-   * Called on every unsolicited `viewing-advice` message: the proxy's state for
-   * one session (`sessionId`, `requestedHeight`, `requestedUrgent`,
-   * `minimumBufferSeconds`, `servingVerdict`), sent when it changes.
-   *
-   * @type {((message: { sessionId: string, requestedHeight: number, requestedUrgent: boolean,
-   *   minimumBufferSeconds: number, servingVerdict: object }) => void) | null}
-   */
-  onViewingAdvice = null;
-
-  /**
-   * Called on every unsolicited `session-gone` message: the proxy no longer has
-   * the session.
-   *
-   * @type {((message: { sessionId: string }) => void) | null}
-   */
-  onSessionGone = null;
 
   /**
    * Fire onConnectionLost once, only for losses of an established connection.
@@ -1356,14 +1338,6 @@ export class WebRtcProxy {
   #dispatchLegacyMessage(msg) {
     if (msg.type === "chapters-changed") {
       try { this.onChaptersChanged?.(msg); } catch (error) { console.warn("[webrtc-proxy] chapter notification failed:", error); }
-      return;
-    }
-    if (msg.type === "viewing-advice") {
-      try { this.onViewingAdvice?.(msg); } catch (error) { console.warn("[webrtc-proxy] viewing advice handler failed:", error); }
-      return;
-    }
-    if (msg.type === "session-gone") {
-      try { this.onSessionGone?.(msg); } catch (error) { console.warn("[webrtc-proxy] session-gone handler failed:", error); }
       return;
     }
     if (msg.type === "subtitle-cues") {

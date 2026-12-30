@@ -99,6 +99,12 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
   const traceClockReads = [];
   const viewings = new Map();
   let sceneActive = true;
+  // Store frames on their way between the page and the fake proxy, one event-loop turn each.
+  let inFlight = 0;
+  const carry = deliver => {
+    inFlight++;
+    setImmediate(() => { inFlight--; deliver(); });
+  };
   function closeViewings() {
     sceneActive = false;
     for (const viewing of viewings.values()) viewing.close();
@@ -230,7 +236,7 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
       this.sent.push(message);
       if (isEvent(message, "viewer.sync") || isEvent(message, "viewing.sync")) {
         const { viewing, viewingEnd } = this;
-        if (viewingEnd) setImmediate(() => { if (sceneActive && this.readyState === "open") viewing.receive(viewingEnd, message); });
+        if (viewingEnd) carry(() => { if (sceneActive && this.readyState === "open") viewing.receive(viewingEnd, message); });
       }
       if (wire && isEvent(message, "http.request")) {
         if (message.data.bodyBytes === 0) this.reply(message);
@@ -246,7 +252,7 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
       if (this.label === "proxy-control") {
         this.viewing = viewingFor(this.peer.proxyId);
         this.viewingEnd = {
-          send: event => setImmediate(() => {
+          send: event => carry(() => {
             if (sceneActive && this.readyState === "open") peerMessage(this, event);
           }),
           close: () => this.close()
@@ -430,6 +436,10 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
         media.filter(row => row[0] === "load" && row[1] === url).indexOf(pair) === nth);
     },
     settle: () => new Promise(resolve => setImmediate(resolve)),
+    /** Until no store frame is on its way, so that what a frame makes the page do has happened. */
+    async exchanged() {
+      do await this.settle(); while (inFlight > 0);
+    },
     reset: () => dispatch(APP_EVENTS.RESET_TO_PICKER),
     flush: () => page.__ttvClientLogger.flushWaitTrace(),
     async dispose() {
@@ -1241,6 +1251,9 @@ async function branch(t, { kind, enabled, success, wire = false }) {
   const s = await scene(t, { enabled, http: kind === "http", autoConnect: true, wire,
     request: (_item, u) => u.pathname === "/api/transcode-sessions" ? waitOutput.promise : undefined });
   await sourceReady(s, 100, kind === "webseed" ? WEBSEED : SINGLE);
+  // A question of the page to a store arms a timer. When it is asked depends on the speed of the run, not on the
+  // trace: each exchange ends here before the clock moves and before the timers are read.
+  await s.exchanged();
   if (kind !== "webrtc") {
     await s.mediaLoad(kind === "webseed" ? SEED : DIRECT);
     s.at(190);
@@ -1248,6 +1261,7 @@ async function branch(t, { kind, enabled, success, wire = false }) {
   }
   if (success) await s.event(LOADING_EVENTS.PLAYBACK_READY);
   else await s.request("/api/transcode-sessions");
+  await s.exchanged();
   // Distinct page runs have their own pre-existing report namespaces.
   // Alpha-rename those opaque epochs without losing equality relationships.
   const epochs = new Map();

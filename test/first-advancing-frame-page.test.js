@@ -308,6 +308,7 @@ async function loadingOver(p, edge = {}) {
       // The question of a reconnect goes through the production session, which also says how the read ended.
       fetchActiveTranscodeProgress: async (options) => options?.isProbe ? probed.fetchActiveTranscodeProgress(options)
         : edge.seekProgress ?? ({ state: "running" }),
+      activeTranscodeSessions: new Map(),
       streamFileToVideoWithAudioTranscode: async (_index, video, options) =>
         options.playHls(video, "/fixture.m3u8")
     });

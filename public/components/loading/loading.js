@@ -2916,6 +2916,9 @@ export class Loading extends StateDerivedView {
     }
 
     this.#viewing.onConnectionFailed = (connection, reason) => { connection.lose(reason); };
+    // The proxy's quality advice and the sessions that have ended, as its store tells them, never polled for.
+    this.#viewing.onAdvice = (advice) => this.#onViewingAdvice(advice);
+    this.#viewing.onSessionsEnded = (ids) => { for (const id of ids) this.#onSessionGone(id); };
     this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
     waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null,
       generation: this.#playbackEpoch }));
@@ -6153,9 +6156,6 @@ export class Loading extends StateDerivedView {
     // never polled for. See `SubtitlePlayback.onCues`.
     proxy.onSubtitleCues = (event) => this.#subtitlePlayback.onCues(event);
     proxy.onChaptersChanged = (event) => this.#chapters.changed(event);
-    // The proxy's state of a session, pushed when it changes, never polled for.
-    proxy.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
-    proxy.onSessionGone = (message) => this.#onSessionGone(message);
     if (this.#chapters.selection) void this.#chapters.refresh();
     // Stamp the forwarded log with the connection that is about to carry the
     // session. The connection announces itself as soon as it has an id, which
@@ -7482,10 +7482,6 @@ export class Loading extends StateDerivedView {
           if (!this.#rotationLive(rotation)) {
             break;
           }
-          // The proxy pushes its advice once it has the viewer's store, before this
-          // connection is adopted (`#adoptProxy` assigns the same callbacks).
-          trial.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
-          trial.onSessionGone = (message) => this.#onSessionGone(message);
           const answered = () => this.#loggedWait("seek-answer", "second-connection", () =>
             this.#viewing.whenAnswered(rotation.cancelled, { connection: trial.viewingConnection }));
           await answered();
@@ -7647,6 +7643,8 @@ export class Loading extends StateDerivedView {
         return false;
       }
       this.#loadUnderKeptPlayer();
+      // The session is held again: advice for it may have come before it was.
+      this.#onViewingAdvice(this.#viewing.advice);
       // The old channel took the subtitle subscription with it.
       this.#subtitlePlayback.onTransportReconnected();
       this.#logEvt(
@@ -7978,6 +7976,8 @@ export class Loading extends StateDerivedView {
         onTranscodeProgress: (progress) =>
           this.#showWaitProgress(progress, fileIndex, () => playerEpoch !== this.#playbackEpoch)
       }));
+      // The session is held now: advice for it may have come before it was.
+      this.#onViewingAdvice(this.#viewing.advice);
       // The loading has started, unless a later seek has stopped it and starts it itself.
       if (this.#viewing.present?.id === openingSeekId) this.#reportedPlace.loadingStarted();
       // The session was started after the answer to the present seek, so an
@@ -9141,36 +9141,20 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * The last advice logged for each session held, so a repeated message adds no
-   * line.
-   *
-   * @type {Map<string, string>}
-   */
-  #loggedAdvice = new Map();
-
-  /**
    * The proxy's viewing advice for a session. Ignored for a session this page
-   * does not hold.
+   * does not hold; so it is also given the present advice where a session
+   * becomes held, which may be older than the advice.
    *
    * @param {{ sessionId: string, requestedHeight: number, requestedUrgent: boolean,
-   *   minimumBufferSeconds: number, servingVerdict: object }} advice
+   *   minimumBufferSeconds?: number, servingVerdict?: object } | null} advice
    * @returns {void}
    */
   #onViewingAdvice(advice) {
     if (!this.#session.activeTranscodeSessions.has(advice?.sessionId)) {
       return;
     }
-    for (const id of this.#loggedAdvice.keys()) {
-      if (!this.#session.activeTranscodeSessions.has(id)) {
-        this.#loggedAdvice.delete(id);
-      }
-    }
     const { requestedHeight, requestedUrgent, minimumBufferSeconds, servingVerdict } = advice;
-    const summary = JSON.stringify({ requestedHeight, requestedUrgent, minimumBufferSeconds, servingVerdict });
-    if (summary !== this.#loggedAdvice.get(advice.sessionId)) {
-      this.#loggedAdvice.set(advice.sessionId, summary);
-      this.#logEvt(`proxy advice: ${summary}`);
-    }
+    this.#logEvt(`proxy advice: ${JSON.stringify({ requestedHeight, requestedUrgent, minimumBufferSeconds, servingVerdict })}`);
     this.#noteEffectiveQuality(advice);
   }
 
@@ -9178,11 +9162,10 @@ export class Loading extends StateDerivedView {
    * The proxy no longer has a session this page holds: forget it; the listener
    * of `SESSION_EVENTS.GONE` rebuilds playback.
    *
-   * @param {{ sessionId: string }} message
+   * @param {string} sessionId
    * @returns {void}
    */
-  #onSessionGone(message) {
-    const sessionId = message?.sessionId;
+  #onSessionGone(sessionId) {
     if (!this.#session.activeTranscodeSessions.delete(sessionId)) {
       return;
     }
