@@ -342,10 +342,13 @@ async function rotateRead(error) {
         return harness.trial;
       } };
       #session = new Proxy({ consumerId: "viewer",
-        fetchActiveTranscodeProgressVia: async () => { throw harness.error; },
-        restateSoundtrack: async () => "recorded" }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
+        // As the real read answers: a refusal for want of capacity is raised, any other failure is null and nothing is told.
+        fetchActiveTranscodeProgressVia: async () => {
+          if (harness.error instanceof NoCapacityError) throw harness.error;
+          return null;
+        } }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
     api: "rotate(from) { return this.#rotateTransport(from); }"
-  }, scopeOf(Object.assign(harness, { trial, from })));
+  }, scopeOf(Object.assign(harness, { trial, from })), { recorded: new Set(["#onViewingAdvice", "#onSessionGone"]) });
   await new Page().rotate(from);
   return harness;
 }
@@ -382,12 +385,12 @@ async function rotateWithPush() {
       #subtitlePlayback = new Proxy({ onTransportReconnected() {} }, { get: (fake, name) => fake[name] ?? (async () => {}) });
       #proxySelector = { reconnectTo: async () => harness.trial };
       #session = new Proxy({ consumerId: "viewer",
-        fetchActiveTranscodeProgressVia: async () => {
+        fetchActiveTranscodeProgressVia: async (_via, { onEnded } = {}) => {
           harness.trial.onViewingAdvice?.(harness.advice);
           harness.trial.onSessionGone?.(harness.gone);
+          onEnded?.("done");
           return {};
-        },
-        restateSoundtrack: async () => "recorded" }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
+        } }, { get: (fake, name) => fake[name] ?? (async () => {}) });`,
     api: "rotate(from) { return this.#rotateTransport(from); }"
   }, scopeOf(Object.assign(harness, { trial, from, advice: adviceMessage, gone: goneMessage })),
   { recorded: new Set(["#onViewingAdvice", "#onSessionGone", "#adoptProxy"]) });

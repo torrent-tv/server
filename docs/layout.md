@@ -9,10 +9,13 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 ## Playback
 
 - `components/loading/loading.js` — the playback flow: transport orchestration,
-  per-stream codec decisions, and the local-network permission steps.
+  per-stream codec decisions, and the local-network permission steps. After a
+  loss, a reconnect and a second connection load again once the present seek is
+  answered and the session is there; they wait for no segment. Log lines:
+  `loading: waits for=… path=…`, `loading: wait for=… ended=…`.
 - `domain/actual-action-trace.js` — the opt-in bridge from existing input, frame, overlay and request owners to the shared versioned [actual evidence](actual-action-evidence.md). It does not decide readiness or playback.
 - `domain/viewing-store.js` — what the viewer wants of the open file (`file`, `seek`,
-  `paused`, `picture`, `subtitles`, `report`), in one store the proxy reads
+  `paused`, `picture`, `subtitles`, `soundtrack`, `report`), in one store the proxy reads
   (`viewer.sync`), and the proxy's answer to the present seek (`viewing.sync`). It
   is the one owner of the present seek and of its state: waiting, answered or
   refused. `whenAnswered` is for the start of a session and an attempt of a
@@ -28,7 +31,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   (`ReportedPlace`).
 - `domain/torrent-session.js` — proxy registration, playback plan, HLS start.
   Seeking is server-side: the page does not restart its session to seek. A session
-  is started once the present seek is answered.
+  is started once the present seek is answered. It alone writes the store's
+  `soundtrack`: before that wait, with what the start asks for, and when the
+  player has switched to another track in place (`writeSoundtrack`).
 - `domain/hls-player.js` — the hls.js wrapper.
 - `domain/webrtc-hls-loader.js` — the loader hls.js gets every playlist and
   fragment through. It asks `domain/proxy-playlist.js` or

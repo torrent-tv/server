@@ -85,86 +85,20 @@ export class TorrentSession {
      * @type {{ sessionId: string, transport: import("./proxy-transport.js").ProxyTransport, start?: { fileIndex: number, transcodeVideo: boolean, options: object } } | null}
      */
     this.currentTranscodeSession = null;
-    /**
-     * The soundtrack this page has told the proxy it is listening to, and
-     * whether its browser needs it re-encoded — as stated, not as the proxy
-     * then decided. Restated after a reconnect; see `restateSoundtrack`.
-     * @type {{ trackIndex: number, transcode: boolean } | null}
-     */
-    this.statedSoundtrack = null;
   }
 
   /**
-   * The page has switched to another soundtrack in place.
+   * Write which soundtrack the viewer listens to into the viewer's store, its one home: every proxy reads it from there.
    *
    * @param {number} trackIndex
-   * @param {boolean | null} transcode - What it told the proxy for that track;
-   *   null when it said nothing, and then the proxy kept what it needed for the
-   *   track before, which is what is kept here too.
+   * @param {boolean | null} transcode - Whether the page asks for it re-encoded; null when that is unknown (a switch in
+   *   place to a track of an unknown codec, or the player settled on another track than the chosen one), and then whether
+   *   the browser plays it stays as it was.
    * @returns {void}
    */
-  noteSoundtrackStated(trackIndex, transcode) {
-    if (!Number.isInteger(trackIndex) || trackIndex < 0) {
-      return;
-    }
-    this.statedSoundtrack = {
-      trackIndex,
-      transcode: typeof transcode === "boolean" ? transcode : this.statedSoundtrack?.transcode === true
-    };
-  }
-
-  /**
-   * Tell the proxy again which soundtrack this viewer is listening to, through
-   * the given connection, and say whether it was recorded.
-   *
-   * The proxy forgets a viewer when their last connection closes, and a viewer
-   * it does not know is sent the sound as it is: on 2026-09-28 a reconnect
-   * turned a soundtrack re-encoded to AAC into a copy under the same address,
-   * and the player ended its audio stream. This is said before the player loads
-   * anything on the new connection.
-   *
-   * @param {number} positionSeconds - Where the viewer is.
-   * @param {import("./proxy-transport.js").ProxyTransport} transport
-   * @returns {Promise<"recorded" | "nothing-to-restate" | "failed">}
-   *   `recorded`: the proxy answered that it keeps the track and its mode —
-   *   ready (204) or still being made (503 with `warming: true`).
-   *   `nothing-to-restate`: no separate soundtrack on this session (404), or
-   *   no session. Anything else — another 503, a 500, no answer — is `failed`:
-   *   nothing says the choice was kept.
-   */
-  async restateSoundtrack(positionSeconds, transport) {
-    const current = this.currentTranscodeSession;
-    const stated = this.statedSoundtrack;
-    if (!current || !stated || !transport) {
-      return "nothing-to-restate";
-    }
-    const position = Number.isFinite(positionSeconds) && positionSeconds > 0 ? positionSeconds : 0;
-    const path =
-      `/transcode/${encodeURIComponent(current.sessionId)}/a/${stated.trackIndex}/warm` +
-      `?position=${position.toFixed(3)}&consumer=${encodeURIComponent(this.consumerId)}` +
-      `&transcode=${stated.transcode ? 1 : 0}`;
-    try {
-      const response = await transport.fetch(path, { signal: this.abortController.signal });
-      if (response.status === 204) {
-        return "recorded";
-      }
-      if (response.status === 404) {
-        return "nothing-to-restate";
-      }
-      if (response.status === 503) {
-        const body = await response.json().catch(() => null);
-        return body?.warming === true ? "recorded" : "failed";
-      }
-      return "failed";
-    } catch (error) {
-      if (isAbortError(error)) {
-        throw error;
-      }
-      console.debug(
-        `[torrent-tv] restating soundtrack ${stated.trackIndex} failed: ${error instanceof Error ? error.message : String(error)}`
-      );
-      return "failed";
-    }
+  writeSoundtrack(trackIndex, transcode) {
+    const browserPlays = typeof transcode === "boolean" ? !transcode : this.#viewing?.soundtrack?.browserPlays !== false;
+    this.#viewing?.set("soundtrack", { trackIndex, browserPlays });
   }
 
   /**
@@ -174,9 +108,11 @@ export class TorrentSession {
    * Rejects with `NoCapacityError` when the proxy refuses the wait.
    *
    * @param {import("./proxy-transport.js").ProxyTransport} transport
+   * @param {{ signal?: AbortSignal, onEnded?: (ended: "done" | "no-session") => void }} [options] - `signal` ends the
+   *   read, beside the session's own. `onEnded` as of `fetchTranscodeProgress`.
    * @returns {Promise<object | null>}
    */
-  async fetchActiveTranscodeProgressVia(transport) {
+  async fetchActiveTranscodeProgressVia(transport, { signal, onEnded } = {}) {
     const poll = this.activeProgressPoll;
     if (!poll || typeof poll.progressUrl !== "string" || poll.progressUrl.length === 0 || !transport) {
       return null;
@@ -185,8 +121,9 @@ export class TorrentSession {
       const parsed = new URL(url);
       return transport.fetch(parsed.pathname + parsed.search, fetchOptions);
     };
-    return fetchTranscodeProgress(poll.progressUrl, this.abortController.signal, fetchVia,
-      this.#presentSeekId, this.#noteProgressRefused);
+    return fetchTranscodeProgress(poll.progressUrl,
+      signal ? AbortSignal.any([signal, this.abortController.signal]) : this.abortController.signal, fetchVia,
+      this.#presentSeekId, this.#noteProgressRefused, null, null, null, onEnded);
   }
 
   clear(options = {}) {
@@ -210,7 +147,6 @@ export class TorrentSession {
     this.registeredSourceKeys.clear();
     this.activeProgressPoll = null;
     this.currentTranscodeSession = null;
-    this.statedSoundtrack = null;
   }
 
   /**
@@ -221,25 +157,26 @@ export class TorrentSession {
    * a request made before the present seek or for a session since replaced is
    * dropped, unless the request is a probe.
    *
-   * @param {{ isProbe?: boolean }} [options] - `isProbe`: the question of a
-   *   reconnect whether the session is there, to which any refusal is an answer.
+   * @param {{ isProbe?: boolean, onEnded?: (ended: "done" | "no-session") => void }} [options] - `isProbe`: the
+   *   question of a reconnect whether the session is there, to which any refusal is an answer. `onEnded` as of
+   *   `fetchTranscodeProgress`.
    * @returns {Promise<object | null>}
    */
-  async fetchActiveTranscodeProgress({ isProbe = false } = {}) {
+  async fetchActiveTranscodeProgress({ isProbe = false, onEnded } = {}) {
     const poll = this.activeProgressPoll;
     if (!poll || typeof poll.progressUrl !== "string" || poll.progressUrl.length === 0) {
       return null;
     }
-    return this.#readFrameProgress(poll.progressUrl, this.abortController.signal, poll.fetchFn, poll, isProbe);
+    return this.#readFrameProgress(poll.progressUrl, this.abortController.signal, poll.fetchFn, poll, isProbe, onEnded);
   }
 
-  #readFrameProgress(url, signal, fetchFn, poll, isProbe = false) {
+  #readFrameProgress(url, signal, fetchFn, poll, isProbe = false, onEnded = null) {
     const parsed = new URL(url);
     const seekId = this.#presentSeekId();
     const valid = () => poll === this.activeProgressPoll && this.#presentSeekId() === seekId && !signal?.aborted;
     const request = this.#frameEvidence.begin(parsed.searchParams, { phase: "active", seekId, sourceKey: poll?.sourceKey, fileIndex: poll?.fileIndex, current: valid });
     return fetchTranscodeProgress(parsed.toString(), signal, fetchFn, this.#presentSeekId,
-      this.#noteProgressRefused, this.#frameEvidence, request, isProbe ? null : () => !valid());
+      this.#noteProgressRefused, this.#frameEvidence, request, isProbe ? null : () => !valid(), onEnded);
   }
 
   /**
@@ -878,6 +815,13 @@ export class TorrentSession {
     options = {}
   ) {
     const initialBufferLimit = Number(options.getBufferLimitSeconds?.());
+    const transcodeAudio = options.transcodeAudio !== false;
+    const audioTrackIndex =
+      Number.isInteger(options.audioTrackIndex) && options.audioTrackIndex > 0 ? options.audioTrackIndex : 0;
+    // Written before the wait. On a new connection the proxy reads it with the seek, so the answer to the seek says that it
+    // has the soundtrack too. At an opening, and at a later start, that answer may be older than this write, so the start
+    // carries the track and its mode itself.
+    this.writeSoundtrack(audioTrackIndex, transcodeAudio);
     let attempt = 0;
     let response = null;
     while (true) {
@@ -894,7 +838,7 @@ export class TorrentSession {
           sourceKey,
           fileIndex,
           transcodeVideo,
-          transcodeAudio: options.transcodeAudio !== false,
+          transcodeAudio,
           // The picture as the viewer sees it, in physical pixels. The proxy
           // bounds a re-encoded output's height by it: the smallest rung whose
           // frame is not smaller than this (roadmap item 98).
@@ -912,10 +856,7 @@ export class TorrentSession {
           ...(Number.isFinite(initialBufferLimit) && initialBufferLimit > 0
             ? { bufferLimitSeconds: initialBufferLimit }
             : {}),
-          audioTrackIndex:
-            Number.isInteger(options.audioTrackIndex) && options.audioTrackIndex > 0
-              ? options.audioTrackIndex
-              : undefined,
+          audioTrackIndex: audioTrackIndex || undefined,
           // Only sent when this browser needs a specific container to decode
           // what it asked to be copied; otherwise the proxy's own setting
           // decides. See #requiredSegmentFormat in loading.js.
@@ -1051,15 +992,6 @@ export class TorrentSession {
       // anything addressed to "the first entry" would then reach the episode
       // the viewer has just left.
       this.currentTranscodeSession = { sessionId, transport, start: { fileIndex, transcodeVideo, options } };
-      // What this page told the proxy about the sound when it opened the file.
-      // The proxy keeps it on the viewer's record, and that record goes when
-      // the viewer's last connection closes — so a page that reconnects has to
-      // say it again, and this is what it says.
-      this.statedSoundtrack = {
-        trackIndex:
-          Number.isInteger(options.audioTrackIndex) && options.audioTrackIndex > 0 ? options.audioTrackIndex : 0,
-        transcode: options.transcodeAudio !== false
-      };
       // [evt] TEMPORARY: timestamped session lifecycle for log correlation.
       // The id is the proxy's answer, untrusted: escaped for a log line.
       console.debug(
@@ -1113,7 +1045,7 @@ export class TorrentSession {
 
   /**
    * Start the session on screen again, as it was started, over `transport`:
-   * a proxy that restarted no longer holds it. The soundtrack is the one this page stated last, which an in-place
+   * a proxy that restarted no longer holds it. The soundtrack is that of the viewer's store, which an in-place
    * switch may have changed since the start. The proxy names a session by its
    * output, so the same output comes back under the same id.
    *
@@ -1126,10 +1058,10 @@ export class TorrentSession {
     if (!start) {
       throw new Error("No transcode session on screen to start again.");
     }
-    const stated = this.statedSoundtrack;
+    const soundtrack = this.#viewing?.soundtrack;
     return this.tryCreateTranscodeSession(transport, sourceKey, start.fileIndex, null, start.transcodeVideo, {
       ...start.options,
-      ...(stated ? { audioTrackIndex: stated.trackIndex, transcodeAudio: stated.transcode } : {})
+      ...(soundtrack ? { audioTrackIndex: soundtrack.trackIndex, transcodeAudio: !soundtrack.browserPlays } : {})
     });
   }
 
@@ -1437,9 +1369,12 @@ export async function waitForHlsPlaylist(playlistUrl, telemetry = {}) {
  *   proxy refuses a request made under the seek that is still the present one.
  * @param {(() => boolean) | null} [isLeftBehind] - True once a refusal for want
  *   of room would speak of a place or a session the viewer has left.
+ * @param {((ended: "done" | "no-session") => void) | null} [onEnded] - Told that
+ *   the proxy has the session, also by an answer to an earlier seek, or that it
+ *   has none; not called at any other end.
  */
 async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, presentSeekId = () => null,
-  onRefused = null, frameEvidence = null, frameRequest = null, isLeftBehind = null) {
+  onRefused = null, frameEvidence = null, frameRequest = null, isLeftBehind = null, onEnded = null) {
   try {
     const askedUnder = presentSeekId();
     const requestStartedAt = performance.now();
@@ -1462,6 +1397,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
     if (!response.ok) {
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, `the proxy answered ${response.status}`);
+      if (response.status === 404) onEnded?.("no-session");
       return null;
     }
     const payload = await response.json();
@@ -1476,6 +1412,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       noteProgressUnreadable(progressUrl, "the answer was not an object");
       return null;
     }
+    onEnded?.("done");
     // An answer names the seek it was made for. One to an earlier seek says nothing of the place the viewer is at now.
     if (seekId !== null && payload.seekId !== seekId) return null;
     progressComplainedAbout.delete(progressUrl);

@@ -6648,23 +6648,6 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * The place a restated soundtrack is asked for. The question names a place, as a media request does, so it waits for
-   * the answer to the seek that is then the present one, on the connection it goes over.
-   *
-   * @param {number} otherwise - Where the viewer was when `seekId` was the present seek; asked for while it still is.
-   * @param {string | null} seekId
-   * @param {AbortSignal} signal
-   * @param {import("../../domain/viewing-store.js").ViewingConnection} [connection] - A second connection, not yet in use.
-   * @returns {Promise<number>}
-   */
-  async #restatementPlace(otherwise, seekId, signal, connection) {
-    await this.#viewing.whenAnswered(signal, { connection,
-      onWait: () => this.#logEvt("soundtrack: waits for the proxy's answer to the seek before it is stated again") });
-    if ((this.#viewing.present?.id ?? null) === seekId) return otherwise;
-    return this.#viewing.place(this.#activeFileIndex) ?? otherwise;
-  }
-
-  /**
    * Wait until the viewer holds the cushion this file needs, or until the pick
    * is superseded.
    *
@@ -6734,7 +6717,7 @@ export class Loading extends StateDerivedView {
     // on, and then the track is prepared by rebuilding the session with it.
     let prepared = true;
     // What this page told the proxy about the track it moves to, kept for the
-    // moment the switch is made: it is what a reconnect has to say again.
+    // moment the switch is made, when it is written as the viewer's soundtrack.
     /** @type {boolean | null} */
     let statedNeed = null;
     const detail = event instanceof CustomEvent ? event.detail : null;
@@ -6839,7 +6822,7 @@ export class Loading extends StateDerivedView {
         const selected = applied >= 0 ? applied : trackIndex;
         this.#selectedAudioTrackIndex = selected;
         // A track the player settled on by itself was not the one stated.
-        this.#session.noteSoundtrackStated(
+        this.#session.writeSoundtrack(
           this.#selectedAudioTrackIndex,
           applied >= 0 && applied !== trackIndex ? null : statedNeed
         );
@@ -6957,7 +6940,6 @@ export class Loading extends StateDerivedView {
     const resume = {
       fileIndex,
       positionSeconds: position,
-      seekId: this.#viewing?.present?.id ?? null,
       sessionCurrent: current,
       opening
     };
@@ -7200,37 +7182,26 @@ export class Loading extends StateDerivedView {
       try {
         if (sameProxy) {
           observeDispatch?.(wakeReason);
-          const proxy = await this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
-            connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
-            signal: this.#session.abortController.signal
-          });
+          const proxy = await this.#loggedWait("connection", "reconnect", () =>
+            this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
+              connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
+              signal: this.#session.abortController.signal
+            }));
           if (this.#cancelRequested) {
             proxy.close();
             this.#throwIfCancelled();
           }
           this.#adoptProxy(proxy); // swaps the inner proxy under the live player
-          await this.#viewing.whenAnswered(this.#session.abortController.signal);
+          // The answer also says that the proxy has read the viewer's soundtrack, before the player asks for a segment.
+          await this.#loggedWait("seek-answer", "reconnect", () =>
+            this.#viewing.whenAnswered(this.#session.abortController.signal));
           // Liveness + session-exists probe over the NEW channel (routes
-          // through the swapped transport). Non-null → the warm transcode
-          // session is still there; resume fetching seamlessly.
-          // A refusal is an answer: the session is there, and the next wait meets it.
-          const progress = await this.#session.fetchActiveTranscodeProgress({ isProbe: true })
-            .catch((error) => (error?.outcome === "no-capacity" ? error : Promise.reject(error)));
+          // through the swapped transport). The warm transcode session is still
+          // there → resume fetching seamlessly.
+          const hasSession = await this.#hasSession("reconnect", (onEnded) =>
+            this.#session.fetchActiveTranscodeProgress({ isProbe: true, onEnded }));
           this.#throwIfCancelled();
-          if (progress) {
-            // The proxy let go of this viewer when the old connection closed,
-            // soundtrack choice included, and a viewer it does not know is sent
-            // the sound as it is. Said again before the player asks for a single
-            // segment; a choice that was not kept is a failed attempt, because
-            // resuming would load a different soundtrack under the same address.
-            const place = await this.#restatementPlace(resume.positionSeconds, resume.seekId,
-              this.#session.abortController.signal);
-            this.#throwIfCancelled();
-            const sound = await this.#session.restateSoundtrack(place, this.#transport);
-            if (sound === "failed") {
-              throw new Error("the soundtrack could not be restated on the new connection");
-            }
-            this.#logEvt(`reconnect: soundtrack ${sound}`);
+          if (hasSession) {
             this.#loadUnderKeptPlayer();
             // The old channel took the subtitle subscription with it when it
             // closed, and nothing on this path would ever ask again.
@@ -7270,9 +7241,10 @@ export class Loading extends StateDerivedView {
           this.#transport = null;
         }
         observeDispatch?.("route-changed");
-        await this.#acquireTransport();
+        await this.#loggedWait("connection", "restart", () => this.#acquireTransport());
         this.#throwIfCancelled(epoch);
-        await this.#viewing.whenAnswered(this.#session.abortController.signal);
+        await this.#loggedWait("seek-answer", "restart", () =>
+          this.#viewing.whenAnswered(this.#session.abortController.signal));
         if (!playerKept || !(await this.#recreateSessionUnderPlayer(resume))) {
           this.#throwIfCancelled(epoch);
           showOverlay();
@@ -7310,6 +7282,55 @@ export class Loading extends StateDerivedView {
     }
 
     this.#dispatchConnectionLost();
+  }
+
+  /**
+   * Run one wait of a way back to loading and write a line at its beginning and one at its end. The first is written also
+   * for a wait that ends at once, so a wait that never ends is the last line.
+   *
+   * @template T
+   * @param {"connection" | "seek-answer" | "progress" | "source" | "session-start"} what
+   * @param {"reconnect" | "restart" | "second-connection"} path
+   * @param {() => Promise<T>} wait
+   * @param {() => "done" | "no-session" | "failed"} [outcome] - How a wait that did not reject ended.
+   * @returns {Promise<T>}
+   */
+  async #loggedWait(what, path, wait, outcome = () => "done") {
+    const waitsFor = `for=${what} path=${path}`;
+    const buffered = () =>
+      `buffered=${(this.#videoElement instanceof HTMLVideoElement ? bufferedAheadSeconds(this.#videoElement) : 0).toFixed(1)}s`;
+    const startedAt = performance.now();
+    this.#logEvt(`loading: waits ${waitsFor} ${buffered()}`);
+    let ended = "failed";
+    try {
+      const result = await wait();
+      ended = outcome();
+      return result;
+    } catch (error) {
+      if (this.#isAbortError(error) || this.#cancelRequested) ended = "cancelled";
+      throw error;
+    } finally {
+      this.#logEvt(`loading: wait ${waitsFor} ended=${ended} ms=${Math.round(performance.now() - startedAt)} ${buffered()}`);
+    }
+  }
+
+  /**
+   * Ask the proxy of a way back for the progress of the session on screen, which says whether it has that session.
+   *
+   * @param {"reconnect" | "second-connection"} path
+   * @param {(onEnded: (ended: "done" | "no-session") => void) => Promise<object | null>} read
+   * @returns {Promise<boolean>} True also for an answer to an earlier seek, whose figures the page does not get, and for a
+   *   refusal for want of capacity: the session is there, and the next wait meets the refusal.
+   */
+  async #hasSession(path, read) {
+    let ended = "failed";
+    try {
+      await this.#loggedWait("progress", path, () => read((how) => { ended = how; }), () => ended);
+      return ended === "done";
+    } catch (error) {
+      if (error?.outcome === "no-capacity") return true;
+      throw error;
+    }
   }
 
   /**
@@ -7422,10 +7443,10 @@ export class Loading extends StateDerivedView {
    *
    * Proof, in order, all of it over the NEW connection before the player is
    * given it: it answers the present seek; the session on screen answers its
-   * progress there; the soundtrack this page stated is recorded again. Without
-   * the last, the first segment of sound asked for there is answered for a
-   * viewer the proxy does not know — as a copy — and on 2026-09-28 that ended
-   * the audio stream for good.
+   * progress there; the seek that is then the present one is answered there.
+   * The soundtrack reaches the proxy with the viewer's store, before the answer
+   * to a seek: on 2026-09-28 a proxy that did not know it sent the sound as a
+   * copy, which ended the audio stream for good.
    *
    * Attempts repeat while the silence lasts, one at a time, the ladder's own
    * pause apart. They stop when the old connection delivers again, when the
@@ -7442,19 +7463,22 @@ export class Loading extends StateDerivedView {
     this.#logEvt("delivery stalled — raising a second connection beside the first");
     try {
       for (let attempt = 1; this.#rotationLive(rotation); attempt += 1) {
-        if (attempt > 1) {
-          await this.#sleep(RECONNECT_BACKOFF_MS);
-          if (!this.#rotationLive(rotation)) {
-            break;
-          }
-        }
         /** @type {import("../../domain/webrtc-proxy.js").WebRtcProxy | null} */
         let trial = null;
         try {
-          trial = await this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
-            connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
-            beside: true
-          });
+          // Inside the `try`: leaving during the pause ends it with a rejection, which is this attempt's to take.
+          if (attempt > 1) {
+            await this.#sleep(RECONNECT_BACKOFF_MS);
+            if (!this.#rotationLive(rotation)) {
+              break;
+            }
+          }
+          trial = await this.#loggedWait("connection", "second-connection", () =>
+            this.#proxySelector.reconnectTo(this.#lastProxyDescriptor, {
+              connectTimeoutMs: RECONNECT_CONNECT_TIMEOUT_MS,
+              signal: rotation.cancelled,
+              beside: true
+            }));
           if (!this.#rotationLive(rotation)) {
             break;
           }
@@ -7462,24 +7486,17 @@ export class Loading extends StateDerivedView {
           // connection is adopted (`#adoptProxy` assigns the same callbacks).
           trial.onViewingAdvice = (advice) => this.#onViewingAdvice(advice);
           trial.onSessionGone = (message) => this.#onSessionGone(message);
-          await this.#viewing.whenAnswered(rotation.cancelled, { connection: trial.viewingConnection });
+          const answered = () => this.#loggedWait("seek-answer", "second-connection", () =>
+            this.#viewing.whenAnswered(rotation.cancelled, { connection: trial.viewingConnection }));
+          await answered();
           const via = ProxyTransport.fromWebRtc(trial);
-          // A refusal is an answer: the session is there, and the next wait meets it.
-          const progress = await this.#session.fetchActiveTranscodeProgressVia(via)
-            .catch((error) => (error?.outcome === "no-capacity" ? error : Promise.reject(error)));
-          if (!progress) {
+          const hasSession = await this.#hasSession("second-connection", (onEnded) =>
+            this.#session.fetchActiveTranscodeProgressVia(via, { signal: rotation.cancelled, onEnded }));
+          if (!hasSession) {
             throw new Error("the session did not answer on the second connection");
           }
-          const position =
-            this.#videoElement instanceof HTMLVideoElement && Number.isFinite(this.#videoElement.currentTime)
-              ? this.#videoElement.currentTime
-              : 0;
-          const place = await this.#restatementPlace(position, this.#viewing.present?.id ?? null,
-            rotation.cancelled, trial.viewingConnection);
-          const sound = await this.#session.restateSoundtrack(place, via);
-          if (sound === "failed") {
-            throw new Error("the soundtrack could not be restated on the second connection");
-          }
+          // Again: the viewer may have sought while the progress was read.
+          await answered();
           if (!this.#rotationLive(rotation)) {
             break;
           }
@@ -7491,7 +7508,7 @@ export class Loading extends StateDerivedView {
           this.#subtitlePlayback.onTransportReconnected();
           this.#logEvt(
             `moved to a second connection ${Math.round(performance.now() - rotation.startedAt)}ms after delivery stopped ` +
-              `(attempt ${attempt}, soundtrack ${sound})`
+              `(attempt ${attempt})`
           );
           return;
         } catch (error) {
@@ -7616,8 +7633,10 @@ export class Loading extends StateDerivedView {
     // The ids are the proxy's answer, untrusted: escaped for a log line.
     const shown = JSON.stringify(playerSession);
     try {
-      const sourceKey = await this.#session.registerSourceOnProxy(this.#transport);
-      const { sessionId } = await this.#session.startAgain(this.#transport, sourceKey);
+      const sourceKey = await this.#loggedWait("source", "restart", () =>
+        this.#session.registerSourceOnProxy(this.#transport));
+      const { sessionId } = await this.#loggedWait("session-start", "restart", () =>
+        this.#session.startAgain(this.#transport, sourceKey));
       this.#throwIfCancelled();
       if (sessionId !== playerSession) {
         this.#session.releaseActiveTranscodeSessions({ reason: "reconnect-other-output" });
@@ -7627,21 +7646,6 @@ export class Loading extends StateDerivedView {
         );
         return false;
       }
-      // The start stated the soundtrack; said again as on every reconnect,
-      // before the player asks for a single segment.
-      const place = await this.#restatementPlace(video.currentTime, this.#viewing.present?.id ?? null,
-        this.#session.abortController.signal);
-      this.#throwIfCancelled();
-      const sound = await this.#session.restateSoundtrack(place, this.#transport);
-      this.#throwIfCancelled();
-      if (sound === "failed" && this.#transport?.isOpen === false) {
-        throw new Error("the connection was lost before the soundtrack was restated");
-      }
-      if (sound === "failed") {
-        this.#logEvt(`reconnect: session ${shown} recreated, its soundtrack could not be restated; rebuilding`);
-        return false;
-      }
-      this.#logEvt(`reconnect: soundtrack ${sound}`);
       this.#loadUnderKeptPlayer();
       // The old channel took the subtitle subscription with it.
       this.#subtitlePlayback.onTransportReconnected();
@@ -7661,7 +7665,7 @@ export class Loading extends StateDerivedView {
         this.#leaveProxy();
         const tried = [...this.#refusedProxiesForThisOpen].map((id) => ({ id, error: "no-capacity" }));
         try {
-          await this.#acquireTransport({ tried });
+          await this.#loggedWait("connection", "restart", () => this.#acquireTransport({ tried }));
         } catch (connectError) {
           if (this.#isAbortError(connectError) || this.#cancelRequested) throw connectError;
           this.#debug("no other proxy could be connected after a refusal", { why: String(connectError?.message ?? connectError) });

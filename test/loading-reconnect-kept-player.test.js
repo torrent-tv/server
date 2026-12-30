@@ -11,7 +11,6 @@ import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { settled, ViewingPage } from "./fixtures/viewing-page.js";
 
 const START = /^POST \/api\/transcode-sessions$/;
-const SOUNDTRACK = /^GET \/transcode\/.*\/a\/\d+\/warm$/;
 /** The id of another output: another proxy, version or encoder choice. */
 const OTHER_SESSION = "0f7e6d5c4b3a2918";
 /** An id that would write a line of its own into the log. */
@@ -125,20 +124,6 @@ for (const { attempt, reach } of [
   });
 }
 
-test("a session made again states its soundtrack before the player asks for media", async (t) => {
-  const { page } = await playing(t);
-  await page.selectAudioTrack(1);
-  await page.until(() => page.proxy.asked(SOUNDTRACK).length > 0, "the soundtrack is stated");
-  await page.pass(3_000);
-  const next = restartedProxy();
-  await reachedAtFirstAttempt(page, next);
-  await page.until(() => isRecreated(page) && next.media.length > 0, "the session is made again");
-  const paths = next.requests.map(({ path }) => path);
-  const stated = paths.indexOf(`/transcode/${next.sessionId}/a/1/warm`);
-  assert.ok(stated > paths.indexOf("/api/transcode-sessions"), `the soundtrack is stated after the start: ${paths.join(" ")}`);
-  assert.ok(stated < paths.findIndex((path) => /segment-/.test(path)), "and before the first segment");
-});
-
 test("a session made again is asked for after the answer to the seek, without a place or a number of the viewing", async (t) => {
   const { page } = await playing(t);
   const next = restartedProxy({ prepare: (process) => { process.viewing.answers = false; } });
@@ -201,10 +186,6 @@ function refuseStart(process, number) {
     ? { status: 503, body: JSON.stringify({ error: "the encoder could not start" }) }
     : sessionAnswer(process, request)));
 }
-function refuseFirstSoundtrack(process) {
-  process.answerWith(SOUNDTRACK, () => (process.asked(SOUNDTRACK).length === 1
-    ? { status: 500, body: JSON.stringify({ error: "the soundtrack is not known" }) } : { status: 204, body: "" }));
-}
 /** The answer to a session start, its addresses free of what the id holds. */
 function sessionAnswer(process, { body }) {
   const escapedId = encodeURIComponent(process.sessionId);
@@ -215,57 +196,37 @@ function sessionAnswer(process, { body }) {
     fileIndex: JSON.parse(body).fileIndex, tracks: { video: true, audio: true } }) };
 }
 
-test("a session made again whose soundtrack cannot be restated gets a rebuild where the viewer is", async (t) => {
-  const scene = await playing(t);
-  const { page } = scene;
-  await page.selectAudioTrack(1);
-  await page.until(() => page.proxy.asked(SOUNDTRACK).length > 0, "the soundtrack is stated");
+test("leaving while the session start is unanswered ends the reconnect, and the late answer starts nothing", async (t) => {
+  const { page, since } = await playing(t);
+  const next = restartedProxy({ prepare: (process) => { process.hold(START); } });
+  await reachedAtFirstAttempt(page, next);
+  await page.until(() => next.held.length === 1, "the session start waits for the proxy");
+  const starts = since.starts().length;
+  await page.leave();
+  next.release();
   await page.pass(3_000);
-  const next = restartedProxy({ prepare: refuseFirstSoundtrack });
-  const lostAt = await reachedAtFirstAttempt(page, next);
-  await page.until(() => page.linesOf(/soundtrack could not be restated; rebuilding/).length === 1, "the failure is logged");
-  await assertRebuilt(scene, next, lostAt + 4);
+  assert.equal(since.lines(/reconnect abandoned/).length, 1);
+  assert.equal(since.rebuilds(), 0);
+  assert.equal(since.starts().length, starts, "the loading does not start");
+  assert.deepEqual(next.segments, []);
+  assert.deepEqual(since.failures(), []);
 });
-
-for (const { what, held } of [{ what: "the session start", held: START }, { what: "the soundtrack", held: SOUNDTRACK }]) {
-  test(`leaving while ${what} is unanswered ends the reconnect, and the late answer starts nothing`, async (t) => {
-    const { page, since } = await playing(t);
-    await page.selectAudioTrack(1);
-    await page.until(() => page.proxy.asked(SOUNDTRACK).length > 0, "the soundtrack is stated");
-    await page.pass(3_000);
-    const next = restartedProxy({ prepare: (process) => { process.hold(held); } });
-    await reachedAtFirstAttempt(page, next);
-    await page.until(() => next.held.length === 1, `${what} waits for the proxy`);
-    const asked = { starts: since.starts().length, soundtracks: next.asked(SOUNDTRACK).length };
-    await page.leave();
-    next.release();
-    await page.pass(3_000);
-    assert.equal(since.lines(/reconnect abandoned/).length, 1);
-    assert.equal(since.rebuilds(), 0);
-    assert.equal(since.starts().length, asked.starts, "the loading does not start");
-    assert.equal(next.asked(SOUNDTRACK).length, asked.soundtracks, "no soundtrack is stated");
-    assert.deepEqual(next.segments, []);
-    assert.deepEqual(since.failures(), []);
-  });
-}
 
 // --- the rebuild step after a failed attempt ----------------------------------------------------------------------------
 
 test("the rebuild step connects anew after an attempt that failed over an open connection", async (t) => {
   const { page, since } = await playing(t);
-  await page.selectAudioTrack(1);
-  await page.until(() => page.proxy.asked(SOUNDTRACK).length > 0, "the soundtrack is stated");
-  await page.pass(3_000);
-  const next = restartedProxy({ prepare: (process) => {
-    process.sessions.add(process.sessionId);
-    refuseFirstSoundtrack(process);
-  } });
+  const player = page.players.at(-1);
+  t.mock.method(player, "startLoad", () => { throw new Error("the player cannot load"); }, { times: 1 });
+  const next = restartedProxy({ prepare: (process) => { process.sessions.add(process.sessionId); } });
   await page.lose(next);
-  await page.until(() => since.lines(/reconnect attempt 1 failed: the soundtrack could not be restated/).length === 1, "attempt 1 fails");
+  await page.until(() => since.lines(/reconnect attempt 1 failed: the player cannot load/).length === 1, "attempt 1 fails");
   const [first] = page.network.open("media");
   assert.ok(first, "its connection is open");
   page.network.process = null;
   await page.until(() => since.lines(/reconnect attempt 3\/3/).length === 1, "attempt 2 times out");
+  // The process that answers now has restarted and has no session.
+  next.sessions.clear();
   page.network.arrive(next);
   await page.until(() => isRecreated(page), "the session is made again", 40_000);
   assert.notEqual(next.sessionStarts[0].channel, first, "the rebuild step used the connection of the failed attempt");
@@ -386,19 +347,12 @@ function forging(process) {
 for (const { name, before = () => {}, after = () => {}, line } of [
   { name: "made again with the player's id", before: forging, after: forging, line: /recreated under the kept player/ },
   { name: "that differs from the player's", after: forging, line: /differs from the player's/ },
-  { name: "of the player, unlike the new one,", before: forging, line: /differs from the player's/ },
-  { name: "whose soundtrack cannot be restated", before: forging, after: (process) => {
-    forging(process);
-    refuseFirstSoundtrack(process);
-  }, line: /soundtrack could not be restated/ }
+  { name: "of the player, unlike the new one,", before: forging, line: /differs from the player's/ }
 ]) {
   test(`a session id ${name} that holds a line break is logged on one line`, async (t) => {
     const proxy = new ProxyProcess();
     before(proxy);
     const { page, since } = await playing(t, { proxy });
-    await page.selectAudioTrack(1);
-    await page.until(() => proxy.asked(SOUNDTRACK).length > 0, "the soundtrack is stated");
-    await page.pass(3_000);
     await page.lose(restartedProxy({ prepare: after }));
     await page.until(() => since.lines(line).length === 1, `a line like ${line}`);
     const [logged] = since.lines(line);

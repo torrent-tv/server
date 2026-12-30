@@ -15,6 +15,10 @@ export class ViewingProcess {
   seeks = [];
   /** Every report that reached it, with the seek and the pause of that moment. */
   reports = [];
+  /** Every soundtrack that reached it, in the order of arrival. */
+  soundtracks = [];
+  /** The viewer's facts at each answer it gave to a seek. */
+  factsAtAnswers = [];
   /** What the first synchronization held, or null before it. */
   first = null;
   /** Whether a new seek is adopted as soon as it arrives. */
@@ -81,6 +85,7 @@ export class ViewingProcess {
 
   /** Answers a seek, the present one unless `id` names another. */
   answer({ id = this.seek.id, adopted = true, viewing = this.viewing } = {}) {
+    this.factsAtAnswers.push(this.facts);
     this.#writer.together(() => {
       this.#writer.set("viewing", viewing);
       this.#writer.set("seekAnswer", { id, adopted, ...(!adopted && { reason: "failed" }) });
@@ -94,7 +99,8 @@ export class ViewingProcess {
   #ends = new Map();
 
   #changed(facts) {
-    const { seek, report, paused } = this.facts;
+    const { seek, report, paused, soundtrack } = this.facts;
+    if (facts.includes("soundtrack")) this.soundtracks.push(soundtrack);
     if (facts.includes("report")) this.reports.push({ ...report, seek, paused });
     if (facts.includes("seek")) {
       this.seeks.push(seek);

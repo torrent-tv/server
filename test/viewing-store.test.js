@@ -691,6 +691,41 @@ test("the place is the report's while it names the present seek, else the seek's
   assert.equal(page.store.place(3), null);
 });
 
+test("the soundtrack is the fact as it was last written, and none before that", async (t) => {
+  const page = new Page(t);
+  assert.equal(page.store.soundtrack ?? null, null, "no file is open");
+  page.open(0);
+  assert.equal(page.store.soundtrack ?? null, null);
+  assert.equal(page.store.set("soundtrack", { trackIndex: 0, browserPlays: true }), true);
+  assert.deepEqual(page.store.soundtrack, { trackIndex: 0, browserPlays: true });
+  page.store.set("soundtrack", { trackIndex: 1, browserPlays: false });
+  assert.deepEqual(page.store.soundtrack, { trackIndex: 1, browserPlays: false });
+});
+
+test("the soundtrack stays over a connection that is replaced, and each process gets it with its first synchronization", async (t) => {
+  const page = new Page(t);
+  const link = await page.connect(answering(t, page.clock));
+  page.open(0);
+  page.store.set("soundtrack", { trackIndex: 1, browserPlays: false });
+  link.lose();
+  const next = answering(t, page.clock);
+  await page.connect(next);
+  assert.deepEqual(next.first?.soundtrack, { trackIndex: 1, browserPlays: false });
+  assert.deepEqual(page.store.soundtrack, { trackIndex: 1, browserPlays: false });
+});
+
+test("another file, and none, has no soundtrack of the file before it", async (t) => {
+  const page = new Page(t);
+  page.open(0);
+  page.store.set("soundtrack", { trackIndex: 1, browserPlays: true });
+  assert.deepEqual(page.store.soundtrack, { trackIndex: 1, browserPlays: true });
+  page.open(0, { ...FILM, fileIndex: 3 });
+  assert.equal(page.store.soundtrack ?? null, null);
+  page.store.set("soundtrack", { trackIndex: 1, browserPlays: true });
+  page.store.closeFile();
+  assert.equal(page.store.soundtrack ?? null, null);
+});
+
 test("a trial connection is waited for on its own answer while the one in use still counts for the load", async (t) => {
   const page = new Page(t);
   await page.connect(answering(t, page.clock));

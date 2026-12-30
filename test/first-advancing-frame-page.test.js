@@ -299,12 +299,15 @@ async function loadingOver(p, edge = {}) {
       play: async (_video, _url, options) => { edge.hlsOptions = options; }
     };
     // Whatever else the page asks of its session and its subtitles is answered with nothing.
+    const probed = new TorrentSession(() => {});
+    probed.activeProgressPoll = { progressUrl: "https://proxy.invalid/progress", fetchFn: async () => Response.json({ state: "running" }) };
     const over = (own) => new Proxy(own, { get: (fake, name) => (name in fake ? fake[name] : async () => ({})) });
     this.#session = over({ consumerId: "fixture", current: { files: [{ index: 0, isVideo: true }] },
       prepareAudioTrack: () => edge.prepareAudio,
       abortController: new AbortController(), abortPendingRequests() { this.abortController.abort(); this.abortController = new AbortController(); },
-      fetchActiveTranscodeProgress: async () => edge.seekProgress ?? ({ state: "running" }),
-      restateSoundtrack: async () => "restated",
+      // The question of a reconnect goes through the production session, which also says how the read ended.
+      fetchActiveTranscodeProgress: async (options) => options?.isProbe ? probed.fetchActiveTranscodeProgress(options)
+        : edge.seekProgress ?? ({ state: "running" }),
       streamFileToVideoWithAudioTranscode: async (_index, video, options) =>
         options.playHls(video, "/fixture.m3u8")
     });
