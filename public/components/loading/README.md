@@ -16,7 +16,7 @@ This component renders processing progress while playback is being prepared and 
 - Validate decoded video frames before reporting playback ready.
 - Follow the proxy's quality advice, and rebuild playback when a session it holds has ended. Both come from the proxy's store (`public/domain/viewing-store.js`).
 - Pass the chapters of the open file to the player and the chapter panel as `MEDIA_INFO:CHAPTERS`, from the proxy's store of them (`public/domain/material-replicas.js`).
-- Stop and release active playback/transcode sessions on reset, errors, and page close (`pagehide`/`beforeunload`).
+- Stop and release active playback/transcode sessions on reset, errors, and page close (`pagehide`/`beforeunload`). The connection and its transport go with them, unless the connection is open and kept for the next file.
 - Write the file list, the file that plays and the file being opened to the page's facts (`public/shared/page-facts.js`). A failure ends the file that plays.
 - Show loading dialog and update UI with:
   - `LOADING:SET_STATUS`

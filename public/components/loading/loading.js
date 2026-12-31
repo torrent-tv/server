@@ -23,7 +23,7 @@ import {
 import { describeMediaFailure } from "../../domain/media-failure.js";
 import { measureLink, reportNow, ReportedPlace, stopNetReporter } from "../../domain/net-report.js";
 import { onProxyOutcome, outcomeBelongsTo } from "../../domain/proxy-outcome.js";
-import { describeFailure, viewerError } from "../../domain/viewer-failure.js";
+import { describeFailure, VIEWER_FAILURE_MESSAGES, viewerError } from "../../domain/viewer-failure.js";
 import { lastProxyRefusal } from "../../domain/proxy-refusal.js";
 import { VisiblePictureWatch } from "../../domain/visible-picture.js";
 import { PROXY_EVENTS, WAITING_EVENTS } from "../../shared/events.js";
@@ -2919,14 +2919,9 @@ export class Loading extends StateDerivedView {
     this.#subtitlePlayback.clear();
     // Before the proxy is torn down, so a connect that finishes a moment later
     // cannot put a live one back on a component that has just let go of it.
-    this.#abandonTransportAcquisition();
-    if (this.#proxy && options.keepTransport !== true) {
-      this.#proxy.close();
-      this.#proxy = null;
-      this.#transport = null;
-      this.#openingTransport?.owner?.retire();
-      this.#openingTransport = undefined;
-    }
+    // Only an open one is kept: a connect that failed leaves the transport of the lost connection, and the next file would ask over it.
+    if (options.keepTransport === true && this.#transport?.isOpen) this.#abandonTransportAcquisition();
+    else this.#leaveProxy();
     if (this.#videoElement instanceof HTMLVideoElement) {
       pauseWithoutIntent(this.#videoElement);
       this.#videoElement.removeAttribute("src");
@@ -3120,7 +3115,12 @@ export class Loading extends StateDerivedView {
    */
   #failWith(epoch, error, { canRetry } = {}) {
     let shown = error;
-    if (epoch === this.#playbackEpoch && this.#isTransportClosedError(error)) {
+    if (error?.isWithoutConnection && !error.canRetry) {
+      // It says nothing of the film, and a proxy may be there by the next press. Asked first: a connection
+      // that ends before the page has it was not lost to the viewer.
+      this.#logEvt(`no connection to a proxy, offering Retry: ${error.message}`);
+      shown = viewerError(VIEWER_FAILURE_MESSAGES.noSource, { canRetry: true });
+    } else if (epoch === this.#playbackEpoch && this.#isTransportClosedError(error)) {
       this.#logEvt(`connection lost, offering Retry: ${error.message}`);
       this.#armRetryOfConnection();
       shown = viewerError(Loading.MESSAGES.connectionLost, { canRetry: true });
@@ -5703,6 +5703,7 @@ export class Loading extends StateDerivedView {
       this.#finishOpeningTransport(record, outcome);
       this.#finishOpeningMoves(record, outcome);
       record.openingOwner?.retire();
+      if (outcome === "failed" && error instanceof Error) error.isWithoutConnection = true;
       throw error;
     }).finally(() => {
       // Only if it is still ours: an abandoned attempt was replaced long ago
@@ -6205,13 +6206,13 @@ export class Loading extends StateDerivedView {
         skipped?.("route-not-used");
         return;
       }
+      if (!lanProbeUrl) {
+        // No local address was met, so the permission is not what is missing.
+        // Proceed; the attempt itself will succeed or fail on its own.
+        skipped?.("no-local-address");
+        return;
+      }
       if (state === "prompt") {
-        if (!lanProbeUrl) {
-          // Nothing to probe — cannot make the browser ask. Proceed; the
-          // attempt itself will succeed or fail on its own.
-          skipped?.("no-local-address");
-          return;
-        }
         const prompt = observe?.("A2.4.2");
         await waitTrace.run("A2.4.2.show-local-network-permission-explainer", () =>
           {
@@ -7292,7 +7293,8 @@ export class Loading extends StateDerivedView {
           this.#logEvt("reconnect ended: the film was refused for want of capacity, which is no lost connection");
           throw error;
         }
-        if (error?.canRetry === false || error instanceof SeekRefusedError) throw error;
+        // A connect that failed is one more failed attempt: to the viewer of a film that plays or is being opened, the connection is lost.
+        if ((error?.canRetry === false && !error.isWithoutConnection) || error instanceof SeekRefusedError) throw error;
       }
     }
 

@@ -19,10 +19,11 @@
  * cause it has not established.
  */
 
-/** The two statements shown for an error that was not written for the viewer. */
+/** The two statements shown for an error that was not written for the viewer, and the one for an opening that got no connection to any proxy. */
 export const VIEWER_FAILURE_MESSAGES = Object.freeze({
   retryable: "Something went wrong while preparing this video. Press Retry to try again.",
-  final: "This video couldn't be played. Choose another file or torrent."
+  final: "This video couldn't be played. Choose another file or torrent.",
+  noSource: "No video source is available right now. Try again later."
 });
 
 /**

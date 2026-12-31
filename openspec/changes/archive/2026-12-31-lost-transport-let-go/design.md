@@ -1,0 +1,25 @@
+# Design: Playback that stops lets a lost connection's transport go
+
+`#stopPlayback` calls `#leaveProxy` unless `keepTransport` is asked for and the transport is open (`ProxyTransport.isOpen`; one over HTTP always is). `#leaveProxy` already ends a connect under way, closes the connection and lets the transport and its opening record go. The copy of those steps in `#stopPlayback`, with its condition, is removed.
+
+**Not chosen: a check in `#acquireTransport`** that the transport is open. The page would go on holding a dead transport, and other readers of `#transport` would find it.
+
+The viewer can leave while a reconnect still runs: by Back to the list with another file being opened, or to the picker. Those stops ask to keep the connection for the next file, and there is none: each connect closes the lost one before it asks for another. The transport is let go there too. A connect under way ends with either stop, as before.
+
+A kept player needs the transport of a lost connection: the new connection is put into it. That player exists only inside a reconnect, and a stop ends both.
+
+## No proxy at all
+
+`#acquireTransport` is the one way to a connection, so it marks the error of a connect that failed (`isWithoutConnection`), and `#failWith` shows the text for it. It asks for the mark before it asks whether a connection was lost: one that opens and ends at its first ping, before the page has it, fails with the same code (`TRANSPORT_LOST`). A reconnect after a connection lost while a film plays or is being opened counts such an error as a failed attempt and ends in the connection-lost screen, also when the server names no proxy at once. The error itself stays as it was: callers and the log need its own message. The text is the one `ProxySelector` already had for a pool with no proxy left. The text of a lost connection does not fit a first opening.
+
+**How long the page waits.** The server holds `POST /api/proxy-clients/choose` with no limit of its own while no proxy is connected, and answers when the first one connects (`waitForFirstConnection`). nginx sets no `proxy_read_timeout` for that location, so its default of 60 s ends the request with 504. The page asks twice, for public addresses and then for all, which makes 120 s. Between the two the page waits for the viewer only when the first attempt met a local address of a proxy (`lanProbeUrl`): then the permission for the local network can be what is missing. With no such address it goes on at once, whether the browser would ask, has allowed or has denied it. Before, a denied permission stopped the opening there without an end, though no proxy had been met.
+
+## Test plan
+
+- **Scope and risk.** What the page does with a file or a release asked for after the connection was lost, and what it says when no proxy comes. High risk: an error although a proxy is there, a second connection beside one that is open, and an error that blames the film. Out of scope: the reconnect of a film that is not left (`viewer-intents-reconnect`, `loading-transport-lost`).
+- **Level and command.** Integration, the whole page over fakes and a clock the test moves: `env -C <worktree> timeout 60 node --test test/file-chosen-after-loss.test.js`. The fake server holds the question for a proxy for 60 s, as nginx does.
+- **The connection was lost.** Left 1 s, 30 s and 70 s after the loss, while the reconnect runs: by Back to the list with another file being opened, and by Back to the picker, then another release. Left from the connection-lost screen: "Back to episodes", and Back to another file. A file chosen again after the first choice found no proxy. In each the state goes from `OPENING` to `ADVANCING` and nowhere else, one plan is asked for, and one media and one control connection are open.
+- **No proxy comes.** A click after a lost connection, a link with a file, a magnet without one, and Retry: the text and Retry within 125 s, the same after a second Retry, and then the file at its place, or the list. A proxy that comes after 100 s is taken within 2 s. The local network at `denied` and `prompt`: the same end, and a proxy that comes after 70 s is taken with no click. A proxy that never answers the offer, and one whose connection ends at its first ping, each on another network and on the viewer's own.
+- **Texts that stay.** A film whose connection is lost for good, also when the server names no proxy at once. A film that is refused over a connection, and a release without a film. A full server and full proxies: `test/server-full-page.test.js`, `test/proxy-full.test.js`. A denied permission with a local address met: `test/opening-trace-observation.test.js`.
+- **What is open is kept.** No offer and no closed connection for a file chosen while a film plays or from the list after Back, and for another release after Back to the picker from a film and from an opening. An error screen lets the connection go. A file its web seed serves over HTTP plays with the connection open and with no proxy.
+- **Exit.** The tests of the file pass, and those of the four files named above with them.
