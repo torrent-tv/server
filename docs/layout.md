@@ -66,7 +66,9 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
   only if it has its manifest (`hasManifest`). A film read again whose manifest is
   refused with an answer that may be asked again asks for it again, at the
   viewer's place, after the wait of the page's other playlists (`nextAskMs` of
-  `domain/torrent-session.js`); the wait ends with the player. The next playback task
+  `domain/torrent-session.js`); the wait ends with the player.
+  Loading starts at the viewer's place when the manifest is there, so a seek made
+  meanwhile is kept. The next playback task
   (`domain/playback-tasks.js`) begins only after the one before has ended. A
   failure with the code `TRANSPORT_LOST` is shown by `components/loading/loading.js`
   (`#failWith`) as a lost connection with Retry, whichever request met it.

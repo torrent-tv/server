@@ -99,7 +99,9 @@ for (const [what, first] of [["answered", PLAYLIST], ["refused for now and then 
 /** The viewer's seeks while the playlist is under way, as `[where to, the place, how the playlist is then answered, the first answer]`. */
 const SEEKS = [
   ["forwards", 900, "refused for now and then answered", problemAnswer(503, null)],
-  ["backwards", 20, "refused for now and then answered", problemAnswer(503, null)]
+  ["backwards", 20, "refused for now and then answered", problemAnswer(503, null)],
+  ["forwards", 900, "answered", PLAYLIST],
+  ["backwards", 20, "answered", PLAYLIST]
 ];
 
 for (const [way, target, what, first] of SEEKS) {

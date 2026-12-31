@@ -87,6 +87,10 @@ A reconnect SHALL keep the viewer's player only if that player has its manifest;
 - **WHEN** the viewer leaves the film or chooses another file, or the connection ends, during that wait
 - **THEN** the player that waited asks for nothing more; the other file opens, and after the end of the connection the film plays on or the page shows the lost connection with Retry
 
+#### Scenario: A seek while the film is read again (AC 6)
+- **WHEN** the viewer seeks, forwards or backwards, while that playlist is under way or waits to be asked for again
+- **THEN** the loading starts at the viewer's place, and the film plays on from there
+
 #### Scenario: The connection ends in any other place (AC 6)
 - **WHEN** the connection closes or is lost while a file opens (its plan, the playlist the page reads, the playlist the player reads), a film plays, the viewer has sought, the sound or the quality changes, a player is built again for another session, or the session is started again under the player
 - **THEN** with a next connection the film plays on, by itself or after Retry; without one the page shows the lost connection with Retry

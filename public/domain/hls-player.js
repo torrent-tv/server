@@ -856,8 +856,8 @@ export function createHlsPlayer(onLog) {
    * @type {((error?: Error) => void) | null}
    */
   let endStart = null;
-  /** Where loading starts once a stream that is read again (`reloadAt`) has its manifest, in seconds. */
-  let readAgainFrom = -1;
+  /** The viewer's place now, in seconds, as the current player is told it (`getStartPositionSeconds`). */
+  let viewersPlace = () => null;
   /** The wait before a refused manifest is asked for again: a timer, or null. It ends with the player. */
   let manifestWait = null;
   const endManifestWait = () => {
@@ -1173,7 +1173,8 @@ export function createHlsPlayer(onLog) {
      * under the new viewing the page has just started, which the proxy decides
      * afresh.
      *
-     * @param {number} position - Seconds on the timeline.
+     * @param {number} position - Seconds on the timeline. A seek made before the
+     *   manifest is there takes its place.
      * @returns {boolean} False when there is no hls.js instance to reload.
      */
     reloadAt(position) {
@@ -1185,7 +1186,6 @@ export function createHlsPlayer(onLog) {
       const url = instance.url;
       const level = instance.currentLevel;
       endManifestWait();
-      readAgainFrom = position;
       instance.stopLoad();
       const onParsed = () => {
         instance.off(HlsClass.Events.MANIFEST_PARSED, onParsed);
@@ -1197,7 +1197,8 @@ export function createHlsPlayer(onLog) {
         if (Number.isInteger(level) && level >= 0) {
           instance.currentLevel = level;
         }
-        instance.startLoad(readAgainFrom);
+        const place = viewersPlace();
+        instance.startLoad(Number.isFinite(place) ? place : position);
       };
       instance.on(HlsClass.Events.MANIFEST_PARSED, onParsed);
       instance.loadSource(url);
@@ -1331,6 +1332,7 @@ export function createHlsPlayer(onLog) {
         observeHlsFragmentService(instance, HlsClass.Events);
         constrainOutputLevel(instance, () => desiredLevel);
         hlsInstance = instance;
+        viewersPlace = () => options.getStartPositionSeconds?.();
         startCushionSampler(instance, videoElement, forwardBufferCeiling, options.attemptId);
         // Set once the manifest is parsed, so post-manifest fatal errors (live
         // playback) are recovered in place, while warm-up fatals still reject
@@ -1719,8 +1721,6 @@ export function createHlsPlayer(onLog) {
           options.onManifestWait?.();
           manifestWait = setTimeout(() => {
             manifestWait = null;
-            // A seek during the wait has changed the place.
-            readAgainFrom = placeToLoad();
             instance.loadSource(instance.url);
           }, waitMs);
         };

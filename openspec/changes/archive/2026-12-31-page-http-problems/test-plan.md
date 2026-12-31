@@ -79,6 +79,7 @@ Only the two rows of the film read again whose connection comes back fail withou
 | the film read again after `assignment-lost` over a connection that stays, its playlist answered 500, or 503 with `canRetry` false: the film plays on, by itself or after Retry (passes before the code too) | 6 |
 | the same with 503 and `Retry-After`, and 503 and 500 with `canRetry` true | 6 |
 | the viewer seeks, forwards and backwards, while that playlist is under way, which is refused for now and then answered: the loading starts at the viewer's place, and the film plays on from there | 6 |
+| the same two seeks, the playlist answered at once | 6 |
 | the part is lost 200 s after the place the viewer last chose, the playlist answered at once, or refused for now and then answered: the loading and the film go on where the film stands | 6 |
 | the playlist refused 3 times with `Retry-After: 2` and with 3600, and 12 times without the header: the times between the requests, then the film plays on with the same player; the film read again a second time: the waits start anew | 6 |
 | during such a wait: the viewer leaves, chooses another file, the connection ends with and without a next one: no request of the player that waited; the viewer seeks backwards: the wait goes on, and the film plays on from there | 6 |
