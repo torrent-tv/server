@@ -15,7 +15,8 @@
  *    weighted and added. A sum, not an order of features: an order lets a small
  *    advantage in the title outweigh a matching runtime and a matching episode
  *    count together. Equal scores keep the order the provider returned the
- *    candidates in, as Jellyfin's `TmdbUtils.FindBestMatch` does.
+ *    candidates in (as Jellyfin's `TmdbUtils.FindBestMatch` does), except
+ *    when a known premiere is too late for the descriptor's creation date.
  *
  * Pure: the records are fetched by the caller.
  */
@@ -59,7 +60,8 @@ const LANGUAGE_639_1 = Object.freeze({
 
 /**
  * @typedef {object} ReleaseEvidence
- * @property {number[]} [statedYears] - Years the names state.
+ * @property {number[]} [statedYears] - Years usable for the work outside numbered releases.
+ * @property {number[]} [workYears] - Explicit work years, separate from item years and descriptor dates.
  * @property {number | null} [createdYear] - The year the torrent was created.
  * @property {boolean} [series] - The release is numbered episodes.
  * @property {Map<number | null, number>} [highestEpisode] - Season → its highest episode number in the
@@ -99,45 +101,36 @@ function episodeCountOf(record, season) {
   return stated && stated.episodeCount > 0 ? stated.episodeCount : null;
 }
 
-/**
- * What a candidate contradicts, or `null`.
- *
- * @param {ScoredCandidate} candidate
- * @param {{ seasons?: Array<{ number: number, episodeCount: number }> } | null} record
- * @param {ReleaseEvidence} evidence
- * @returns {string | null}
- */
-function contradiction(candidate, record, evidence) {
-  if (evidence.series && candidate.kind === "movie") return "film-for-episodes";
-  const duration = evidence.durationSeconds;
-  const runtimes = record ? (candidate.kind === "movie" ? [record.runtimeSeconds] : record.episodeRuntimeSeconds ?? []) : [];
-  if (Number.isFinite(duration) && duration > 0 && runtimes.some(runtime => Number.isFinite(runtime) && runtime > 0) &&
-      Math.max(...runtimes.filter(runtime => Number.isFinite(runtime) && runtime > 0)
-        .map(runtime => Math.min(duration / runtime, runtime / duration))) < MIN_RUNTIME_SHARE) return "runtime-mismatch";
-  return null;
+/** Which runtimes actually compare with the measured file. */
+export function runtimeEvidence(kind, record, duration, exact = record?.measuredEpisodeRuntimeSeconds) {
+  if (!Number.isFinite(duration) || duration <= 0) return { share: 0 };
+  if (!record) return { share: 0, scope: "unknown" };
+  const runtimes = kind === "movie" ? [record.runtimeSeconds]
+    : exact !== undefined ? [exact] : record.episodeRuntimeSeconds ?? [];
+  const stated = runtimes.filter(runtime => Number.isFinite(runtime) && runtime > 0);
+  if (!stated.length) return { share: 0, scope: "unknown" };
+  return {
+    share: Math.max(...stated.map(runtime => Math.min(duration / runtime, runtime / duration))),
+    scope: kind === "movie" ? "film" : exact !== undefined ? "numbered-episode" : "series-aggregate"
+  };
 }
 
 /**
  * Each feature's share for one candidate, from 0 to 1.
  *
  * @param {ScoredCandidate} candidate
- * @param {{ kind?: string, runtimeSeconds?: number | null, episodeRuntimeSeconds?: number[], seasons?: Array<{ number: number, episodeCount: number }>, originalLanguage?: string | null, russianTitle?: string, episodeTitles?: string[], totalEpisodeCount?: number | null } | null} record
+ * @param {{ seasons?: Array<{ number: number, episodeCount: number }>, originalLanguage?: string | null, russianTitle?: string, episodeTitles?: string[], totalEpisodeCount?: number | null } | null} record
  * @param {ReleaseEvidence} evidence
+ * @param {number} runtime
  * @returns {{ title: number, year: number, runtime: number, episodes: number, russianTitle: number, releaseCount: number, episodeTitles: number, language: number }}
  */
-function shares(candidate, record, evidence) {
+function shares(candidate, record, evidence, runtime) {
   // For a series release, a filename year can be a season or edition year.
-  // Until parsing can establish its scope, do not compare it to the series' premiere year.
-  const years = evidence.series ? [] : evidence.statedYears ?? [];
+  const years = candidate.kind === "tv" ? (evidence.workYears?.length === 1 ? evidence.workYears : [])
+    : evidence.statedYears ?? [];
   const yearGap = Number.isInteger(candidate.year) && years.length > 0
     ? Math.min(...years.map((year) => Math.abs(year - candidate.year)))
     : null;
-  const runtimes = record ? (candidate.kind === "movie" ? [record.runtimeSeconds] : record.episodeRuntimeSeconds ?? []) : [];
-  const duration = evidence.durationSeconds;
-  const closeness = Number.isFinite(duration) && duration > 0
-    ? Math.max(0, ...runtimes.filter((runtime) => Number.isFinite(runtime) && runtime > 0)
-      .map((runtime) => Math.min(duration / runtime, runtime / duration)))
-    : 0;
   const seasons = [...(evidence.highestEpisode ?? [])];
   const fits = seasons.length > 0 && seasons.every(([season, highest]) => {
     const count = episodeCountOf(record, season);
@@ -158,7 +151,7 @@ function shares(candidate, record, evidence) {
   return {
     title: TITLE_SHARE[candidate.titleMatch] ?? 0,
     year: yearGap === 0 ? 1 : yearGap === 1 ? 0.5 : 0,
-    runtime: closeness,
+    runtime,
     episodes: fits ? 1 : 0,
     russianTitle: russianTitle && normalizedRussian.includes(russianTitle) ? 1 : 0,
     releaseCount,
@@ -173,15 +166,32 @@ function shares(candidate, record, evidence) {
  * @param {ScoredCandidate[]} candidates
  * @param {Map<string, object>} records - `kind:tmdbId` → the work's record, where read.
  * @param {ReleaseEvidence} evidence
- * @returns {Array<ScoredCandidate & { shares: ReturnType<typeof shares>, score: number, contradiction: string | null }>}
+ * @returns {Array<ScoredCandidate & { shares: ReturnType<typeof shares>, score: number, contradiction: string | null, runtimeScope?: string }>}
  */
 export function rankCandidates(candidates, records, evidence) {
   const scored = candidates.map((candidate) => {
     const record = records.get(`${candidate.kind}:${candidate.tmdbId}`) ?? null;
-    const parts = shares(candidate, record, evidence);
+    const runtime = runtimeEvidence(candidate.kind, record, evidence.durationSeconds);
+    const parts = shares(candidate, record, evidence, runtime.share);
     const score = Object.entries(WEIGHTS).reduce((sum, [feature, weight]) => sum + weight * parts[feature], 0);
-    return { ...candidate, shares: parts, score, contradiction: contradiction(candidate, record, evidence) };
+    const contradiction = evidence.series && candidate.kind === "movie" ? "film-for-episodes"
+      : runtime.scope && runtime.scope !== "unknown" && runtime.share < MIN_RUNTIME_SHARE ? "runtime-mismatch" : null;
+    return { ...candidate, shares: parts, score, contradiction, ...(runtime.scope ? { runtimeScope: runtime.scope } : {}) };
   });
-  const byScore = (left, right) => right.score - left.score || left.order - right.order;
-  return scored.sort((left, right) => (right.contradiction === null) - (left.contradiction === null) || byScore(left, right));
+  const byScore = (left, right) => (right.contradiction === null) - (left.contradiction === null) || right.score - left.score;
+  scored.sort((left, right) => byScore(left, right) || left.order - right.order);
+  // Only reorder known years in each tie. Unknown years keep their slots.
+  if (Number.isInteger(evidence.createdYear)) {
+    for (let first = 0; first < scored.length;) {
+      let end = first + 1;
+      while (end < scored.length && byScore(scored[first], scored[end]) === 0) end += 1;
+      const slots = [];
+      for (let i = first; i < end; i += 1) if (Number.isInteger(scored[i].year)) slots.push(i);
+      const known = slots.map(i => scored[i]);
+      known.sort((left, right) => (left.year > evidence.createdYear) - (right.year > evidence.createdYear));
+      slots.forEach((slot, index) => { scored[slot] = known[index]; });
+      first = end;
+    }
+  }
+  return scored;
 }

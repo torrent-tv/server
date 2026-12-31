@@ -18,6 +18,7 @@
  * carries counts and outcomes only.
  */
 
+import { isMeasuredEpisode, isMetadataDuration } from "../../public/domain/metadata-duration.js";
 import { decideByAlternativeTitles, decideByEpisodeTitles, decideIdentity, preferYearMatches } from "./identification.js";
 import { rankCandidates } from "./candidate-score.js";
 import { matchSeason } from "./episode-match.js";
@@ -39,7 +40,7 @@ const MAX_SEARCH_PAGES = 3;
 /** Distinct spellings searched per identification. A stated limit. */
 const MAX_QUERIES = 12;
 
-/** Results checked by their episode names when no title matched. A stated limit. */
+/** Candidates supplemented by episode title discovery or by exact runtime. A stated limit per stage. */
 const MAX_EPISODE_CHECKS = 5;
 
 /** Results checked by their alternative titles when no title matched. A stated limit. */
@@ -66,6 +67,26 @@ const MAX_DIAGNOSTIC_CANDIDATES = 60;
 
 function boundedText(value, limit = 200) {
   return typeof value === "string" ? value.slice(0, limit) : null;
+}
+
+/** Use the title check's season language when both reads name the same season. */
+function runtimeSeasonLanguage(scope, episodeEvidence, language) {
+  return episodeEvidence?.season === scope.season && episodeEvidence.titles?.some(title => /\p{Script=Cyrillic}/u.test(title))
+    ? "ru-RU" : language;
+}
+
+/** A unique, valid exact episode runtime, or no evidence beyond the aggregate. */
+async function numberedEpisodeRuntime(scope, readSeason) {
+  try {
+    const season = await readSeason();
+    if (season.number !== scope.season) return undefined;
+    const episodes = season.episodes.filter(episode => episode.number === scope.episode);
+    const runtime = episodes.length === 1 ? episodes[0].runtimeSeconds : undefined;
+    return isMetadataDuration(runtime) ? runtime : undefined;
+  } catch (error) {
+    if (!(error instanceof MetadataUnavailableError)) throw error;
+    return undefined;
+  }
 }
 
 /** Search in the language of the release spelling, independently of display. */
@@ -109,8 +130,8 @@ function candidateEvidence(searches) {
 }
 
 function reportedRanked(ranked) {
-  return ranked.slice(0, MAX_RANKED_REPORTED).map(({ kind, tmdbId, title, year, titleMatch, shares, score, contradiction, order }) =>
-    ({ kind, tmdbId, title: boundedText(title), year, titleMatch, shares, score, contradiction, order }));
+  return ranked.slice(0, MAX_RANKED_REPORTED).map(({ kind, tmdbId, title, year, titleMatch, shares, score, contradiction, order, runtimeScope }) =>
+    ({ kind, tmdbId, title: boundedText(title), year, titleMatch, shares, score, contradiction, order, ...(runtimeScope ? { runtimeScope } : {}) }));
 }
 
 function reportedSearches(searches) {
@@ -338,25 +359,34 @@ export class MetadataService {
    * TMDB's "Find by ID". An id that names no work, or more than one, is
    * `not-found` and the search by name decides.
    *
-   * @param {{ externalIds?: { imdb?: string, tmdb?: { kind: "movie" | "tv", id: number }, tvdb?: number }, language: string, signal?: AbortSignal }} request
-   * @returns {Promise<{ status: string, work?: object }>}
+   * @param {{ externalIds?: { imdb?: string, tmdb?: { kind: "movie" | "tv", id: number }, tvdb?: number }, language: string, signal?: AbortSignal, durationSeconds?: number, measuredEpisode?: { season: number, episode: number }, episodeEvidence?: { season: number, titles: string[] } }} request
+   * @returns {Promise<{ status: string, work?: object, matchedId?: object, measuredEpisodeRuntimeSeconds?: number }>}
    */
-  async identifyById({ externalIds = {}, language, signal }) {
+  async identifyById({ externalIds = {}, language, signal, durationSeconds, measuredEpisode, episodeEvidence }) {
     if (!this.#source) return { status: "unavailable" };
     const wait = { deadlineAt: this.#now() + REQUEST_BUDGET_MS, signal };
     try {
-      let chosen = externalIds.tmdb ? { kind: externalIds.tmdb.kind, id: externalIds.tmdb.id } : null;
+      let chosen = externalIds.tmdb ?? null;
+      let matchedId = chosen ? { type: "tmdb", id: chosen.id, kind: chosen.kind } : null;
       for (const [source, id] of [["imdb_id", externalIds.imdb], ["tvdb_id", externalIds.tvdb]]) {
         if (chosen || id === undefined) continue;
         const found = await this.#cached(`find|${source}|${id}`, (value) => (value.movie.length + value.tv.length > 0 ? FOUND_TTL_MS : NOTHING_TTL_MS),
           (deadlineAt) => this.#source.find(String(id), source, { deadlineAt }), wait);
         const all = [...found.movie.map((one) => ({ kind: "movie", id: one })), ...found.tv.map((one) => ({ kind: "tv", id: one }))];
-        if (all.length === 1) chosen = all[0];
+        if (all.length === 1) {
+          chosen = all[0];
+          matchedId = { type: source === "imdb_id" ? "imdb" : "tvdb", id };
+        }
       }
       if (!chosen) return { status: "not-found" };
       const work = await this.#cached(`work|v3|${chosen.kind}|${chosen.id}|${language}`, () => FOUND_TTL_MS,
         (deadlineAt) => this.#source.work(chosen.kind, chosen.id, language, { deadlineAt }), wait);
-      return { status: "identified", work: { ...work, identification: "external-id" } };
+      const runtime = chosen.kind === "tv" && isMetadataDuration(durationSeconds) && isMeasuredEpisode(measuredEpisode)
+        ? await numberedEpisodeRuntime(measuredEpisode, () => this.#season(chosen.id, measuredEpisode.season,
+          runtimeSeasonLanguage(measuredEpisode, episodeEvidence, language), wait))
+        : undefined;
+      return { status: "identified", work: { ...work, identification: "external-id" }, matchedId,
+        ...(runtime !== undefined ? { measuredEpisodeRuntimeSeconds: runtime } : {}) };
     } catch (error) {
       if (error instanceof MetadataUnavailableError) {
         // A TMDB id that does not exist is an answer about the id, not a refusal.
@@ -366,7 +396,8 @@ export class MetadataService {
     }
   }
 
-  async identify({ names, kindHint, episodeEvidence = null, durationSeconds = null, torrentCreatedAt = null, episodeNumbers = [], audioLanguages = [], statedYears: sourceYears = [], language, signal }) {
+  async identify({ names, kindHint, episodeEvidence = null, durationSeconds = null, measuredEpisode = null, torrentCreatedAt = null,
+    episodeNumbers = [], audioLanguages = [], statedYears: sourceYears = [], workYears: sourceWorkYears = [], language, signal }) {
     if (episodeEvidence) {
       const evidenceReadings = await readReleaseNames(episodeEvidence.titles);
       episodeEvidence = { ...episodeEvidence, titles: episodeEvidence.titles.filter((_, index) => evidenceReadings[index].titles.length > 0) };
@@ -375,14 +406,24 @@ export class MetadataService {
     if (!this.#source) {
       return { status: "unavailable", diagnostics: { stages: [{ name: "search", status: "unavailable" }] } };
     }
-    const hasDuration = Number.isFinite(durationSeconds) && durationSeconds > 0;
+    const hasDuration = isMetadataDuration(durationSeconds);
+    const exactScope = hasDuration && isMeasuredEpisode(measuredEpisode) ? measuredEpisode : null;
     const readings = await readReleaseNames(names);
     const hasSupplementalEvidence = Boolean(hasDuration || episodeNumbers.length || audioLanguages.length || episodeEvidence ||
       readings.some((reading) => reading.titles.some((title) => /\p{Script=Cyrillic}/u.test(title))));
     const deadlineAt = this.#now() + (hasSupplementalEvidence ? EVIDENCE_REQUEST_BUDGET_MS : REQUEST_BUDGET_MS);
-    const seriesEvidence = readings.some((reading) => reading.seriesEvidence);
-    const kinds = kindHint ? [kindHint] : seriesEvidence ? ["tv"] : ["tv", "movie"];
-    const statedYears = seriesEvidence ? [] : [...new Set([...readings.map((reading) => reading.years?.from), ...sourceYears].filter(Number.isInteger))];
+    const seriesEvidence = Boolean(exactScope || episodeNumbers.length || readings.some((reading) => reading.seriesEvidence));
+    const kinds = exactScope ? ["tv"] : kindHint ? [kindHint] : seriesEvidence ? ["tv"] : ["tv", "movie"];
+    const explicitYears = [...new Set(sourceYears.filter(Number.isInteger))];
+    const workYears = [...new Set(sourceWorkYears.filter(Number.isInteger))];
+    const statedYears = explicitYears.length > 1 || seriesEvidence ? []
+      : [...new Set([...readings.map((reading) => reading.years?.from), ...explicitYears].filter(Number.isInteger))];
+    const seasons = new Map();
+    const readSeason = (id, season, seasonLanguage) => {
+      const key = `${id}|${season}|${seasonLanguage}`;
+      if (!seasons.has(key)) seasons.set(key, this.#season(id, season, seasonLanguage, { deadlineAt, signal }));
+      return seasons.get(key);
+    };
 
     // What is SENT is the spelling as written, apostrophes made plain: a
     // provider's own search may not find `christies` for `Christie's`. What is
@@ -470,6 +511,7 @@ export class MetadataService {
           searches,
           queries: queries.map((query) => query.normalized),
           statedYears,
+          workYears,
           deadlineAt,
           signal
         });
@@ -487,7 +529,7 @@ export class MetadataService {
           identity = combineStages(identity, byAlternative);
         }
         if (byAlternative.status !== "identified" && kinds.includes("tv") && episodeEvidence) {
-          const byEpisodes = await this.#identifyByEpisodes({ searches, episodeEvidence, language, deadlineAt, signal });
+          const byEpisodes = await this.#identifyByEpisodes({ searches, episodeEvidence, language, readSeason });
           diagnostics.stages.push({ name: "episode-title", status: byEpisodes.status, ...byEpisodes.diagnostics });
           identity = combineStages(identity, byEpisodes);
         }
@@ -514,8 +556,10 @@ export class MetadataService {
     const releaseEpisodeCount = new Set(episodeNumbers.map(({ season, episode }) => `${season ?? "?"}:${episode}`)).size;
     const evidence = {
       statedYears,
-      createdYear: Number.isFinite(torrentCreatedAt) && torrentCreatedAt > 0 ? new Date(torrentCreatedAt * 1000).getUTCFullYear() : null,
-      series: episodeNumbers.length > 0,
+      workYears,
+      createdYear: Number.isInteger(torrentCreatedAt) && torrentCreatedAt > 0 && torrentCreatedAt <= 4_102_444_800
+        ? new Date(torrentCreatedAt * 1000).getUTCFullYear() : null,
+      series: Boolean(exactScope || episodeNumbers.length),
       highestEpisode,
       releaseEpisodeCount,
       russianTitles,
@@ -532,7 +576,8 @@ export class MetadataService {
     diagnostics.recordCandidatesAvailable = pool.length;
     diagnostics.recordCandidatesRead = read.length;
     diagnostics.recordCandidatesTruncated = Math.max(0, pool.length - read.length);
-    const { records, outcomes: recordReads } = await this.#records(read, { language, deadlineAt, signal, evidence });
+    const { records, outcomes: recordReads } = await this.#records(read, { language, deadlineAt, signal, evidence, readSeason });
+    if (exactScope) await this.#addEpisodeRuntimes(read, records, evidence, exactScope, language, readSeason);
     const ranked = rankCandidates(read, records, evidence);
     diagnostics.recordReads = recordReads;
     diagnostics.ranking = reportedRanked(ranked);
@@ -550,7 +595,8 @@ export class MetadataService {
     try {
       const scoredWork = records.get(`${chosen.kind}:${chosen.tmdbId}`) ?? await this.#cached(`work|v3|${chosen.kind}|${chosen.tmdbId}|${language}`, () => FOUND_TTL_MS,
         (fetchDeadline) => this.#source.work(chosen.kind, chosen.tmdbId, language, { deadlineAt: fetchDeadline }), { deadlineAt, signal });
-      const { russianTitle: _russianTitle, totalEpisodeCount: _totalEpisodeCount, episodeTitles: _episodeTitles, ...work } = scoredWork;
+      const { russianTitle: _russianTitle, totalEpisodeCount: _totalEpisodeCount, episodeTitles: _episodeTitles,
+        measuredEpisodeRuntimeSeconds: _measuredEpisodeRuntimeSeconds, ...work } = scoredWork;
       diagnostics.selection = { status: "identified", candidate: { kind: chosen.kind, tmdbId: chosen.tmdbId, titleMatch: chosen.titleMatch }, reason: "highest-ranked-consistent-candidate" };
       return {
         status: "identified",
@@ -574,10 +620,10 @@ export class MetadataService {
    * result states.
    *
    * @param {Array<{ kind: "tv" | "movie", tmdbId: number }>} candidates
-   * @param {{ language: string, deadlineAt: number, signal?: AbortSignal, evidence: object }} wait
+   * @param {{ language: string, deadlineAt: number, signal?: AbortSignal, evidence: object, readSeason: Function }} wait
    * @returns {Promise<Map<string, import("./TmdbSource.js").Work>>}
    */
-  async #records(candidates, { language, deadlineAt, signal, evidence }) {
+  async #records(candidates, { language, deadlineAt, signal, evidence, readSeason }) {
     const records = new Map();
     const outcomes = [];
     // Match source concurrency rather than filling its shared request queue.
@@ -602,8 +648,7 @@ export class MetadataService {
             if (evidence.episodeTitles?.length && Number.isInteger(evidence.episodeSeason)) {
               const episodeLanguage = evidence.episodeTitles.some((title) => /\p{Script=Cyrillic}/u.test(title)) ? "ru-RU" : language;
               try {
-                const season = await this.#cached(`season|${candidate.tmdbId}|${evidence.episodeSeason}|${episodeLanguage}`, () => FOUND_TTL_MS,
-                  (fetchDeadline) => this.#source.season(candidate.tmdbId, evidence.episodeSeason, episodeLanguage, { deadlineAt: fetchDeadline }), { deadlineAt, signal });
+                const season = await readSeason(candidate.tmdbId, evidence.episodeSeason, episodeLanguage);
                 work = { ...work, episodeTitles: season.episodes.map((episode) => episode.name) };
               } catch (error) {
                 if (!(error instanceof MetadataUnavailableError)) throw error;
@@ -622,6 +667,23 @@ export class MetadataService {
       candidates.findIndex(candidate => candidate.tmdbId === right.tmdbId && candidate.kind === right.kind)) };
   }
 
+  /** Read exact runtimes for the leading series without first penalizing them by their aggregates. */
+  async #addEpisodeRuntimes(candidates, records, evidence, scope, language, readSeason) {
+    const contenders = candidates.filter(candidate => candidate.kind === "tv");
+    if (contenders.length < 2) return;
+    const checked = rankCandidates(contenders, records, { ...evidence, durationSeconds: null }).slice(0, MAX_EPISODE_CHECKS);
+    const seasonLanguage = runtimeSeasonLanguage(scope, { season: evidence.episodeSeason, titles: evidence.episodeTitles }, language);
+    for (let offset = 0; offset < checked.length; offset += 4) {
+      await Promise.all(checked.slice(offset, offset + 4).map(async ({ tmdbId }) => {
+        const key = `tv:${tmdbId}`;
+        const work = records.get(key);
+        if (!work) return;
+        const runtime = await numberedEpisodeRuntime(scope, () => readSeason(tmdbId, scope.season, seasonLanguage));
+        if (runtime !== undefined) records.set(key, { ...work, measuredEpisodeRuntimeSeconds: runtime });
+      }));
+    }
+  }
+
   /**
    * The alternative-title stage of {@link identify}: bounded search results
    * of every kind searched, each checked for a searched
@@ -630,7 +692,7 @@ export class MetadataService {
    * @param {object} params
    * @returns {Promise<import("./identification.js").Identity>}
    */
-  async #identifyByAlternativeTitles({ searches, queries, statedYears = [], deadlineAt, signal }) {
+  async #identifyByAlternativeTitles({ searches, queries, statedYears, workYears, deadlineAt, signal }) {
     const admitted = [];
     const seen = new Set();
     for (const search of searches) {
@@ -650,8 +712,11 @@ export class MetadataService {
     // Check the most relevant returned-but-rejected results first. A release
     // year is useful for ordering catalogue reads, but never admits a result.
     admitted.sort((left, right) => {
-      const distance = candidate => Number.isInteger(candidate.result.year) && statedYears.length
-        ? Math.min(...statedYears.map(year => Math.abs(year - candidate.result.year))) : Infinity;
+      const distance = candidate => {
+        const years = candidate.kind === "tv" ? (workYears.length === 1 ? workYears : []) : statedYears;
+        return Number.isInteger(candidate.result.year) && years.length
+          ? Math.min(...years.map(year => Math.abs(year - candidate.result.year))) : Infinity;
+      };
       return distance(left) - distance(right) || left.order - right.order;
     });
     const toCheck = admitted.slice(0, MAX_ALTERNATIVE_CHECKS);
@@ -692,7 +757,7 @@ export class MetadataService {
    * @param {object} params
    * @returns {Promise<import("./identification.js").Identity>}
    */
-  async #identifyByEpisodes({ searches, episodeEvidence, language, deadlineAt, signal }) {
+  async #identifyByEpisodes({ searches, episodeEvidence, language, readSeason }) {
     const admitted = [];
     const seen = new Set();
     for (const search of searches) {
@@ -709,12 +774,7 @@ export class MetadataService {
     const toCheck = admitted.slice(0, MAX_EPISODE_CHECKS);
     const checked = await Promise.all(
       toCheck.map(async (result) => {
-        const season = await this.#cached(
-          `season|${result.id}|${episodeEvidence.season}|${language}`,
-          () => FOUND_TTL_MS,
-          (fetchDeadline) => this.#source.season(result.id, episodeEvidence.season, language, { deadlineAt: fetchDeadline }),
-          { deadlineAt, signal }
-        ).catch((error) => {
+        const season = await readSeason(result.id, episodeEvidence.season, language).catch((error) => {
           // A season the show does not have is an answer, not a refusal.
           if (error instanceof MetadataUnavailableError && / 404$/.test(error.reason)) {
             return { number: episodeEvidence.season, name: "", episodes: [] };
@@ -771,8 +831,7 @@ export class MetadataService {
     const deadlineAt = this.#now() + REQUEST_BUDGET_MS;
     let seasonData;
     try {
-      seasonData = await this.#cached(`season|${tmdbId}|${season}|${language}`, () => FOUND_TTL_MS, (fetchDeadline) =>
-        this.#source.season(tmdbId, season, language, { deadlineAt: fetchDeadline }), { deadlineAt, signal });
+      seasonData = await this.#season(tmdbId, season, language, { deadlineAt, signal });
     } catch (error) {
       if (error instanceof MetadataUnavailableError) {
         return { status: "unavailable" };
@@ -784,6 +843,12 @@ export class MetadataService {
       season: { number: seasonData.number, name: seasonData.name },
       files: matchSeason(files, seasonData)
     };
+  }
+
+  /** A shared season record for title matching, runtime scoring and episode presentation. */
+  #season(tmdbId, season, language, wait) {
+    return this.#cached(`season|v2|${tmdbId}|${season}|${language}`, () => FOUND_TTL_MS, fetchDeadline =>
+      this.#source.season(tmdbId, season, language, { deadlineAt: fetchDeadline }), wait);
   }
 
   /**

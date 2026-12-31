@@ -22,6 +22,8 @@
  * probe of #136 found LostFilm stating `Drama` for nearly every work.
  */
 
+import { containerExternalIds } from "../../public/domain/container-ids.js";
+import { containerWorkYear } from "../../public/domain/container-work-year.js";
 import { EVIDENCE, MetadataProvider, STAGE } from "./MetadataProvider.js";
 import { parseReleaseName } from "./release-name.js";
 import { readReleaseName } from "./read-release-name.js";
@@ -47,7 +49,7 @@ const MAX_OTHER_TITLES = 4;
  * @property {string[]} otherTitles
  * @property {string} [seriesTitle]
  * @property {string} [segmentTitle] - A title of the file that says nothing of what it names; often a release name.
- * @property {number} [year] - The year of the work.
+ * @property {number} [year] - The stated year; its scope depends on the other fields.
  * @property {number} [itemYear] - The year of one episode.
  * @property {number} [season]
  * @property {number} [episode]
@@ -78,25 +80,6 @@ export function isPlainTitle(title) {
 }
 
 /**
- * The ids a container states, in the forms the Matroska tagging specification
- * gives them; anything else is dropped.
- *
- * @param {unknown} ids
- * @returns {ContainerFacts["externalIds"]}
- */
-function idsOf(ids) {
-  const out = {};
-  if (!ids || typeof ids !== "object") return out;
-  if (typeof ids.imdb === "string" && /^tt\d{7,12}$/u.test(ids.imdb)) out.imdb = ids.imdb;
-  const tmdb = ids.tmdb;
-  if (tmdb && typeof tmdb === "object" && (tmdb.kind === "movie" || tmdb.kind === "tv") && integer(tmdb.id, 1, 2147483647)) {
-    out.tmdb = { kind: tmdb.kind, id: tmdb.id };
-  }
-  if (integer(ids.tvdb, 1, 2147483647)) out.tvdb = ids.tvdb;
-  return out;
-}
-
-/**
  * The values of a container that are safe to use.
  *
  * @param {unknown} raw
@@ -104,19 +87,20 @@ function idsOf(ids) {
  */
 export function readContainerFacts(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const own = (key) => Object.hasOwn(raw, key) ? raw[key] : undefined;
   const list = (value, max) => (Array.isArray(value) ? value.map((one) => textOf(one)).filter(Boolean).slice(0, max) : []);
   return {
     title: textOf(raw.title),
     otherTitles: list(raw.otherTitles, MAX_OTHER_TITLES),
-    seriesTitle: textOf(raw.seriesTitle),
+    seriesTitle: textOf(own("seriesTitle")),
     segmentTitle: textOf(raw.segmentTitle),
-    year: integer(raw.year, 1888, 2100),
-    itemYear: integer(raw.itemYear, 1888, 2100),
-    season: integer(raw.season, 0, 999),
-    episode: integer(raw.episode, 0, 9999),
+    year: integer(own("year"), 1888, 2100),
+    itemYear: integer(own("itemYear"), 1888, 2100),
+    season: integer(own("season"), 0, 999),
+    episode: integer(own("episode"), 0, 9999),
     episodeTitle: textOf(raw.episodeTitle),
     description: textOf(raw.description, MAX_DESCRIPTION),
-    externalIds: idsOf(raw.externalIds),
+    externalIds: containerExternalIds(raw.externalIds),
     genres: list(raw.genres, MAX_GENRES)
   };
 }
@@ -139,11 +123,13 @@ export class ContainerMetadata extends MetadataProvider {
   evidenceFrom(request) {
     const facts = readContainerFacts(request.container);
     if (!facts) return null;
-    const episode = isEpisode(facts);
+    const episode = isEpisode(facts) || request.kindHint === "tv" || Boolean(request.measuredEpisode || request.episodeNumbers?.length);
+    const seriesWorkYear = containerWorkYear(facts, "tv");
     return {
       names: [...new Set([facts.title, facts.seriesTitle, ...facts.otherTitles, facts.segmentTitle].filter(Boolean))],
       externalIds: facts.externalIds,
       statedYears: [...new Set([facts.year, ...(!episode ? [facts.itemYear] : [])].filter(Number.isInteger))],
+      workYears: seriesWorkYear === undefined ? [] : [seriesWorkYear],
       season: facts.season,
       episode: facts.episode,
       episodeTitle: facts.episodeTitle,
@@ -156,18 +142,20 @@ export class ContainerMetadata extends MetadataProvider {
     return readContainerFacts(request.container);
   }
 
-  fields(record, isTitle = isPlainTitle) {
+  fields(record, isTitle = isPlainTitle, workKind) {
     const title = statedTitles(record).find(isTitle);
+    const episode = isEpisode(record);
     return {
-      kind: isEpisode(record) ? "series" : undefined,
+      kind: episode ? "series" : undefined,
       title,
-      year: record.year ?? (!isEpisode(record) ? record.itemYear : undefined),
+      year: containerWorkYear(record, workKind ?? (episode ? "series" : undefined)) ??
+        (!episode && workKind !== "tv" && workKind !== "series" ? record.itemYear : undefined),
       overview: record.description
     };
   }
 
   /** `fields`, with the titles read one per turn until one is stated whole. */
-  async fieldsInTurns(record) {
+  async fieldsInTurns(record, workKind) {
     let plain;
     for (const title of statedTitles(record)) {
       if (title && isLeftWhole(title, await readReleaseName(title))) {
@@ -175,6 +163,6 @@ export class ContainerMetadata extends MetadataProvider {
         break;
       }
     }
-    return this.fields(record, (title) => title === plain);
+    return this.fields(record, (title) => title === plain, workKind);
   }
 }

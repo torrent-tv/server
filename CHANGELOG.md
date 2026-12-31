@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.8
+
+### Patch Changes
+
+- Use the measured episode's length to pick the right series when titles overlap. Keep the episode title and artwork in sync when a match is corrected.
+
 ## 0.79.7
 
 ### Patch Changes

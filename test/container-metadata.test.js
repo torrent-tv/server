@@ -126,9 +126,10 @@ test("a direct record lookup accepts no release names", async () => {
 });
 
 test("a hash identity lookup is rejected when its year or runtime conflicts with the file", async () => {
-  const work = { tmdbId: 377, kind: "movie", year: 2010, runtimeSeconds: 7200,
-    sources: { tmdb: { tmdbId: 377, kind: "movie", year: 2010, runtimeSeconds: 7200 } } };
-  const metadata = { identify: async () => ({ status: "identified", work }) };
+  const tmdb = { tmdbId: 377, kind: "movie", year: 2010, runtimeSeconds: 7200, identification: "external-id" };
+  const work = { sources: { tmdb }, normalized: { kind: "movie", year: 2010 } };
+  const diagnostics = { selection: { status: "identified", providers: ["tmdb"], tmdbId: 377, kind: "movie", identification: "external-id" } };
+  const metadata = { identify: async () => ({ status: "identified", work, diagnostics }) };
   const ask = async (names, durationSeconds) => {
     const reply = { raw: { once() {} }, code(status) { reply.status = status; return reply; }, send(payload) { reply.body = payload; return reply; } };
     await handleApiMetadataIdentifyPost({ body: {
