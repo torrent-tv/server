@@ -68,9 +68,9 @@
         <video id="player__video" slot="media" playsinline preload="metadata"></video>
 
         <!-- Loading/seeking indicator: a bare spinner (CSS ::before) with a
-             small peer-count pill below it (only when known). Driven by our OWN
-             buffering detection (PLAYER:SET_BUFFERING, from the video's
-             waiting/seeking events) — NOT media-chrome's internal `medialoading`
+             small peer-count pill below it (only when known). Driven by the page's
+             state (`waiting.js`), which our OWN detection of a missing frame
+             moves (from the video's waiting/seeking events) — NOT media-chrome's internal `medialoading`
              state, which did not fire for our stream. Centered by the
              centered-chrome slot; `noautohide` keeps it visible while the
              controls fade. Shows in the on-page player and in desktop/Android

@@ -11,7 +11,7 @@ import { StateDerivedView } from "../../shared/state-derived-view.js";
  *   (connection lost mid-playback; retry resumes the same file).
  * - Show a "New Torrent" button that resets to the torrent picker, or a
  *   "Choose File" button when the payload includes `canGoBackToPlaylist: true`.
- * - Hide on `LOADING:SHOW`, `PLAYER:SHOW`, `APP:RESET_TO_PICKER`, and `APP:BACK_TO_PLAYLIST`.
+ * - Be on screen in the state ERROR alone (`shared/state-derived-view.js`).
  */
 export class ErrorDialog extends StateDerivedView {
   static SELECTOR = {

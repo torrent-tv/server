@@ -80,7 +80,8 @@ export const PLAYER_EVENTS = {
   PLAY_PERMISSION: "PLAYER:PLAY_PERMISSION",
   /** `{ attemptId, ceilingSeconds }` — the active HLS playback attempt's buffer ceiling. */
   BUFFER_CEILING: "PLAYER:BUFFER_CEILING",
-  SHOW: "PLAYER:SHOW",
+  /** `{ video, audio }`, true or false: which tracks the proxy said the output of this session carries. */
+  DECLARED_TRACKS: "PLAYER:DECLARED_TRACKS",
   SET_MEDIA_FILES: "PLAYER:SET_MEDIA_FILES",
   SET_ACTIVE_MEDIA_FILE: "PLAYER:SET_ACTIVE_MEDIA_FILE",
   SELECT_MEDIA_FILE: "PLAYER:SELECT_MEDIA_FILE",
@@ -96,7 +97,6 @@ export const PLAYER_EVENTS = {
   REQUEST_SEEK: "PLAYER:REQUEST_SEEK",
   /** `{ currentTime }` — the media element's playback position. */
   POSITION_CHANGED: "PLAYER:POSITION_CHANGED",
-  FOCUS_PLAYLIST_TOGGLE: "PLAYER:FOCUS_PLAYLIST_TOGGLE",
   SET_AUDIO_TRACKS: "PLAYER:SET_AUDIO_TRACKS",
   SELECT_AUDIO_TRACK: "PLAYER:SELECT_AUDIO_TRACK",
   /** `{ items: SubtitleMenuItem[] }` — the subtitle menu, keyed by track. */
@@ -105,7 +105,6 @@ export const PLAYER_EVENTS = {
   SELECT_SUBTITLE_TRACK: "PLAYER:SELECT_SUBTITLE_TRACK",
   /** The subtitles key: off if on, otherwise on. */
   TOGGLE_SUBTITLES: "PLAYER:TOGGLE_SUBTITLES",
-  SET_BUFFERING: "PLAYER:SET_BUFFERING",
   SET_SHARE_LINK: "PLAYER:SET_SHARE_LINK",
 };
 

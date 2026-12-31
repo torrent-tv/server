@@ -12,11 +12,12 @@ import { APP_EVENT } from "../../public/domain/app-state.js";
 import { stopNetReporter } from "../../public/domain/net-report.js";
 import { noteViewerStopped, pauseWithoutIntent } from "../../public/domain/playback-intent.js";
 import { ChapterTimeline } from "../../public/components/player/chapter-timeline.js";
-import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS, signalApp } from "../../public/shared/events.js";
+import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS, WAITING_EVENTS, signalApp } from "../../public/shared/events.js";
 import { clickChapter, PanelElement, panelTexts } from "./chapter-panel.js";
 import { delivered } from "./turns.js";
 import { Network, PROXY_ID } from "./viewing-network.js";
 import { FakeTrackElement, FakeVideo } from "./subtitle-playback.js";
+import { onFact } from "./page-facts.js";
 
 const SEGMENT_SECONDS = 4;
 const STEP_MS = 250;
@@ -577,8 +578,13 @@ export class ViewingPage {
   #listen() {
     const { video } = this;
     document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, ({ detail }) => { this.#frameEndpoint = detail; });
-    document.addEventListener(PLAYER_EVENTS.SET_BUFFERING, ({ detail }) => {
-      this.shown.push({ kind: "notice", active: detail.active, text: detail.text });
+    // The notice over the picture stands from the frame that is missing to the one that is there; the step says what is waited for.
+    document.addEventListener(APP_EVENTS.SIGNAL, ({ detail }) => {
+      if (detail.event === APP_EVENT.FRAME_BLOCKED) this.shown.push({ kind: "notice", active: true, text: "" });
+      if (detail.event === APP_EVENT.FRAME_AVAILABLE) this.shown.push({ kind: "notice", active: false, text: "" });
+    });
+    document.addEventListener(WAITING_EVENTS.STEP, ({ detail }) => {
+      if (this.notice !== null && this.notice !== detail.value) this.shown.push({ kind: "notice", active: true, text: detail.value });
     });
     document.addEventListener(LOADING_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "overlay", text: detail?.status }); });
     document.addEventListener(LOADING_EVENTS.PLAYBACK_FAILED, ({ detail }) => { this.shown.push({ kind: "failure", ...detail }); });
@@ -595,10 +601,11 @@ export class ViewingPage {
     // The part of the player component that takes a chapter's seek to the control.
     document.addEventListener(PLAYER_EVENTS.REQUEST_SEEK, ({ detail }) => { void this.seek(detail.positionSeconds); });
     // The part of the player component that a wait depends on: it plays while the state asks for a moving picture.
-    document.addEventListener(APP_EVENTS.STATE_CHANGED, ({ detail }) => {
-      this.states.push(detail.state);
-      if (detail.state === "ADVANCING") void video.play();
-      else if (detail.state !== "STALLED") pauseWithoutIntent(video);
+    onFact("state", (state) => {
+      this.states.push(state);
+      if (this.notice !== null && state !== "STALLED" && state !== "SWITCHING") this.shown.push({ kind: "notice", active: false, text: "" });
+      if (state === "ADVANCING") void video.play();
+      else if (state !== "STALLED") pauseWithoutIntent(video);
     });
   }
 

@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.78.2
+
+### Patch Changes
+
+- The parts of the page no longer send each other messages that nobody reads, and what you see while a film waits stays the same.
+
 ## 0.78.1
 
 ### Patch Changes
