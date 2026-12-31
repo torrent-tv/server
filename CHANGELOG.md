@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.4
+
+### Patch Changes
+
+- A film that plays straight from a web address no longer stops when the connection to the video source at someone's home is lost.
+
 ## 0.79.3
 
 ### Patch Changes

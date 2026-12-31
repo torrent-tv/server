@@ -84,10 +84,13 @@ class PageVideo extends FakeVideo {
   #src = "";
   #position = 0;
   #hadPicture = false;
+  #hasLoaded = false;
   /** Set by a test: a seek stays open and shows no picture although its media is there. */
   holdsPicture = false;
   /** Set by a test: the element cannot play a file from an address of its own. */
   refusesAddresses = false;
+  /** Set by a test: a file at an address of its own gives nothing until `giveFile`. */
+  withholdsFile = false;
 
   constructor() {
     super();
@@ -107,12 +110,19 @@ class PageVideo extends FakeVideo {
   }
   #held() { return this.ranges.find(([from, to]) => from <= this.#position + 0.01 && this.#position < to)?.[1] ?? null; }
   #emit(name) { queueMicrotask(() => { this.dispatchEvent(new Event(name)); }); }
+  /**
+   * As a browser seeks, by the steps of the HTML standard: the element can no longer play, though the media of the new place is
+   * there, until it has shown the picture of that place (`look`).
+   */
   #seek(seconds) {
+    const played = !this.paused && !this.ended && this.readyState > 2;
     this.#position = seconds;
     // An empty element keeps the place for its media and seeks nowhere.
     if (this.readyState === 0) return;
     this.seeking = true;
+    this.#hadPicture = false;
     this.#emit("seeking");
+    if (played) this.#emit("waiting");
     setImmediate(() => { this.look(); });
   }
   /** What the element does after its buffer or its position has changed. */
@@ -120,13 +130,16 @@ class PageVideo extends FakeVideo {
     if (this.holdsPicture || !this.#held()) return;
     if (this.seeking) {
       this.seeking = false;
+      this.#emit("timeupdate");
       this.#emit("seeked");
     }
     if (this.#hadPicture) return;
     this.#hadPicture = true;
-    this.#emit("loadeddata");
+    if (!this.#hasLoaded) this.#emit("loadeddata");
+    this.#hasLoaded = true;
     this.#emit("canplay");
     if (!this.paused) this.#emit("playing");
+    this.#emit("canplaythrough");
   }
   hold(from, to) {
     this.ranges = [...this.ranges, [from, to]].sort(([a], [b]) => a - b).reduce((joined, [start, end]) => {
@@ -159,7 +172,7 @@ class PageVideo extends FakeVideo {
     if (!this.paused) return;
     this.paused = false;
     this.#emit("play");
-    if (this.#held()) this.#emit("playing");
+    this.#emit(this.readyState > 2 ? "playing" : "waiting");
   }
   pause() {
     if (this.paused) return;
@@ -172,20 +185,24 @@ class PageVideo extends FakeVideo {
     this.duration = Number.NaN;
     this.#position = 0;
     this.#hadPicture = false;
+    this.#hasLoaded = false;
     this.seeking = false;
     this.#emit("emptied");
     // A file with an address of its own is there from its beginning to its end; a media source is filled by hls.js.
-    if (this.src.startsWith("https:")) {
+    if (/^https?:/.test(this.src)) {
       setImmediate(() => {
         if (this.refusesAddresses) {
           this.error = { code: 4, message: "fake unsupported source" };
           this.#emit("error");
           return;
         }
-        this.setDuration(FILM_SECONDS);
-        this.hold(0, FILM_SECONDS);
+        if (!this.withholdsFile) this.giveFile();
       });
     }
+  }
+  giveFile() {
+    this.setDuration(FILM_SECONDS);
+    this.hold(0, FILM_SECONDS);
   }
   /** The browser drops all the element holds, as it may for want of memory. The element stays where it is. */
   evict() {
@@ -201,6 +218,9 @@ class PageVideo extends FakeVideo {
   setAttribute() {}
   contains() { return true; }
 }
+
+/** The address hls.js gives the element of its media source. As in a browser, it names the page's own address. */
+const MEDIA_SOURCE = "blob:https://player.invalid/film";
 
 /** The part of hls.js the page holds to one output. */
 class LevelController {
@@ -250,7 +270,7 @@ function hlsClass(page) {
     emit(name, data = {}) { for (const handler of this.#handlers.get(name) ?? []) handler(name, data); }
     attachMedia(media) {
       this.media = media;
-      media.src = "blob:fake";
+      media.src = MEDIA_SOURCE;
       media.addEventListener("seeking", this.#follow);
       media.addEventListener("timeupdate", this.#topUp);
       setImmediate(() => {
@@ -333,7 +353,7 @@ function hlsClass(page) {
       this.stopLoad();
       this.detachMedia();
       // The media source goes with its player, and what it held with it.
-      if (media?.src === "blob:fake") media.empty();
+      if (media?.src === MEDIA_SOURCE) media.empty();
     }
     #topUp = () => {
       if (!this.#hasStarted || this.media.seeking) return;
@@ -682,10 +702,10 @@ export class ViewingPage {
   }
 
   /** The viewer opens the first of these files, whose torrent names an address to play them from, without the proxy. */
-  async openFromAddress({ currentTime = 0, fileIndexes = [2] } = {}) {
+  async openFromAddress({ currentTime = 0, fileIndexes = [2], address = "https://seed.invalid/film.mp4" } = {}) {
     this.#dispatch(TORRENT_EVENTS.FILE_DETAILS_READY, {
       file: new File(["torrent"], "film.torrent"), torrentBytes: new Uint8Array(8), fileIndex: fileIndexes[0], currentTime,
-      meta: { name: "Film", infoHash: "a".repeat(40), isMultiFile: fileIndexes.length > 1, webSeeds: ["https://seed.invalid/film.mp4"],
+      meta: { name: "Film", infoHash: "a".repeat(40), isMultiFile: fileIndexes.length > 1, webSeeds: [address],
         files: fileIndexes.map((index) => ({ index, name: `Film${index}.mp4`, relativePath: `Film${index}.mp4`, length: 1e9, isVideo: true })) }
     });
     await settled();

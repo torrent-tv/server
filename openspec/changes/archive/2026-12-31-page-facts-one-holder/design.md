@@ -88,7 +88,7 @@ In scope: the files under "Impact". High risk: the order of the state's readers,
 | `test/page-facts.test.js` | unit | the interface above |
 | `test/page-facts-readers.test.js` | integration, the whole page over `fixtures/viewing-page.js` | what the viewer is shown |
 | `test/page-facts-one-holder.test.js` | search | criterion 7 |
-| `test/page-events-described.test.js` | search and integration | each event of the page is in the contract, under its name with a dot for the colon, and what it carries passes `validators-inside.js`; waits for the version that has both |
+| `test/page-events-described.test.js` | search and integration | each event of the page is in the contract, under its name with a dot for the colon, and what it carries passes `validators-inside.js` |
 | `test/contract-served.test.js` | integration, the server on 127.0.0.1 | the import map and the module behind it |
 
 ### Cases

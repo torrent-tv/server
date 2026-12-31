@@ -15,6 +15,7 @@ This component renders processing progress while playback is being prepared and 
 - Follow the browser's Back and Forward: open the release, the file or the list the address names, and give up an opening under way.
 - Validate decoded video frames before reporting playback ready.
 - Follow the proxy's quality advice, and rebuild playback when a session it holds has ended. Both come from the proxy's store (`public/domain/viewing-store.js`).
+- Reconnect when the proxy connection of a film is lost. A film that plays from its web seed plays on, and a connection is made in the background.
 - Pass the chapters of the open file to the player and the chapter panel as `MEDIA_INFO:CHAPTERS`, from the proxy's store of them (`public/domain/material-replicas.js`).
 - Stop and release active playback/transcode sessions on reset, errors, and page close (`pagehide`/`beforeunload`). The connection and its transport go with them, unless the connection is open and kept for the next file.
 - Write the file list, the file that plays and the file being opened to the page's facts (`public/shared/page-facts.js`). A failure ends the file that plays.
