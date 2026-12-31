@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.78.1
+
+### Patch Changes
+
+- If you jump to another moment while the player is recovering a lost part of the film, it now continues from the moment you chose.
+
 ## 0.78.0
 
 ### Minor Changes
