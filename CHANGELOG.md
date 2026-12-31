@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.76.5
+
+### Patch Changes
+
+- Keep the shared delivery evidence reader up to date.
+
 ## 0.76.4
 
 ### Patch Changes
