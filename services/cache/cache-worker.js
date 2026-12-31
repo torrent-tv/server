@@ -2,6 +2,11 @@ import { parentPort, workerData } from "node:worker_threads";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, statfsSync } from "node:fs";
 import { join } from "node:path";
+import { createDropLog } from "@torrent-tv/contract/envelope.js";
+import { readObject, writeObject } from "@torrent-tv/contract/inside.js";
+
+const MAIN_THREAD = "/threads/main";
+const CACHE_THREAD = "/threads/cache";
 
 // Keep disk I/O and SQLite's synchronous operations off the signalling thread.
 mkdirSync(workerData.directory, { recursive: true });
@@ -25,16 +30,35 @@ const oldest = db.prepare("SELECT key, bytes FROM entries ORDER BY accessed, key
 const insert = db.prepare("INSERT OR REPLACE INTO entries VALUES (?, ?, ?, ?, ?)");
 const expire = db.prepare("DELETE FROM entries WHERE expires <= ?");
 
-parentPort.on("message", ({ id, method, key, value, ttlMs, now }) => {
+const drops = createDropLog({ from: MAIN_THREAD, warn: (line) => console.warn(line) });
+
+/** The answer to the request with this id. */
+const answerTo = (causationid, data) => writeObject("cache.result", CACHE_THREAD, data, { causationid });
+
+/** A wrong request is answered too, or its sender waits without end. */
+function refuse(message, refusal) {
+  drops.dropped(refusal);
+  const answer = answerTo(message?.id, { error: "wrong-request" });
+  // Without an id that an answer can name, there is nobody to answer.
+  if (readObject(answer, { source: CACHE_THREAD, types: ["cache.result"] }).event) parentPort.postMessage(answer);
+}
+
+parentPort.on("message", (message) => {
+  const { event, ...refusal } = readObject(message, { source: MAIN_THREAD, types: ["cache.get", "cache.set", "cache.close"] });
+  if (!event) {
+    refuse(message, refusal);
+    return;
+  }
+  const { id, type, data: { key, value, ttlMs, now } } = event;
   try {
     let result;
-    if (method === "get") {
+    if (type === "cache.get") {
       const row = read.get(key);
       if (row?.expires > now) {
         touch.run(now, key);
         result = JSON.parse(row.value);
       } else if (row) remove.run(key);
-    } else if (method === "set") {
+    } else if (type === "cache.set") {
       const json = JSON.stringify(value);
       const bytes = Buffer.byteLength(json) + Buffer.byteLength(key);
       result = false;
@@ -66,15 +90,16 @@ parentPort.on("message", ({ id, method, key, value, ttlMs, now }) => {
           }
         }
       }
-    } else if (method === "close") {
+    } else {
       db.close();
-      parentPort.postMessage({ id, result: true });
+      drops.close();
+      parentPort.postMessage(answerTo(id, { result: true }));
       parentPort.close();
       return;
     }
-    parentPort.postMessage({ id, result });
+    parentPort.postMessage(answerTo(id, result === undefined ? {} : { result }));
   } catch (error) {
     // Cache failure cannot turn a successful provider response into a refusal.
-    parentPort.postMessage({ id, error: error.code ?? "cache-operation-failed" });
+    parentPort.postMessage(answerTo(id, { error: error.code ?? "cache-operation-failed" }));
   }
 });

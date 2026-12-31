@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.1
+
+### Patch Changes
+
+- Subtitles and film information keep coming when the server's own store of earlier answers fails or gives a wrong one.
+
 ## 0.79.0
 
 ### Minor Changes

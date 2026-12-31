@@ -69,7 +69,7 @@ Task: [meta#103](https://github.com/torrent-tv/meta/issues/103).
    namespaces. SQLite's page ceiling bounds the database; its page cache is 2 MiB.
    The temporary transaction journal needs additional space. Keep 256 MiB free
    (`SERVER_CACHE_RESERVE_MIB`) and reject new cache writes if that reserve is unavailable. Cache operations
-   run in one worker; queued writes are limited to 16 MiB. Oversized entries or
+   run in one worker, asked with the `cache.*` events of the contract; queued writes are limited to 16 MiB. Oversized entries or
    failed writes leave successful provider responses usable without caching.
 8. Refresh intervals: TMDB work and alternative-title records seven days;
    TMDB nonempty searches and seasons 24 hours, empty searches one hour;
