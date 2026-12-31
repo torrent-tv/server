@@ -39,7 +39,8 @@ import { RECONNECT_BACKOFF_MS } from "../../domain/transport/delivery-deadline.j
 import { createViewingStore, SeekRefusedError } from "../../domain/viewing-store.js";
 import { createMaterialReplicas } from "../../domain/material-replicas.js";
 import { queryLocalNetworkPermission, probeLocalNetwork } from "../../domain/local-network-permission.js";
-import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, SESSION_EVENTS, signalApp } from "../../shared/events.js";
+import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS, SESSION_EVENTS, TORRENT_EVENTS, signalApp } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import {
   buildUrlSearch,
   decideHistoryWrite,
@@ -241,8 +242,8 @@ export class Loading extends StateDerivedView {
   #rebuildingSession = false;
   /** A Back/Forward navigation is being carried out; see #onHistoryNavigate. */
   #navigatingHistory = false;
-  /** What the metadata component last published (`MEDIA_INFO:CHANGED`), or `null`. */
-  #mediaInfo = null;
+  #facts = pageFacts();
+  #writeFacts = this.#facts.writer("files", "activeFile", "chosenFile");
   /** The pictures the proxy said the open torrent holds, with their episode markers. */
   #contentsItems = [];
   /** Said once per player: a torn-down element's zero is not a position. */
@@ -362,8 +363,6 @@ export class Loading extends StateDerivedView {
    * @type {TransportAcquisition | null}
    */
   #transportAcquisition = null;
-  /** @type {number} Index of the file currently playing (-1 = none). */
-  #activeFileIndex = -1;
   /** @type {string} Proxy source currently supplying the active file. */
   #activeSourceKey = "";
   /** Ends the separately timed wait for a viewer to choose a file. */
@@ -2556,6 +2555,8 @@ export class Loading extends StateDerivedView {
     if (!this.#session.current) {
       return;
     }
+    // Another file is asked for: a Retry pressed from here on has nothing to open.
+    this.#resumeState = null;
     this.#retryFrame = null;
     this.#cancelFrameAction("superseded");
     this.#pendingChoiceStartedAt = performance.now();
@@ -2768,6 +2769,8 @@ export class Loading extends StateDerivedView {
     // The file and any output session are over, but keeping the already-open
     // proxy connection saves the next selection another ICE exchange.
     this.#stopPlayback({ keepTransport: true });
+    // The machine hears this event after this component. It is told now, or a reader would find a playing state without its file.
+    signalApp(APP_EVENT.CLOSED);
     this.#resetSourceState();
     this.setStatus("");
     this.#directPlaybackUnsupportedCache.clear();
@@ -2808,6 +2811,47 @@ export class Loading extends StateDerivedView {
     for (const row of this.#openingPrerequisites.keys()) this.#clearOpeningPrerequisite(row);
   }
 
+  /** @returns {number} Index of the file currently playing (-1 = none). */
+  get #activeFileIndex() {
+    return this.#facts.get("activeFile");
+  }
+
+  /** @returns {number} The file the link to share, the work in the address and Back speak of: the one that plays or, after a failure, the one that failed (-1 = none). */
+  get #addressedFileIndex() {
+    const playing = this.#activeFileIndex;
+    return playing >= 0 || this.#isProcessing ? playing : this.#facts.get("chosenFile");
+  }
+
+  /** What is known of the release. */
+  get #mediaInfo() {
+    return this.#facts.get("mediaInfo");
+  }
+
+  /** @param {{ all: object[], video?: object[], audio?: object[], subtitles?: object[] }} files */
+  #writeFiles({ all, video = [], audio = [], subtitles = [] }) {
+    this.#writeFacts({ files: { all, video, audio, subtitles } });
+  }
+
+  /** @param {number} fileIndex - The file that is being opened. */
+  #writeChosenFile(fileIndex) {
+    this.#writeFacts({ chosenFile: fileIndex });
+  }
+
+  /** @param {number} fileIndex - The file that plays. */
+  #writeActiveFile(fileIndex) {
+    this.#writeFacts({ activeFile: Number.isInteger(fileIndex) ? fileIndex : null });
+  }
+
+  /** The source is closed or replaced: nobody reads one of its facts beside another that is gone. */
+  #endSourceFacts() {
+    this.#writeFacts({ files: null, activeFile: null, chosenFile: null });
+  }
+
+  /** @param {number} fileIndex */
+  #fileAt(fileIndex) {
+    return this.#facts.get("files").all.find((file) => file.index === fileIndex) ?? null;
+  }
+
   #resetSourceState() {
     this.#retireOpeningWaits();
     this.#retireOpeningPrerequisites();
@@ -2822,7 +2866,7 @@ export class Loading extends StateDerivedView {
     this.#audioInventoryKnown = false;
     this.#audioInventoryPending = false;
     this.#audioMetadataRefreshSeq += 1;
-    this.#activeFileIndex = -1;
+    this.#endSourceFacts();
     this.#activeSourceKey = "";
     waitTrace.actual.source(null);
     this.#resumeState = null;
@@ -2835,7 +2879,6 @@ export class Loading extends StateDerivedView {
     this.#audioRequired = false;
     this.#subtitlePlayback.reset();
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_AUDIO_TRACKS, { detail: { tracks: [], activeIndex: 0 } }));
-    document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, { detail: { video: [] } }));
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_SHARE_LINK, { detail: { url: "" } }));
   }
 
@@ -2922,7 +2965,7 @@ export class Loading extends StateDerivedView {
     };
     // And the lines of its subtitle tracks, from the store of each.
     this.#viewing.onTrack = (trackIndex) => this.#subtitlePlayback.showTrack(trackIndex);
-    this.#session = new TorrentSession((line) => this.#logEvt(line), { viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
+    this.#session = new TorrentSession((line) => this.#logEvt(line), { getFiles: () => this.#facts.get("files").all, viewing: this.#viewing, frameEvidence: this.#frameEvidenceForRead() });
     waitTrace.actual.setViewer(() => ({ consumer: this.#session.consumerId, seekId: this.#viewing.present?.id ?? null,
       generation: this.#playbackEpoch }));
     // The page's own long frames, set against the calls timed inside them
@@ -2931,7 +2974,7 @@ export class Loading extends StateDerivedView {
     this.#subtitlePlayback = new SubtitlePlayback({
       getVideoElement: () => this.#videoElement,
       getTransport: () => this.#transport,
-      getFiles: () => this.#session.current?.files,
+      getFiles: () => this.#facts.get("files").all,
       registerSourceOnProxy: (transport) => this.#session.registerSourceOnProxy(transport),
       getAbortSignal: () => this.#session.abortController.signal,
       logEvent: (message) => this.#logEvt(message),
@@ -2978,7 +3021,7 @@ export class Loading extends StateDerivedView {
     document.addEventListener(LOADING_EVENTS.SET_STATUS, this.#onSetStatus);
     document.addEventListener(LOADING_EVENTS.PROCESS_PLAYBACK, this.#onProcessPlayback);
     document.addEventListener(LOADING_EVENTS.PROCESS_MAGNET, this.#onProcessMagnet);
-    document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, this.#onMediaInfoChanged);
+    this.#facts.listen(["mediaInfo"], () => this.#reflectRecordInUrl());
     document.addEventListener(PLAYER_EVENTS.SELECT_MEDIA_FILE, this.#onSelectMediaFile);
     document.addEventListener(PLAYER_EVENTS.SELECT_AUDIO_TRACK, this.#onSelectAudioTrack);
     // The subtitle menu and its key belong to the player view; the tracks they
@@ -3089,6 +3132,8 @@ export class Loading extends StateDerivedView {
       shown = viewerError(Loading.MESSAGES.connectionLost, { canRetry: true });
     }
     const failure = describeFailure(shown, { canRetry: shown === error ? canRetry : undefined, proxyRefusal: lastProxyRefusal() });
+    // What failed may offer Retry without having said of what, as a proxy's refusal does.
+    if (failure.canRetry && this.#resumeState === null && epoch === this.#playbackEpoch) this.#armRetryOfConnection();
     if (failure.logDetail) this.#logEvt(`playback failure, not shown to the viewer: ${failure.logDetail}`);
     this.#failPlayback(epoch, { description: failure.description, canRetry: failure.canRetry },
       error?.name === "TimeoutError" || error?.code === "ETIMEDOUT" ? "timeout" : "failed");
@@ -3104,14 +3149,10 @@ export class Loading extends StateDerivedView {
     waitTrace.actual.finishInput(outcome);
     this.#cancelFrameAction(outcome);
     document.dispatchEvent(new CustomEvent(LOADING_EVENTS.PLAYBACK_FAILED, { detail }));
+    // After the state, which names a playing file as long as it says that one plays.
+    this.#writeFacts({ activeFile: null });
   }
 
-  /**
-   * User-initiated cancel of the loading flow. Tears the attempt down
-   * (pending requests, transcode session, player state) but KEEPS
-   * `session.current` and the transport, so a multi-file torrent returns to
-   * a usable playlist and the next selection reuses the open data channel.
-   */
   /**
    * Open the playlist without abandoning the load.
    *
@@ -3157,41 +3198,6 @@ export class Loading extends StateDerivedView {
     // The player's own playlist button is on screen throughout, so the waiting
     // interface does not carry a second one.
   }
-
-  #onCancelClick = () => {
-    this.#retryFrame = null;
-    waitTrace.actual.finishInput("cancelled");
-    waitTrace.actual.finish("cancelled");
-    waitTrace.finish("cancelled-by-viewer");
-    this.#qualityPreparation?.abort();
-    this.#audioPreparation?.abort();
-    this.#playbackTasks.invalidate();
-    this.#logEvt("loading cancelled by user");
-    this.#cancelRequested = true;
-    this.#retireOpeningWaits();
-    // A connect in flight is part of this attempt and dies with it. Left in
-    // place it would be handed to whoever asks next, and fail them with this
-    // cancellation.
-    this.#abandonTransportAcquisition();
-    // Supersede the current attempt so its now-aborted requests, when they
-    // reject, are recognised as stale and cannot surface an error screen.
-    this.#playbackEpoch += 1;
-    this.#session.abortPendingRequests();
-    this.#session.releaseActiveTranscodeSessions({ reason: "cancel" });
-    this.#hlsPlayer.clear();
-    this.#subtitlePlayback.clear();
-    if (this.#videoElement instanceof HTMLVideoElement) {
-      pauseWithoutIntent(this.#videoElement);
-      this.#videoElement.removeAttribute("src");
-      this.#videoElement.load();
-    }
-    const videoCount = this.#session.current?.media?.video?.length ?? 0;
-    if (videoCount > 1) {
-      document.dispatchEvent(new CustomEvent(APP_EVENTS.BACK_TO_PLAYLIST));
-      return;
-    }
-    document.dispatchEvent(new CustomEvent(APP_EVENTS.RESET_TO_PICKER));
-  };
 
   /** @param {string} value */
   setStatus(value) {
@@ -3246,11 +3252,14 @@ export class Loading extends StateDerivedView {
       }));
       install?.end("success");
       if (owner) this.#openingSource = { owner, current: this.#session.current };
-      if (parsed.files.length === 1 || Number.isSafeInteger(payload?.fileIndex)) {
+      // Which files are pictures is the proxy's answer; until then the list is the torrent file's own.
+      this.#writeFiles({ all: meta.files });
+      if (meta.files.length === 1 || Number.isSafeInteger(payload?.fileIndex)) {
         const fileIndex = Number.isSafeInteger(payload?.fileIndex)
-          ? payload.fileIndex : (Number.isSafeInteger(parsed.files[0]?.index) ? parsed.files[0].index : 0);
+          ? payload.fileIndex : (Number.isSafeInteger(meta.files[0]?.index) ? meta.files[0].index : 0);
         this.#pendingOriginalWaitStartedAt = openStartedAt;
         this.#beginFrameAction("open", openStartedAt, this.#pendingCurrentTime, fileIndex);
+        this.#writeChosenFile(fileIndex);
         document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOSEN, {
           detail: { fileIndex, startedAt: openStartedAt, originalOpen: true }
         }));
@@ -3287,46 +3296,23 @@ export class Loading extends StateDerivedView {
       const contents = await waitTrace.run("A6.files", () => this.#askWhatIsInTheTorrent(transport, sourceKey, () => {
         this.setStatus(Loading.MESSAGES.readingMetadata);
       }));
-      const files = normalizeRemoteFileList(
+      const answered = normalizeRemoteFileList(
         typeof contents?.name === "string" && contents.name.length > 0 ? contents.name : parsed.name,
         contents?.files
       );
-      if (files.length > 0) {
-        parsed.files = files;
-        parsed.isMultiFile = files.length > 1;
-      }
-      this.#announceMediaContents(mediaSelection, contents, parsed.files, transport, sourceKey);
+      if (answered.length > 0) parsed.isMultiFile = answered.length > 1;
+      const files = answered.length > 0 ? answered : meta.files;
+      const mediaFiles = mediaFilesFrom(files, contents?.items);
+      this.#announceMediaContents(mediaSelection, contents, { all: files, ...mediaFiles }, transport, sourceKey);
       this.#nameTheFilmInTheLog(parsed.name, parsed.infoHashHex);
-      const mediaFiles = mediaFilesFrom(parsed.files, contents?.items);
-      this.#subtitlePlayback.setTorrentSubtitleFiles(mediaFiles.subtitles);
       const debugState = getDebugState();
       debugState.torrent = {
         fileName: file.name,
         name: typeof parsed.name === "string" ? parsed.name : "",
         infoHashHex: typeof parsed.infoHashHex === "string" ? parsed.infoHashHex : "",
-        isMultiFile: Boolean(parsed.isMultiFile),
-        files: Array.isArray(parsed.files)
-          ? parsed.files.map((entry) => ({
-              index: entry.index,
-              name: entry.name,
-              path: entry.path,
-              relativePath: entry.relativePath,
-              isVideo: Boolean(entry.isVideo),
-              length: entry.length
-            }))
-          : [],
-        media: {
-          video: mediaFiles.video,
-          audio: mediaFiles.audio,
-          subtitles: mediaFiles.subtitles
-        }
+        isMultiFile: Boolean(parsed.isMultiFile)
       };
 
-      document.dispatchEvent(
-        new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, {
-          detail: mediaFiles
-        })
-      );
       this.#setPlaylistButtonVisible(mediaFiles.video.length > 1);
 
       const videoCount = mediaFiles.video.length;
@@ -3449,32 +3435,22 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * What the metadata component published. Kept to write the work of the
-   * active file into the address and the share link.
-   *
-   * @param {Event} event
-   */
-  #onMediaInfoChanged = (event) => {
-    this.#mediaInfo = event instanceof CustomEvent ? event.detail ?? null : null;
-    this.#reflectRecordInUrl();
-  };
-
-  /**
    * Write the work the active file is into the address, replacing — not
    * adding — the entry: it describes the same thing watched. A record the
    * address already holds is kept until the service names one, so a refresh
    * does not lose it while the answer is on its way.
    */
   #reflectRecordInUrl() {
-    if (this.#navigatingHistory || this.#activeFileIndex < 0) {
+    const fileIndex = this.#addressedFileIndex;
+    if (this.#navigatingHistory || fileIndex < 0) {
       return;
     }
-    const record = addressRecord(this.#mediaInfo, this.#activeFileIndex);
+    const record = addressRecord(this.#mediaInfo, fileIndex);
     if (!record) {
       return;
     }
     const current = readUrlState(location.search);
-    if (current.magnet !== this.#currentMagnetUri() || current.fileIndex !== this.#activeFileIndex || sameRecord(current.record, record)) {
+    if (current.magnet !== this.#currentMagnetUri() || current.fileIndex !== fileIndex || sameRecord(current.record, record)) {
       return;
     }
     this.#writeHistory("replace", { ...current, record });
@@ -3618,19 +3594,21 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * The proxy said what is in the release: pass it on for identification.
+   * The proxy said what is in the release: write its list and pass the answer
+   * on for identification, as one step. The playlist is so grouped when it is
+   * first drawn, and asks only for the names in view.
    *
    * @param {number} selection
    * @param {object} contents - The proxy's answer.
-   * @param {object[]} files - The same list as the rest of this page reads it.
+   * @param {{ all: object[], video: object[], audio: object[], subtitles: object[] }} files - The same list as
+   *   the page reads it.
    */
   #announceMediaContents(selection, contents, files, transport, sourceKey) {
     this.#contentsItems = Array.isArray(contents?.items) ? contents.items : [];
-    document.dispatchEvent(
-      new CustomEvent(MEDIA_INFO_EVENTS.CONTENTS, {
-        detail: { selection, contents, files }
-      })
-    );
+    this.#facts.step(() => {
+      this.#writeFiles(files);
+      document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CONTENTS, { detail: { selection, contents } }));
+    });
     // A release of one picture is that picture: its hash is wanted now, not when
     // the plan of playback is ready, which on a cold torrent takes minutes. A
     // pack's file is asked when it is opened.
@@ -3941,29 +3919,23 @@ export class Loading extends StateDerivedView {
       }
 
       current.name = name;
-      current.files = files;
       current.isMultiFile = files.length > 1;
       magnet?.end("success");
-      this.#announceMediaContents(mediaSelection, contents, files, transport, sourceKey);
+      const mediaFiles = mediaFilesFrom(files, contents?.items);
+      this.#announceMediaContents(mediaSelection, contents, { all: files, ...mediaFiles }, transport, sourceKey);
       this.#nameTheFilmInTheLog(name, contents?.infoHash);
 
-      const mediaFiles = mediaFilesFrom(files, contents?.items);
-      this.#subtitlePlayback.setTorrentSubtitleFiles(mediaFiles.subtitles);
       const videoCount = mediaFiles.video.length;
       const sharedVideoFileIndex = this.#sharedVideoFileIndex();
       if ((files.length === 1 && videoCount === 1) || sharedVideoFileIndex != null) {
         const selectedFileIndex = sharedVideoFileIndex ?? files[0].index;
         this.#pendingOriginalWaitStartedAt = openStartedAt;
         this.#beginFrameAction("open", openStartedAt, this.#pendingCurrentTime, selectedFileIndex);
+        this.#writeChosenFile(selectedFileIndex);
         document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOSEN, {
           detail: { fileIndex: selectedFileIndex, startedAt: openStartedAt, originalOpen: true }
         }));
       }
-      document.dispatchEvent(
-        new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, {
-          detail: mediaFiles
-        })
-      );
       this.#setPlaylistButtonVisible(mediaFiles.video.length > 1);
 
       if (videoCount <= 0) {
@@ -4024,11 +3996,7 @@ export class Loading extends StateDerivedView {
    * @returns {number}
    */
   #videoFileCount() {
-    const files = this.#session.current?.files;
-    if (!Array.isArray(files)) {
-      return 0;
-    }
-    return files.filter((entry) => entry?.isVideo === true).length;
+    return this.#videoFileIndexes().length;
   }
 
   /**
@@ -4156,7 +4124,7 @@ export class Loading extends StateDerivedView {
     const video = this.#videoElement;
     const current = {
       magnet: this.#currentMagnetUri(),
-      fileIndex: this.#activeFileIndex >= 0 ? this.#activeFileIndex : -1,
+      fileIndex: this.#addressedFileIndex,
       currentTime: video instanceof HTMLVideoElement ? Math.floor(video.currentTime) : 0
     };
     const { action, fileIndex, currentTime } = decideNavigation(current, target);
@@ -4182,17 +4150,20 @@ export class Loading extends StateDerivedView {
       }
       if (action === "load-source") {
         // The whole source again, with the file and position the entry names —
-        // the same path a shared link takes, which already accepts both.
-        document.dispatchEvent(new CustomEvent(LOADING_EVENTS.PROCESS_MAGNET, {
+        // the same path a shared link takes, which already accepts both. It
+        // begins with the machine: from any state, a failure too, the source opens.
+        document.dispatchEvent(new CustomEvent(TORRENT_EVENTS.MAGNET_READY, {
           detail: {
             magnetUri: target.magnet,
             fileIndex: fileIndex >= 0 ? fileIndex : null,
-            currentTime: currentTime > 0 ? currentTime : null
+            currentTime: currentTime > 0 ? currentTime : null,
+            startedAt: performance.now()
           }
         }));
         return;
       }
-      // open-file: the torrent is already loaded, so only the file changes.
+      // open-file: the torrent is already loaded, so only the file changes, and Retry no longer names the one before.
+      this.#resumeState = null;
       document.dispatchEvent(new CustomEvent(LOADING_EVENTS.SHOW, {
         detail: { status: Loading.MESSAGES.switchingToSelectedFile }
       }));
@@ -4208,7 +4179,9 @@ export class Loading extends StateDerivedView {
   }
 
   #reflectStateInUrl() {
-    if (this.#navigatingHistory) {
+    // Given up and not begun anew, the source here is still the one being left,
+    // and its `pause` comes now: Back's address would be pushed over by it.
+    if (this.#navigatingHistory || this.#cancelRequested) {
       return;
     }
     const magnet = timed("url-state:magnet", () => this.#currentMagnetUri());
@@ -4327,17 +4300,7 @@ export class Loading extends StateDerivedView {
    * @returns {number[]}
    */
   #videoFileIndexes() {
-    const files = this.#session.current?.files;
-    if (!Array.isArray(files)) {
-      return [];
-    }
-    const indexes = [];
-    for (let index = 0; index < files.length; index += 1) {
-      if (files[index]?.isVideo === true) {
-        indexes.push(index);
-      }
-    }
-    return indexes;
+    return this.#facts.get("files").all.filter((file) => file.isVideo === true).map((file) => file.index);
   }
 
   #buildShareUrl() {
@@ -4356,12 +4319,13 @@ export class Loading extends StateDerivedView {
     // For a multi-file torrent, carry which file is playing so the recipient
     // opens the same one directly instead of the playlist (`fileIndex` — the
     // same name the receiver parses; see torrent.js #loadFromUrl).
-    if (this.#activeFileIndex >= 0 && this.#videoFileCount() > 1) {
-      url += `&fileIndex=${this.#activeFileIndex}`;
+    const fileIndex = this.#addressedFileIndex;
+    if (fileIndex >= 0 && this.#videoFileCount() > 1) {
+      url += `&fileIndex=${fileIndex}`;
     }
     // Which work it is, so the recipient's page looks the record up instead
     // of searching (torrent-tv/meta#172).
-    const record = this.#activeFileIndex >= 0 ? addressRecord(this.#mediaInfo, this.#activeFileIndex) : null;
+    const record = fileIndex >= 0 ? addressRecord(this.#mediaInfo, fileIndex) : null;
     if (record) {
       url += buildUrlSearch({ magnet: "m", fileIndex: -1, currentTime: 0, record }).replace(/^\?magnet=m/u, "");
     }
@@ -4380,8 +4344,7 @@ export class Loading extends StateDerivedView {
     if (fileIndex == null) {
       return null;
     }
-    const file = this.#session.current?.files?.find((entry) => entry.index === fileIndex);
-    return file?.isVideo === true ? fileIndex : null;
+    return this.#fileAt(fileIndex)?.isVideo === true ? fileIndex : null;
   }
 
   /**
@@ -4546,7 +4509,7 @@ export class Loading extends StateDerivedView {
     return true;
   }
 
-  /** Arm Retry after a connection that was lost or had no place: for the file being opened or, before one is chosen, for the source. */
+  /** Arm Retry for the file being opened or on screen or, before one is chosen, for the source. */
   #armRetryOfConnection() {
     if (!this.#armRetryOfOpenFile()) this.#resumeState = { restartSource: this.#sourceFlow };
   }
@@ -4601,10 +4564,7 @@ export class Loading extends StateDerivedView {
       throw viewerError(Loading.MESSAGES.noVideoFile);
     }
     const current = this.#session.current;
-    const file = Array.isArray(current?.files)
-      ? current.files.find((entry) => entry?.index === fileIndex) ?? null
-      : null;
-    if (!file || file.isVideo !== true) {
+    if (!current || this.#fileAt(fileIndex)?.isVideo !== true) {
       throw viewerError(Loading.MESSAGES.selectedFileNotFound);
     }
     // Another file: the store of the one before ends here, with its chapters and lines, and not only when the new file is
@@ -4649,6 +4609,7 @@ export class Loading extends StateDerivedView {
     const hasWebseed = Array.isArray(current?.webSeeds) && current.webSeeds.length > 0;
     const proxySourceKey = this.#activeSourceKey;
     if (hasWebseed) this.#activeSourceKey = "";
+    this.#writeChosenFile(fileIndex);
     document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOSEN, {
       detail: { fileIndex, startedAt: waitStartedAt }
     }));
@@ -5238,8 +5199,7 @@ export class Loading extends StateDerivedView {
       if (operation) this.#openingCapacity = { operation, current: this.#session.current, fileIndex };
       return;
     }
-    const file = this.#session.current?.files?.find((entry) => entry?.index === fileIndex);
-    const hint = mediaInfoHintFromFilename(file?.name);
+    const hint = mediaInfoHintFromFilename(this.#fileAt(fileIndex)?.name);
     if (!hint) {
       const opening = waitTrace.opening;
       const operation = opening?.branch("A9", "not-required", opening.capture());
@@ -6258,7 +6218,7 @@ export class Loading extends StateDerivedView {
 
   /**
    * Show the loading view's action button with `label` and resolve on click.
-   * The button is hidden again afterwards. Cancellation (the Cancel button)
+   * The button is hidden again afterwards. The end of the attempt
    * is honoured: the wait ends and the caller's next #throwIfCancelled throws.
    *
    * @param {string} label
@@ -6485,13 +6445,8 @@ export class Loading extends StateDerivedView {
    * @param {number} fileIndex
    */
   #setActiveMediaFile(fileIndex) {
-    this.#activeFileIndex = Number.isInteger(fileIndex) ? fileIndex : -1;
+    this.#writeActiveFile(fileIndex);
     this.#openingFileIndex = null;
-    document.dispatchEvent(
-      new CustomEvent(PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE, {
-        detail: { fileIndex }
-      })
-    );
     // A shareable link for what's playing (the address bar cleaned the source
     // param on load). Same source for every file of the torrent.
     document.dispatchEvent(
@@ -7724,6 +7679,7 @@ export class Loading extends StateDerivedView {
         detail: { description: Loading.MESSAGES.connectionLost, canRetry: true }
       })
     );
+    this.#writeFacts({ activeFile: null });
   }
 
   /**

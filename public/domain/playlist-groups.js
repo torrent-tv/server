@@ -45,7 +45,7 @@ const MIN_GROUP_SIZE = 2;
  * playlist's alone, because other parts of the page name the same file without
  * the group around it.
  *
- * @param {PlaylistFile[]} files - The pictures, as `PLAYER:SET_MEDIA_FILES` carries them.
+ * @param {PlaylistFile[]} files - The pictures: `video` of the page's file list (`shared/page-facts.js`).
  * @param {PlaylistNaming} [naming] - Names to show instead of the file's own;
  *   a `null` answer keeps the file's own. Grouping does not depend on it.
  * @returns {Array<PlaylistFileRow | PlaylistGroupRow>}

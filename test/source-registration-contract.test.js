@@ -178,8 +178,9 @@ test("the webseed log line writes only the origin of the URL", async t => {
   const webSeedUrl = "https://user:secret@host.example/path/file.mkv?token=abc";
   t.mock.method(globalThis, "fetch", async () => ({ ok: true, status: 200, headers: new Headers({ "accept-ranges": "bytes" }) }));
   const lines = [];
-  const session = new TorrentSession(line => lines.push(line));
-  session.current = { type: "torrent", files: [{ index: 0, isVideo: true, relativePath: "file.mkv" }], webSeeds: [webSeedUrl], isMultiFile: false };
+  const files = [{ index: 0, isVideo: true, relativePath: "file.mkv" }];
+  const session = new TorrentSession(line => lines.push(line), { getFiles: () => files });
+  session.current = { type: "torrent", files, webSeeds: [webSeedUrl], isMultiFile: false };
   const video = { pause() {}, load() {}, play: async () => {} };
   assert.deepEqual(await session.streamFileToVideo(0, video), { mode: "webseed" });
   const line = lines.find(entry => entry.startsWith("Streaming from webseed"));

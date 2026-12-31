@@ -45,8 +45,9 @@ test("allocation uses the adopted seek at dispatch and consumes the newer place 
     playlistSent.resolve(req);
     return playlist.promise;
   } });
-  const session = new TorrentSession(() => {}, { viewing });
-  session.current = { type: "torrent", files: [{ index: 4, isVideo: true }] };
+  const files = [{ index: 4, isVideo: true }];
+  const session = new TorrentSession(() => {}, { getFiles: () => files, viewing });
+  session.current = { type: "torrent", files };
   const first = viewing.present.id;
   const run = session.streamFileToVideoWithAudioTranscode(4, {}, { transport, sourceKey: SOURCE,
     playHls: async (_element, path, options) => { plays.push([path, options.startPosition]); },

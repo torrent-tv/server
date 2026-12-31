@@ -14,6 +14,7 @@ import { ProviderSubtitles } from "../public/components/loading/ProviderSubtitle
 import { RequestGate } from "../services/metadata/RequestGate.js";
 import * as before from "./fixtures/page-before-linear.js";
 import { seeded } from "./fixtures/seeded-input.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 const query = { kind: "movie", tmdbId: 4935, anilistId: null };
 const item = { provider: "fake", id: "1", language: "en", filename: "film.srt" };
@@ -119,9 +120,9 @@ test("an exact hash identity is published after discovery returns without waitin
     const found = [];
     target.addEventListener(MEDIA_INFO_EVENTS.HASH_IDENTITY, event => found.push(event.detail));
     const subtitles = new ProviderSubtitles(() => {});
-    target.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: {
+    setFacts({ mediaInfo: {
       selection: 4, fingerprints: { 0: fingerprint }, files: { 0: { relativePath: "Film.2025.mkv" } }
-    } }));
+    } });
     assert.equal(subtitles.start(0), undefined);
     assert.deepEqual(found, [], "starting the subtitle query does not wait for OpenSubtitles");
     resolveSearch(Response.json({ providers: [{ provider: "opensubtitles", status: "complete", items: [
@@ -149,10 +150,10 @@ test("a known but potentially wrong metadata ID does not constrain the separate 
     const found = [];
     target.addEventListener(MEDIA_INFO_EVENTS.HASH_IDENTITY, event => found.push(event.detail));
     const subtitles = new ProviderSubtitles(() => {});
-    target.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: {
+    setFacts({ mediaInfo: {
       selection: 5, work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 377, identification: "scored" } } },
       fingerprints: { 0: fingerprint }, files: { 0: { relativePath: "Film.2025.mkv" } }
-    } }));
+    } });
     subtitles.start(0);
     assert.equal(searches.length, 2, "subtitle offers and identity evidence start independently");
     assert.ok(searches.some(search => JSON.stringify(search.body).includes('"tmdbId":377')));

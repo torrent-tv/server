@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { MEDIA_INFO_EVENTS } from "../../public/shared/events.js";
+import { setFacts } from "./page-facts.js";
 
 const GLOBALS = ["document", "CustomEvent", "HTMLVideoElement", "VTTCue", "window", "fetch"];
 
@@ -228,6 +228,5 @@ export const offering = (provider) => async (path) => new Response(path.endsWith
 
 /** Announces the film, for which the page then searches the providers; another `tmdbId` makes it search again. */
 export function announceFilm(tmdbId = 1) {
-  document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
-    { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId } } } } }));
+  setFacts({ mediaInfo: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId } } } } });
 }

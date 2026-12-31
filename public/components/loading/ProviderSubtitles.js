@@ -1,9 +1,10 @@
 import { MEDIA_INFO_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import { filterSubtitleOffers, providerSubtitleQuery } from "../../domain/provider-subtitles.js";
 
 /** Provider discovery follows the active picture without delaying playback. */
 export class ProviderSubtitles {
-  #state = null;
+  #facts = pageFacts();
   #file = null;
   #key = null;
   #abort = null;
@@ -13,11 +14,15 @@ export class ProviderSubtitles {
 
   constructor(onItems) {
     this.#onItems = onItems;
-    document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => {
-      this.#state = event instanceof CustomEvent ? event.detail : null;
-      if (!this.#state) this.clear();
+    this.#facts.listen(["mediaInfo"], () => {
+      if (this.#state === null) this.clear();
       else void this.#search();
     });
+  }
+
+  /** What is known of the release. */
+  get #state() {
+    return this.#facts.get("mediaInfo");
   }
 
   clear() {
@@ -34,7 +39,9 @@ export class ProviderSubtitles {
 
   async #search() {
     if (this.#file === null) return;
-    const query = providerSubtitleQuery(this.#state, this.#file);
+    const state = this.#state;
+    const file = this.#facts.get("files").all.find(one => one.index === this.#file);
+    const query = providerSubtitleQuery({ ...state, files: { [this.#file]: file } }, this.#file);
     if (!query) {
       if (this.#key !== null) {
         this.#abort?.abort();
@@ -44,8 +51,8 @@ export class ProviderSubtitles {
       }
       return;
     }
-    const tmdb = this.#state?.work?.sources?.tmdb;
-    const uncertainWork = tmdb?.identification === "scored" || this.#state?.work?.identification === "scored";
+    const tmdb = state?.work?.sources?.tmdb;
+    const uncertainWork = tmdb?.identification === "scored" || state?.work?.identification === "scored";
     if (uncertainWork && query.fingerprint && (query.tmdbId || query.imdbId)) this.#identifyByHash(query);
     const key = JSON.stringify(query);
     if (key === this.#key) return;

@@ -15,6 +15,7 @@ import {
   mediaIntentForState,
   viewForState
 } from "../../domain/app-state.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import { StateDerivedView } from "../../shared/state-derived-view.js";
 import { noteViewerStopped, pauseWithoutIntent } from "../../domain/playback-intent.js";
 import { isTypingTarget, subtitleMenuState } from "../../domain/subtitle-menu.js";
@@ -120,14 +121,18 @@ export class Player extends StateDerivedView {
    */
   #declaredTracks = null;
 
+  #facts = pageFacts();
+
   /**
-   * The state currently applied. Held because a media element's own events
-   * arrive between transitions and have to be answered against the state that
-   * is in force at that moment — see #onPlayAttempt.
+   * A media element's own events arrive between transitions and have to be
+   * answered against the state that is in force at that moment — see
+   * #onPlayAttempt.
    *
-   * @type {string}
+   * @returns {string}
    */
-  #state = "";
+  get #state() {
+    return this.#facts.get("state");
+  }
 
   /**
    * The player derives itself from the application's state and from nothing
@@ -153,7 +158,6 @@ export class Player extends StateDerivedView {
       this.#video.removeAttribute("src");
       this.#video.load();
     }
-    this.#state = state;
     super.applyAppState(state, belongsOnScreen);
     if (belongsOnScreen) {
       this.#logEvt(`view=player shown state=${state}`);
@@ -526,15 +530,18 @@ export class Player extends StateDerivedView {
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.OPEN_PLAYLIST));
   };
 
-  /** What the metadata service said about the release; see MEDIA_INFO:CHANGED. */
-  #media = null;
-  #artworkWorkIdentity = null;
+  /** What is known of the release. */
+  get #media() {
+    return this.#facts.get("mediaInfo");
+  }
 
   /** Whether the current source has started playing; see #applyPoster. */
   #playbackStarted = false;
 
-  /** The file being played or loaded, for its picture. */
-  #activeFileIndex = -1;
+  /** The file being played or loaded, for its picture and its name. */
+  get #activeFileIndex() {
+    return this.#facts.get("chosenFile");
+  }
 
   /**
    * The picture chosen for the current load of a file. `playerArt` picks one
@@ -543,43 +550,24 @@ export class Player extends StateDerivedView {
    * viewer is already looking at.
    */
   #loadArt = null;
+  /** The file and the work the picture was chosen for. */
+  #loadArtKey = "";
 
-  /** @param {CustomEvent} event */
-  #onMediaInfo = (event) => {
-    const nextMedia = event instanceof CustomEvent ? event.detail : null;
-    const nextIdentity = workIdentityFor(nextMedia, this.#activeFileIndex);
-    if (nextIdentity !== this.#artworkWorkIdentity) this.#loadArt = null;
-    this.#artworkWorkIdentity = nextIdentity;
-    this.#media = nextMedia;
-    // `null` starts a new release; nothing chosen for the last one applies.
-    if (!this.#media) this.#loadArt = null;
-    this.#updatePanelTitle();
-    this.#applyPoster();
-  };
-
-  /** @param {CustomEvent} event */
-  #onFileChosenForPoster = (event) => {
-    // A new load of a file begins, so a new picture is chosen for it.
-    this.#onActiveFileForPoster(event);
-  };
-
-  /** @param {CustomEvent} event */
-  #onActiveFileForPoster = (event) => {
-    const fileIndex = Number(event instanceof CustomEvent ? event.detail?.fileIndex : NaN);
-    const next = Number.isInteger(fileIndex) ? fileIndex : -1;
-    // The same load confirmed once it is ready keeps its picture.
-    if (next !== this.#activeFileIndex) {
-      this.#loadArt = null;
-      this.#artworkWorkIdentity = workIdentityFor(this.#media, next);
-    }
-    this.#activeFileIndex = next;
+  #onReleaseOrFile = () => {
+    const media = this.#media;
+    const file = this.#activeFileIndex;
+    // Nothing chosen for the last release applies once it is closed.
+    const key = media === null ? "" : `${file} ${workIdentityFor(media, file)}`;
+    if (key !== this.#loadArtKey) this.#loadArt = null;
+    this.#loadArtKey = key;
     this.#updatePanelTitle();
     this.#applyPoster();
   };
 
   #updatePanelTitle() {
-    const activeWork = this.#media?.pictures?.[String(this.#activeFileIndex)] ?? this.#media?.work;
-    this.#panelTitle.textContent = (activeWork?.normalized ?? activeWork)?.title || this.#media?.releaseName || "";
+    const media = this.#media;
+    const activeWork = media?.pictures?.[String(this.#activeFileIndex)] ?? media?.work;
+    this.#panelTitle.textContent = (activeWork?.normalized ?? activeWork)?.title || media?.releaseName || "";
     this.#panelTitle.hidden = !this.#panelTitle.textContent;
   }
 
@@ -619,12 +607,10 @@ export class Player extends StateDerivedView {
     else if (poster.complete) fit();
   }
 
-  /** @param {CustomEvent} event */
-  #onSetMediaFiles = (event) => {
-    const detail = event instanceof CustomEvent ? event.detail : null;
+  #onFiles = () => {
     // The playlist only switches between VIDEO files, so its button depends on
     // the video count alone; audio and subtitles do not provide another choice.
-    const videoCount = Array.isArray(detail?.video) ? detail.video.length : 0;
+    const videoCount = this.#facts.get("files").video.length;
     this.#playlistToggle.hidden = videoCount < 2;
     if (videoCount < 2 && this.#activePanel === "playlist") this.#closePlaylist();
   };
@@ -722,13 +708,11 @@ export class Player extends StateDerivedView {
     document.addEventListener(PLAYER_EVENTS.SET_PANEL, this.#onSetPanel);
     document.addEventListener(PLAYER_EVENTS.REQUEST_SEEK, this.#onRequestedSeek);
     document.addEventListener(MEDIA_INFO_EVENTS.CHAPTERS, this.#onChaptersSnapshot);
-    document.addEventListener(PLAYER_EVENTS.SET_MEDIA_FILES, this.#onSetMediaFiles);
+    this.#facts.listen(["files"], this.#onFiles);
+    this.#facts.listen(["mediaInfo", "chosenFile"], this.#onReleaseOrFile);
     document.addEventListener(PLAYER_EVENTS.SET_SHARE_LINK, this.#onSetShareLink);
-    document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, this.#onMediaInfo);
-    document.addEventListener(LOADING_EVENTS.FILE_CHOSEN, this.#onFileChosenForPoster);
     document.addEventListener(LOADING_EVENTS.SHOW, this.#onPlaylistClose);
     document.addEventListener(ERROR_EVENTS.SHOW, this.#onPlaylistClose);
-    document.addEventListener(PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE, this.#onActiveFileForPoster);
     this.#share.addEventListener("click", this.#onShareClick);
     this.#share.addEventListener("keydown", this.#onShareKey);
     this.#share.addEventListener("keyup", this.#onShareKey);
@@ -758,7 +742,6 @@ export class Player extends StateDerivedView {
     this.#clearTrackMenu(this.#audioMenu, this.#audioButton);
     this.#clearTrackMenu(this.#subtitleMenu, this.#subtitleButton);
     this.#chapterTimeline.clear();
-    this.#playlistToggle.hidden = true;
     this.#chaptersToggle.hidden = true;
     this.#closePlaylist();
     this.#root.classList.remove(Player.CLASSES.isAnimated);
@@ -766,13 +749,10 @@ export class Player extends StateDerivedView {
     this.#share.hidden = true;
     this.#declaredTracks = null;
     this.#bufferSamples = [];
-    this.#media = null;
-    this.#activeFileIndex = -1;
-    this.#updatePanelTitle();
-    this.#buffering.hidden = !(this.onScreen && (isWaiting(this.#state) ||
-      (this.#state === APP_STATE.ADVANCING && this.#buffering.hasAttribute?.("data-frame-countdown"))));
+    const state = this.#state;
+    this.#buffering.hidden = !(this.onScreen && (isWaiting(state) ||
+      (state === APP_STATE.ADVANCING && this.#buffering.hasAttribute?.("data-frame-countdown"))));
     this.#bufferingPeers.textContent = "";
-    this.#applyPoster();
   };
 
   #clearTrackMenu(menu, button, hide = true) {
@@ -792,14 +772,20 @@ export class Player extends StateDerivedView {
    */
   #onPlaybackRequest = (event) => {
     const paused = event.type === "mediapauserequest";
-    const accepted = acceptsPlaybackIntent(this.#state);
+    const state = this.#state;
+    const accepted = acceptsPlaybackIntent(state);
     const origin = event.detail?.source ?? event.composedPath()[0]?.localName ?? "unknown";
-    this.#logEvt(`viewer ${paused ? "pause" : "play"} request from ${origin}${accepted ? "" : ` ignored in ${this.#state}`}`);
+    this.#logEvt(`viewer ${paused ? "pause" : "play"} request from ${origin}${accepted ? "" : ` ignored in ${state}`}`);
     if (!accepted) return;
     noteViewerStopped(this.#video, paused);
     signalApp(paused ? APP_EVENT.PAUSED_BY_VIEWER : APP_EVENT.RESUMED, {
       viewerWantsPlayback: !paused
     });
+    // The browser may have refused the start this state asked for. The request
+    // leads back to the same state, so nobody is told of it again.
+    if (!paused && state === APP_STATE.ADVANCING && this.#state === state && this.#video.paused) {
+      this.#applyMediaIntent(state);
+    }
     if (!paused && !acceptsPlaybackInput(this.#state)) {
       event.preventDefault();
       event.stopImmediatePropagation();

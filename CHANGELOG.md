@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.0
+
+### Minor Changes
+
+- When you choose another episode or open another film, the list highlights your choice at once, and the page and the system's media controls name a file as playing only when it plays.
+
 ## 0.78.2
 
 ### Patch Changes

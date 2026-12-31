@@ -12,7 +12,7 @@ It subscribes to facts and rebuilds itself from them:
   filling, measured by the component that owns the `<video>`.
 - `PROXY:MEASURED` — the proxy's poll answers, exactly as the proxy gave them.
 - `WAITING:STEP` — the name of the step the pipeline has reached.
-- `APP:STATE_CHANGED` — a wait that has ended takes its measurements with it.
+- the page's state (`shared/page-facts.js`) — a wait that has ended takes its measurements with it.
 
 There is no event meaning "display this". That is deliberate: while one existed,
 a caller passed the overlay its own rendered text back as the step, every later

@@ -12,13 +12,7 @@ export function getDebugState() {
         fileName: "",
         name: "",
         infoHashHex: "",
-        isMultiFile: false,
-        files: [],
-        media: {
-          video: [],
-          audio: [],
-          subtitles: []
-        }
+        isMultiFile: false
       }
     };
   }

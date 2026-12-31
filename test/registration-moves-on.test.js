@@ -21,6 +21,7 @@ import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { handleApiProxyClientsCanServePost } from "../routes/api/proxy-clients/can-serve/post.js";
 import { contactOf } from "../services/proxy-candidates.js";
 import { chooseProxy } from "../services/proxy-choice.js";
+import { setFacts } from "./fixtures/page-facts.js";
 import { withPageMembers } from "./fixtures/page-source.js";
 
 const BOUND = { timeout: 5_000 };
@@ -167,13 +168,13 @@ async function canServe(env, body) {
  * @returns the page and what happened to it.
  */
 function pageOver(members, { pool, refusing = [], fails = null, failing = [], unreachable = [], noTransport = false,
-  holders = [], sameNetwork = [], takes = {}, torrent = null, cannot = [], namedFor = [], describedFor = [] }) {
+  holders = [], sameNetwork = [], takes = {}, torrent = null, cannot = [], namedFor = [], describedFor = [], fileName }) {
   const env = { pool, holders, sameNetwork, takes, torrent, held: new Set(), logged: [], cannot, namedFor, describedFor, closed: [], registered: [], asked: [], canServe: [], filesAskedOf: [], plansOf: [],
     failures: [], opened: [], reportedTo: [], video: new HTMLVideoElement(), statuses: [], statusAtPlan: null, connects: 0, unreachable, noTransport,
     unreached: new Error("ICE failed") };
   env.viewing = { openFile: (file) => env.opened.push(file), closeFile() {} };
   env.session = {
-    current: { sourceType: "torrent", infoHashHex: FILM, files: [{ index: CHOSEN_FILE, isVideo: true }] },
+    current: { sourceType: "torrent", infoHashHex: FILM, files: [{ index: CHOSEN_FILE, isVideo: true, name: fileName }] },
     async registerSourceOnProxy({ id }) {
       env.registered.push(id);
       if (env.registered.length > 2 * env.pool.length) throw new Error("a proxy was asked again and again");
@@ -212,6 +213,7 @@ function pageOver(members, { pool, refusing = [], fails = null, failing = [], un
       fetch: async (path, options) => { env.canServe.push(path); return canServe(env, JSON.parse(options.body)); }
     }
   };
+  setFacts({ files: { all: env.session.current.files } }, scope.document);
   const body = `return class {\n${PROXIES}\n${members()}\n}`;
   const Page = new Function(...Object.keys(scope), withPageMembers(source, body))(...Object.values(scope));
   return { page: new Page(), env };
@@ -473,7 +475,7 @@ test("a proxy on the viewer's network that cannot be reached with no refusal bef
 
 // The two ways a torrent is opened.
 
-const PAYLOAD = { file: new File([], "film.torrent"), torrentBytes: new Uint8Array(1), meta: {} };
+const PAYLOAD = { file: new File([], "film.torrent"), torrentBytes: new Uint8Array(1), meta: { files: [{ index: 0 }, { index: 1 }] } };
 
 /** The page about to open a torrent by the flow `name`. */
 function opening(name, options) {
@@ -641,8 +643,7 @@ function playingNamed(options) {
     register() { return this.#registerTorrent(); }
     // The opening a move to another proxy makes: the refusers and the limit of this viewing stay.
     playAfterMove() { return this.#runPlaybackTask(() => this.#playVideoFile(${CHOSEN_FILE}), { keepRefusedProxies: true }); }
-    preferByName() { return this.#preferProxyFromFilename(${CHOSEN_FILE}); }`, options);
-  built.env.session.current.files[0].name = "Film.1080p.mkv";
+    preferByName() { return this.#preferProxyFromFilename(${CHOSEN_FILE}); }`, { ...options, fileName: "Film.1080p.mkv" });
   return built;
 }
 

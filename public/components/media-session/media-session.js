@@ -1,4 +1,5 @@
-import { APP_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../../shared/events.js";
+import { APP_EVENTS, PLAYER_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import { episodeLabel, systemArtwork, workFor, workIdentityFor, workLine } from "../../domain/media-info.js";
 
 /**
@@ -22,18 +23,15 @@ export class MediaSessionBridge {
 
   /** @type {HTMLVideoElement | null} */
   #video = null;
-  /** @type {Array<{ index?: number, name?: string, relativePath?: string }>} */
-  #videoFiles = [];
-  #currentFileIndex = -1;
-  /** What the metadata service said about the release; see MEDIA_INFO:CHANGED. */
-  #media = null;
+  #facts = pageFacts();
   /**
    * The poster chosen for the file being played. `systemArtwork` picks one of
-   * several equally suitable posters at random, so it is asked once per file:
-   * a later answer from the metadata service does not swap it.
+   * several equally suitable posters at random, so it is asked once per file
+   * and work: a later answer from the metadata service does not swap it.
    */
   #artwork = null;
-  #artworkWorkIdentity = null;
+  /** The file and the work the poster was chosen for. */
+  #artworkKey = "";
 
   constructor() {
     if (typeof navigator !== "object" || !("mediaSession" in navigator)) {
@@ -48,23 +46,19 @@ export class MediaSessionBridge {
 
   #setupEventHandlers() {
     document.addEventListener(PLAYER_EVENTS.READY, this.#onPlayerReady);
-    document.addEventListener(PLAYER_EVENTS.SET_MEDIA_FILES, this.#onSetMediaFiles);
-    document.addEventListener(PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE, this.#onSetActiveMediaFile);
+    this.#facts.listen(["files", "activeFile"], () => this.#updateTrackHandlers());
+    this.#facts.listen(["files", "activeFile", "mediaInfo"], () => this.#updateMetadata());
     document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onReset);
-    document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, this.#onMediaInfo);
   }
 
-  /** @param {Event} event */
-  #onMediaInfo = (event) => {
-    const nextMedia = event instanceof CustomEvent ? event.detail : null;
-    const nextIdentity = workIdentityFor(nextMedia, this.#currentFileIndex);
-    if (nextIdentity !== this.#artworkWorkIdentity) this.#artwork = null;
-    this.#artworkWorkIdentity = nextIdentity;
-    this.#media = nextMedia;
-    // `null` starts a new release; nothing chosen for the last one applies.
-    if (!this.#media) this.#artwork = null;
-    this.#updateMetadata();
-  };
+  /** @returns {Array<{ index?: number, name?: string, relativePath?: string }>} */
+  get #videoFiles() {
+    return this.#facts.get("files").video;
+  }
+
+  get #currentFileIndex() {
+    return this.#facts.get("activeFile");
+  }
 
   /** @param {Event} event */
   #onPlayerReady = (event) => {
@@ -80,35 +74,9 @@ export class MediaSessionBridge {
     this.#video.addEventListener("ratechange", this.#syncPositionState);
   };
 
-  /** @param {Event} event */
-  #onSetMediaFiles = (event) => {
-    const detail = event instanceof CustomEvent ? event.detail : null;
-    this.#videoFiles = Array.isArray(detail?.video) ? detail.video : [];
-    this.#updateMetadata();
-    this.#updateTrackHandlers();
-  };
-
-  /** @param {Event} event */
-  #onSetActiveMediaFile = (event) => {
-    const detail = event instanceof CustomEvent ? event.detail : null;
-    const fileIndex = Number(detail?.fileIndex);
-    const next = Number.isInteger(fileIndex) ? fileIndex : -1;
-    if (next !== this.#currentFileIndex) {
-      this.#artwork = null;
-      this.#artworkWorkIdentity = workIdentityFor(this.#media, next);
-    }
-    this.#currentFileIndex = next;
-    this.#updateMetadata();
-    this.#updateTrackHandlers();
-  };
-
   #onReset = () => {
-    this.#videoFiles = [];
-    this.#currentFileIndex = -1;
-    this.#artwork = null;
     navigator.mediaSession.metadata = null;
     navigator.mediaSession.playbackState = "none";
-    this.#updateTrackHandlers();
   };
 
   /**
@@ -172,47 +140,61 @@ export class MediaSessionBridge {
     this.#video.currentTime = Math.max(0, Math.min(this.#video.duration, target));
   }
 
+  /**
+   * A list whose file does not play: none has yet, or a failure ended it. What
+   * the controls show and offer then stays as it was, so after a failure the
+   * file that played last keeps its name and its neighbours a press away.
+   */
+  get #isNothingPlaying() {
+    return this.#currentFileIndex < 0 && this.#videoFiles.length > 0;
+  }
+
   #updateTrackHandlers() {
-    const position = this.#currentListPosition();
-    const hasPrevious = position > 0;
-    const hasNext = position >= 0 && position < this.#videoFiles.length - 1;
-    this.#setActionHandler("previoustrack", hasPrevious ? () => this.#selectByOffset(-1) : null);
-    this.#setActionHandler("nexttrack", hasNext ? () => this.#selectByOffset(1) : null);
+    if (this.#isNothingPlaying) return;
+    const videoFiles = this.#videoFiles;
+    const position = this.#positionIn(videoFiles);
+    const neighbour = (offset) => (position < 0 ? undefined : videoFiles[position + offset]);
+    this.#setActionHandler("previoustrack", this.#selectionOf(neighbour(-1)));
+    this.#setActionHandler("nexttrack", this.#selectionOf(neighbour(1)));
   }
 
-  /** @param {number} offset */
-  #selectByOffset(offset) {
-    const position = this.#currentListPosition();
-    if (position < 0) {
-      return;
-    }
-    const target = this.#videoFiles[position + offset];
-    const fileIndex = Number(target?.index);
-    if (!Number.isInteger(fileIndex)) {
-      return;
-    }
-    document.dispatchEvent(
-      new CustomEvent(PLAYER_EVENTS.SELECT_MEDIA_FILE, { detail: { fileIndex } })
-    );
+  /**
+   * @param {{ index?: number } | undefined} file
+   * @returns {(() => void) | null} Asks for the file, or `null` when there is none to ask for.
+   */
+  #selectionOf(file) {
+    const fileIndex = Number(file?.index);
+    if (!Number.isInteger(fileIndex)) return null;
+    return () => {
+      document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SELECT_MEDIA_FILE, { detail: { fileIndex } }));
+    };
   }
 
-  /** @returns {number} Position of the active file within #videoFiles, or -1. */
-  #currentListPosition() {
-    return this.#videoFiles.findIndex((file) => Number(file?.index) === this.#currentFileIndex);
+  /** @returns {number} Position of the active file among these, or -1. */
+  #positionIn(videoFiles) {
+    const activeFile = this.#currentFileIndex;
+    return videoFiles.findIndex((file) => Number(file?.index) === activeFile);
   }
 
   #updateMetadata() {
-    const file = this.#videoFiles.find((entry) => Number(entry?.index) === this.#currentFileIndex);
+    if (this.#isNothingPlaying) return;
+    const media = this.#facts.get("mediaInfo");
+    const activeFile = this.#currentFileIndex;
+    const videoFiles = this.#videoFiles;
+    const file = videoFiles[this.#positionIn(videoFiles)];
     const fileName =
       (typeof file?.relativePath === "string" && file.relativePath.length > 0 && file.relativePath) ||
       (typeof file?.name === "string" && file.name.length > 0 && file.name) ||
       MediaSessionBridge.APP_NAME;
     // The episode's name when it was matched, the work's when only that is
     // known, the file's own name otherwise.
-    const work = workFor(this.#media, this.#currentFileIndex);
-    const match = this.#media?.episodes?.[String(this.#currentFileIndex)] ?? null;
+    const work = workFor(media, activeFile);
+    const match = media?.episodes?.[String(activeFile)] ?? null;
     const title = match ? episodeLabel(match, { withSeason: match.season }) : (workLine(work) ?? fileName);
-    if (!this.#artwork?.length) this.#artwork = systemArtwork(this.#media, this.#currentFileIndex);
+    const artworkKey = media === null ? "" : `${activeFile} ${workIdentityFor(media, activeFile)}`;
+    if (artworkKey !== this.#artworkKey) this.#artwork = null;
+    this.#artworkKey = artworkKey;
+    if (!this.#artwork?.length) this.#artwork = systemArtwork(media, activeFile);
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title,

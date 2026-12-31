@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { APP_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
+import { onFact } from "./fixtures/page-facts.js";
 
 const markup = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 const styling = readFileSync(new URL("../public/components/player/player.css", import.meta.url), "utf8");
@@ -87,9 +88,10 @@ async function fixture(t, write = () => Promise.resolve()) {
   for (const level of ["log", "info", "debug"]) t.mock.method(console, level, (...args) => logs.push(args.join(" ")));
   const { Player } = await import("../public/components/player/player.js");
   new Player();
-  for (const type of [APP_EVENTS.SIGNAL, APP_EVENTS.STATE_CHANGED, PLAYER_EVENTS.REQUEST_SEEK]) {
+  for (const type of [APP_EVENTS.SIGNAL, PLAYER_EVENTS.REQUEST_SEEK]) {
     document.addEventListener(type, () => events.push(type));
   }
+  onFact("state", () => events.push("state"));
   for (const type of ["mediaplayrequest", "mediapauserequest", "mediaseekrequest"]) {
     node("#player__controller").addEventListener(type, () => events.push(type));
   }

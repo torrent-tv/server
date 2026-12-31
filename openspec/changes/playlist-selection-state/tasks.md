@@ -4,12 +4,12 @@
 
 - [x] 1.1 playlist.css: move the red fill off focus — `:focus-visible` renders
       an inset accent outline; red fill stays on `:hover` and
-      `[aria-current="true"]`
-- [x] 1.2 Verify in the browser: fresh playlist shows no current row (focused
+      the highlighted row (`[data-highlighted]`)
+- [x] 1.2 Verify in the browser: fresh playlist shows no highlighted row (focused
       first row shows outline, not fill); selection survives error → Choose
       File; selection cleared after returning to the picker
-      (verified in preview: fresh drawer — no aria-current, focused row
-      transparent; playing row red; error-persistence and reset-clearing
+      (verified in preview: fresh drawer — no highlight, focused row
+      transparent; chosen row red; error-persistence and reset-clearing
       verified earlier with 0.8.27)
 
 ## 2. Release

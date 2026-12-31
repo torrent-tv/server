@@ -442,6 +442,8 @@ export class ViewingPage {
   /** Each snapshot of the chapters the page gave its components, and the chapters on the timeline after each. */
   chapterSnapshots = [];
   timelines = [];
+  /** The entries of the browser's history up to the one shown. */
+  addresses = [];
   /** The rows of the subtitle menu, "Off" left out. */
   menu = [];
   #range = { mediaChaptersCues: [] };
@@ -455,10 +457,10 @@ export class ViewingPage {
    *
    * @param {import("node:test").TestContext} t
    * @param {import("./viewing-network.js").ProxyProcess} process
-   * @param {{ search?: string, pool?: object[] | null, isServerFull?: boolean }} [options] - `pool`: the processes the server chooses
-   *   from; `isServerFull`: it has no place for the page.
+   * @param {{ search?: string, pool?: object[] | null, isServerFull?: boolean, readers?: () => Promise<void> }} [options] - `pool`: the
+   *   processes the server chooses from; `isServerFull`: it has no place for the page; `readers`: begins more components of the page.
    */
-  static async load(t, process, { search = "", pool = null, isServerFull = false } = {}) {
+  static async load(t, process, { search = "", pool = null, isServerFull = false, readers } = {}) {
     const page = new ViewingPage();
     page.pool = pool;
     page.network.isServerFull = isServerFull;
@@ -466,11 +468,14 @@ export class ViewingPage {
     page.network.process = process;
     page.#install(t, search);
     pages += 1;
-    await import(`../../public/components/torrent-tv/torrent-tv.js?page=${pages}`);
-    await import(`../../public/components/chapters/chapters.js?page=${pages}`);
+    // In the order of the scripts of `index.html`, where the machine is the last: of two that hear an event, the first may lead to
+    // a state the other one reads. `#listen` stands for the player.
     const { Loading } = await import(`../../public/components/loading/loading.js?page=${pages}`);
     page.messages = Loading.MESSAGES;
     page.#listen();
+    await readers?.();
+    await import(`../../public/components/chapters/chapters.js?page=${pages}`);
+    await import(`../../public/components/torrent-tv/torrent-tv.js?page=${pages}`);
     page.#dispatch(PLAYER_EVENTS.READY, { videoElement: page.video });
     await page.pass(STEP_MS);
     return page;
@@ -481,7 +486,13 @@ export class ViewingPage {
     const { network } = this;
     const location = new URL(`https://player.invalid/${search}`);
     const storage = new Map();
-    const address = (_state, _title, url) => { if (url) location.href = new URL(url, location.href).href; };
+    this.addresses = [location.href];
+    const writes = (put) => (_state, _title, url) => {
+      if (url) location.href = new URL(url, location.href).href;
+      put(this.addresses);
+    };
+    const pushState = writes((addresses) => { addresses.push(location.href); });
+    const replaceState = writes((addresses) => { addresses.splice(-1, 1, location.href); });
     const document = Object.assign(new EventTarget(), {
       readyState: "complete", visibilityState: "visible", hidden: false, title: "", pictureInPictureElement: null, fullscreenElement: null,
       documentElement: new FakeElement(), body: new FakeElement(), head: new FakeElement(), cookie: "",
@@ -508,7 +519,7 @@ export class ViewingPage {
     };
     const values = {
       document, window, location, localStorage,
-      history: { state: null, pushState: address, replaceState: address },
+      history: { state: null, pushState, replaceState },
       HTMLVideoElement: PageVideo, HTMLMediaElement: PageVideo, Hls: hlsClass(this),
       RTCPeerConnection: network.RTCPeerConnection, WebSocket: network.WebSocket,
       fetch: (url, options) => untilAborted(this.#serverAnswer(String(url), options), options?.signal),
@@ -664,8 +675,8 @@ export class ViewingPage {
   }
 
   /** The viewer opens the film. */
-  async open({ fileIndex = 2, currentTime = 0 } = {}) {
-    this.#dispatch(TORRENT_EVENTS.MAGNET_READY, { magnetUri: MAGNET, fileIndex, currentTime });
+  async open({ fileIndex = 2, currentTime = 0, magnetUri = MAGNET } = {}) {
+    this.#dispatch(TORRENT_EVENTS.MAGNET_READY, { magnetUri, currentTime, fileIndex, startedAt: performance.now() });
     await settled();
   }
 
@@ -742,6 +753,13 @@ export class ViewingPage {
   }
   async leave() {
     this.#dispatch(APP_EVENTS.RESET_TO_PICKER);
+    await settled();
+  }
+  /** The browser's Back. */
+  async back() {
+    this.addresses.pop();
+    location.href = this.addresses.at(-1);
+    window.dispatchEvent(new Event("popstate"));
     await settled();
   }
   async selectFile(fileIndex) {

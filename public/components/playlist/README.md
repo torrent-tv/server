@@ -4,14 +4,15 @@ This component owns playlist list rendering and playlist user interactions.
 
 ## Responsibilities
 
-- Render the available video files from `PLAYER:SET_MEDIA_FILES`.
+- Render the video files of the page's file list (`public/shared/page-facts.js`).
 - Group files from one folder into a `<details>` section when the folder contains a proper subset of the files.
-- Expand the first identified season when several seasons are grouped and no file is selected.
-- Open the group containing the active file and retain groups the viewer opened.
-- Track the active file from `PLAYER:SET_ACTIVE_MEDIA_FILE`.
+- Expand the first identified season when several seasons are grouped and no row is highlighted.
+- Open the group containing the highlighted row and retain groups the viewer opened.
+- Mark the row of the file that plays, and no other, with `aria-current="true"`. After a failure none plays and no row has it.
+- Highlight (`data-highlighted`) the row the viewer chose, at once, and then the row of the file the page opens or plays. A failure leaves it highlighted.
 - Show the list only when `PLAYER:PANEL_CHANGED` selects `playlist`.
-- Emit `PLAYER:SELECT_MEDIA_FILE` when the viewer selects a different file.
-- Close the panel after selecting a file; selecting the active file closes it without reloading playback.
+- Emit `PLAYER:SELECT_MEDIA_FILE` when the viewer selects a row that is not highlighted, or the highlighted one after a failure.
+- Close the panel after selecting a file; selecting the highlighted row closes it without reloading playback.
 - Close the list on `LOADING:SHOW` while retaining its rendered contents.
 
 ## Layout

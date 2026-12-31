@@ -21,6 +21,7 @@ import {
 } from "../../domain/track-language.js";
 
 import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 
 const TRACK_READY_STATE_LOADED = 2;
 const TRACK_READY_STATE_ERROR = 3;
@@ -53,7 +54,7 @@ export class SubtitlePlayback {
   #viewing;
   /** Called after another choice has been written: a wait for the one before it may be over. */
   #subtitleWaitMayEnd;
-  #subtitleFiles = [];
+  #facts = pageFacts();
   #planTracks = { subtitles: [], sidecarSubtitles: [] };
   /**
    * Every track the subtitle menu offers, by the key its item carries — for
@@ -237,10 +238,6 @@ export class SubtitlePlayback {
     this.#viewing = viewing;
     this.#subtitleWaitMayEnd = subtitleWaitMayEnd;
     this.#providers = new ProviderSubtitles((items, statuses) => this.#offerProviders(items, statuses));
-  }
-
-  setTorrentSubtitleFiles(files) {
-    this.#subtitleFiles = Array.isArray(files) ? files : [];
   }
 
   setPlan({ subtitleTracks = [], sidecarSubtitles = [] } = {}) {
@@ -724,7 +721,7 @@ export class SubtitlePlayback {
    * @returns {Promise<boolean>} Whether at least one track was attached.
    */
   async #loadExternalSubtitles(fileIndex, transport, sourceKey) {
-    if (this.#subtitleFiles.length === 0) {
+    if (this.#facts.get("files").subtitles.length === 0) {
       return false;
     }
     const files = this.#getFiles();

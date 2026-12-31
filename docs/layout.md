@@ -2,7 +2,8 @@
 
 The browser app in `public/` is plain ES modules without a bundler. Components
 (`public/components/<name>/`) never import each other; they communicate through
-events named in `public/shared/events.js` (`public/components/README.md`).
+events named in `public/shared/events.js` and read what several of them need from
+`public/shared/page-facts.js` (`public/components/README.md`).
 Domain logic is in `public/domain/`. The rules every change must keep are in
 [`AGENTS.md`](../AGENTS.md).
 
@@ -223,6 +224,10 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 
 ## Player and state
 
+- `shared/page-facts.js` — the one holder of the file list, the file that plays,
+  the file chosen, the media information and the application state: one plain
+  TinyBase store for each document. Each fact has one writer; readers `get` or
+  `listen` and keep no copy.
 - `components/player/player.js` — the player UI; hides the playlist button when
   a torrent has a single media file.
 - `domain/app-state.js`, `components/torrent-tv/torrent-tv.js`,

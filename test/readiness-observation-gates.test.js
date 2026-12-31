@@ -12,6 +12,7 @@ import { observationLine, observedLine, observeReadiness, progressAnswer } from 
 
 const frameScope = { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame, PictureHolds };
 import { announceFilm, answer, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 // What the start gate (`#waitForPrebuffer`) and the seek gate (`#holdSeekUntilReady`) tell the readiness observation, seen
 // in its log lines, and the seek gate's hold for the current subtitle choice (torrent-tv/meta#261). The production
@@ -127,6 +128,7 @@ function pageOn(t, { script, statsMs = 40 }) {
     constructor() { super(PageDate.now()); }
     static now() { return 1_000_000 + clock.now; }
   }
+  const pageDocument = { dispatchEvent(event) { env.published.push(event.detail); } };
   const Page = new Function(...Object.keys(frameScope), "HTMLVideoElement", "reportNow", "bufferedAheadSeconds", "bufferedEndSeconds",
     "pauseWithoutIntent", "pausedSeekDone", "subtitleStartHold", "readinessVerdict", "nextSeekHoldAsk", "observeReadiness",
     "PROXY_EVENTS", "PREBUFFER_NUDGE_AFTER_MS", "document", "CustomEvent", "waitTrace", "setTimeout", "clearTimeout",
@@ -162,10 +164,11 @@ function pageOn(t, { script, statsMs = 40 }) {
       }
     };`))(...Object.values(frameScope), HTMLVideoElement, () => {}, () => env.ahead, () => env.ahead, () => {}, () => env.frameShown, subtitleStartHold,
     readinessVerdict, nextSeekHoldAsk, observeReadiness, { MEASURED: "measured" }, 60_000,
-    { dispatchEvent(event) { env.published.push(event.detail); } }, FakeEvent,
+    pageDocument, FakeEvent,
     { event: (name, fields) => { env.traced.push({ name, fields }); }, open: name => fields => { env.traced.push({ name, fields }); },
       run: (name, action, fields) => { env.ran.push({ name, process: fields?.process }); return action(); } },
     clock.setTimeout, clock.clearTimeout, PageDate, { now: () => clock.now }, SubtitlePlayback, env);
+  setFacts({ files: { all: [{ name: "film.mkv" }] } }, pageDocument);
   const page = new Page();
   env.observations = () => env.lines.flatMap(({ at, line }) => {
     const said = observationLine(line);
@@ -676,7 +679,7 @@ async function pageWithSubtitles(t, options) {
   playback.setPlan({ subtitleTracks: [{ index: 0, textBased: true, language: "eng", isDefault: true },
     { index: 1, textBased: true, language: "ger" }, { index: 2, textBased: true, language: "spa" }],
   sidecarSubtitles: [{ fileIndex: 5, naming: { code: "fra" } }] });
-  playback.setTorrentSubtitleFiles([{ index: 5 }]);
+  setFacts({ files: { subtitles: [{ index: 5 }] } });
   const loaded = playback.loadForVideo(0);
   await settle();
   answer(env.transport.requests.find(request => /&fileIndex=5$/.test(request.url)), { body: vtt("from a file") });

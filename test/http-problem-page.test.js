@@ -70,7 +70,7 @@ const TORRENT = { type: "torrent", sourceType: "magnet", sourceValue: "magnet:?x
 
 /** A session on screen whose proxy answers `path` with what `answer` gives, and the registration of the torrent as it should. */
 function sessionOver(answer) {
-  const session = new TorrentSession(() => {});
+  const session = new TorrentSession(() => {}, { getFiles: () => TORRENT.files });
   session.current = TORRENT;
   const transport = { baseUrl: "http://proxy.invalid", connection: {}, url: (path) => `http://proxy.invalid${path}`,
     fetch: async (path) => (path === "/api/sources" ? Response.json({ sourceKey: "torrent:abc", playbackMapVersion: 1 }) : answer()) };

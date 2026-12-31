@@ -23,6 +23,7 @@ const IMPORT_MAP = {
   "@torrent-tv/contract/": "/vendor/contract/",
   "tinybase/min/mergeable-store": "/vendor/tinybase/mergeable-store/index.js",
   "tinybase/min/middleware": "/vendor/tinybase/middleware/index.js",
+  "tinybase/min/store": "/vendor/tinybase/store/index.js",
   "tinybase/min/synchronizers": "/vendor/tinybase/synchronizers/index.js"
 };
 
@@ -124,6 +125,14 @@ test("the page's own modules find every import and load exactly the expected con
     ["/vendor/contract/actual-trace.js", "/vendor/contract/bounds.js", "/vendor/contract/delivery-trace-replay.js",
       "/vendor/contract/delivery-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
       "/vendor/contract/problem.js", "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
+});
+
+test("the page is given the store of TinyBase by the import map, where the contract asks for it", { timeout: 30_000 }, async () => {
+  const { html, imports } = await servedPage();
+  assert.equal(imports["tinybase/min/store"], "/vendor/tinybase/store/index.js");
+  const entries = [...html.matchAll(/<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/g)].map((match) => address(match[1]));
+  const asked = await loadModules(entries, imports);
+  assert.ok(asked.includes("/shared/page-facts.js") && asked.includes("/vendor/tinybase/store/index.js"));
 });
 
 test("the trace and opening replay modules are served from the pinned contract package", BOUND, async () => {

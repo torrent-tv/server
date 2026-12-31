@@ -1,6 +1,8 @@
-import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, TORRENT_EVENTS } from "../../shared/events.js";
+import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, TORRENT_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import {
   APP_EVENT,
+  APP_STATE,
   APP_SUPERSTATE,
   INITIAL_STATE,
   isWithin,
@@ -16,8 +18,8 @@ import {
  * This class does three things and nothing else:
  *
  *   1. translates domain events into machine events,
- *   2. keeps the current state,
- *   3. announces it, so every view can derive itself from it.
+ *   2. writes the current state, as its one writer,
+ *   3. so tells it to every view, which derives itself from it.
  *
  * It deliberately does NOT tell views to show themselves. Under Moore an output
  * is a function of the state alone, so a view that wants to be on screen reads
@@ -36,15 +38,8 @@ class TorrentTV {
     playbackPreparing: "Preparing playback..."
   };
 
-  #state = INITIAL_STATE;
-
-  /**
-   * Number of video files in the currently loaded torrent. Extended state, not a
-   * state: it changes which buttons the error screen offers and nothing else.
-   *
-   * @type {number}
-   */
-  #videoCount = 0;
+  #facts = pageFacts();
+  #writeFacts = this.#facts.writer("state");
 
   /**
    * Whether the viewer wants the picture to move — the viewer's own last
@@ -55,6 +50,15 @@ class TorrentTV {
    * @type {boolean}
    */
   #viewerWantsPlayback = true;
+
+  get #state() {
+    return this.#facts.get("state");
+  }
+
+  /** @param {string} state */
+  #writeState(state) {
+    this.#writeFacts({ state });
+  }
 
   /**
    * Feed the machine an event and apply the answer.
@@ -70,7 +74,8 @@ class TorrentTV {
    *   whether it changes the state or leads back to it.
    */
   #send(event, context = {}) {
-    const target = nextState(this.#state, event, {
+    const from = this.#state;
+    const target = nextState(from, event, {
       viewerWantsPlayback: this.#viewerWantsPlayback,
       playAwaitsForecast: () => this.#askPlayAwaitsForecast(),
       ...context
@@ -79,30 +84,20 @@ class TorrentTV {
       // The event means nothing here. Worth a line: it is either a stale event
       // from an abandoned attempt or a wiring mistake, and both are things one
       // wants to see rather than guess at.
-      this.#logEvt(`ignored ${event} in ${this.#state}`);
+      this.#logEvt(`ignored ${event} in ${from}`);
       return false;
     }
-    if (target === this.#state) {
+    if (target === from) {
       // An edge that leads back to where we already are: a rebuild asked for
       // while one is already running, a second pick during a hold, or the
       // viewer's play or pause while the picture is held, which the caller
-      // records as their decision (`#onSignal`). The state does not change, but
-      // the outputs must still be applied: a view that hid itself imperatively
-      // (Cancel, the playlist stepping aside) is otherwise never told to come
-      // back, and the next episode built behind a blank player with no sign of
-      // anything happening.
-      this.#logEvt(`${this.#state} re-entered on ${event}`);
-      document.dispatchEvent(
-        new CustomEvent(APP_EVENTS.STATE_CHANGED, { detail: { state: target } })
-      );
+      // records as their decision (`#onSignal`). The state is the same, so
+      // nobody is told.
+      this.#logEvt(`${from} re-entered on ${event}`);
       return true;
     }
-    const from = this.#state;
-    this.#state = target;
     this.#logEvt(`${from} -> ${target} on ${event}`);
-    document.dispatchEvent(
-      new CustomEvent(APP_EVENTS.STATE_CHANGED, { detail: { state: target } })
-    );
+    this.#writeState(target);
     return true;
   }
 
@@ -132,9 +127,6 @@ class TorrentTV {
     if (!(file instanceof File) || !(torrentBytes instanceof Uint8Array) || !meta || typeof meta !== "object") {
       return;
     }
-    // How many pictures this torrent holds is not known yet: the proxy is the
-    // one that says so, and it answers on `SET_MEDIA_FILES` a moment later.
-    this.#videoCount = 0;
     this.#openSource();
     this.#setLoadingContent(TorrentTV.MESSAGES.playbackPreparing);
 
@@ -162,9 +154,6 @@ class TorrentTV {
     if (typeof magnetUri !== "string" || magnetUri.length === 0) {
       return;
     }
-    // File count is unknown until the swarm metadata arrives; the
-    // SET_MEDIA_FILES listener updates it then.
-    this.#videoCount = 0;
     this.#openSource();
     this.#setLoadingContent(TorrentTV.MESSAGES.playbackPreparing);
     document.dispatchEvent(
@@ -177,20 +166,17 @@ class TorrentTV {
     );
   };
 
-  /** Keep the video-file count current (drives the error screen's buttons). */
-  #onSetMediaFiles = (event) => {
-    const detail = event instanceof CustomEvent ? event.detail : null;
-    this.#videoCount = Array.isArray(detail?.video) ? detail.video.length : 0;
-  };
-
   /**
    * The pipeline is rebuilding the stream — an audio switch, a reconnect, a
    * manual Retry. Each of these used to re-show the loading view
    * WITHOUT any transition, so the machine said PLAYING while the screen said
    * loading. They now say what they are.
+   *
+   * After a failure there is no stream to rebuild: Retry and another file, from
+   * the system's controls or by Back, open the source.
    */
   #onLoadingShow = () => {
-    this.#send(APP_EVENT.REBUILD_REQUIRED);
+    this.#send(this.#state === APP_STATE.ERROR ? APP_EVENT.SOURCE_OPENED : APP_EVENT.REBUILD_REQUIRED);
   };
 
   /** @param {CustomEvent} event */
@@ -222,7 +208,8 @@ class TorrentTV {
   };
 
   #onRetryPlayback = () => {
-    this.#openSource();
+    // Already open when Loading heard the Retry first and showed its content.
+    if (this.#state === APP_STATE.ERROR) this.#openSource();
   };
 
   #onBackToPlaylist = () => {
@@ -236,7 +223,6 @@ class TorrentTV {
   };
 
   #onAppReset = () => {
-    this.#videoCount = 0;
     this.#viewerWantsPlayback = true;
     this.#send(APP_EVENT.CLOSED);
   };
@@ -281,17 +267,14 @@ class TorrentTV {
 
   constructor () {
     this.#setupEventHandlers();
-    // Announce the initial state so every view can derive itself from it rather
-    // than assuming what it should look like before the first transition.
-    document.dispatchEvent(
-      new CustomEvent(APP_EVENTS.STATE_CHANGED, { detail: { state: this.#state } })
-    );
+    // The first state is told too, so every view can derive itself from it
+    // rather than assuming what it should look like before the first transition.
+    this.#writeState(INITIAL_STATE);
   }
 
   #setupEventHandlers = () => {
     document.addEventListener(TORRENT_EVENTS.FILE_DETAILS_READY, this.#onTorrentFileDetailsReady);
     document.addEventListener(TORRENT_EVENTS.MAGNET_READY, this.#onMagnetReady);
-    document.addEventListener(PLAYER_EVENTS.SET_MEDIA_FILES, this.#onSetMediaFiles);
     document.addEventListener(LOADING_EVENTS.SHOW, this.#onLoadingShow);
     document.addEventListener(LOADING_EVENTS.FILE_CHOICE_READY, this.#onFileChoiceReady);
     document.addEventListener(LOADING_EVENTS.PLAYBACK_READY, this.#onPlaybackReady);
@@ -330,7 +313,7 @@ class TorrentTV {
           description,
           // Show "Back to episodes" only when the torrent has multiple video
           // files, so the viewer can pick a different one without re-uploading.
-          canGoBackToPlaylist: this.#videoCount > 1,
+          canGoBackToPlaylist: this.#facts.get("files").video.length > 1,
           // Recoverable error (connection lost mid-playback) — offer Retry.
           canRetry
         }

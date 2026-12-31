@@ -19,6 +19,7 @@ import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
 import { line } from "./fixtures/material-stores.js";
 import { seeded } from "./fixtures/seeded-input.js";
 import { announceFilm, answer, fail, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -242,7 +243,7 @@ async function openWithChoices(t, { files = [5], ...options } = {}) {
   let keys = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { keys = event.detail.items.map(item => item.key); });
   playback.setPlan(choicesWith(files));
-  playback.setTorrentSubtitleFiles(files.map(index => ({ index })));
+  setFacts({ files: { subtitles: files.map(index => ({ index })) } });
   const loaded = playback.loadForVideo(0);
   for (const file of files) {
     await settle();
@@ -425,7 +426,7 @@ async function openUnloaded(t, plan, files = []) {
   let keys = [];
   document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { keys = event.detail.items.map(item => item.key); });
   playback.setPlan(plan);
-  playback.setTorrentSubtitleFiles(files.map(index => ({ index })));
+  setFacts({ files: { subtitles: files.map(index => ({ index })) } });
   const loaded = playback.loadForVideo(0);
   for (const file of files) {
     await settle();

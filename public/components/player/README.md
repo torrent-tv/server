@@ -16,6 +16,8 @@ names the film or series; it does not name the selected panel.
   - Forward `PLAYER:REQUEST_SEEK` through the media controller as `mediaseekrequest`.
 - Emit `PLAYER:SET_PANEL` from the playlist and chapters controls.
 - Emit `APP:RESET_TO_PICKER` from the reset button.
+- Name the work and show its picture for the file that is being opened or plays, and offer the playlist when the list has
+  two films or more, by the page's facts (`public/shared/page-facts.js`).
 
 ## State Machine
 
