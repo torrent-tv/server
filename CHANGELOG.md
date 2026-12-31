@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.9
+
+### Patch Changes
+
+- Keep the playback readiness release measurement linked to the exact answer that permitted playback.
+
 ## 0.79.8
 
 ### Patch Changes

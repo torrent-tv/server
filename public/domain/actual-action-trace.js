@@ -604,7 +604,7 @@ export class ActualActionTrace {
     this.#stream.write("readiness-observation", { page, action, revision, consumer, seekId, request, gate,
       phase: "evaluated", verdict, ...(/^[a-z][a-z0-9-]{0,63}$/.test(reason ?? "") ? { reason } : {}),
       evaluatedAt }, evaluatedAt);
-    return request;
+    return { page, action, revision, consumer, seekId, request };
   }
 
   request(path, scope, process = "request", captured) {
