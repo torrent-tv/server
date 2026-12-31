@@ -12,6 +12,7 @@ This component renders processing progress while playback is being prepared and 
   - request proxy playback plan and check audio/video codec support in parallel,
   - start direct playback or HLS transcode (`audio-only` or `video+audio`).
 - Handle `PLAYER:SELECT_MEDIA_FILE` to switch playback to a specific file index from playlist.
+- Follow the browser's Back and Forward: open the release, the file or the list the address names, and give up an opening under way.
 - Validate decoded video frames before reporting playback ready.
 - Follow the proxy's quality advice, and rebuild playback when a session it holds has ended. Both come from the proxy's store (`public/domain/viewing-store.js`).
 - Pass the chapters of the open file to the player and the chapter panel as `MEDIA_INFO:CHAPTERS`, from the proxy's store of them (`public/domain/material-replicas.js`).
