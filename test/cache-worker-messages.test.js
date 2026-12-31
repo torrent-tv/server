@@ -1,7 +1,7 @@
 /**
  * @file The messages between the server and its cache worker (torrent-tv/meta#574, criteria 2.2 and 7): events of the contract
  * in both directions, checked where they enter. The worker runs as the server starts it, on a directory of its own; for the
- * server's side the worker's place is taken by the test. Waits for the version of `@torrent-tv/contract` that has `cache.*`.
+ * server's side the worker's place is taken by the test.
  */
 
 import assert from "node:assert/strict";

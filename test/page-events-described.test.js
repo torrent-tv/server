@@ -1,7 +1,7 @@
 /**
  * @file The page's events in the contract (torrent-tv/meta#574, criterion 7 and 2.1): each `CustomEvent` the page dispatches is a
  * message of `asyncapi.json` whose `name` is the event's and whose `data` describes its `detail`, and what the events carried on the
- * whole page passes that check. Waits for the version of `@torrent-tv/contract` that describes them. No socket and no torrent.
+ * whole page passes that check. No socket and no torrent.
  */
 
 import assert from "node:assert/strict";

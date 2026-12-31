@@ -6903,7 +6903,8 @@ export class Loading extends StateDerivedView {
    * from its buffer, even when the proxy still holds the session. A source flow
    * with no file chosen yet has nothing to resume: its connection is closed and
    * the flow runs again over a new one (`#restartSourceFlow`). Any other running
-   * flow, a playback reconnect, handles its own failure.
+   * flow, a playback reconnect, handles its own failure. A film that plays from
+   * its web seed needs no connection: it plays on, and one is made in the background.
    *
    * @param {import("../../domain/webrtc-proxy.js").WebRtcProxy | null} [lostProxy]
    * @returns {void}
@@ -6926,7 +6927,10 @@ export class Loading extends StateDerivedView {
       }
       return;
     }
-    if (!current || (!opening && this.#activeFileIndex < 0)) {
+    // An address of its own on the element is the web seed's: over a connection that can be lost, media comes through hls.js.
+    const isFromWebSeed = !opening && this.#activeFileIndex >= 0 && /^https?:/u.test(this.#videoElement?.src ?? "");
+    if (isFromWebSeed) this.#logEvt("the film plays on from its web seed; connecting in the background");
+    if (!current || isFromWebSeed || (!opening && this.#activeFileIndex < 0)) {
       this.#abandonTransportAcquisition();
       this.#proxy = null;
       this.#transport = null;
