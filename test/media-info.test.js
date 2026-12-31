@@ -31,7 +31,7 @@ import { LOADING_EVENTS, MEDIA_INFO_EVENTS } from "../public/shared/events.js";
 import * as before from "./fixtures/page-before-linear.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
 import { seeded } from "./fixtures/seeded-input.js";
-import { onFact, senderTo } from "./fixtures/page-facts.js";
+import { onFact, senderTo, setFacts } from "./fixtures/page-facts.js";
 import { pageFacts } from "../public/shared/page-facts.js";
 
 const marker = (season, episodes, extra = {}) => ({
@@ -487,6 +487,15 @@ test("a release is identified again when its fingerprint arrives after the first
   assert.deepEqual(published.at(-1).fingerprints, { 0: fingerprint });
 });
 
+function identifiedById({ tmdbId, kind, ...display }) {
+  const identification = "external-id";
+  return {
+    status: "identified",
+    work: { sources: { tmdb: { tmdbId, kind, identification } }, normalized: { kind: kind === "tv" ? "series" : kind, ...display } },
+    diagnostics: { selection: { status: "identified", providers: ["tmdb"], tmdbId, kind, identification } }
+  };
+}
+
 test("a confirmed OpenSubtitles hash match starts a separate direct lookup and replaces fuzzy metadata only when it returns", async () => {
   const target = new EventTarget();
   globalThis.document = target;
@@ -508,9 +517,9 @@ test("a confirmed OpenSubtitles hash match starts a separate direct lookup and r
   assert.equal(published.at(-1).work.tmdbId, 377, "the existing answer stays visible while the direct lookup is pending");
   assert.deepEqual(pending[2].body.record, { type: "tmdb", id: "23437", kind: "movie" });
   assert.equal(pending[2].body.hashIdentity, true);
-  pending[2].resolve(Response.json({ status: "identified", work: { kind: "movie", tmdbId: 23437, title: "A Nightmare on Elm Street" } }));
+  pending[2].resolve(Response.json(identifiedById({ kind: "movie", tmdbId: 23437, title: "A Nightmare on Elm Street" })));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(published.at(-1).work.tmdbId, 23437);
+  assert.equal(published.at(-1).work.sources.tmdb.tmdbId, 23437);
 });
 
 test("the address names the work of the open file: its database, number, kind, category and episode", async () => {
@@ -590,7 +599,11 @@ async function identifiedSeries({ items, work, onEpisodes = () => {}, wantedEarl
   const target = new EventTarget();
   globalThis.document = target;
   globalThis.fetch = (url, init) => {
-    if (url !== "/api/metadata/episodes") return Promise.resolve(Response.json({ status: "identified", work: workNow() }));
+    if (url !== "/api/metadata/episodes") {
+      const current = workNow();
+      const answer = JSON.parse(init.body).hashIdentity ? identifiedById(current) : { status: "identified", work: current };
+      return Promise.resolve(Response.json(answer));
+    }
     onEpisodes(init.body);
     // Never answered; one promise for each request, so that what waits for it can be collected.
     return new Promise(() => {});
@@ -764,7 +777,10 @@ async function twoSeasons(wantedEarlier) {
   return {
     asked,
     chooseAnotherWork: () => { work = { kind: "tv", tmdbId: 8, seasons }; },
-    send: (type, detail) => globalThis.document.dispatchEvent(new CustomEvent(type, { detail })),
+    send: (type, detail) => {
+      if (type === LOADING_EVENTS.FILE_CHOSEN) setFacts({ chosenFile: detail.fileIndex });
+      globalThis.document.dispatchEvent(new CustomEvent(type, { detail }));
+    },
     settled: async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); }
   };
 }

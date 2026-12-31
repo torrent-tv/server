@@ -16,6 +16,9 @@
  *  - an answer that is not a match leaves the release's own name on screen.
  */
 
+import { containerWorkYear } from "./container-work-year.js";
+import { isMeasuredEpisode } from "./metadata-duration.js";
+
 /** The language every request is made in, until the soundtrack decides it. */
 export const METADATA_LANGUAGE = "en-US";
 
@@ -437,19 +440,37 @@ export function workFor(state, fileIndex) {
   const container = containerFor(state, fileIndex);
   if (!work || !container) return work;
   const filled = {};
-  if (!Number.isInteger(work.year) && Number.isInteger(container.year)) filled.year = container.year;
+  const year = containerWorkYear(container, work.kind);
+  if (!Number.isInteger(work.year) && year !== undefined) filled.year = year;
   if (!work.overview && typeof container.description === "string" && container.description.length > 0) filled.overview = container.description;
   return Object.keys(filled).length > 0 ? { ...work, ...filled } : work;
 }
 
 /** Stable identity used to retain artwork only while the identified work stays the same. */
 export function workIdentityFor(state, fileIndex) {
+  const raw = state?.pictures?.[String(fileIndex)] ?? state?.work;
+  const record = catalogueRecordOf(raw);
+  if (record) return `${record.type}:${record.kind ?? ""}:${record.id}`;
   const work = workFor(state, fileIndex);
-  if (!work) return null;
-  const source = work.sources?.tmdb;
-  const id = source?.tmdbId ?? work.tmdbId ?? source?.imdbId ?? work.imdbId;
-  if (id != null) return `${work.kind ?? source?.kind ?? ""}:${id}`;
-  return `${work.kind ?? ""}:${normalizeMediaTitle(work.title)}:${work.year ?? ""}`;
+  return work ? `${work.kind ?? ""}:${normalizeMediaTitle(work.title)}:${work.year ?? ""}` : null;
+}
+
+/** Lookup identity from the raw provider records, independent of display fields. */
+export function catalogueRecordOf(raw) {
+  if (!raw) return null;
+  const tmdb = raw.sources?.tmdb ?? raw;
+  const anilist = raw.sources?.anilist;
+  const kind = tmdb.kind === "series" ? "tv" : tmdb.kind;
+  if (Number.isInteger(tmdb.tmdbId) && (kind === "tv" || kind === "movie")) {
+    return { type: "tmdb", id: String(tmdb.tmdbId), kind };
+  }
+  if (typeof tmdb.imdbId === "string" && /^tt\d{1,10}$/u.test(tmdb.imdbId)) {
+    return { type: "imdb", id: tmdb.imdbId, kind: kind === "tv" || kind === "movie" ? kind : null };
+  }
+  if (anilist && Number.isInteger(anilist.id)) {
+    return { type: "anilist", id: String(anilist.id), kind: anilist.format === "MOVIE" ? "movie" : "tv" };
+  }
+  return null;
 }
 
 /**
@@ -464,20 +485,10 @@ export function workIdentityFor(state, fileIndex) {
  */
 export function addressRecord(state, fileIndex) {
   const raw = state?.pictures?.[String(fileIndex)] ?? state?.work ?? null;
-  if (!raw) return null;
-  const tmdb = raw.sources?.tmdb ?? (Number.isInteger(raw.tmdbId) ? raw : null);
-  const anilist = raw.sources?.anilist ?? null;
-  const adult = Boolean(raw.sources?.theporndb || raw.sources?.stashdb);
-  const anime = (raw.normalized ?? raw).isAnime === true || tmdb?.anime === true || Boolean(anilist);
-  let record = null;
-  if (tmdb && Number.isInteger(tmdb.tmdbId) && (tmdb.kind === "tv" || tmdb.kind === "movie")) {
-    record = { type: "tmdb", id: String(tmdb.tmdbId), kind: tmdb.kind };
-  } else if (typeof tmdb?.imdbId === "string" && /^tt\d{1,10}$/u.test(tmdb.imdbId)) {
-    record = { type: "imdb", id: tmdb.imdbId, kind: tmdb.kind === "tv" || tmdb.kind === "movie" ? tmdb.kind : null };
-  } else if (anilist && Number.isInteger(anilist.id)) {
-    record = { type: "anilist", id: String(anilist.id), kind: anilist.format === "MOVIE" ? "movie" : "tv" };
-  }
+  const record = catalogueRecordOf(raw);
   if (!record) return null;
+  const adult = Boolean(raw.sources?.theporndb || raw.sources?.stashdb);
+  const anime = (raw.normalized ?? raw).isAnime === true || raw.sources?.tmdb?.anime === true || raw.anime === true || Boolean(raw.sources?.anilist);
   const episode = state.episodes?.[String(fileIndex)];
   return {
     ...record,
@@ -486,6 +497,13 @@ export function addressRecord(state, fileIndex) {
     // A matched episode is the provider's record: `{ number, name, still }`.
     episode: Number.isInteger(episode?.episodes?.[0]?.number) ? episode.episodes[0].number : null
   };
+}
+
+/** A measured file names one whole episode only if its own proxy marker says so. */
+export function measuredEpisodeOf(marker) {
+  if (!marker || marker.special || marker.part != null || !Array.isArray(marker.episodes) || marker.episodes.length !== 1) return null;
+  const scope = { season: marker.season, episode: marker.episodes[0] };
+  return isMeasuredEpisode(scope) ? scope : null;
 }
 
 /**

@@ -115,7 +115,8 @@ test("an id that names nothing leaves the search by name to decide", async () =>
 });
 
 test("the container is also a source: it fills a field the databases leave empty", async () => {
-  const answer = await registry().identify({ names: ["Example"], container: { year: 1999, season: 1 } });
+  const answer = await registry().identify({ names: ["Example"],
+    container: { seriesTitle: "Example", year: 1999, itemYear: 2000, season: 1, episode: 1 } });
   assert.equal(answer.work.normalized.year, 1999);
   assert.equal(answer.work.normalized.provenance.year, "container");
   assert.equal(answer.work.normalized.provenance.title, "tmdb");

@@ -91,7 +91,10 @@ test("the reply reads ordinary names as before", async () => {
 });
 
 test("a hash identity is checked against the names one per turn", async () => {
-  const metadata = { identify: async () => ({ status: "identified", work: { tmdbId: 1, kind: "movie", year: 2001 } }) };
+  const tmdb = { tmdbId: 1, kind: "movie", year: 2001, identification: "external-id" };
+  const work = { sources: { tmdb }, normalized: { kind: "movie", year: 2001 } };
+  const diagnostics = { selection: { status: "identified", providers: ["tmdb"], tmdbId: 1, kind: "movie", identification: "external-id" } };
+  const metadata = { identify: async () => ({ status: "identified", work, diagnostics }) };
   const { turns, answer } = await turnsDuring(() =>
     ask(metadata, { names: NAMES, record: { type: "tmdb", id: "1", kind: "movie" }, hashIdentity: true }));
   assert.equal(answer.body.status, "identified");

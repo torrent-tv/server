@@ -12,24 +12,45 @@ title (or original title) equals a searched spelling or begins with it followed
 by a whole word, then alternative titles, then episode names.
 
 1. A candidate that contradicts the release is set aside: a film for numbered
-   episodes, a work that started after the torrent's `creation date`, an
-   episode number beyond the season's episode count (a number with no season,
-   `Drifters - 01`, is counted against the whole series). When every candidate
-   contradicts something, all stay.
-2. The rest are scored. Each feature gives a share from 0 to 1; an unknown one
-   gives 0: title (exact 1, whole-word prefix or alternative 0.5), stated year
-   (exact 1, one off 0.5), runtime (`min(r, 1/r)` of the release's duration and
-   the record's, no allowance), the release's episodes fit the season, the
-   audio language is the work's original language. Weights: title 8, year 2
-   (Jellyfin's ratio), runtime 4, episodes 2, language 1 — the last three
-   provisional until derived from the labelled set of test releases. Equal
-   scores keep the provider's order.
+   episodes, or a known runtime whose ratio to the measured file's duration
+   is below 0.7 (shorter divided by longer). Missing runtime is not a
+   contradiction. If every ranked candidate contradicts the release, no work
+   is returned.
+2. The remaining candidates are ranked on title, year, runtime, episodes,
+   title spellings, release episode count, episode names and original audio
+   language. Each feature has a share from 0 to 1; an unknown share is 0.
+   The weights are in `candidate-score.js`. For series, only an explicit
+   work year can score against the premiere. A container must state its own
+   series title and valid season and episode numbers, along with separate work
+   and item dates. A bare container date does not gain scope from a filename's
+   episode marker. The same rule applies when filling a missing premiere or
+   reporting a work-year disagreement: the bare date remains raw evidence.
+   Filename years can describe a season or edition; an episode's own year is
+   not the premiere. Conflicting explicit work years for the same scope do not
+   score. A torrent descriptor's
+   creation date is never the year of the work: it only breaks equal-score
+   ties between known years on opposite sides of its year. It does not
+   exclude candidates or prefer a more recent plausible premiere.
 3. When AniList holds exactly one anime under the title and TMDB chose a work
    that disagrees with it, the TMDB candidate of its kind and year is taken
    instead (`identification: "anilist"`).
 
-The answer carries `ranked`: up to five candidates with their shares, score and
-contradiction.
+One probed file can send `measuredEpisode: { season, episode }` with its
+`durationSeconds`. The two numbers come from that file's own marker, not the
+release's list of episodes. A special, part, multi-episode file or marker
+without an explicit ordinary season has no exact scope. For competing series
+with exact scope, at most five leading candidates are supplemented from that
+season, under the identification deadline. A single valid runtime for the
+exact numbered episode takes precedence over TMDB's series aggregate. A
+missing, invalid or differently numbered entry leaves the series aggregate
+as the fallback; without either, the runtime is unknown. The season cache is
+shared with episode-title checks and presentation, but the episode matching
+response still carries only number, name and still.
+
+The answer carries ranked candidates with their shares, score, contradiction
+and, when measured, the runtime scope used. Diagnostics name the chosen reason
+and actual scoring scope, not the requested scope when only an aggregate was
+available.
 
 ## A work the address names
 
@@ -38,8 +59,11 @@ Once identified, the page writes the open file's work into its address:
 TMDB, which numbers films and series apart), `category` (`anime`, `adult`) and
 for an episode `season` and `episode`. The share link carries the same. On a
 refresh or a shared link the page sends `record: { type, id, kind }`, and the
-record is looked up instead of searched for. With no `fileIndex` in the address,
-`season` and `episode` open the one file whose marker names that episode.
+record is looked up instead of searched for. For a direct lookup of a series
+with a measured numbered episode, compatibility uses the same cached episode
+runtime before the series aggregate. With no measured episode, no extra season
+read is made. With no `fileIndex` in the address, `season` and `episode` open
+the one file whose marker names that episode.
 
 The work contains two separate sections:
 
@@ -100,16 +124,25 @@ and the applied seconds.
    (`ContainerRecords`, the disk cache's `container` namespace). The page sends
    `source: { infoHash, fileIndex }` with every identification of one file; with
    `container` the record is kept, without it the kept record is used and
-   returned as `container`. When the work was established by name before the
-   file was read, the page sends it to `POST /api/metadata/container` instead,
-   which only keeps it. Reading it costs the first viewer about a minute; the
-   next viewer of the file, on any proxy, has it from the first request.
-5. On the page (`media-info.js`) it only adds: the name's reading is shown at
-   once; what the file states fills an empty episode title, year, description
-   and — where no poster is — the cover the file carries (a `blob:` address of
-   bytes from the proxy, never stored); identification is asked again only when
-   the names did not establish the work; a title, an episode title or a picture
-   already shown is never replaced, and a contradiction is logged.
+   returned as `container`. The page can also use
+   `POST /api/metadata/container` when it only needs to keep the record.
+5. On the page (`media-info.js`), a file can fill an empty episode title, year,
+   description and cover. New evidence can lead to a different work. A late
+   season answer must still match both the release selection and the work it
+   was requested for. The artwork key and address read the catalogue ID from
+   the raw work; enrichment of the same ID does not change the key.
+6. A raw file hash is not a work ID. An independent subtitle hash match can
+   correct a card only when the direct lookup resolves that ID, not when name
+   search supplies the answer or a container ID names a different work. On
+   arrival, the hash lookup must still refer to the chosen file, if one is
+   known, and agree with the current explicit container ID, even if its own
+   lookup is pending. The page reads the chosen file from loading's shared
+   fact, so the guard applies while the file is opening, before it plays.
+   An accepted exact hash result cannot be replaced by an older name answer.
+   A committed catalogue change emits one `[media-info] work-switch` line:
+   phase, old and new catalogue IDs, evidence flags, and the reported reason
+   and scoring scope when available. It carries no release names, paths, URLs,
+   hashes, or provider records.
 
 ## Reading release names
 

@@ -27,7 +27,7 @@
 
 import { CATEGORY, EVIDENCE, STAGE } from "./MetadataProvider.js";
 import { mergeRecords } from "./normalize-work.js";
-import { MIN_RUNTIME_SHARE } from "./candidate-score.js";
+import { MIN_RUNTIME_SHARE, runtimeEvidence } from "./candidate-score.js";
 
 /** The statuses of an answer that mean no work was found yet. */
 const UNRESOLVED = ["not-found", "undetermined", "unavailable"];
@@ -135,14 +135,17 @@ export class MetadataRegistry {
         if (enriched.status === "identified" && enriched.work?.tmdbId === result.work.tmdbId) result = enriched;
       }
     }
-    const { records, ...answer } = result;
-    const diagnostics = this.#diagnostics(attempts, answer, result);
+    const { records, matchedId, addressRuntimeScope, ...answer } = result;
+    const hashIdentityMatched = request.hashIdentity ? Boolean(matchedId && result.work?.identification === "external-id" &&
+      (matchedId.type === "tmdb" ? matchedId.id === request.externalIds?.tmdb?.id && matchedId.kind === request.externalIds?.tmdb?.kind
+        : matchedId.type === "imdb" && matchedId.id === request.externalIds?.imdb)) : undefined;
+    const diagnostics = this.#diagnostics(attempts, answer, result, hashIdentityMatched, addressRuntimeScope);
     if (answer.status !== "identified") return { ...answer, diagnostics };
     // The candidates the choice was made among, with their scores: public film
     // data, returned so the choice can be read back (and measured).
     return {
       status: "identified",
-      work: await this.#merge(records ?? {}, evidenced),
+      work: await this.#merge(records ?? {}, evidenced, result.work?.kind),
       ...(answer.ranked ? { ranked: answer.ranked } : {}),
       ...(answer.searches ? { searches: answer.searches } : {}),
       diagnostics
@@ -168,8 +171,15 @@ export class MetadataRegistry {
     if (request.externalIds && Object.keys(request.externalIds).length > 0) {
       for (const provider of sources.filter((candidate) => candidate.takes.has(EVIDENCE.externalIds))) {
         const answer = await this.#ask(provider, "identifyById", phase, () => provider.identifyById(request), attempts);
-        if (answer?.status === "identified" && this.#addressRuntimeContradicts(request, answer.work)) continue;
-        if (answer && consider(answer)) return result;
+        if (!answer) continue;
+        const { measuredEpisodeRuntimeSeconds, ...byId } = answer;
+        if (byId.status === "identified" && byId.work) {
+          const runtime = runtimeEvidence(byId.work.kind, byId.work, request.durationSeconds, measuredEpisodeRuntimeSeconds);
+          // Either direction: even a successful lookup may name a shorter or longer work.
+          if (runtime.scope && runtime.scope !== "unknown" && runtime.share < MIN_RUNTIME_SHARE) continue;
+          byId.addressRuntimeScope = runtime.scope;
+        }
+        if (consider(byId)) return result;
       }
     }
     if (request.fingerprint) {
@@ -184,16 +194,6 @@ export class MetadataRegistry {
       if (consider(await this.#ask(provider, "identify", phase, () => provider.identify(byName), attempts))) return result;
     }
     return result ?? { status: "not-found" };
-  }
-
-  #addressRuntimeContradicts(request, work) {
-    const duration = request.durationSeconds;
-    if (!Number.isFinite(duration) || duration <= 0 || !work) return false;
-    const runtimes = work.kind === "movie" ? [work.runtimeSeconds] : work.episodeRuntimeSeconds ?? [];
-    const stated = runtimes.filter(runtime => Number.isFinite(runtime) && runtime > 0);
-    // Either way: `Frankenstein.rus.LostFilm.TV.avi` measures 8998 s against the
-    // 5280 s episodes of the series its name first gave (torrent-tv/meta#176).
-    return stated.length > 0 && stated.every(runtime => Math.min(duration / runtime, runtime / duration) < MIN_RUNTIME_SHARE);
   }
 
   /**
@@ -234,8 +234,10 @@ export class MetadataRegistry {
     return answer;
   }
 
-  #diagnostics(attempts, answer, result) {
+  #diagnostics(attempts, answer, result, hashIdentityMatched, addressRuntimeScope) {
     const reported = attempts.slice(0, MAX_ATTEMPTS_REPORTED);
+    const runtimeScope = result.work?.identification !== "anilist" && (addressRuntimeScope ?? result.ranked?.find(candidate =>
+      candidate.kind === result.work?.kind && candidate.tmdbId === result.work?.tmdbId)?.runtimeScope);
     return {
       version: 1,
       attempts: reported,
@@ -243,10 +245,12 @@ export class MetadataRegistry {
       selection: {
         status: answer.status,
         providers: Object.keys(result.records ?? {}),
+        ...(hashIdentityMatched !== undefined ? { hashIdentityMatched } : {}),
         ...(result.work ? {
           kind: result.work.kind ?? null,
           tmdbId: result.work.tmdbId ?? null,
-          identification: result.work.identification ?? null
+          identification: result.work.identification ?? null,
+          ...(runtimeScope ? { runtimeScope } : {})
         } : {})
       }
     };
@@ -261,8 +265,14 @@ export class MetadataRegistry {
       if (!evidence) continue;
       const added = {};
       if (evidence.names?.length) added.names = [...new Set([...(next.names ?? []), ...evidence.names])];
-      if (evidence.externalIds && Object.keys(evidence.externalIds).length > 0) added.externalIds = { ...next.externalIds, ...evidence.externalIds };
-      if (evidence.statedYears?.length) added.statedYears = [...new Set([...(next.statedYears ?? []), ...evidence.statedYears])];
+      if (evidence.externalIds && Object.keys(evidence.externalIds).length > 0) {
+        // A subtitle match must not take precedence over a direct lookup
+        // from the file itself, even when the IDs use different databases.
+        added.externalIds = request.hashIdentity ? evidence.externalIds : { ...next.externalIds, ...evidence.externalIds };
+      }
+      for (const key of ["statedYears", "workYears"]) {
+        if (evidence[key]?.length) added[key] = [...new Set([...(next[key] ?? []), ...evidence[key]])];
+      }
       // A season or episode the file states is typed, so it outranks a kind read
       // from names (meta#136: trust per field).
       for (const key of ["season", "episode", "episodeTitle", "kindHint"]) if (evidence[key] !== undefined) added[key] = evidence[key];
@@ -275,7 +285,7 @@ export class MetadataRegistry {
   }
 
   /** The records of the answer, and those the other sources add, as one work. */
-  async #merge(records, request) {
+  async #merge(records, request, workKind) {
     const all = { ...records };
     for (const provider of this.#providers) {
       if (!provider.accepts(request)) continue;
@@ -285,7 +295,7 @@ export class MetadataRegistry {
     const entries = [];
     for (const [source, record] of Object.entries(all)) {
       const provider = this.#providers.find((candidate) => candidate.name === source);
-      if (provider) entries.push({ source, record, fields: await provider.fieldsInTurns(record) });
+      if (provider) entries.push({ source, record, fields: await provider.fieldsInTurns(record, workKind) });
     }
     return mergeRecords(entries);
   }

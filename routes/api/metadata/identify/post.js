@@ -6,7 +6,8 @@
  *         episodeEvidence?: { season: number, titles: string[] }, language: string,
  *         category?: "adult" | null, fingerprint?: { hash: string, size: number },
  *         container?: object | null, source?: { infoHash: string, fileIndex: number } | null,
- *         durationSeconds?: number, torrentCreatedAt?: number, episodeNumbers?: { season: number | null, episode }[],
+ *         durationSeconds?: number, measuredEpisode?: { season: number, episode: number },
+ *         torrentCreatedAt?: number, episodeNumbers?: { season: number | null, episode }[],
  *         audioLanguages?: string[], record?: { type: "tmdb" | "imdb" | "anilist", id: string, kind?: "movie" | "tv" },
  *         hashIdentity?: boolean }
  *
@@ -26,6 +27,7 @@
  * limits on how often a viewer may ask.
  */
 
+import { isMeasuredEpisode, isMetadataDuration, MAX_METADATA_DURATION_SECONDS } from "../../../../public/domain/metadata-duration.js";
 import { LANGUAGE, signalOfRequest } from "../request-signal.js";
 import { readReleaseNames } from "../../../../services/metadata/read-release-name.js";
 import { MAX_NAME_LENGTH } from "../../../../services/metadata/title.js";
@@ -77,7 +79,8 @@ function recordIds(record) {
 /** Reject an exact-hash catalogue link when it conflicts with a stated year or measured runtime. */
 async function conflictsWithHashIdentity(answer, names, durationSeconds) {
   const work = answer.work?.sources?.tmdb ?? answer.work?.normalized ?? answer.work;
-  const statedYears = (await readReleaseNames(names)).map(reading => reading.years?.from).filter(Number.isInteger);
+  const statedYears = work?.kind === "tv" || work?.kind === "series" ? []
+    : (await readReleaseNames(names)).map(reading => reading.years?.from).filter(Number.isInteger);
   if (Number.isInteger(work?.year) && statedYears.length > 0 &&
       Math.min(...statedYears.map(year => Math.abs(year - work.year))) > 1) return true;
   const runtime = work?.runtimeSeconds;
@@ -163,15 +166,14 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   if (body.source != null && !file) {
     return replyProblem(reply, 400, { detail: "source must be { infoHash: 40 or 64 hex digits, fileIndex }." });
   }
-  let container = statedContainer;
-  if (file && containerRecords) {
-    if (statedContainer) await containerRecords.set(file, statedContainer);
-    else container = (await containerRecords.get(file)) ?? null;
-  }
   const started = Date.now();
   const durationSeconds = body.durationSeconds ?? null;
-  if (durationSeconds !== null && !(typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0 && durationSeconds <= 86_400)) {
-    return replyProblem(reply, 400, { detail: "durationSeconds must be a positive number of at most 86400 seconds." });
+  if (durationSeconds !== null && !isMetadataDuration(durationSeconds)) {
+    return replyProblem(reply, 400, { detail: `durationSeconds must be a positive number of at most ${MAX_METADATA_DURATION_SECONDS} seconds.` });
+  }
+  const measuredEpisode = body.measuredEpisode;
+  if (measuredEpisode !== undefined && (!isMeasuredEpisode(measuredEpisode) || durationSeconds === null)) {
+    return replyProblem(reply, 400, { detail: "measuredEpisode must be { season, episode } for one numbered episode with durationSeconds." });
   }
   const torrentCreatedAt = body.torrentCreatedAt ?? null;
   if (torrentCreatedAt !== null && !(Number.isInteger(torrentCreatedAt) && torrentCreatedAt > 0 && torrentCreatedAt <= 4_102_444_800)) {
@@ -187,14 +189,21 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   if (!(Array.isArray(audioLanguages) && audioLanguages.length <= 16 && audioLanguages.every((code) => typeof code === "string" && /^[a-z]{2,3}$/u.test(code)))) {
     return replyProblem(reply, 400, { detail: "audioLanguages must hold at most 16 ISO 639 codes." });
   }
+  let container = statedContainer;
+  if (file && containerRecords) {
+    if (statedContainer) await containerRecords.set(file, statedContainer);
+    else container = (await containerRecords.get(file)) ?? null;
+  }
   let answer = await withProviderContext(req, () => metadata.identify({
     names: names.map((name) => name.trim()).filter((name) => name.length > 0),
     kindHint,
     durationSeconds,
+    ...(measuredEpisode ? { measuredEpisode: { season: measuredEpisode.season, episode: measuredEpisode.episode } } : {}),
     torrentCreatedAt,
     episodeNumbers,
     audioLanguages,
     ...(record ? { externalIds: record } : {}),
+    ...(body.hashIdentity === true ? { hashIdentity: true } : {}),
     requireYear: body.requireYear === true,
     episodeEvidence: evidence,
     subtitleEvidence,
@@ -211,7 +220,8 @@ export async function handleApiMetadataIdentifyPost(req, reply, { metadata, cont
   withProviderContext(req, () => providerOutcome("metadata", "identify", { status: answer.status, names: names.length,
     container: statedContainer ? "stated" : container ? "kept" : null,
     elapsedMs: Date.now() - started, durationSeconds, tmdbId: answer.work?.sources?.tmdb?.tmdbId ?? answer.work?.tmdbId ?? null,
-    selectionReason: answer.work?.sources?.tmdb?.identification ?? answer.work?.identification ?? null }));
+    selectionReason: answer.diagnostics?.selection?.identification ?? null,
+    runtimeScope: answer.diagnostics?.selection?.runtimeScope ?? null }));
   // What the file states goes back as checked, whatever the answer: the page
   // fills its own empty fields from it, and a kept record reaches a page whose
   // proxy has not read the file yet.

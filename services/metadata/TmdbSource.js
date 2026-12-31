@@ -10,6 +10,7 @@
  * own deadline; everything else waiting is refused by the gate at once.
  */
 
+import { isMetadataDuration } from "../../public/domain/metadata-duration.js";
 import { readBoundedBody } from "./bounded-body.js";
 import { MetadataUnavailableError } from "./RequestGate.js";
 import { providerFailure, providerResponseError, registerDiagnosticSecret } from "./provider-diagnostics.js";
@@ -56,7 +57,7 @@ const DEFAULT_PAUSE_MS = 10_000;
  * @typedef {object} Season
  * @property {number} number
  * @property {string} name
- * @property {Array<{ number: number, name: string, still: string | null }>} episodes
+ * @property {Array<{ number: number, name: string, still: string | null, runtimeSeconds?: number }>} episodes
  */
 
 /**
@@ -229,16 +230,22 @@ export class TmdbSource {
   async season(id, number, language, options) {
     const body = await this.#get(`/tv/${id}/season/${number}`, { language }, MAX_SEASON_BYTES, options);
     const episodes = Array.isArray(body?.episodes) ? body.episodes : [];
+    const sameSeason = body?.season_number === undefined || body.season_number === number;
     return {
       number,
       name: String(body?.name ?? ""),
       episodes: episodes
         .filter((episode) => Number.isInteger(episode?.episode_number))
-        .map((episode) => ({
-          number: episode.episode_number,
-          name: String(episode.name ?? ""),
-          still: imageFile(episode.still_path)
-        }))
+        .map((episode) => {
+          const runtime = Number.isFinite(episode.runtime) ? episode.runtime * 60 : null;
+          return {
+            number: episode.episode_number,
+            name: String(episode.name ?? ""),
+            still: imageFile(episode.still_path),
+            ...(sameSeason && (episode.season_number === undefined || episode.season_number === number) &&
+              isMetadataDuration(runtime) ? { runtimeSeconds: runtime } : {})
+          };
+        })
     };
   }
 

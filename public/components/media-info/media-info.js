@@ -1,20 +1,26 @@
 import { APP_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS } from "../../shared/events.js";
 import { pageFacts } from "../../shared/page-facts.js";
+import { containerExternalIds } from "../../domain/container-ids.js";
+import { containerWorkYear } from "../../domain/container-work-year.js";
+import { isMetadataDuration } from "../../domain/metadata-duration.js";
 import { subtitleEvidenceOf } from "../../domain/subtitle-evidence.js";
 import { requestHeaders } from "../../shared/request-headers.js";
 import {
   METADATA_LANGUAGE,
   boundedNames,
+  catalogueRecordOf,
   containerEpisode,
   containerEvidence,
   episodeNumbersOf,
   isSelfTitledPlaceholder,
+  measuredEpisodeOf,
   pictureIdentification,
   releaseIdentification,
   seasonFilesBySeason,
   seasonResolver,
   seasonsAgree,
-  shapeOf
+  shapeOf,
+  workIdentityFor
 } from "../../domain/media-info.js";
 
 /**
@@ -58,6 +64,7 @@ export class MediaInfoController {
   #subtitleEvidence = null;
   #selection = 0;
   #releaseSequence = 0;
+  #workEpoch = 0;
   #durations = new Map();
   #identificationAttempts = [];
   #databaseSearches = new Map();
@@ -129,6 +136,7 @@ export class MediaInfoController {
     document.addEventListener(MEDIA_INFO_EVENTS.SELECTED, this.#onSelected);
     document.addEventListener(MEDIA_INFO_EVENTS.CONTENTS, this.#onContents);
     document.addEventListener(MEDIA_INFO_EVENTS.WANT_FILES, this.#onWantFiles);
+    this.#facts.listen(["chosenFile"], this.#onChosenFile);
     document.addEventListener(LOADING_EVENTS.FILE_CHOSEN, this.#onActiveFile);
     document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onReset);
   }
@@ -178,7 +186,7 @@ export class MediaInfoController {
   #onProbed = event => {
     const detail = event instanceof CustomEvent ? event.detail : null;
     if (detail?.selection !== this.#selection || !this.#isListed(detail?.fileIndex) ||
-        !Number.isFinite(detail?.durationSeconds) || detail.durationSeconds <= 0) return;
+        !isMetadataDuration(detail?.durationSeconds)) return;
     const oldDuration = this.#durations.get(detail.fileIndex);
     const oldLanguages = this.#audioLanguages.get(detail.fileIndex) ?? [];
     this.#durations.set(detail.fileIndex, detail.durationSeconds);
@@ -199,6 +207,8 @@ export class MediaInfoController {
    */
   #evidence(fileIndex) {
     const fingerprint = fileIndex === undefined ? undefined : this.#fingerprints.get(fileIndex);
+    const durationSeconds = this.#durations.get(fileIndex);
+    const measuredEpisode = isMetadataDuration(durationSeconds) ? measuredEpisodeOf(this.#itemsByIndex.get(fileIndex)?.episode) : null;
     const container = fileIndex === undefined ? null : containerEvidence(this.#containers.get(fileIndex));
     const infoHash = typeof this.#contents?.infoHash === "string" ? this.#contents.infoHash.toLowerCase() : "";
     const source = fileIndex !== undefined && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(infoHash) ? { infoHash, fileIndex } : null;
@@ -219,7 +229,8 @@ export class MediaInfoController {
       ...(this.#createdAt ? { torrentCreatedAt: this.#createdAt } : {}),
       ...(episodeNumbers.length > 0 ? { episodeNumbers } : {}),
       ...(audioLanguages.length > 0 ? { audioLanguages } : {}),
-      ...(fileIndex !== undefined && this.#durations.has(fileIndex) ? { durationSeconds: this.#durations.get(fileIndex) } : {}),
+      ...(isMetadataDuration(durationSeconds) ? { durationSeconds } : {}),
+      ...(measuredEpisode ? { measuredEpisode } : {}),
       ...(this.#subtitleEvidence ? { subtitleEvidence: this.#subtitleEvidence } : {}),
       ...(record ? { record: { type: record.type, id: record.id, ...(record.kind ? { kind: record.kind } : {}) } } : {})
     };
@@ -271,8 +282,9 @@ export class MediaInfoController {
     if (stated && !shown) this.#episodes[key] = stated;
     else if (stated && shown) this.#noteContradiction(fileIndex, shown, stated);
     const work = this.#work?.normalized ?? this.#work;
-    if (work && Number.isInteger(work.year) && Number.isInteger(container.year) && work.year !== container.year) {
-      console.info(`[media-info] file ${fileIndex} states the year ${container.year}, the work shown has ${work.year}`);
+    const year = containerWorkYear(container, work?.kind);
+    if (Number.isInteger(work?.year) && year !== undefined && work.year !== year) {
+      console.info(`[media-info] file ${fileIndex} states the year ${year}, the work shown has ${work.year}`);
     }
     this.#publish();
     return changed;
@@ -319,9 +331,11 @@ export class MediaInfoController {
     const detail = event instanceof CustomEvent ? event.detail : null;
     const fileIndex = detail?.fileIndex;
     const identity = detail?.identity;
+    const chosen = this.#facts.get("chosenFile");
     if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#isListed(fileIndex) ||
+        !this.#itemsByIndex.has(fileIndex) || (chosen >= 0 && chosen !== fileIndex) ||
         !this.#releaseRequest || this.#hashIdentityAccepted) return;
-    const record = Number.isSafeInteger(identity?.tmdbId) && identity.tmdbId > 0 && ["movie", "series"].includes(identity.kind)
+    const record = Number.isSafeInteger(identity?.tmdbId) && identity.tmdbId > 0 && identity.tmdbId <= 9_999_999_999 && ["movie", "series"].includes(identity.kind)
       ? { type: "tmdb", id: String(identity.tmdbId), kind: identity.kind === "movie" ? "movie" : "tv" }
       : typeof identity?.imdbId === "string" && /^tt\d{1,10}$/u.test(identity.imdbId)
         ? { type: "imdb", id: identity.imdbId }
@@ -330,38 +344,41 @@ export class MediaInfoController {
     const key = `${fileIndex}|${record.type}|${record.id}|${record.kind ?? ""}`;
     if (this.#hashIdentityRequests.has(key)) return;
     this.#hashIdentityRequests.add(key);
-    void this.#identifyHashIdentity(this.#selection, fileIndex, record);
+    void this.#identifyHashIdentity(this.#selection, fileIndex, record, key);
   };
 
-  async #identifyHashIdentity(selection, fileIndex, record) {
+  async #identifyHashIdentity(selection, fileIndex, record, key) {
+    const signal = this.#abort?.signal;
     const body = {
       ...this.#releaseRequest,
       ...this.#evidence(fileIndex),
       record,
       hashIdentity: true,
-      language: METADATA_LANGUAGE,
-      ...(this.#durations.has(fileIndex) ? { durationSeconds: this.#durations.get(fileIndex) } : {})
+      language: METADATA_LANGUAGE
     };
     const answer = await this.#post("/api/metadata/identify", body);
-    if (selection === this.#selection) this.#rememberIdentification("hash-identity", fileIndex, body, answer);
-    if (selection !== this.#selection || answer?.status !== "identified") return;
+    if (selection === this.#selection && !signal?.aborted) this.#rememberIdentification("hash-identity", fileIndex, body, answer);
+    if (selection !== this.#selection || signal?.aborted) return;
+    const chosen = this.#facts.get("chosenFile");
+    if (chosen >= 0 && chosen !== fileIndex) {
+      this.#hashIdentityRequests.delete(key);
+      return;
+    }
+    if (!this.#itemsByIndex.has(fileIndex) || this.#hashIdentityAccepted || !resolvedHashIdentity(record, answer)) return;
+    if (conflictsWithContainer(this.#containers.get(fileIndex), record, answer.work) ||
+        conflictsWithContainer(this.#containers.get(this.#releaseEvidenceFile()), record, answer.work)) return;
+    const prior = this.#work?.sources;
+    const current = catalogueRecordOf(this.#work);
+    const next = catalogueRecordOf(answer.work);
+    if (prior?.tmdb?.identification === "external-id" && Object.keys(prior.container?.externalIds ?? {}).length &&
+        (current?.type !== next?.type || current?.kind !== next?.kind || current?.id !== next?.id)) return;
     const work = answer.work?.normalized ?? answer.work;
     if (shapeOf(this.#contents) === "series" && !["series", "tv"].includes(work?.kind)) return;
     if (["series", "tv"].includes(work?.kind) && (answer.work?.sources?.tmdb || work?.tmdbId) &&
         !seasonsAgree([...this.#itemsByIndex.values()], work)) return;
-    const previous = this.#work;
-    const tmdbIdOf = one => one?.sources?.tmdb?.tmdbId ?? one?.tmdbId ?? null;
-    if (previous && tmdbIdOf(previous) !== tmdbIdOf(answer.work)) {
-      this.#askedSeasons = new Set();
-      this.#seasons = {};
-      for (const [key, episode] of Object.entries(this.#episodes)) {
-        if (episode?.source === "tmdb") delete this.#episodes[key];
-      }
-    }
     this.#releaseSequence += 1;
     this.#hashIdentityAccepted = true;
-    this.#work = answer.work;
-    this.#publish();
+    this.#acceptWork(answer.work, "hash-identity", body, answer);
     this.#askSeasonsOf(this.#itemsByIndex.keys());
   }
 
@@ -402,6 +419,13 @@ export class MediaInfoController {
     this.#want(fileIndexes.map(Number));
   };
 
+  #onChosenFile = () => {
+    const fileIndex = this.#facts.get("chosenFile");
+    if (this.#itemsByIndex.has(fileIndex) && this.#durations.has(fileIndex) && shapeOf(this.#contents) === "series") {
+      this.#retryWithDuration();
+    }
+  };
+
   /** @param {Event} event */
   #onActiveFile = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
@@ -433,6 +457,7 @@ export class MediaInfoController {
     this.#releaseRequest = null;
     this.#subtitleEvidence = null;
     this.#releaseSequence += 1;
+    this.#workEpoch += 1;
     this.#durations = new Map();
     this.#identificationAttempts = [];
     this.#databaseSearches = new Map();
@@ -459,33 +484,37 @@ export class MediaInfoController {
     this.#writeMediaInfo(null);
   }
 
+  /** The file which supplies the normal release request's evidence. */
+  #releaseEvidenceFile() {
+    const [firstItem] = this.#contents?.items ?? [];
+    const single = shapeOf(this.#contents) === "single" ? firstItem?.fileIndex : undefined;
+    // A series is one work: what any of its episodes states (the series' own
+    // title, its season) is evidence for all of them.
+    const chosen = this.#facts.get("chosenFile");
+    const measured = this.#itemsByIndex.has(chosen) && this.#durations.has(chosen) ? chosen : null;
+    return single ?? measured ?? [...this.#containers.keys()].find((index) => this.#itemsByIndex.has(index)) ?? firstItem?.fileIndex;
+  }
+
   /**
    * @param {number} selection
    * @param {{ names: string[], kindHint: "tv" | "movie" | null }} request
    */
   async #identifyRelease(selection, request) {
     const sequence = ++this.#releaseSequence;
-    const [firstItem] = this.#contents?.items ?? [];
-    const single = shapeOf(this.#contents) === "single" ? firstItem?.fileIndex : undefined;
-    // A series is one work: what any of its episodes states (the series' own
-    // title, its season) is evidence for all of them.
-    const stating = single ?? [...this.#containers.keys()].find((index) => this.#itemsByIndex.has(index)) ?? firstItem?.fileIndex;
+    const stating = this.#releaseEvidenceFile();
     const container = this.#containers.get(stating);
     const identifiedRequest = isSelfTitledPlaceholder(container) ? { ...request, kindHint: null } : request;
     const body = { ...identifiedRequest, language: METADATA_LANGUAGE, ...this.#evidence(stating) };
     const answer = await this.#post("/api/metadata/identify", body);
     if (selection === this.#selection) this.#rememberIdentification("release", stating, body, answer);
-    if (selection !== this.#selection || sequence !== this.#releaseSequence) return;
+    if (selection !== this.#selection || sequence !== this.#releaseSequence || this.#hashIdentityAccepted) return;
     if (this.#takeKept(stating, answer)) {
       void this.#identifyRelease(selection, request);
       return;
     }
     if (answer?.status !== "identified") {
       if (answer?.status === "not-found" && answer.ranked?.length > 0 && answer.ranked.every(candidate => candidate.contradiction)) {
-        this.#work = null;
-        this.#seasons = {};
-        this.#episodes = Object.fromEntries(Object.entries(this.#episodes).filter(([, episode]) => episode?.source !== "tmdb"));
-        this.#publish();
+        this.#acceptWork(null, "release", body, answer);
       }
       return;
     }
@@ -499,12 +528,15 @@ export class MediaInfoController {
     if (["series", "tv"].includes(work?.kind) && (answer.work?.sources?.tmdb || work?.tmdbId) && !seasonsAgree([...this.#itemsByIndex.values()], work)) {
       return;
     }
+    this.#acceptWork(answer.work, "release", body, answer);
+    this.#askSeasonsOf(this.#wanted);
+  }
+
+  #acceptWork(work, phase, request, answer) {
     const before = this.#work;
-    this.#work = answer.work;
-    const tmdbIdOf = (one) => one?.sources?.tmdb?.tmdbId ?? one?.tmdbId ?? null;
-    if (before && tmdbIdOf(before) !== tmdbIdOf(answer.work)) {
-      // Another work was chosen: its seasons and episodes are asked again, and
-      // what the last one matched is forgotten.
+    this.#work = work;
+    if (workIdentityFor({ work: before }, 0) !== workIdentityFor({ work }, 0)) {
+      this.#workEpoch += 1;
       const asked = this.#askedSeasons;
       this.#askedSeasons = new Set();
       this.#seasons = {};
@@ -515,9 +547,9 @@ export class MediaInfoController {
       for (const [fileIndex, item] of this.#itemsByIndex) {
         if (asked.has(seasonBefore(item.episode))) this.#wanted.add(fileIndex);
       }
+      logWorkSwitch(before, work, phase, request, answer);
     }
     this.#publish();
-    this.#askSeasonsOf(this.#wanted);
   }
 
   /**
@@ -559,7 +591,9 @@ export class MediaInfoController {
     if (answer?.status !== "identified") {
       return;
     }
+    const before = this.#pictures[String(fileIndex)];
     this.#pictures[String(fileIndex)] = answer.work;
+    logWorkSwitch(before, answer.work, "picture", body, answer);
     this.#publish();
   }
 
@@ -597,25 +631,26 @@ export class MediaInfoController {
       bySeason ??= seasonFilesBySeason([...this.#itemsByIndex.values()], work);
       const files = bySeason.get(season);
       if (files) {
-        void this.#matchSeason(this.#selection, { ...work, tmdbId }, season, files);
+        void this.#matchSeason(this.#selection, this.#workEpoch, tmdbId, season, files);
       }
     }
   }
 
   /**
    * @param {number} selection
-   * @param {object} work
+   * @param {number} epoch
+   * @param {number} tmdbId
    * @param {number} season
    * @param {object[]} files
    */
-  async #matchSeason(selection, work, season, files) {
+  async #matchSeason(selection, epoch, tmdbId, season, files) {
     const answer = await this.#post("/api/metadata/episodes", {
-      tmdbId: work.tmdbId,
+      tmdbId,
       season,
       language: METADATA_LANGUAGE,
       files
     });
-    if (selection !== this.#selection || answer?.status !== "matched-season") {
+    if (selection !== this.#selection || epoch !== this.#workEpoch || answer?.status !== "matched-season") {
       return;
     }
     this.#seasons[String(season)] = answer.season?.name ?? "";
@@ -708,6 +743,50 @@ export class MediaInfoController {
       return null;
     }
   }
+}
+
+/** An identified result from the name fallback is not the independent hash lookup. */
+function resolvedHashIdentity(record, answer) {
+  const selection = answer?.diagnostics?.selection;
+  if (answer?.status !== "identified" || selection?.identification !== "external-id" || selection.hashIdentityMatched === false) return false;
+  const found = catalogueRecordOf(answer.work);
+  if (!found) return false;
+  return record.type === "tmdb" ? found.type === "tmdb" && found.kind === record.kind && found.id === record.id
+    : selection.hashIdentityMatched === true;
+}
+
+/** New explicit container evidence has authority even before its own answer arrives. */
+function conflictsWithContainer(container, record, work) {
+  const ids = containerExternalIds(container?.externalIds);
+  if (ids.tmdb) {
+    const found = catalogueRecordOf(work);
+    return found?.type !== "tmdb" || found.kind !== ids.tmdb.kind || found.id !== String(ids.tmdb.id);
+  }
+  if (ids.imdb) return ids.imdb !== (record.type === "imdb" ? record.id : work.sources?.tmdb?.imdbId);
+  // The returned TMDB record carries no TVDB ID to prove that it agrees.
+  return ids.tvdb !== undefined;
+}
+
+const IDENTIFICATION_REASONS = ["external-id", "exact", "prefix", "alternative", "episodes", "scored", "anilist"];
+const RUNTIME_SCOPES = ["film", "numbered-episode", "series-aggregate", "unknown"];
+
+/** Log only a committed catalogue change, never names, URLs or evidence values. */
+function logWorkSwitch(before, after, phase, request, answer) {
+  const label = work => {
+    const record = catalogueRecordOf(work);
+    return record && /^(?:tt)?\d{1,10}$/u.test(record.id) ? `${record.type}:${record.kind ?? "unknown"}:${record.id}` : null;
+  };
+  const old = label(before);
+  const next = label(after);
+  if (!old || !next || old === next) return;
+  const { identification, runtimeScope } = answer.diagnostics?.selection ?? {};
+  console.info(`[media-info] work-switch ${JSON.stringify({
+    phase, old, next,
+    evidence: { duration: isMetadataDuration(request.durationSeconds), numbered: Boolean(request.measuredEpisode),
+      container: Boolean(request.container), fingerprint: Boolean(request.fingerprint), record: Boolean(request.record) },
+    ...(IDENTIFICATION_REASONS.includes(identification) ? { identification } : {}),
+    ...(RUNTIME_SCOPES.includes(runtimeScope) ? { runtimeScope } : {})
+  })}`);
 }
 
 /**
