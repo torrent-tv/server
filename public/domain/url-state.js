@@ -166,11 +166,15 @@ export function buildUrlSearch(state) {
  * replaces rather than pushes. A handler for Back cannot accidentally bury the
  * history it is walking.
  *
+ * The address of a release without a file is its list. A release of one film has
+ * none, so its file takes that entry over: Back would lead there and change nothing.
+ *
  * @param {UrlState} current - What the address bar says now.
  * @param {UrlState} next - What it should say.
+ * @param {boolean} [hasList] - Whether the release has more than one film.
  * @returns {"push" | "replace" | "none"}
  */
-export function decideHistoryWrite(current, next) {
+export function decideHistoryWrite(current, next, hasList = true) {
   if (
     current.magnet === next.magnet &&
     current.fileIndex === next.fileIndex &&
@@ -187,7 +191,7 @@ export function decideHistoryWrite(current, next) {
     return "push";
   }
   if (current.fileIndex !== next.fileIndex) {
-    return "push";
+    return hasList || current.fileIndex >= 0 ? "push" : "replace";
   }
   return "replace";
 }

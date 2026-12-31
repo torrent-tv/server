@@ -76,7 +76,7 @@ stateDiagram-v2
 | state | means | reached by |
 |---|---|---|
 | IDLE | no source open | start, or closing one |
-| CHOOSING_FILE | a source is open, nothing is being built, the viewer is picking a file | a multi-file source is listed, or "Back to episodes" from the error screen |
+| CHOOSING_FILE | a source is open, nothing is being built, the viewer is picking a file | a multi-file source is listed, the browser's Back to the list gives up an opening, or "Back to episodes" from the error screen |
 | OPENING | source open, no playable stream yet | cold open; rebuild after an audio switch, a reconnect, a move to another proxy (the proxy refused a wait, `no-capacity`), or a Retry |
 | STALLED | a frame is wanted now and is not available | a seek into data that is not here, a scrub while paused, starvation mid-playback. NOT every `waiting` the element reports — see below |
 | ADVANCING | the picture is moving | enough media buffered |

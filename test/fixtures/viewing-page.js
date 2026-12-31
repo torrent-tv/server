@@ -442,8 +442,9 @@ export class ViewingPage {
   /** Each snapshot of the chapters the page gave its components, and the chapters on the timeline after each. */
   chapterSnapshots = [];
   timelines = [];
-  /** The entries of the browser's history up to the one shown. */
+  /** The entries of the browser's history up to the one shown, and those Back has left, the nearest last. */
   addresses = [];
+  #left = [];
   /** The rows of the subtitle menu, "Off" left out. */
   menu = [];
   #range = { mediaChaptersCues: [] };
@@ -491,7 +492,7 @@ export class ViewingPage {
       if (url) location.href = new URL(url, location.href).href;
       put(this.addresses);
     };
-    const pushState = writes((addresses) => { addresses.push(location.href); });
+    const pushState = writes((addresses) => { addresses.push(location.href); this.#left = []; });
     const replaceState = writes((addresses) => { addresses.splice(-1, 1, location.href); });
     const document = Object.assign(new EventTarget(), {
       readyState: "complete", visibilityState: "visible", hidden: false, title: "", pictureInPictureElement: null, fullscreenElement: null,
@@ -755,10 +756,17 @@ export class ViewingPage {
     this.#dispatch(APP_EVENTS.RESET_TO_PICKER);
     await settled();
   }
-  /** The browser's Back. */
-  async back() {
-    this.addresses.pop();
+  /** The browser's Back; over more than one entry at once, as by its menu, the page is told of the last one only. */
+  async back(entries = 1) {
+    for (let entry = 0; entry < entries; entry += 1) this.#left.push(this.addresses.pop());
     location.href = this.addresses.at(-1);
+    window.dispatchEvent(new Event("popstate"));
+    await settled();
+  }
+  /** The browser's Forward. */
+  async forward() {
+    location.href = this.#left.at(-1);
+    this.addresses.push(this.#left.pop());
     window.dispatchEvent(new Event("popstate"));
     await settled();
   }

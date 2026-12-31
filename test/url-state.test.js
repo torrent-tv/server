@@ -109,6 +109,14 @@ test("one entry per thing watched, never per moment of watching", () => {
   assert.equal(decideHistoryWrite(state(), state(MAGNET_A)), "push");
 });
 
+test("the film of a release without a list takes over the entry written before its files were known, and no other one", () => {
+  assert.equal(decideHistoryWrite(state(MAGNET_A), state(MAGNET_A, 0), false), "replace");
+  assert.equal(decideHistoryWrite(state(MAGNET_A), state(MAGNET_A), false), "none");
+  assert.equal(decideHistoryWrite(state(MAGNET_A, 0, 100), state(MAGNET_A, 1), false), "push");
+  assert.equal(decideHistoryWrite(state(MAGNET_A, 2, 100), state(MAGNET_A, 3), false), "push");
+  assert.equal(decideHistoryWrite(state(), state(MAGNET_A, 0), false), "push");
+});
+
 test("writing the state the address already names never adds an entry", () => {
   // This is what makes Back safe: the browser restores an entry, the app writes
   // its state, and the write replaces rather than pushes.

@@ -9,7 +9,7 @@ import { openingAudioTrack } from "../../domain/audio-opening.js";
 import { PlaybackTasks } from "../../domain/playback-tasks.js";
 import { shouldReportWaiting } from "../../domain/waiting-signal.js";
 import { sourceFileIndexesForOperations } from "../../domain/waiting-text.js";
-import { APP_EVENT, APP_STATE, isWaiting } from "../../domain/app-state.js";
+import { APP_EVENT, APP_STATE, APP_SUPERSTATE, isWaiting, isWithin } from "../../domain/app-state.js";
 import { StateDerivedView } from "../../shared/state-derived-view.js";
 import {
   consumePauseCause,
@@ -2816,12 +2816,6 @@ export class Loading extends StateDerivedView {
     return this.#facts.get("activeFile");
   }
 
-  /** @returns {number} The file the link to share, the work in the address and Back speak of: the one that plays or, after a failure, the one that failed (-1 = none). */
-  get #addressedFileIndex() {
-    const playing = this.#activeFileIndex;
-    return playing >= 0 || this.#isProcessing ? playing : this.#facts.get("chosenFile");
-  }
-
   /** What is known of the release. */
   get #mediaInfo() {
     return this.#facts.get("mediaInfo");
@@ -3435,13 +3429,13 @@ export class Loading extends StateDerivedView {
   }
 
   /**
-   * Write the work the active file is into the address, replacing — not
+   * Write the work of the chosen file into the address, replacing — not
    * adding — the entry: it describes the same thing watched. A record the
    * address already holds is kept until the service names one, so a refresh
    * does not lose it while the answer is on its way.
    */
   #reflectRecordInUrl() {
-    const fileIndex = this.#addressedFileIndex;
+    const fileIndex = this.#facts.get("chosenFile");
     if (this.#navigatingHistory || fileIndex < 0) {
       return;
     }
@@ -4122,12 +4116,20 @@ export class Loading extends StateDerivedView {
   async #onHistoryNavigate() {
     const target = readUrlState(location.search);
     const video = this.#videoElement;
+    const state = this.#facts.get("state");
     const current = {
       magnet: this.#currentMagnetUri(),
-      fileIndex: this.#addressedFileIndex,
+      // Only a file that plays can be stayed in or moved within. One being opened is given up, also when a Back a moment
+      // ago asked for it, and one that failed is opened again.
+      fileIndex: isWithin(state, APP_SUPERSTATE.LIVE) ? this.#activeFileIndex : -1,
       currentTime: video instanceof HTMLVideoElement ? Math.floor(video.currentTime) : 0
     };
-    const { action, fileIndex, currentTime } = decideNavigation(current, target);
+    const decided = decideNavigation(current, target);
+    const { fileIndex, currentTime } = decided;
+    let { action } = decided;
+    // By the state, not by the release: the failure of a release of one film has let that go, and its screen still stands.
+    if (target.magnet.length === 0) action = state === APP_STATE.IDLE ? "none" : "picker";
+    else if (target.magnet === current.magnet) action = this.#actionWithinRelease(state, decided);
     if (action === "none") {
       return;
     }
@@ -4145,7 +4147,8 @@ export class Loading extends StateDerivedView {
         return;
       }
       if (action === "playlist") {
-        document.dispatchEvent(new CustomEvent(APP_EVENTS.BACK_TO_PLAYLIST));
+        if (state === APP_STATE.OPENING) this.#giveUpOpening();
+        else document.dispatchEvent(new CustomEvent(APP_EVENTS.BACK_TO_PLAYLIST));
         return;
       }
       if (action === "load-source") {
@@ -4176,6 +4179,31 @@ export class Loading extends StateDerivedView {
     } finally {
       this.#navigatingHistory = false;
     }
+  }
+
+  /**
+   * Where Back leads within the open release. What the addresses alone do not tell is whether its list is there and on screen.
+   *
+   * @param {string} state
+   * @param {ReturnType<typeof decideNavigation>} decided
+   * @returns {ReturnType<typeof decideNavigation>["action"]}
+   */
+  #actionWithinRelease(state, { action, fileIndex }) {
+    // Its files are not known yet, so there is no list and no file to go to: it is opened again, by the new address.
+    if (this.#videoFileCount() === 0) return "load-source";
+    // A release of one film has no list, so its opening goes on.
+    const isListHidden = state !== APP_STATE.CHOOSING_FILE && this.#videoFileCount() > 1;
+    return fileIndex < 0 && isListHidden ? "playlist" : action;
+  }
+
+  /** Back to the list while a file is being opened: the opening ends, and the release stays with its connection. */
+  #giveUpOpening() {
+    this.#closeViewing();
+    this.#stopPlayback({ keepSource: true, keepTransport: true });
+    this.#resumeState = null;
+    document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOICE_READY));
+    this.#writeFacts({ activeFile: null });
+    document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.OPEN_PLAYLIST));
   }
 
   #reflectStateInUrl() {
@@ -4224,7 +4252,7 @@ export class Loading extends StateDerivedView {
   }
 
   #writePlaybackState(current, next) {
-    const how = decideHistoryWrite(current, next);
+    const how = decideHistoryWrite(current, next, this.#videoFileCount() !== 1);
     // Moving on to the next episode means this one is finished, so the entry
     // being left loses its position and Back opens it from the start. Reading
     // the intention from the DESTINATION avoids having to decide how near the
@@ -4319,7 +4347,7 @@ export class Loading extends StateDerivedView {
     // For a multi-file torrent, carry which file is playing so the recipient
     // opens the same one directly instead of the playlist (`fileIndex` — the
     // same name the receiver parses; see torrent.js #loadFromUrl).
-    const fileIndex = this.#addressedFileIndex;
+    const fileIndex = this.#facts.get("chosenFile");
     if (fileIndex >= 0 && this.#videoFileCount() > 1) {
       url += `&fileIndex=${fileIndex}`;
     }
