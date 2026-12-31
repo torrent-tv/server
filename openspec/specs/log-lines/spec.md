@@ -209,7 +209,10 @@ The browser SHALL use the opt-in version 2 actual trace to record
 `display-observation` at their owners. Each observation SHALL retain the
 action and revision, the producer's monotonic clock and the known seek
 identity. A readiness request, its response and the page's evaluation SHALL
-share the transport request identifier. A record SHALL contain bounded
+share the transport request identifier. A release on that evaluation SHALL
+retain the evaluation's exact request, action, revision and seek identity;
+scheduled, woken and cancelled gate observations retain the gate's original
+identity even when the response belongs to a newer revision. A record SHALL contain bounded
 diagnostic data and SHALL exclude media addresses, cue text and credentials.
 
 #### Scenario: An older response arrives after replacement

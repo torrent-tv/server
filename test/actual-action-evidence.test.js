@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WaitTrace, waitTrace } from "../public/domain/wait-trace.js";
+import { observeReadiness } from "../public/domain/readiness-observation.js";
 import * as age from "../public/domain/progress-snapshot-age.js";
 const actualAge = age.actualSnapshotAge;
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
@@ -668,3 +669,65 @@ test("actual evidence page closure does not open a disabled trace", async t => {
   waitTrace.actual.close();
   assert.deepEqual(records, []);
 });
+
+test("the opening release names the exact evaluated response after a revision",
+  async t => {
+    const s = scene(t, true);
+    const original = { ...s.action, revision: 3 };
+    s.frame(original);
+    const gate = observeReadiness({ gate: "start", trace: s.trace, log() {}, action: original });
+    const cancelled = observeReadiness({ gate: "seek", trace: s.trace, log() {}, action: original });
+    s.clock.now = 110;
+    gate.scheduled({ at: 150, by: "cadence" });
+    cancelled.scheduled({ at: 160, by: "cadence" });
+    const prior = s.rows("readiness-observation", "scheduled").find(row => row.gate === "start");
+    assert.equal(prior?.revision, 3);
+
+    s.clock.now = 120;
+    const revised = { ...original, revision: 4 };
+    s.frame(revised);
+    s.setSeek("seek-b");
+    assert.deepEqual([s.trace.actual.capture().action, s.trace.actual.capture().revision], [original.id, 4]);
+    s.clock.now = 130;
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => ({ ok: true, status: 200 }) });
+    gate.asking(s.clock.now);
+    gate.sent(s.clock.now);
+    const response = await transport.fetch("/api/transcode-sessions/fixture/progress");
+    s.clock.now = 140;
+    const progress = { playbackReadiness: { ready: true, delaySeconds: 0, reason: "safe-now" } };
+    s.trace.actual.readinessAnswer(response, progress, null, "accepted", s.clock.now);
+    s.clock.now = 145;
+    const request = s.trace.actual.readinessEvaluation(progress, "start", "release", "safe-now", s.clock.now);
+    gate.answered({ at: 140, progress, evaluatedAt: s.clock.now });
+    s.clock.now = 150;
+    gate.released(s.clock.now, request);
+
+    s.clock.now = 155;
+    s.frame({ ...revised, id: "next-frame", revision: 0, kind: "seek", startedAt: s.clock.now });
+    s.setSeek("seek-c");
+    s.clock.now = 160;
+    s.frame({ ...revised, id: "later-frame", revision: 0, kind: "seek", startedAt: s.clock.now });
+    s.setSeek("seek-d");
+    s.clock.now = 165;
+    cancelled.woken({ at: s.clock.now, by: "media-arrived" });
+    cancelled.ended("cancelled");
+    const scope = row => [row.page, row.action, row.revision, row.consumer, row.seekId];
+    const cancelledRows = s.rows("readiness-observation").filter(row => row.gate === "seek");
+    assert.deepEqual(cancelledRows.map(row => row.phase), ["scheduled", "woken", "ended"]);
+    assert.deepEqual(cancelledRows.map(scope), cancelledRows.map(() => scope(prior)),
+      "the delayed wake and cancellation retain the original gate scope after two replacements");
+
+    const evaluated = s.rows("readiness-observation", "evaluated").find(row => row.gate === "start");
+    const released = s.rows("readiness-observation", "released").find(row => row.gate === "start");
+    assert.ok(evaluated?.request && released?.request, "the evaluation and release both name a response");
+    const received = s.rows("readiness-observation", "received").find(row => row.request === evaluated.request);
+    const requested = s.rows("readiness-observation", "requested").find(row => row.request === evaluated.request);
+    assert.ok(requested && received, "the evaluated request was actually sent and received");
+    const identity = row => [...scope(row), row.request];
+    assert.deepEqual([evaluated.action, evaluated.revision, evaluated.seekId, evaluated.verdict],
+      [original.id, 4, "seek-b", "release"]);
+    assert.deepEqual(identity(requested), identity(evaluated));
+    assert.deepEqual(identity(received), identity(evaluated));
+    assert.ok(requested.at <= received.at && received.at <= evaluated.at && evaluated.at <= released.at);
+    assert.deepEqual(identity(released), identity(evaluated), "the release must name the exact evaluated response revision");
+  });

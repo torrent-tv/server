@@ -215,7 +215,7 @@ export function observeReadiness({ gate, log, trace, action = null }) {
     },
 
     /** The gate released on its last answer: the forecast made before that request, beside what happened. @param {number} at */
-    released(at, request) {
+    released(at, evaluation) {
       if (over) return;
       over = true;
       const forecast = forecastBeforeRequest?.result ?? null;
@@ -223,7 +223,10 @@ export function observeReadiness({ gate, log, trace, action = null }) {
       const stood = (forecast && bounds(forecast)) ?? `unknown=${forecast?.unknown ?? "not-made"}`;
       log(`readiness observed ${gate}: path=${forecast?.path ?? "none"} forecast ${stood} actual ${milliseconds(actualMs)} ` +
         `(proxy ${rounded(lastAnswer.proxyMs)}, transit ${rounded(lastAnswer.transitMs)}, page ${rounded(lastAnswer.pageMs)})`);
-      mark("released", { outcome: "released", request }, at);
+      // The gate owns its scheduled work, but the release belongs to the exact evaluated response.
+      if (evaluation) trace.actual.observeCaptured("readiness-observation", "released",
+        { gate, outcome: "released", request: evaluation.request }, evaluation, at);
+      else mark("released", { outcome: "released" }, at);
       trace.event(TRACE_EVENTS[gate], { outcome: "released", ...forecast, actualMs, ...lastAnswer });
     },
 

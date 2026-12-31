@@ -2262,12 +2262,12 @@ export class Loading extends StateDerivedView {
           readinessVerdict({ readiness, requestedAt, reportedAt,
             subtitleHold: subtitleStartHold(this.#subtitlePlayback.startSelection(), readiness) }),
         { process: "S2.2" });
-        const readinessRequest = waitTrace.enabled
+        const evaluatedReadiness = waitTrace.enabled
           ? waitTrace.actual.readinessEvaluation(progress, "seek", verdict, reason, performance.now())
           : undefined;
         if (verdict === "stale") continue;
         const heldByPage = readiness?.ready === true && reason === "subtitles-pending";
-        if (waitTrace.enabled && heldByPage) this.#subtitlePlayback.observeVeto(frameAction, reason, readinessRequest);
+        if (waitTrace.enabled && heldByPage) this.#subtitlePlayback.observeVeto(frameAction, reason, evaluatedReadiness?.request);
         if (!judgedAgain) observation.answered({ at: answeredAt, progress, evaluatedAt: performance.now() });
         // A frame shown while the read was in flight ends the hold now, not
         // after the S2.6 wait; a forecast that releases or fails decides first.
@@ -2303,7 +2303,7 @@ export class Loading extends StateDerivedView {
           this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
             `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
           const releasedAt = performance.now();
-        observation.released(releasedAt, readinessRequest);
+        observation.released(releasedAt, evaluatedReadiness);
         this.#setFrameGate(frameAction, null, releasedAt, true);
           break;
         }
@@ -8397,11 +8397,11 @@ export class Loading extends StateDerivedView {
           : proxyReadiness;
         return { ahead, startSubtitle, subtitleHold, readiness, verdict };
       }, { process: "C1.2" });
-      const readinessRequest = waitTrace.enabled
+      const evaluatedReadiness = waitTrace.enabled
         ? waitTrace.actual.readinessEvaluation(cachedProgress, "start", verdict.verdict, verdict.reason, performance.now())
         : undefined;
       if (waitTrace.enabled && verdict.reason === "subtitles-pending" && cachedProgress?.playbackReadiness?.ready === true) {
-        this.#subtitlePlayback.observeVeto(frameAction, verdict.reason, readinessRequest);
+        this.#subtitlePlayback.observeVeto(frameAction, verdict.reason, evaluatedReadiness?.request);
       }
       if (receivedAt !== null) {
         subtitlesPending = verdict.reason === "subtitles-pending";
@@ -8423,7 +8423,7 @@ export class Loading extends StateDerivedView {
             `start=${startSubtitle.state}`
         );
         const releasedAt = performance.now();
-        observation.released(releasedAt, readinessRequest);
+        observation.released(releasedAt, evaluatedReadiness);
         this.#setFrameGate(frameAction, null, releasedAt, true);
         this.#logColdStart();
         return;
