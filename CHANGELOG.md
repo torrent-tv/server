@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.6
+
+### Patch Changes
+
+- Raise glob 14.0.9 -> 15.0.14 (GHSA-w4g8-mp59-hhc3).
+
 ## 0.79.5
 
 ### Patch Changes
