@@ -22,8 +22,8 @@ import {
  * It deliberately does NOT tell views to show themselves. Under Moore an output
  * is a function of the state alone, so a view that wants to be on screen reads
  * the state — see `viewForState`. The design this replaces commanded the views
- * on the edges (`PLAYER:SHOW`, `LOADING:SHOW`, `ERROR:SHOW` each meaning "and
- * everyone else hide"), which is how four flows came to show the loading view
+ * on the edges (one event for each view, meaning "show yourself, and everyone
+ * else hide"), which is how four flows came to show the loading view
  * with no transition at all: the state said PLAYING, the screen said loading,
  * and nothing could detect the disagreement because the state asserted nothing
  * about the screen.

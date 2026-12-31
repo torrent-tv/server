@@ -17,7 +17,7 @@ not from what the code happens to do. Four principles decide everything below.
    taken. So the view, the overlay and whether the controls are live are *pure
    functions of the state*, derived by each view, never commanded alongside a
    transition. In the machine this one replaced they were commanded
-   (`LOADING:SHOW`, `PLAYER:SHOW`, `ERROR:SHOW`), which is why state and screen
+   (one event for each view), which is why state and screen
    could disagree — and in four places they did.
 2. **Extended state machine** — promote something to a control state only when
    it changes what is legal or what is shown. Everything else stays a variable

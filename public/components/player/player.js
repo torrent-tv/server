@@ -462,14 +462,7 @@ export class Player extends StateDerivedView {
   };
 
 
-  /**
-   * Show/hide the transient buffering/seeking indicator (data starvation): the
-   * spinner, plus an info pill (peers, download speed, seconds ready) once stats
-   * arrive. The pill text is pre-formatted by the loading component, which owns
-   * the stats poll.
-   *
-   * @param {CustomEvent} event
-   */
+  /** Hide the notice of a wait as the player leaves the screen. What it says is the waiting overlay's (`waiting.js`). */
   #hideBuffering() {
     this.#buffering.hidden = true;
   }
@@ -729,7 +722,6 @@ export class Player extends StateDerivedView {
     document.addEventListener(PLAYER_EVENTS.SET_PANEL, this.#onSetPanel);
     document.addEventListener(PLAYER_EVENTS.REQUEST_SEEK, this.#onRequestedSeek);
     document.addEventListener(MEDIA_INFO_EVENTS.CHAPTERS, this.#onChaptersSnapshot);
-    document.addEventListener(PLAYER_EVENTS.FOCUS_PLAYLIST_TOGGLE, this.#onFocusPlaylistToggle);
     document.addEventListener(PLAYER_EVENTS.SET_MEDIA_FILES, this.#onSetMediaFiles);
     document.addEventListener(PLAYER_EVENTS.SET_SHARE_LINK, this.#onSetShareLink);
     document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, this.#onMediaInfo);
@@ -1062,10 +1054,6 @@ export class Player extends StateDerivedView {
   #syncChapterLiveRegion = () => {
     if (!this.#currentChapter || !this.#controller) return;
     this.#currentChapter.setAttribute("aria-live", this.#controller.hasAttribute("keyboardcontrol") ? "polite" : "off");
-  };
-
-  #onFocusPlaylistToggle = () => {
-    if (!this.#playlistToggle.hidden) this.#playlistToggle.focus({ preventScroll: true });
   };
 
   #closePlaylist = () => {

@@ -1808,7 +1808,7 @@ export class Loading extends StateDerivedView {
     this.#bufferingShown = true;
     this.#bufferingResumeAnchorByteStart = null; // fresh episode — re-pin on the first poll
     this.#anotherProxyMayServe = true;
-    this.#dispatchBuffering(true, ""); // spinner only until the first stats arrive
+    this.#dispatchBuffering(true);
     // Poll live stats while buffering. Two DISTINCT stages, shown one at a time:
     // while there is no active transcode session yet, show download progress
     // (peers/speed/bytes-left); once a transcode session exists for the file
@@ -1828,7 +1828,6 @@ export class Loading extends StateDerivedView {
       const seekWait = this.#seekWaitText() ?? "";
       if (seekWait !== shownSeekWait) {
         shownSeekWait = seekWait;
-        this.#dispatchBuffering(true, seekWait);
         this.setStatus(seekWait);
       }
       if (seekWait !== "") return;
@@ -2310,24 +2309,17 @@ export class Loading extends StateDerivedView {
   }
 
   /**
+   * Tell the state machine that a frame is wanted and is not there, or that it
+   * is there again: the predicate STALLED is defined by. The notice of the wait
+   * is drawn from the state and from the step (`waiting.js`).
+   *
+   * Only while a stream exists: before that the wait is the cold open, which is
+   * OPENING and is already true. And only on a CHANGE.
+   *
    * @param {boolean} active
-   * @param {string} [text] - Pre-formatted pill text (empty until stats arrive).
    * @returns {void}
    */
-  #dispatchBuffering(active, text = "") {
-    document.dispatchEvent(
-      new CustomEvent(PLAYER_EVENTS.SET_BUFFERING, {
-        detail: { active, text }
-      })
-    );
-    // The same fact, told to the state machine. This function already decides
-    // exactly the predicate STALLED is defined by — a frame is wanted and is
-    // not available — so the machine reads it here rather than working it out
-    // a second time somewhere else.
-    //
-    // Only while a stream exists: before that the wait is the cold open, which
-    // is OPENING and is already true. And only on a CHANGE, because this is
-    // called again on every stats poll just to refresh the pill's text.
+  #dispatchBuffering(active) {
     if (!this.#playbackLive || active === this.#bufferingSignalled) {
       return;
     }
@@ -2698,8 +2690,8 @@ export class Loading extends StateDerivedView {
   };
 
   /**
-   * The last thing said to the machine about whether a frame is missing, so a
-   * poll that only refreshes the pill's text does not repeat it.
+   * The last thing said to the machine about whether a frame is missing, so
+   * that it is not said again.
    *
    * @type {boolean}
    */

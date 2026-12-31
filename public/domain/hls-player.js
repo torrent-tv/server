@@ -2329,7 +2329,7 @@ export function createHlsPlayer(onLog) {
 
         // Do NOT start playback here. hls.js keeps filling the buffer while the
         // element is paused; playback is started when the player view is
-        // revealed (PLAYER:SHOW), so audio never plays underneath the loading /
+        // revealed, so audio never plays underneath the loading /
         // pre-buffer screen and the first frame is shown together with sound.
         return;
       }
