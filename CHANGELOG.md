@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.3
+
+### Patch Changes
+
+- After a lost connection you can choose an episode from the list and it plays as soon as a source is available again, without pressing Retry first, and when no source is available the page says so and offers Retry.
+
 ## 0.79.2
 
 ### Patch Changes

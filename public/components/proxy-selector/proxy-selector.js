@@ -2,7 +2,7 @@
 
 import { getDebugState } from "../../shared/debug-state.js";
 import { requestHeaders } from "../../shared/request-headers.js";
-import { viewerError } from "../../domain/viewer-failure.js";
+import { VIEWER_FAILURE_MESSAGES, viewerError } from "../../domain/viewer-failure.js";
 import { waitTrace } from "../../domain/wait-trace.js";
 import { WebRtcProxy } from "../../domain/webrtc-proxy.js";
 
@@ -184,7 +184,7 @@ export class ProxySelector {
         // connection — a fact about now and not about the film.
         const error = tried.some((one) => one.code === PROXY_FULL)
           ? viewerError("Every video source is busy right now. Try again.", { canRetry: true })
-          : viewerError("No video source is available right now. Try again later.");
+          : viewerError(VIEWER_FAILURE_MESSAGES.noSource);
         error.code = "NO_PROXY_AVAILABLE";
         throw error;
       }
