@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
+import { waitTrace } from "../public/domain/wait-trace.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { embeddedSubtitleIdentity, subtitleStartChoice } from "../public/domain/subtitle-start.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
@@ -1094,3 +1095,77 @@ test("for generated plans the toggle turns on the track it turned on before", as
     );
   }
 });
+
+test("selected embedded cue installation is observed at the browser track boundary",
+  { timeout: 10_000 }, async t => {
+    const { video, playback, currentTrack, has } = setUp(t);
+    const saved = { ...waitTrace };
+    const traces = [];
+    let now = 100;
+    Object.assign(waitTrace, { enabled: true, now: () => now, emit: event => traces.push(event), current: null });
+    t.after(() => Object.assign(waitTrace, saved));
+    const action = { id: "opening-with-captions", revision: 1, kind: "open", startedAt: now, targetSeconds: null };
+    waitTrace.actual.frame(action, null);
+    await playback.loadForVideo(0);
+    currentTrack().mode = "showing";
+    video.textTracks.fireChange();
+    await settle();
+    assert.deepEqual(playback.startSelection(), { state: "chosen", fileIndex: 0, trackIndex: 0 });
+
+    const installs = () => traces.filter(row => row.version === 2 && row.event === "subtitle-observation" && row.phase === "installed");
+    has(0, [line(1, "First")]);
+    assert.deepEqual(currentTrack().cues, []);
+    assert.deepEqual(installs(), []);
+    now = 150;
+    video.loadTracks();
+    await settle();
+    assert.deepEqual(textsOf(currentTrack()), ["First"]);
+    now = 180;
+    has(0, [line(1, "First"), line(4, "Second")]);
+    assert.deepEqual(textsOf(currentTrack()), ["First", "Second"]);
+    assert.deepEqual(installs().map(row => [row.at, row.action, row.revision, row.track]),
+      [[150, action.id, action.revision, 0], [180, action.id, action.revision, 0]]);
+    assert.ok(installs().every(row => row.selection === installs()[0].selection && row.selection != null));
+  });
+
+test("reselecting an embedded track keeps its installation local when the cue store supplies no publication identity",
+  { timeout: 10_000 }, async t => {
+    const { playback, viewing, open, currentTrack, has } = setUp(t);
+    const saved = { ...waitTrace };
+    const traces = [];
+    let now = 100;
+    Object.assign(waitTrace, { enabled: true, now: () => now, emit: event => traces.push(event), current: null });
+    t.after(() => Object.assign(waitTrace, saved));
+    waitTrace.actual.frame({ id: "opening-with-reselected-captions", revision: 1, kind: "open", startedAt: now,
+      targetSeconds: null }, null);
+    await open(0);
+    playback.toggle();
+    await settle();
+    assert.deepEqual(viewing.choice, { fileIndex: 0, trackIndex: 0 });
+    now = 130;
+    has(0, [line(1, "First")]);
+    assert.deepEqual(textsOf(currentTrack()), ["First"]);
+
+    now = 150;
+    playback.toggle();
+    await settle();
+    assert.deepEqual(viewing.choice, { off: true });
+    now = 170;
+    playback.toggle();
+    await settle();
+    assert.deepEqual(viewing.choice, { fileIndex: 0, trackIndex: 0 });
+    now = 190;
+    has(0, [line(1, "First"), line(4, "Late")]);
+    assert.deepEqual(textsOf(currentTrack()), ["First", "Late"]);
+
+    const rows = traces.filter(row => row.version === 2 && row.event === "subtitle-observation");
+    const selected = rows.filter(row => row.phase === "selection" && row.track === 0);
+    assert.equal(selected.length, 2);
+    assert.ok(selected.every(row => row.selection));
+    assert.notEqual(selected[0].selection, selected[1].selection);
+    const installed = rows.filter(row => row.phase === "installed" && (row.at === 130 || row.at === 190));
+    assert.deepEqual(installed.map(row => [row.at, row.selection, row.track]),
+      [[130, selected[0].selection, 0], [190, selected[1].selection, 0]]);
+    assert.ok(installed.every(row => row.publication == null),
+      "the track and selection identify local installation, but supply no proxy cue publication identity");
+  });

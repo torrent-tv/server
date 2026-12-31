@@ -16,25 +16,30 @@ export class PictureHolds {
   #owners = new Set();
   #seekSeq = 0;
   #signal;
+  #observe;
 
   /**
    * @param {{ held: () => void, released: () => void }} signal - Called when
    *   the hold is raised (every time an owner takes it — the machine's
    *   self-transition) and when the last owner lets it go.
    */
-  constructor(signal) {
+  constructor(signal, observe = null) {
     this.#signal = signal;
+    this.#observe = observe;
   }
 
   /** @param {string} owner */
   take(owner) {
     this.#owners.add(owner);
+    this.#observe?.("taken", owner, this.#owners);
     this.#signal.held();
   }
 
   /** @param {string} owner */
   release(owner) {
-    if (!this.#owners.delete(owner) || this.#owners.size > 0) return;
+    if (!this.#owners.delete(owner)) return;
+    this.#observe?.("released", owner, this.#owners);
+    if (this.#owners.size > 0) return;
     this.#signal.released();
   }
 
@@ -46,7 +51,9 @@ export class PictureHolds {
   beginSeek() {
     const seq = ++this.#seekSeq;
     for (const owner of [...this.#owners]) {
-      if (owner.startsWith("seek:")) this.#owners.delete(owner);
+      if (!owner.startsWith("seek:")) continue;
+      this.#owners.delete(owner);
+      this.#observe?.("superseded", owner, this.#owners);
     }
     this.take(seekOwner(seq));
     return seq;
@@ -66,6 +73,8 @@ export class PictureHolds {
   get heldBeyondSeek() {
     return [...this.#owners].some(owner => !owner.startsWith("seek:"));
   }
+
+  get owners() { return [...this.#owners]; }
 
   get held() {
     return this.#owners.size > 0;

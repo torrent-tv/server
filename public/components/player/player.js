@@ -280,9 +280,19 @@ export class Player extends StateDerivedView {
       this.#logEvt("player.play reason=state");
       const action = this.#frameAction;
       this.#permission("pending", null, action);
+      const playScope = waitTrace.enabled && action ? waitTrace.actual.observationScope(action) : null;
+      const play = (state, reason = null) => {
+        if (playScope) waitTrace.actual.observeCaptured("frame-observation", "play", { state, reason }, playScope);
+      };
+      play("called");
       const started = waitTrace.run("C5.play", () => this.#video.play());
       if (started && typeof started.catch === "function") {
-        started.then(() => this.#permission("granted", null, action), (error) => {
+        started.then(() => {
+          play("fulfilled");
+          this.#permission("granted", null, action);
+        }, (error) => {
+          play("rejected", error?.name === "NotAllowedError" ? "autoplay-user-gesture" :
+            error?.name === "AbortError" ? "interrupted" : "play-failed");
           if (error?.name === "AbortError") return;
           if (error?.name !== "NotAllowedError") {
             console.error("[torrent-tv] playback start failed:", error);

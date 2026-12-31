@@ -2081,3 +2081,479 @@ test("a seek that waits across a reconnect is not made again, and its answer on 
   assert.equal(frames.pending.action.targetSeconds, 900);
   assert.deepEqual(frames.pending.report, settledReport);
 });
+
+function observationRows(p, event) {
+  return p.traces.filter(row => row.version === 2 && row.event === event);
+}
+
+for (const [direction, from, target] of [["forward", 10, 20], ["reverse", 30, 20]]) {
+  test(`a prepared ${direction} seek measures its first motion independently of the report`,
+    { ...bounded }, async t => {
+      const p = await page(t, true);
+      await loadingOver(p);
+      const endpoints = capture(p, endpointEvent);
+      const complete = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+      p.video.currentTime = from;
+      p.video.currentTime = target;
+      startSeek(p);
+      const { action: intent } = endpoints.at(-1);
+      const firstAt = 140;
+      const confirmationAt = 180;
+      frameAt(p, firstAt, target + 0.04, 1);
+      frameAt(p, 160, target + 0.04, 1);
+      assert.deepEqual(complete, [], "a repeated callback confirms no motion");
+      frameAt(p, confirmationAt, target + 0.08, 2);
+      assert.deepEqual(complete.map(({ frameAt, confirmedAt }) => [frameAt, confirmedAt]), [[firstAt, confirmationAt]]);
+
+      const rows = observationRows(p, "frame-observation");
+      assert.deepEqual(rows.filter(row => row.phase === "media-event" && row.state === "seeking")
+        .map(row => [row.action, row.revision, row.at, row.mediaTime]), [[intent.id, intent.revision, intent.startedAt, target]],
+      "the native event belongs to the action it created");
+      const own = rows.filter(row => row.action === intent.id);
+      const started = own.find(row => row.phase === "intent");
+      assert.deepEqual([started?.startedAt, started?.targetSeconds, started?.prepared], [intent.startedAt, target, true]);
+      const skipped = own.find(row => row.phase === "report-skipped");
+      assert.ok(skipped?.reason, "evidence explains why the report was not required");
+      assert.ok(!own.some(row => row.phase === "report-acknowledged" && row.at <= firstAt));
+      const confirmed = own.filter(row => row.phase === "confirmed");
+      assert.deepEqual(confirmed.map(row => [row.frameAt, row.confirmedAt]), [[firstAt, confirmationAt]]);
+      assert.ok(own.some(row => row.phase === "candidate" && row.frameAt === firstAt &&
+        row.mediaTime === target + 0.04 && row.presentedFrames === 1));
+    });
+}
+
+test("permission denial without a callback is evidence of external waiting and no frame",
+  { ...bounded }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const complete = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    const error = Object.assign(new Error("a gesture is needed"), { name: "NotAllowedError" });
+    p.video.playResult = Promise.reject(error);
+    p.video.playResult.catch(() => {});
+    startSeek(p);
+    p.clock.now = 125;
+    setFacts({ state: "ADVANCING" });
+    await p.video.playResult.catch(() => {});
+    await Promise.resolve();
+    assert.deepEqual(complete, []);
+    const rows = observationRows(p, "frame-observation");
+    assert.deepEqual(rows.filter(row => row.phase === "play").map(row => [row.state, row.at]),
+      [["called", 125], ["rejected", 125]], "the play call and its rejected promise are separate marks");
+    assert.ok(rows.some(row => row.phase === "permission" && row.state === "external" && row.at === 125));
+    assert.ok(!rows.some(row => row.phase === "confirmed"));
+  });
+
+const exactEndpoint = (action, at, deadline, forecastRevision) => ({
+  ...pending(action), at, forecastRevision,
+  forecast: { state: "forecast", pointMs: deadline - at, earliestAt: deadline, latestAt: deadline,
+    reason: null, releaseEarliestAt: at, releaseLatestAt: at }
+});
+
+test("the overlay attributes one rounded render and its expiry to the estimate it showed",
+  { ...bounded }, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    waitTrace.actual.frame(action, null);
+    const overlay = p.node("#player__buffering");
+    const text = p.node("#player__buffering-peers");
+    setFacts({ state: "OPENING" });
+    const first = exactEndpoint(action, 100, 2300, 1);
+    p.send(endpointEvent, first);
+    p.send(endpointEvent, { ...first });
+    assert.equal(overlay.hidden, false);
+    const label = text.textContent.split("\n").at(-1);
+    assert.equal(label, "2.20 seconds until playback");
+    p.clock.now = 2300;
+    p.send(WAITING_EVENTS.STEP, { value: "metadata" });
+    assert.doesNotMatch(text.textContent, /until playback/);
+
+    const rows = observationRows(p, "display-observation");
+    const cleared = rows.filter(row => row.phase === "cleared" && row.forecastRevision === 1);
+    assert.deepEqual(cleared.map(row => [row.at, row.reason, row.visible]), [[2300, "expired", false]],
+      "the displayed estimate expires at its deadline and is no longer visible");
+    const rendered = rows.filter(row => row.phase === "rendered");
+    assert.deepEqual(rendered.map(row => [row.at, row.forecastRevision, row.deadline, row.rawSeconds, row.label,
+      row.visible, row.paintObserved]), [[100, 1, 2300, 2.2, label, true, false]]);
+  });
+
+test("the display records a hidden estimate and a no-number replacement without claiming a render",
+  { ...bounded }, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    waitTrace.actual.frame(action, null);
+    setFacts({ state: "OPENING" });
+    p.node("#player").hidden = true;
+    p.send(endpointEvent, exactEndpoint(action, 100, 800, 1));
+    p.clock.now = 150;
+    p.send(endpointEvent, { ...pending(action), at: 150, forecastRevision: 2 });
+    const rows = observationRows(p, "display-observation");
+    assert.ok(rows.some(row => row.phase === "unshown" && row.forecastRevision === 1 &&
+      row.rawSeconds === 0.7 && row.visible === false));
+    assert.ok(rows.some(row => row.forecastRevision === 2 && row.reason === "decode-presentation-service-unavailable"));
+    assert.ok(!rows.some(row => row.phase === "rendered"));
+  });
+
+test("the overlay keeps a late subsecond render as a miss when confirmation supplies the earlier frame",
+  { ...bounded }, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    waitTrace.actual.frame(action, null);
+    setFacts({ state: "OPENING" });
+    p.clock.now = 160;
+    p.send(endpointEvent, exactEndpoint(action, 160, 800, 1));
+    assert.match(p.node("#player__buffering-peers").textContent, /0\.640 seconds until playback/);
+    p.clock.now = 180;
+    p.send(endpointEvent, { action, forecastRevision: 2, at: 180, state: "observed", observed, forecast: null });
+    const rows = observationRows(p, "display-observation");
+    assert.ok(rows.some(row => row.phase === "rendered" && row.at === 160 && row.forecastRevision === 1));
+    assert.ok(rows.some(row => row.phase === "miss" && row.forecastRevision === 1 && row.frameAt === 140));
+  });
+
+test("a replacement seek with no callback keeps the retired open's disposition separate",
+  { ...bounded }, async t => {
+    const p = await page(t, true);
+    await loadingOver(p);
+    const endpoints = capture(p, endpointEvent);
+    p.loading.fixtureBeginOpen(100);
+    const opening = endpoints.at(-1).action;
+    const obsolete = [...p.video.callbacks.values()][0];
+    p.clock.now = 155;
+    p.loading.fixtureBeginAttempt();
+    p.video.currentTime = 500;
+    startSeek(p);
+    const replacement = endpoints.at(-1).action;
+    obsolete?.(165, { mediaTime: 20.04, presentedFrames: 1 });
+    assert.equal(endpoints.at(-1).report.required, true);
+    const rows = observationRows(p, "frame-observation");
+    const retired = rows.find(row => row.phase === "disposition" && row.action === opening.id);
+    assert.ok(["cancelled", "superseded"].includes(retired?.outcome));
+    const intent = rows.find(row => row.phase === "intent" && row.action === replacement.id);
+    assert.deepEqual([intent?.startedAt, intent?.targetSeconds, intent?.prepared], [155, 500, false]);
+    assert.ok(!rows.some(row => row.phase === "confirmed"));
+  });
+
+function traceWholePage(t) {
+  const saved = { ...waitTrace };
+  const traces = [];
+  Object.assign(waitTrace, { enabled: true, now: () => performance.now(), emit: value => traces.push(value),
+    current: null, hlsObservers: new Map(), manifestParseEnds: new Map() });
+  t.after(() => Object.assign(waitTrace, saved));
+  return { traces };
+}
+
+test("a delayed play settlement keeps the viewer and seek of its original call after replacement",
+  { ...bounded }, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    const opening = { id: "original-open", revision: 1, kind: "open", startedAt: 100, targetSeconds: null };
+    const replacement = { id: "replacement-seek", revision: 1, kind: "seek", startedAt: 150, targetSeconds: 900 };
+    const originalViewer = { consumer: "viewer-a", seekId: "seek-a" };
+    const replacementViewer = { consumer: "viewer-b", seekId: "seek-b" };
+    let viewer = originalViewer;
+    waitTrace.actual.setViewer(() => viewer);
+    const settlement = Promise.withResolvers();
+    const complete = capture(p, PLAYER_EVENTS.FIRST_FRAME);
+    let nativeCalls = 0;
+    t.mock.method(p.video, "play", () => { nativeCalls += 1; return settlement.promise; });
+
+    waitTrace.actual.frame(opening);
+    p.send(endpointEvent, pending(opening));
+    setFacts({ state: "OPENING" });
+    p.clock.now = 125;
+    setFacts({ state: "ADVANCING" });
+    assert.equal(nativeCalls, 1, "the real Player called the pending element promise");
+
+    p.clock.now = 150;
+    setFacts({ state: "SWITCHING" });
+    viewer = replacementViewer;
+    waitTrace.actual.frame(replacement);
+    p.send(endpointEvent, pending(replacement));
+    assert.deepEqual([waitTrace.actual.capture().action, waitTrace.actual.capture().consumer,
+      waitTrace.actual.capture().seekId], [replacement.id, replacementViewer.consumer, replacementViewer.seekId]);
+
+    p.clock.now = 180;
+    settlement.resolve();
+    await settlement.promise;
+    await Promise.resolve();
+    assert.equal(nativeCalls, 1);
+    assert.deepEqual(complete, []);
+
+    const calls = observationRows(p, "frame-observation").filter(row => row.phase === "play");
+    const originalScope = [opening.id, opening.revision, originalViewer.consumer, originalViewer.seekId];
+    const scopeOf = row => [row.action, row.revision, row.consumer, row.seekId];
+    assert.deepEqual(calls.filter(row => row.at === 125 && row.state === "called").map(scopeOf), [originalScope]);
+    assert.deepEqual(calls.filter(row => row.at === 180 && row.state === "fulfilled").map(scopeOf), [originalScope]);
+  });
+
+const progressPath = /^GET \/api\/transcode-sessions\/[^/]+\/progress$/;
+
+test("invalid readiness JSON terminates its exact request without claiming an evaluation",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const proxy = new ProxyProcess();
+    let malformed;
+    const restore = proxy.answerWith(progressPath, request => {
+      malformed = request;
+      restore();
+      return { status: 200, headers: { "content-type": "application/json" }, body: "{" };
+    });
+    const whole = await ViewingPage.load(t, proxy);
+    await whole.play({ currentTime: 100 });
+    assert.ok(malformed && proxy.progressReads[0] === malformed, "the fake sent malformed JSON on the first read");
+    assert.ok(proxy.progressReads.length > 1, "a later valid readiness read actually let playback proceed");
+
+    const rows = observationRows(tape, "readiness-observation");
+    const request = rows.find(row => row.phase === "requested");
+    assert.ok(request?.request, "the malformed response belongs to a recorded request");
+    const observed = rows.filter(row => row.request === request.request && row.phase !== "requested");
+    assert.equal(observed.length, 1, "the unusable body always gets one terminal observation");
+    assert.deepEqual([observed[0].phase, observed[0].outcome], ["received", "malformed"]);
+    assert.ok(observed[0].at >= request.at);
+  });
+
+test("a fatal opening verdict records the accepted readiness evaluation before reporting failure",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const proxy = new ProxyProcess();
+    proxy.progress = { playbackReadiness: { version: 1, ready: false, reason: "media-continuity-unavailable" } };
+    const whole = await ViewingPage.load(t, proxy);
+    document.addEventListener(LOADING_EVENTS.PLAYBACK_FAILED, () => tape.traces.push({ event: "fixture-opening-failed" }));
+    await whole.open({ currentTime: 100 });
+    await whole.until(() => whole.shown.some(row => row.kind === "failure"), "the opening reports the continuity failure");
+    const rows = observationRows(tape, "readiness-observation");
+    const fatal = rows.find(row => row.phase === "evaluated" && row.verdict === "fail");
+    assert.ok(fatal?.request, "the failure names the readiness answer evaluated by the opening");
+    const received = rows.find(row => row.phase === "received" && row.request === fatal.request);
+    assert.equal(received?.reason, "media-continuity-unavailable");
+    const positions = [received, fatal, tape.traces.find(row => row.event === "fixture-opening-failed")]
+      .map(row => tape.traces.indexOf(row));
+    assert.ok(positions[0] >= 0 && positions[0] < positions[1] && positions[1] < positions[2]);
+  });
+
+test("a late browser subtitle veto names the stale readiness request and the selection actually evaluated",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const proxy = new ProxyProcess();
+    proxy.film.subtitleTracks = [
+      { index: 0, textBased: true, language: "eng", isDefault: true },
+      { index: 1, textBased: true, language: "deu" }
+    ];
+    const ready = proxy.progress.playbackReadiness;
+    const withTrack = trackIndex => ({ ...ready, subtitles: { fileIndex: 2, trackIndex, ready: true } });
+    proxy.progress = { playbackReadiness: withTrack(0) };
+    const whole = await ViewingPage.load(t, proxy);
+    const frames = new Frames(whole);
+    await whole.play({ currentTime: 100 });
+    assert.deepEqual(proxy.viewing.facts.subtitles, { fileIndex: 2, trackIndex: 0 });
+
+    proxy.hold(progressPath);
+    const before = proxy.progressReads.length;
+    await whole.seek(900);
+    const { action: seek } = frames.pending;
+    const seekId = proxy.viewing.seek.id;
+    await whole.until(() => proxy.progressReads.slice(before).some(request => request.seekId === seekId),
+      "the seek asks for readiness while track zero is selected");
+    const key = whole.menu.find(item => item.key.endsWith(":embedded:1"))?.key;
+    assert.ok(key, "the native subtitle menu offers the second track");
+    document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SELECT_SUBTITLE_TRACK, { detail: { key } }));
+    await whole.until(() => proxy.viewing.facts.subtitles?.trackIndex === 1,
+      "the subtitle change reaches the viewer store before the old response arrives");
+    proxy.release();
+    await whole.until(() => whole.linesOf(/seek hold: waiting.*reason=subtitles-pending/).length > 0,
+      "the ready answer for track zero cannot release the seek on track one");
+    assert.deepEqual(frames.completed, []);
+
+    const subtitles = observationRows(tape, "subtitle-observation");
+    const selected = subtitles.findLast(row => row.phase === "selection" && row.track === 1);
+    const veto = subtitles.find(row => row.phase === "veto" && row.action === seek.id && row.revision === seek.revision);
+    assert.ok(selected?.selection && veto?.request, "the veto names both the local selection and its readiness request");
+    assert.equal(veto.selection, selected.selection);
+    assert.equal(veto.track, 1);
+    const readiness = observationRows(tape, "readiness-observation").filter(row => row.request === veto.request);
+    const asked = readiness.find(row => row.phase === "requested");
+    const received = readiness.find(row => row.phase === "received");
+    const evaluated = readiness.find(row => row.phase === "evaluated");
+    assert.deepEqual([asked?.action, asked?.revision, asked?.seekId], [seek.id, seek.revision, seekId]);
+    assert.deepEqual([received?.ready, evaluated?.verdict], [true, "wait"]);
+    assert.ok(asked.at <= selected.at && selected.at <= received.at && received.at <= veto.at);
+  });
+
+test("a real opening gate joins request, response and evaluation without treating readiness as presentation",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const { frames } = await openFilm(t);
+    assert.deepEqual(frames.completed, [], "the release has happened without a presentation callback");
+    const rows = observationRows(tape, "readiness-observation");
+    const evaluated = rows.findLast(row => row.phase === "evaluated");
+    assert.ok(evaluated, "the release has a page evaluation record");
+    const asked = rows.find(row => row.phase === "requested" && row.request === evaluated.request);
+    const received = rows.find(row => row.phase === "received" && row.request === evaluated.request);
+    assert.ok(asked && received);
+    assert.ok(asked.at <= received.at && received.at <= evaluated.at);
+    assert.deepEqual([asked.action, asked.revision, asked.seekId], [received.action, received.revision, received.seekId]);
+    assert.ok(!observationRows(tape, "frame-observation").some(row => row.phase === "confirmed"));
+  });
+
+test("the browser records the retired report separately when a replacement seek is already in flight",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const { whole, proxy, frames } = await openFilm(t);
+    await nativeSeek(whole, 900);
+    const earlier = frames.pending.action;
+    await whole.pass(300);
+    const earlierSeekId = proxy.viewing.seek.id;
+    await whole.seek(1500);
+    const latest = frames.pending.action;
+    const latestSeekId = proxy.viewing.seek.id;
+    assert.equal(latest.id, earlier.id);
+    assert.ok(latest.revision > earlier.revision);
+    proxy.viewing.answer({ id: earlierSeekId });
+    await whole.pass(250);
+    assert.equal(frames.pending.report.required, true);
+    proxy.viewing.answer();
+    await whole.pass(250);
+    assert.equal(frames.pending.report.state, "settled");
+    assert.deepEqual(frames.completed, []);
+
+    const rows = observationRows(tape, "frame-observation").filter(row => row.action === latest.id);
+    const holds = rows.filter(row => row.phase === "hold");
+    const taken = holds.find(row => row.revision === earlier.revision && row.state === "taken" && /^seek-/.test(row.owner));
+    assert.ok(taken, "the first seek acquired its own hold");
+    const retired = holds.filter(row => row.owner === taken.owner && ["superseded", "released"].includes(row.state));
+    assert.deepEqual(retired.map(row => [row.revision, row.state]), [[earlier.revision, "superseded"]],
+      "a replacement retires the old hold under the action that acquired it");
+    assert.ok(holds.some(row => row.revision === latest.revision && row.state === "taken" && row.owner !== taken.owner &&
+      /^seek-/.test(row.owner)));
+    const acknowledgements = rows.filter(row => row.phase === "report-acknowledged");
+    assert.ok(acknowledgements.some(row => row.revision === latest.revision && row.seekId === latestSeekId));
+    assert.ok(!acknowledgements.some(row => row.revision === latest.revision && row.seekId === earlierSeekId));
+    assert.ok(rows.some(row => row.phase === "disposition" && row.revision === earlier.revision && row.outcome === "superseded"));
+  });
+
+test("resuming has a separate frame mark after the paused target",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const { whole, frames } = await openFilm(t);
+    const { action: intent } = frames.pending;
+    await whole.pauseByViewer();
+    await whole.pass(250);
+    assert.equal(whole.video.paused, true);
+    const pausedAt = performance.now();
+    document.dispatchEvent(new CustomEvent(sampleEvent, { detail: { scope: { id: intent.id, revision: intent.revision },
+      at: pausedAt, mediaTime: whole.video.currentTime, presentedFrames: 1, audioDecodedBytes: 10, paused: true, seeking: false } }));
+    assert.deepEqual(frames.completed, []);
+    await whole.resumeByViewer();
+    await whole.pass(250);
+    frames.show(100.75);
+    await whole.pass(250);
+    frames.show(101);
+    assert.equal(frames.completed.length, 1);
+    const { frameAt, confirmedAt } = frames.completed[0];
+    assert.ok(pausedAt < frameAt && frameAt <= confirmedAt);
+
+    const rows = observationRows(tape, "frame-observation").filter(row => row.action === intent.id);
+    assert.ok(rows.some(row => row.phase === "permission" && row.reason === "viewer-paused" && row.at <= pausedAt));
+    assert.deepEqual(rows.filter(row => row.phase === "confirmed").map(row => [row.frameAt, row.confirmedAt]),
+      [[frameAt, confirmedAt]]);
+  });
+
+test("the browser observes repeated pending replies before a retained ready answer releases the opening",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const proxy = new ProxyProcess();
+    const ready = proxy.progress.playbackReadiness;
+    proxy.progress = { ...proxy.progress, playbackReadiness: { ...ready, ready: false, delaySeconds: null,
+      reason: "forecast-running" } };
+    const whole = await ViewingPage.load(t, proxy);
+    await whole.open({ currentTime: 100 });
+    await whole.until(() => proxy.progressReads.length >= 2, "the browser has asked twice while the computation is pending");
+    await whole.pass(0);
+    assert.notEqual(whole.state, "ADVANCING");
+    proxy.progress = { ...proxy.progress, playbackReadiness: { ...ready, stored: true } };
+    await whole.until(() => whole.state === "ADVANCING", "the retained ready answer is accepted");
+
+    const rows = observationRows(tape, "readiness-observation");
+    const pending = rows.filter(row => row.phase === "received" && row.reason === "forecast-running");
+    const retained = rows.findLast(row => row.phase === "received" && row.ready === true);
+    assert.equal(retained?.stored, true, "the release answer reuses a stored result");
+    assert.ok(pending.length >= 2);
+    assert.ok(pending.every(row => row.delaySeconds == null && row.action === retained?.action));
+    assert.equal(new Set(pending.map(row => row.request)).size, pending.length);
+    assert.ok(retained && pending.every(row => row.at <= retained.at));
+    assert.ok(rows.some(row => row.phase === "evaluated" && row.request === retained.request && row.at >= retained.at));
+  });
+
+test("the overlay sequence survives a file replacement even when the visible label is unchanged",
+  bounded, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    waitTrace.actual.frame(action, null);
+    setFacts({ state: "OPENING" });
+    const first = exactEndpoint(action, 100, 2300, 1);
+    p.send(endpointEvent, first);
+    const label = p.node("#player__buffering-peers").textContent;
+    assert.match(label, /2\.20 seconds until playback/);
+    const prior = observationRows(p, "display-observation").find(row => row.phase === "rendered");
+    assert.ok(prior?.overlaySequence);
+    p.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 1, startedAt: 100, originalOpen: true });
+    p.send(endpointEvent, first);
+    assert.match(p.node("#player__buffering-peers").textContent, /2\.20 seconds until playback/);
+    p.clock.now = 2300;
+    p.send(WAITING_EVENTS.STEP, { value: "metadata" });
+    const rows = observationRows(p, "display-observation");
+    const renders = rows.filter(row => row.phase === "rendered" && row.forecastRevision === 1);
+    const clears = rows.filter(row => row.phase === "cleared" && row.forecastRevision === 1);
+    assert.deepEqual(renders.map(row => row.overlaySequence), [prior.overlaySequence, prior.overlaySequence + 1],
+      "the next overlay is a separate visible estimate even when its label is equal");
+    assert.deepEqual(clears.map(row => row.overlaySequence), renders.map(row => row.overlaySequence),
+      "each terminal clear names the overlay that displayed that estimate");
+  });
+
+test("a delayed seek command keeps its original viewer and seek after two target replacements",
+  bounded, async t => {
+    const tape = traceWholePage(t);
+    const { whole, proxy, frames } = await openFilm(t);
+    await whole.seek(900);
+    const previousSeek = proxy.viewing.seek.id;
+    proxy.viewing.answer();
+    await whole.pass(250);
+    await whole.seek(1200);
+    const original = frames.pending.action;
+    const originalSeek = proxy.viewing.seek.id;
+    assert.notEqual(originalSeek, previousSeek);
+    const started = observationRows(tape, "frame-observation").find(row => row.phase === "seek-command" &&
+      row.action === original.id && row.revision === original.revision);
+    assert.ok(started?.consumer && started.seekId, "the asynchronous command starts with known viewer and seek");
+    await whole.seek(1500);
+    await whole.seek(1800);
+    const replacement = frames.pending.action;
+    assert.ok(replacement.id !== original.id || replacement.revision !== original.revision);
+    proxy.viewing.answer({ id: originalSeek });
+    await whole.pass(250);
+    proxy.viewing.answer();
+    await whole.pass(250);
+    const marks = observationRows(tape, "frame-observation").filter(row => row.phase === "seek-command" &&
+      row.action === original.id && row.revision === original.revision);
+    assert.ok(marks.length >= 2, "the original command has a terminal observation after replacement");
+    assert.deepEqual(marks.map(row => [row.consumer, row.seekId]), marks.map(() => [started.consumer, started.seekId]),
+      "the terminal command cannot lose or borrow the viewer and seek that were known at its start");
+  });
+
+test("the overlay sequence survives replacement of an earlier visible estimate by a different label",
+  bounded, async t => {
+    advancingClock(t);
+    const p = await page(t, true);
+    waitTrace.actual.frame(action, null);
+    setFacts({ state: "OPENING" });
+    p.send(endpointEvent, exactEndpoint(action, 100, 2300, 1));
+    const prior = observationRows(p, "display-observation").find(row => row.phase === "rendered");
+    assert.ok(prior?.overlaySequence);
+    p.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 1, startedAt: 100, originalOpen: true });
+    p.send(endpointEvent, exactEndpoint(action, 100, 3300, 2));
+    const rows = observationRows(p, "display-observation");
+    const next = rows.find(row => row.phase === "rendered" && row.forecastRevision === 2);
+    assert.equal(next?.overlaySequence, prior.overlaySequence + 1);
+    const cleared = rows.filter(row => row.phase === "cleared" && row.forecastRevision === 1);
+    assert.deepEqual(cleared.map(row => row.overlaySequence), [prior.overlaySequence],
+      "the earlier estimate's terminal observation must not acquire the new overlay's sequence");
+  });

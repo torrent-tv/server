@@ -30,7 +30,11 @@ const TRACE_EVENTS = { start: "C1.observation", seek: "S2.observation" };
  * @param {{ gate: "start" | "seek", log: (line: string) => void,
  *   trace: { event: (name: string, fields: object) => void } }} options
  */
-export function observeReadiness({ gate, log, trace }) {
+export function observeReadiness({ gate, log, trace, action = null }) {
+  const scope = trace.enabled ? trace.actual.observationScope(action) : null;
+  const mark = (phase, fields, at) => {
+    if (scope) trace.actual.observeCaptured("readiness-observation", phase, { gate, ...fields }, scope, at);
+  };
   /** The ask in hand: the request in flight, the scheduled one, or the one already answered (`answered`). */
   let ask = null;
   let waitsForTurn = false;
@@ -164,12 +168,16 @@ export function observeReadiness({ gate, log, trace }) {
     /** The next ask. @param {{ at: number, by: "cadence" | "stated-delay" | "read-retry" }} next */
     scheduled({ at, by }) {
       ask = { at, by, answered: false };
+      mark("scheduled", { dueAt: at, reason: by });
     },
 
     /** An event brought the ask forward. @param {{ at: number, by: "media-arrived" | "buffer-grown" | "subtitle-choice-written" }} event */
     woken({ at, by }) {
       ask = { at, by: "event", answered: false };
-      if (!over) trace.event(TRACE_EVENTS[gate], { wokenBy: by });
+      if (!over) {
+        trace.event(TRACE_EVENTS[gate], { wokenBy: by });
+        mark("woken", { reason: by }, at);
+      }
     },
 
     /**
@@ -207,7 +215,7 @@ export function observeReadiness({ gate, log, trace }) {
     },
 
     /** The gate released on its last answer: the forecast made before that request, beside what happened. @param {number} at */
-    released(at) {
+    released(at, request) {
       if (over) return;
       over = true;
       const forecast = forecastBeforeRequest?.result ?? null;
@@ -215,6 +223,7 @@ export function observeReadiness({ gate, log, trace }) {
       const stood = (forecast && bounds(forecast)) ?? `unknown=${forecast?.unknown ?? "not-made"}`;
       log(`readiness observed ${gate}: path=${forecast?.path ?? "none"} forecast ${stood} actual ${milliseconds(actualMs)} ` +
         `(proxy ${rounded(lastAnswer.proxyMs)}, transit ${rounded(lastAnswer.transitMs)}, page ${rounded(lastAnswer.pageMs)})`);
+      mark("released", { outcome: "released", request }, at);
       trace.event(TRACE_EVENTS[gate], { outcome: "released", ...forecast, actualMs, ...lastAnswer });
     },
 
@@ -222,6 +231,7 @@ export function observeReadiness({ gate, log, trace }) {
     ended(outcome) {
       if (over) return;
       over = true;
+      mark("ended", { outcome });
       trace.event(TRACE_EVENTS[gate], { outcome });
     }
   };
