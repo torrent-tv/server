@@ -1394,6 +1394,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       // dropped, and said when the seek of the request is still the present one.
       const problem = await readHttpProblem(response);
       const isSuperseded = Boolean(frameRequest) && !frameEvidence.current(frameRequest);
+      waitTrace.actual.readinessAnswer(response, null, null, isSuperseded ? "superseded" : "refused", performance.now());
       if (frameRequest && !isSuperseded) frameEvidence.receive(frameRequest, null, null);
       if (problemName(problem) === "no-capacity") {
         if (isLeftBehind?.()) return null;
@@ -1403,13 +1404,20 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       return null;
     }
     if (!response.ok) {
+      waitTrace.actual.readinessAnswer(response, null, null, "failed", performance.now());
       observation?.edge("end", { outcome: "failed", reason: "terminal-response" });
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, `the proxy answered ${response.status}`);
       if (response.status === 404) onEnded?.("no-session");
       return null;
     }
-    const payload = await response.json();
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      waitTrace.actual.readinessAnswer(response, null, null, isAbortError(error) ? "cancelled" : "malformed", performance.now());
+      throw error;
+    }
     const responseReceivedAt = performance.now();
     const responseReceivedAtBrowser = performance.timeOrigin + responseReceivedAt;
     const seekId = presentSeekId();
@@ -1417,6 +1425,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
       { current: seekId === askedUnder && (seekId === null || payload?.seekId === seekId) &&
         (!frameRequest || frameEvidence.current(frameRequest)) });
     if (!payload || typeof payload !== "object") {
+      waitTrace.actual.readinessAnswer(response, null, null, "malformed", responseReceivedAt);
       observation?.edge("end", { outcome: "failed", reason: "malformed" });
       if (frameRequest) frameEvidence.receive(frameRequest, null, null);
       noteProgressUnreadable(progressUrl, "the answer was not an object");
@@ -1425,6 +1434,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
     onEnded?.("done");
     // An answer names the seek it was made for. One to an earlier seek says nothing of the place the viewer is at now.
     if (seekId !== null && payload.seekId !== seekId) {
+      waitTrace.actual.readinessAnswer(response, payload, null, "stale", responseReceivedAt);
       observation?.edge("discard", { outcome: "superseded", reason: "stale" });
       return null;
     }
@@ -1439,6 +1449,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
     if (ageRange) payload.snapshotAgeRangeMs = ageRange;
     else delete payload.snapshotAgeRangeMs;
     if (frameRequest && !frameEvidence.current(frameRequest)) {
+      waitTrace.actual.readinessAnswer(response, payload, null, "superseded", responseReceivedAt);
       observation?.edge("discard", { outcome: "superseded", reason: "stale" });
       return null;
     }
@@ -1461,6 +1472,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
         requestClockEpoch: timing?.clockEpoch, captureClockEpoch: timing?.clockEpoch,
         captureStartedAt: timing?.delayStatedAtProxyMs, captureCompletedAt: timing?.delayStatedAtProxyMs })
     };
+    waitTrace.actual.readinessAnswer(response, payload, payload.readinessTiming, "accepted", responseReceivedAt);
     const captures = payload.playbackReadiness?.inputCaptures;
     if (captures) {
       const proxyAge = capture => capture?.validity === "valid" ? proxyInputAgeRange({

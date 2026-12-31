@@ -1,3 +1,5 @@
+import { OPENING_MAX_INTERVALS_PER_RECORD } from "@torrent-tv/contract/envelope.js";
+
 const finite = Number.isFinite;
 const keys = ["video", "audio", "metadata", "report", "gate", "holds"];
 
@@ -108,8 +110,14 @@ export function coversFrame(ranges, mediaTime) {
     finite(start) && finite(end) && start <= mediaTime && mediaTime < end);
 }
 
+/** Copy a bounded prefix. Coverage for the frame itself is evaluated on the complete ranges. */
+export function observationRanges(ranges) {
+  return ranges?.slice(0, OPENING_MAX_INTERVALS_PER_RECORD).flatMap(({ start, end }) =>
+    finite(start) && finite(end) && start >= 0 && end > start ? [[start, end]] : []);
+}
+
 /** One revision and one canonical observation; confirmation never moves its mark. */
-export function observeFirstAdvancingFrame({ action, audioDecodedBaseline, onComplete }) {
+export function observeFirstAdvancingFrame({ action, audioDecodedBaseline, onObservation, onComplete }) {
   let baseline = finite(audioDecodedBaseline) && audioDecodedBaseline >= 0 ? audioDecodedBaseline : null;
   let lastCount = baseline;
   let previous = null;
@@ -132,10 +140,23 @@ export function observeFirstAdvancingFrame({ action, audioDecodedBaseline, onCom
         lastCount = count;
       }
       const picture = coversFrame(sample.videoRanges, sample.mediaTime);
+      const audioCovered = sample.audioRequirement === "required" && coversFrame(sample.audioRanges, sample.mediaTime);
       const audio = sample.audioRequirement === "absent" ||
-        (sample.audioRequirement === "required" && coversFrame(sample.audioRanges, sample.mediaTime) &&
+        (audioCovered &&
           baseline !== null && finite(count) && count > baseline);
-      if (sample.paused || sample.seeking || sample.held || !picture || !audio) {
+      const reason = sample.paused ? "paused" : sample.seeking ? "seeking" : sample.held ? "held" :
+        !picture ? "video-uncovered" : !audio ? "audio-unproved" : null;
+      const evidence = onObservation ? {
+        mediaTime: sample.mediaTime, presentedFrames: sample.presentedFrames, audioDecodedBytes: count,
+        audioBaseline: baseline, audioDelta: baseline !== null && finite(count) ? count - baseline : null,
+        audioRequirement: sample.audioRequirement, paused: sample.paused, seeking: sample.seeking,
+        rangeCount: sample.videoRanges?.length, audioRangeCount: sample.audioRanges?.length,
+        videoCovered: picture, audioCovered: sample.audioRequirement === "required" ? audioCovered : undefined,
+        selectedAudioTrack: sample.selectedAudioTrack, holds: sample.holds,
+        ranges: observationRanges(sample.videoRanges), audioRanges: observationRanges(sample.audioRanges), reason
+      } : null;
+      onObservation?.("callback", evidence, sample.at);
+      if (reason) {
         interrupt();
         if (sample.paused && !sample.seeking && !sample.held && picture &&
             action.kind === "seek") pausedTarget = sample;
@@ -145,6 +166,7 @@ export function observeFirstAdvancingFrame({ action, audioDecodedBaseline, onCom
         sample.presentedFrames > prior.presentedFrames && sample.mediaTime > prior.mediaTime;
       const canonical = advances(previous) ? previous : advances(pausedTarget) ? sample : null;
       if (canonical) {
+        if (canonical === sample) onObservation?.("candidate", { ...evidence, frameAt: sample.at }, sample.at);
         const result = { action, frameAt: canonical.at, confirmedAt: sample.at,
           elapsedMs: canonical.at - action.startedAt, mediaTime: canonical.mediaTime,
           presentedFrames: canonical.presentedFrames, audioRequired: canonical.audioRequirement === "required",
@@ -154,7 +176,10 @@ export function observeFirstAdvancingFrame({ action, audioDecodedBaseline, onCom
         return result;
       }
       // A repeated callback is not advancing evidence, nor a new first candidate.
-      if (!previous || sample.presentedFrames !== previous.presentedFrames) previous = sample;
+      if (!previous || sample.presentedFrames !== previous.presentedFrames) {
+        previous = sample;
+        onObservation?.("candidate", { ...evidence, frameAt: sample.at }, sample.at);
+      }
       pausedTarget = null;
       return null;
     }

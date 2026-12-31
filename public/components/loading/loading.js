@@ -1,5 +1,5 @@
 import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
-import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame } from "../../domain/first-advancing-frame.js";
+import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame, observationRanges } from "../../domain/first-advancing-frame.js";
 import { MEDIA_UNSUPPORTED, waitForMediaReady } from "../../domain/media-ready.js";
 import { deliveryId, sameDeliveryScope } from "../../domain/delivery-trace.js";
 import { waitTrace } from "../../domain/wait-trace.js";
@@ -533,6 +533,7 @@ export class Loading extends StateDerivedView {
    * Who holds the picture now: the audio pick being prepared and the latest
    * seek (`domain/picture-holds.js`).
    */
+  #holdTraceScopes = new Map();
   #holds = new PictureHolds({
     held: () => {
       this.#frameObserver?.interrupt();
@@ -544,6 +545,15 @@ export class Loading extends StateDerivedView {
       this.#refreshFrameEndpoint();
       signalApp(APP_EVENT.SWITCH_FINISHED);
     }
+  }, (state, owner, holds) => {
+    if (!waitTrace.enabled) return;
+    if (state === "taken" && !this.#holdTraceScopes.has(owner)) {
+      this.#holdTraceScopes.set(owner, waitTrace.actual.observationScope(this.#frameAction));
+    }
+    const scope = this.#holdTraceScopes.get(owner);
+    if (state !== "taken") this.#holdTraceScopes.delete(owner);
+    waitTrace.actual.observeCaptured("frame-observation", "hold", { state, owner: owner.replace(":", "-"),
+      holds: [...holds].map(item => item.replace(":", "-")) }, scope);
   });
   /** Whether the current stream's video is re-encoded rather than copied. */
   #videoIsReencoded = false;
@@ -856,6 +866,11 @@ export class Loading extends StateDerivedView {
   async #moveToPosition(position, input) {
     if (!Number.isFinite(position) || position < 0) return;
     const endSeekCommand = waitTrace.open("S1.seek-command", { process: "S1", targetSeconds: position });
+    const commandScope = waitTrace.enabled && this.#frameAction ? waitTrace.actual.observationScope(this.#frameAction) : null;
+    const observeCommand = (phase, fields) => {
+      if (commandScope) waitTrace.actual.observeCaptured("frame-observation", phase, fields, commandScope);
+    };
+    observeCommand("seek-command", { targetSeconds: position, state: "started" });
     let outcome = "completed";
     try {
       if (this.#seekReportTimer !== null) {
@@ -893,6 +908,10 @@ export class Loading extends StateDerivedView {
       const hold = waitTrace.run("S1.4.acquire-seek-hold",
         () => this.#playbackLive && !this.#playsFromWebSeed() ? this.#holds.beginSeek() : null,
         { process: "S1.4", targetSeconds: position });
+      if (waitTrace.enabled && hold === null) {
+        this.#observeFrame("hold", { owner: "seek", state: "skipped",
+          reason: this.#playbackLive ? "web-seed" : "playback-inactive" }, frameAction);
+      }
       if (hold !== null) {
         this.#playAwaitsForecast = null;
         this.#frameGate = null;
@@ -903,8 +922,11 @@ export class Loading extends StateDerivedView {
       try {
         let reportedAt = Number.POSITIVE_INFINITY;
         await this.#seekPosition.move(position, {
-          stopLoad: () => waitTrace.run("S1.5.stop-hls-loading", () => this.#hlsPlayer.stopLoad(),
-            { process: "S1.5", targetSeconds: position }),
+          stopLoad: () => {
+            waitTrace.run("S1.5.stop-hls-loading", () => this.#hlsPlayer.stopLoad(),
+              { process: "S1.5", targetSeconds: position });
+            observeCommand("loader-stop", { targetSeconds: position });
+          },
           reportSeek: (target) => {
             const { id, ended } = waitTrace.run("B4.position-restatement", () => this.#writeSeek(target), { process: "B4" });
             const submission = this.#beginFrameReport(frameAction, epoch, target, id);
@@ -935,6 +957,7 @@ export class Loading extends StateDerivedView {
             waitTrace.run("S1.6.restart-hls-at-target", () => this.#hlsPlayer.seekTo(target, this.#videoElement),
               { process: "S1.6", targetSeconds: target });
             this.#reportedPlace.loadingStarted();
+            observeCommand("loader-restart", { targetSeconds: target });
           }
         });
         if (hold !== null) {
@@ -958,6 +981,7 @@ export class Loading extends StateDerivedView {
         this.#failWith(epoch, error, { canRetry });
       }
     } finally {
+      observeCommand("seek-command", { targetSeconds: position, state: "ended", outcome });
       endSeekCommand?.({ outcome });
     }
   }
@@ -1055,10 +1079,15 @@ export class Loading extends StateDerivedView {
       playbackEpoch: this.#playbackEpoch, transport: this.#transport, connection: this.#proxy };
   }
 
+  #observeFrame(phase, fields, action = this.#frameAction, at) {
+    if (waitTrace.enabled && action) waitTrace.actual.observe("frame-observation", phase, fields, action, at);
+  }
+
   #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null, newGesture = false, actualKind = kind) {
     const previous = this.#frameAction;
     const revise = !newGesture && previous && !this.#frameComplete && previous.kind === kind && this.#frameFile === fileIndex;
     if (!forceRevision && revise && kind === "seek" && previous.targetSeconds === targetSeconds) return;
+    if (revise) this.#observeFrame("disposition", { outcome: "superseded" }, previous);
     this.#cancelFrameAction(revise ? null : "superseded");
     const action = { id: revise ? previous.id : `frame-${++this.#frameSequence}`,
       revision: revise ? previous.revision + 1 : 0, kind,
@@ -1084,14 +1113,30 @@ export class Loading extends StateDerivedView {
     this.#frameDiagnostic = null;
     this.#frameForecastRevision = 0;
     this.#frameLoggedStatus = null;
+    if (waitTrace.enabled) {
+      const { videoRanges, audioRanges } = this.#frameRanges();
+      const audioRequirement = this.#frameAudioRequirement();
+      const position = targetSeconds ?? this.#videoElement?.currentTime;
+      const videoCovered = Number.isFinite(position) && coversFrame(videoRanges, position);
+      const audioCovered = audioRequirement === "required" && Number.isFinite(position) && coversFrame(audioRanges, position);
+      const prepared = videoCovered && (audioRequirement === "absent" || audioCovered);
+      this.#observeFrame("intent", { startedAt: action.startedAt, targetSeconds, prepared, audioRequirement,
+        mediaTime: position, selectedAudioTrack: this.#selectedAudioTrackIndex, ranges: observationRanges(videoRanges),
+        audioRanges: observationRanges(audioRanges), rangeCount: videoRanges?.length, audioRangeCount: audioRanges?.length,
+        videoCovered, audioCovered: audioRequirement === "required" ? audioCovered : undefined });
+    }
     this.#frameObserver = observeFirstAdvancingFrame({ action,
       audioDecodedBaseline: this.#videoElement?.webkitAudioDecodedByteCount ?? null,
+      onObservation: waitTrace.enabled ? (phase, fields, at) => this.#observeFrame(phase, fields, action, at) : undefined,
       onComplete: result => this.#completeFrame(result) });
     this.#refreshFrameEndpoint();
   }
 
   #cancelFrameAction(outcome = "cancelled") {
-    if (outcome && this.#frameAction && !this.#frameComplete) waitTrace.actual.finish(outcome);
+    if (outcome && this.#frameAction && !this.#frameComplete) {
+      this.#observeFrame("disposition", { outcome });
+      waitTrace.actual.finish(outcome);
+    }
     this.#frameObserver?.cancel();
     this.#frameObserver = null;
     this.#frameTailCandidate = null;
@@ -1105,6 +1150,7 @@ export class Loading extends StateDerivedView {
     this.#frameTailSamples = [];
     this.#frameTailCandidate = null;
     if (!this.#frameAction || this.#frameComplete || this.#frameAttemptSuspended) return;
+    this.#observeFrame("media-event", { state: "suspended", reason: "media-attempt-retired" });
     this.#frameObserver?.cancel();
     this.#frameObserver = null;
     this.#frameAttemptSuspended = true;
@@ -1125,6 +1171,8 @@ export class Loading extends StateDerivedView {
         action.kind !== "seek" || !Number.isFinite(position)) return null;
     const submission = { action, position, seekId };
     this.#frameReportSubmission = submission;
+    this.#observeFrame("report-dispatched", { targetSeconds: position, seekId,
+      reportRequired: this.#frameReportRequired }, action);
     return submission;
   }
 
@@ -1139,6 +1187,7 @@ export class Loading extends StateDerivedView {
         submission.action.id !== current.id || current.kind !== "seek" ||
         submission.seekId !== this.#viewing.present?.id ||
         submission.action.targetSeconds !== current.targetSeconds) return;
+    this.#observeFrame("report-acknowledged", { seekId: submission.seekId, targetSeconds: submission.position }, current);
     this.#frameReportState = "settled";
     this.#frameReportDueAt = null;
     this.#frameReportSubmission = null;
@@ -1272,9 +1321,17 @@ export class Loading extends StateDerivedView {
     const sample = event.detail;
     if (!sameFrameScope(this.#frameAction, sample?.scope) || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch || sample.at < this.#frameRevisionStartedAt) return;
     this.#refreshFrameEndpoint();
-    if (this.#frameReportRequired && this.#frameReportState !== "settled") return;
+    if (this.#frameReportRequired && this.#frameReportState !== "settled") {
+      this.#observeFrame("callback", { reason: "report-pending", mediaTime: sample.mediaTime,
+        presentedFrames: sample.presentedFrames }, this.#frameAction, sample.at);
+      return;
+    }
     const evidence = { ...sample, ...this.#frameRanges(),
       held: this.#holds.held, audioRequirement: this.#frameAudioRequirement() };
+    if (waitTrace.enabled) {
+      evidence.selectedAudioTrack = this.#selectedAudioTrackIndex;
+      evidence.holds = this.#holds.owners.map(owner => owner.replace(":", "-"));
+    }
     const result = this.#frameObserver?.frame(evidence);
     if (result) {
       const canonical = result.frameAt === evidence.at ? evidence : this.#frameEvidence;
@@ -1288,6 +1345,7 @@ export class Loading extends StateDerivedView {
   #onFramePermission = event => {
     const { scope, state, at, reason } = event.detail ?? {};
     if (!sameFrameScope(this.#frameAction, scope) || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return;
+    this.#observeFrame("permission", { state, reason }, this.#frameAction, at);
     this.#framePermission = state === "granted" ? { state: "done", scope, at } :
       { state: state === "external" ? "external" : "unknown", scope, reason: reason ?? "play-permission-unavailable" };
     this.#refreshFrameEndpoint();
@@ -1305,6 +1363,7 @@ export class Loading extends StateDerivedView {
       }
     }
     this.#frameTailCandidate = null;
+    this.#observeFrame("confirmed", { frameAt, confirmedAt, mediaTime, presentedFrames: result.presentedFrames }, action, confirmedAt);
     this.#frameComplete = true;
     waitTrace.actual.finish("success", frameAt);
     const playingAt = this.#framePlayingAt;
@@ -1361,6 +1420,10 @@ export class Loading extends StateDerivedView {
       videoElement.addEventListener(name, () => {
         log(name);
         const pauseCause = name === "pause" ? consumePauseCause(videoElement) : null;
+        const nativeSeekAt = name === "seeking" && waitTrace.enabled ? performance.now() : null;
+        if (!this.#frameComplete && name !== "playing" && name !== "seeking") {
+          this.#observeFrame("media-event", { state: name, mediaTime: videoElement.currentTime });
+        }
         if (name === "error") {
           this.#suspendFrameAttempt();
           this.#onMediaElementFailed(videoElement);
@@ -1370,14 +1433,23 @@ export class Loading extends StateDerivedView {
         if (name === "playing") {
           noteElementRecovered(videoElement);
         }
-        this.#reportSeekIntent(name, videoElement);
+        this.#reportSeekIntent(name, videoElement, nativeSeekAt);
+        if (nativeSeekAt !== null && !this.#frameComplete) {
+          this.#observeFrame("media-event", { state: name, mediaTime: videoElement.currentTime }, this.#frameAction, nativeSeekAt);
+        }
         if (["seeking", "waiting", "pause", "stalled", "error", "ended"].includes(name)) this.#frameTailCandidate = null;
         if (name === "pause") {
           this.#frameObserver?.interrupt();
           if (pauseCause === PAUSE_CAUSE.VIEWER) this.#framePermission = { state: "external",
             scope: this.#frameAction, reason: "viewer-paused" };
         }
-        if (name === "playing") this.#framePlayingAt = performance.now();
+        if (name === "playing") {
+          this.#framePlayingAt = performance.now();
+          if (!this.#frameComplete) this.#observeFrame("playing", { mediaTime: videoElement.currentTime }, this.#frameAction, this.#framePlayingAt);
+        }
+        if (!this.#frameComplete && name === "pause" && pauseCause === PAUSE_CAUSE.VIEWER) {
+          this.#observeFrame("permission", { state: "external", reason: "viewer-paused" });
+        }
         if (name === "ended") this.#cancelFrameAction("no-frame");
         else this.#refreshFrameEndpoint(name === "playing");
         // Whether the picture is moving is a fact the proxy orders its work by:
@@ -1422,6 +1494,7 @@ export class Loading extends StateDerivedView {
       // the state is SWITCHING when the player reads acceptsPlaybackInput and
       // the player prevents the play of the element until a ready forecast.
       if (signal === APP_EVENT.PAUSED_BY_VIEWER) {
+        if (!this.#frameComplete) this.#observeFrame("permission", { state: "external", reason: "viewer-paused" });
         this.#frameTailCandidate = null;
         this.#frameObserver?.interrupt();
         this.#refreshFrameEndpoint();
@@ -1564,7 +1637,7 @@ export class Loading extends StateDerivedView {
    * @param {HTMLVideoElement} videoElement
    * @returns {void}
    */
-  #reportSeekIntent(name, videoElement) {
+  #reportSeekIntent(name, videoElement, nativeSeekAt = null) {
     if (name === "seeked" || name === "playing") this.#seekEventPosition = null;
     if (name !== "seeking") {
       return;
@@ -1598,7 +1671,7 @@ export class Loading extends StateDerivedView {
       this.#logEvt(`${ownMove} (${videoElement.currentTime.toFixed(1)}s) — not reported as a seek`);
       return;
     }
-    this.#beginSeekWaitTrace(performance.now(), videoElement.currentTime, "native-seeking-event");
+    this.#beginSeekWaitTrace(nativeSeekAt ?? performance.now(), videoElement.currentTime, "native-seeking-event");
     if (this.#seekReportTimer !== null) {
       clearTimeout(this.#seekReportTimer.id);
     } else if (waitTrace.enabled) {
@@ -1617,7 +1690,16 @@ export class Loading extends StateDerivedView {
       this.#logEvt(`native seek frame waits for ${waitsFor}: remaining ${remainingMs === null ? "unknown" : `${Math.round(remainingMs)}ms`}` +
         `${reportRemainingMs === null ? "" : `, report in ${Math.round(reportRemainingMs)}ms`}`);
     }
+    const reportAction = this.#frameAction;
+    const reportScope = waitTrace.enabled && reportAction ? waitTrace.actual.observationScope(reportAction) : null;
+    const dueAt = now + SEEK_REPORT_DEBOUNCE_MS;
+    this.#observeFrame("report-scheduled", { dueAt, reportRequired: !targetHeld || this.#holds.held }, reportAction, now);
+    if (targetHeld && !this.#holds.held) {
+      this.#observeFrame("report-skipped", { reason: "target-buffered", reportRequired: false }, reportAction, now);
+      this.#observeFrame("hold", { owner: "seek", state: "skipped", reason: "target-buffered" }, reportAction, now);
+    }
     const id = window.setTimeout(() => {
+      if (reportScope) waitTrace.actual.observeCaptured("frame-observation", "report-woken", { dueAt }, reportScope);
       this.#seekReportTimer = null;
       this.#frameReportDueAt = null;
       const position = videoElement.currentTime;
@@ -2096,7 +2178,7 @@ export class Loading extends StateDerivedView {
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt, frameAction = this.#frameAction) {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
-    const observation = observeReadiness({ gate: "seek", log: line => this.#logEvt(line), trace: waitTrace });
+    const observation = observeReadiness({ gate: "seek", log: line => this.#logEvt(line), trace: waitTrace, action: frameAction });
     // Said again after every step that changes when the next answer is read.
     const forecastObservation = () => {
       observation.subtitleReport(this.#subtitlePlayback.startSelection());
@@ -2180,7 +2262,12 @@ export class Loading extends StateDerivedView {
           readinessVerdict({ readiness, requestedAt, reportedAt,
             subtitleHold: subtitleStartHold(this.#subtitlePlayback.startSelection(), readiness) }),
         { process: "S2.2" });
+        const readinessRequest = waitTrace.enabled
+          ? waitTrace.actual.readinessEvaluation(progress, "seek", verdict, reason, performance.now())
+          : undefined;
         if (verdict === "stale") continue;
+        const heldByPage = readiness?.ready === true && reason === "subtitles-pending";
+        if (waitTrace.enabled && heldByPage) this.#subtitlePlayback.observeVeto(frameAction, reason, readinessRequest);
         if (!judgedAgain) observation.answered({ at: answeredAt, progress, evaluatedAt: performance.now() });
         // A frame shown while the read was in flight ends the hold now, not
         // after the S2.6 wait; a forecast that releases or fails decides first.
@@ -2201,7 +2288,6 @@ export class Loading extends StateDerivedView {
         }
         // Held by the page's own wait for the subtitle choice, the proxy's `ready: true` is not what the viewer waits
         // for: the overlay is given the wait, as the start gives it.
-        const heldByPage = readiness?.ready === true && reason === "subtitles-pending";
         if (heldByPage) {
           progress = { ...progress, playbackReadiness: { ...readiness, ready: false, delaySeconds: null, reason } };
         }
@@ -2217,7 +2303,7 @@ export class Loading extends StateDerivedView {
           this.#logEvt(`seek hold released: forecast ready ahead=${ahead.toFixed(1)}s ` +
             `reserve=${Number(readiness.reserveSeconds).toFixed(1)}s`);
           const releasedAt = performance.now();
-        observation.released(releasedAt);
+        observation.released(releasedAt, readinessRequest);
         this.#setFrameGate(frameAction, null, releasedAt, true);
           break;
         }
@@ -3347,6 +3433,8 @@ export class Loading extends StateDerivedView {
         return;
       }
 
+      this.#observeFrame("permission", { state: "ready-signal",
+        reason: this.#viewerWantsPlayback() ? "viewer-wants-playback" : "viewer-paused" });
       waitTrace.event("C4.playback-ready", { process: "C4", phase: "end",
         viewerWantsPlayback: this.#viewerWantsPlayback() });
       document.dispatchEvent(new CustomEvent(LOADING_EVENTS.PLAYBACK_READY, {
@@ -8163,7 +8251,7 @@ export class Loading extends StateDerivedView {
       endSubtitleHold = null;
     };
     const frameAction = this.#frameAction;
-    const observation = observeReadiness({ gate: "start", log: line => this.#logEvt(line), trace: waitTrace });
+    const observation = observeReadiness({ gate: "start", log: line => this.#logEvt(line), trace: waitTrace, action: frameAction });
     const forecastObservation = () => {
       observation.subtitleReport(this.#subtitlePlayback.startSelection());
       const now = performance.now();
@@ -8280,6 +8368,7 @@ export class Loading extends StateDerivedView {
         const proxyReadiness = cachedProgress?.playbackReadiness;
         const first = readinessVerdict({ readiness: proxyReadiness });
         if (first.verdict === "fail") {
+          if (waitTrace.enabled) waitTrace.actual.readinessEvaluation(cachedProgress, "start", first.verdict, first.reason, performance.now());
           endWait("error");
           throw new Error("Prepared media contains a timestamp gap; playback cannot start.");
         }
@@ -8308,6 +8397,12 @@ export class Loading extends StateDerivedView {
           : proxyReadiness;
         return { ahead, startSubtitle, subtitleHold, readiness, verdict };
       }, { process: "C1.2" });
+      const readinessRequest = waitTrace.enabled
+        ? waitTrace.actual.readinessEvaluation(cachedProgress, "start", verdict.verdict, verdict.reason, performance.now())
+        : undefined;
+      if (waitTrace.enabled && verdict.reason === "subtitles-pending" && cachedProgress?.playbackReadiness?.ready === true) {
+        this.#subtitlePlayback.observeVeto(frameAction, verdict.reason, readinessRequest);
+      }
       if (receivedAt !== null) {
         subtitlesPending = verdict.reason === "subtitles-pending";
         observation.answered({ at: receivedAt, progress: cachedProgress, evaluatedAt: performance.now() });
@@ -8328,7 +8423,7 @@ export class Loading extends StateDerivedView {
             `start=${startSubtitle.state}`
         );
         const releasedAt = performance.now();
-        observation.released(releasedAt);
+        observation.released(releasedAt, readinessRequest);
         this.#setFrameGate(frameAction, null, releasedAt, true);
         this.#logColdStart();
         return;

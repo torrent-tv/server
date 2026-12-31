@@ -215,6 +215,7 @@ export class SubtitlePlayback {
    * @type {{ state: "none" } | { state: "chosen", fileIndex: number, trackIndex: number }}
    */
   #start = { state: "none" };
+  #traceSelection = 0;
   /**
    * The choice last written in this file; null before the first.
    *
@@ -404,6 +405,8 @@ export class SubtitlePlayback {
     if (last !== null && last.off === choice.off && last.fileIndex === choice.fileIndex && last.trackIndex === choice.trackIndex) return;
     this.#written = choice;
     this.#start = trackIndex === null ? { state: "none" } : { state: "chosen", fileIndex, trackIndex };
+    if (waitTrace.enabled) waitTrace.actual.observe("subtitle-observation", "selection",
+      { fileIndex, track: trackIndex, selection: String(++this.#traceSelection), outcome: this.#start.state });
     const observed = this.#viewing ? waitTrace.opening?.op("A14", {
       role: trackIndex !== null ? "required" : "optional", statement: "sidecar" }) : undefined;
     const accepted = this.#viewing?.set("subtitles", choice);
@@ -420,6 +423,12 @@ export class SubtitlePlayback {
    */
   startSelection() {
     return { ...this.#start };
+  }
+
+  observeVeto(action, reason, request) {
+    if (!waitTrace.enabled) return;
+    waitTrace.actual.observe("subtitle-observation", "veto", { fileIndex: this.#start.fileIndex,
+      track: this.#start.trackIndex, selection: String(this.#traceSelection), reason, request }, action);
   }
 
   /** @returns {Array<{ key: string, language: string, provider: string, source: string, team: string | null, forced: boolean, hearingImpaired: boolean, showing: boolean }>} */
@@ -1031,6 +1040,10 @@ export class SubtitlePlayback {
     const held = this.#trackCues.get(trackIndex) ?? new TrackCues(textTrack);
     this.#trackCues.set(trackIndex, held);
     const { added, removed, changed } = held.show(read.lines);
+    if (waitTrace.enabled && this.#start.trackIndex === trackIndex && (added || removed || changed)) {
+      waitTrace.actual.observe("subtitle-observation", "installed", { fileIndex: this.#start.fileIndex,
+        track: trackIndex, selection: String(this.#traceSelection), cueCount: added });
+    }
     this.#refineSubtitleLabel(trackIndex, read.detectedLanguage);
     this.#markCut(textTrack, read.isCut);
     if (added > 0 || removed > 0 || changed > 0) {

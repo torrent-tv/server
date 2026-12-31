@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.7
+
+### Patch Changes
+
+- Record the browser's opening and seek decisions, first moving frame, subtitle installation and waiting text when playback tracing is enabled.
+
 ## 0.79.6
 
 ### Patch Changes

@@ -513,3 +513,19 @@ A film that a proxy serves SHALL wait for its forecast as before, also when its 
 #### Scenario: The proxy serves the film (AC 7)
 - **WHEN** the viewer moves a film that comes over the proxy, and the forecast is not ready although the element could play
 - **THEN** the film stays held in `SWITCHING`, and plays on when the forecast is ready
+
+### Requirement: Actual readiness and first frame have separate evidence
+
+In the actual trace the browser SHALL relate the original intent to the
+track coverage, report requirement, independent holds, readiness decision,
+subtitle veto, permission and canonical frame. An unneeded report SHALL be
+marked as skipped for presentation even when it is scheduled in the
+background. Response receipt, page verdict and hold release SHALL remain
+separate. Frame evidence SHALL retain the candidate and advancing
+confirmation marks, including local coverage and audio counter evidence.
+
+#### Scenario: A prepared seek precedes its report
+
+- **GIVEN** the native seek target is already covered by its required tracks and has no hold
+- **WHEN** playback advances before the report timer wakes
+- **THEN** the trace records the report exclusion and the independently observed frame and confirmation.

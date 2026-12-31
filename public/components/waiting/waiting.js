@@ -280,6 +280,48 @@ export class WaitingOverlay {
       `fileIndex=${fileIndex ?? "-"}${detail?.originalOpen === true ? " originalOpen=true" : ""}`);
   };
 
+  #traceDisplay = null;
+  #lastTraceRender = null;
+
+  #observeDisplay(current, visible, estimate, label) {
+    if (!waitTrace.enabled) return;
+    const endpoint = current.frameEndpoint;
+    const action = endpoint?.action;
+    const prior = this.#traceDisplay;
+    const at = waitTrace.now();
+    const same = mark => mark != null && action != null && mark.action.id === action.id && mark.action.revision === action.revision;
+    const write = (phase, mark, fields) => waitTrace.actual.observeCaptured("display-observation", phase,
+      { forecastRevision: mark.forecastRevision, deadline: mark.deadline, ...fields,
+        overlaySequence: mark.overlaySequence, paintObserved: false }, mark.scope, at);
+
+    if (endpoint?.state === "observed" && same(this.#lastTraceRender) &&
+        this.#lastTraceRender.at > endpoint.observed?.frameAt) {
+      write("miss", this.#lastTraceRender, { frameAt: endpoint.observed.frameAt, reason: "render-after-frame" });
+      this.#lastTraceRender = null;
+    }
+    const positive = Number.isFinite(estimate) && estimate > 0;
+    const phase = visible ? "rendered" : "unshown";
+    if (prior?.phase === "rendered" && (!visible || !same(prior) || prior.forecastRevision !== endpoint?.forecastRevision ||
+        prior.overlaySequence !== this.#waitSequence)) {
+      write("cleared", prior, { visible: false, reason: at >= prior.deadline ? "expired" :
+        endpoint?.state === "observed" ? "frame-observed" : visible ? "superseded" : "hidden" });
+    }
+    if (!action || endpoint.state === "observed" || endpoint.state === "cancelled") {
+      this.#traceDisplay = null;
+      if (!same(this.#lastTraceRender)) this.#lastTraceRender = null;
+      return;
+    }
+    const reason = positive ? (visible ? null : label ? "overlay-hidden" : "numeric-line-replaced") :
+      endpoint.forecast?.reason ?? (Number.isFinite(prior?.deadline) && at >= prior.deadline ? "expired" : "no-number");
+    const mark = { action, scope: waitTrace.actual.observationScope(action), overlaySequence: this.#waitSequence, phase, at, forecastRevision: endpoint.forecastRevision, deadline: current.deadline,
+      label: positive ? label : null, reason };
+    if (same(prior) && prior.phase === phase && prior.forecastRevision === mark.forecastRevision && prior.overlaySequence === mark.overlaySequence &&
+        prior.label === mark.label && prior.reason === reason) return;
+    this.#traceDisplay = mark;
+    if (visible) this.#lastTraceRender = mark;
+    write(phase, mark, { rawSeconds: positive ? estimate : null, label: mark.label, reason, visible: Boolean(visible) });
+  }
+
   #onFrameEndpoint = (event) => {
     const endpoint = event.detail;
     const unified = this.#model.update({ frameEndpoint: endpoint });
@@ -357,6 +399,10 @@ export class WaitingOverlay {
     }
     const visible = numeric && this.#overlay && !this.#overlay.hidden && this.#player && !this.#player.hidden &&
       this.#text.style.visibility !== "hidden";
+    if (waitTrace.enabled) {
+      const label = numeric && !this.#measurements.readinessUnavailable ? text.split("\n").at(-1) : null;
+      this.#observeDisplay(current, visible && label !== null, estimate, label);
+    }
     if (!visible) {
       this.#lastVisibleEstimate = null;
       return;

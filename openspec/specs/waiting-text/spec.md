@@ -126,3 +126,18 @@ The browser SHALL preserve the asymmetric capture age interval and evaluate all 
 #### Scenario: Only delivery is measured
 - **WHEN** first required fragments, safe readiness or a gate observation have finite times but required presentation or audio evidence is missing
 - **THEN** the endpoint names the missing fact, the estimate stays absent and the readiness and cushion messages remain available
+
+### Requirement: Numeric visibility is observed at the waiting overlay
+
+The opt-in actual trace SHALL retain the overlay's estimate revision,
+deadline, raw seconds, formatted label and observed DOM visibility when an
+estimate is shown. It SHALL retain when the overlay clears the number or
+does not show one. The canonical frame mark SHALL identify a render that
+occurred after the frame. Observed DOM visibility SHALL carry no claim of
+paint.
+
+#### Scenario: A later confirmation exposes a late display
+
+- **GIVEN** the overlay displays a subsecond number after the candidate frame
+- **WHEN** the second callback confirms that earlier frame
+- **THEN** the trace retains the render and records its late disposition.

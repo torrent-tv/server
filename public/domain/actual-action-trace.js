@@ -388,6 +388,7 @@ export class ActualActionTrace {
   #overlay = null;
   #bound = new Map();
   #lastAction = null;
+  #lastActionViewer = null;
   #manualRetry = null;
   #requestSequence = 0;
   #pendingRequests = new Set();
@@ -395,6 +396,7 @@ export class ActualActionTrace {
   #sourceKey = null;
   #sourceAlias = null;
   #responses = new WeakMap();
+  #readinessAnswers = new WeakMap();
   #viewer = () => ({ consumer: VIEWER_ID, seekId: null });
 
   constructor({ enabled, now, emit }) {
@@ -537,6 +539,7 @@ export class ActualActionTrace {
     const action = this.#action;
     this.#action = null;
     this.#lastAction = { ...action, outcome };
+    this.#lastActionViewer = this.#viewer();
     this.#lastActionProductOrigin = this.#actionProductOrigin;
     this.#actionProductOrigin = undefined;
     this.#manualRetry = null;
@@ -548,6 +551,60 @@ export class ActualActionTrace {
     const scope = this.#input ? { page: this.#stream.incarnation, action: this.#input.input, revision: 0 } : this.#action;
     if (!scope) return null;
     return { ...scope, ...this.#viewer() };
+  }
+
+  observationScope(frame = null) {
+    if (!this.#enabled() || this.#closed) return null;
+    const captured = this.capture();
+    if (!frame && !captured) return null;
+    const matches = scope => scope?.action === frame?.id && scope?.revision === frame?.revision;
+    const viewer = matches(captured) ? captured : matches(this.#lastAction) ? this.#lastActionViewer : null;
+    return frame ? { consumer: viewer?.consumer, seekId: viewer?.seekId,
+      page: this.#stream.incarnation, action: frame.id, revision: frame.revision } : captured;
+  }
+
+  observe(event, phase, fields = {}, frame = null, at = this.#now()) {
+    this.observeCaptured(event, phase, fields, this.observationScope(frame), at);
+  }
+
+  observeCaptured(event, phase, fields, scope, at = this.#now()) {
+    if (!this.#enabled() || this.#closed || !scope) return;
+    const { page, action, revision, consumer, seekId } = scope;
+    const details = Object.fromEntries(Object.entries(fields).filter(([field, value]) => field === "seekId" || value != null));
+    this.#stream.write(event, { page, action, revision, ...(consumer ? { consumer } : {}),
+      seekId: seekId ?? null, phase, ...details }, at);
+  }
+
+  readinessAnswer(response, progress, timing, outcome, receivedAt) {
+    if (!this.#enabled() || this.#closed) return;
+    const receipt = this.#responses.get(response);
+    if (!receipt) return;
+    const { context, sentAt } = receipt;
+    const { proxyMs, statedAgeRangeMs } = timing ?? {};
+    const transitMs = Number.isFinite(proxyMs) ? receivedAt - sentAt - proxyMs : null;
+    const readiness = progress?.playbackReadiness;
+    const fields = { ...context, requestedAt: sentAt, receivedAt, outcome,
+      ...(typeof readiness?.ready === "boolean" ? { ready: readiness.ready } : {}),
+      ...(typeof readiness?.stored === "boolean" ? { stored: readiness.stored } : {}),
+      ...(Number.isFinite(readiness?.delaySeconds) && readiness.delaySeconds >= 0 ? { delaySeconds: readiness.delaySeconds } : {}),
+      ...(typeof readiness?.reason === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(readiness.reason)
+        ? { reason: readiness.reason } : {}),
+      ...(Number.isFinite(proxyMs) && proxyMs >= 0 ? { proxyMs } : {}),
+      ...(Number.isFinite(transitMs) && transitMs >= 0 ? { transitMs } : {}),
+      ...(statedAgeRangeMs ? { statedAgeMinMs: statedAgeRangeMs.minimumAgeMs, statedAgeMaxMs: statedAgeRangeMs.maximumAgeMs } : {})
+    };
+    this.#stream.write("readiness-observation", { ...fields, phase: "received" }, receivedAt);
+    if (outcome === "accepted" && progress) this.#readinessAnswers.set(progress, fields);
+  }
+
+  readinessEvaluation(progress, gate, verdict, reason, evaluatedAt) {
+    const answer = this.#readinessAnswers.get(progress);
+    if (!this.#enabled() || this.#closed || !answer) return;
+    const { page, action, revision, consumer, seekId, request } = answer;
+    this.#stream.write("readiness-observation", { page, action, revision, consumer, seekId, request, gate,
+      phase: "evaluated", verdict, ...(/^[a-z][a-z0-9-]{0,63}$/.test(reason ?? "") ? { reason } : {}),
+      evaluatedAt }, evaluatedAt);
+    return request;
   }
 
   request(path, scope, process = "request", captured) {
@@ -591,12 +648,20 @@ export class ActualActionTrace {
       .every(key => captured.legacyScope[key] === context[key]) ? captured : null;
     const opening = this.opening?.request(process, context, bridge);
     const sentAt = this.#now();
+    const isReadiness = path.split("?")[0].endsWith("/progress");
+    if (isReadiness) {
+      this.#stream.write("readiness-observation", { ...context, phase: "requested", requestedAt: sentAt }, sentAt);
+    }
     const end = (outcome, response) => {
       if (!this.#pendingRequests.delete(end)) return;
       this.#stream.write("job", { ...job, phase: "end", outcome });
       this.#stream.write("dependency", { ...dependency, phase: outcome === "success" ? "satisfy" : "detach" });
       if (response && typeof response === "object") this.#responses.set(response, { context, sentAt, opening });
-      else opening?.finish(outcome, outcome === "cancelled" ? "stale-result" : "connect-failed", undefined, { body: false });
+      else {
+        if (isReadiness) this.#stream.write("readiness-observation", { ...context,
+          phase: "ended", requestedAt: sentAt, outcome });
+        opening?.finish(outcome, outcome === "cancelled" ? "stale-result" : "connect-failed", undefined, { body: false });
+      }
     };
     this.#pendingRequests.add(end);
     return {
