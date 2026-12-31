@@ -28,7 +28,7 @@ hints beyond what WebTorrent consumes itself.
    entries the local parser produces (including stripping the torrent-name
    prefix WebTorrent adds to multi-file paths), and `classifyMediaFiles`
    (extracted into the parser module) regroups video/audio/subtitles. From
-   `SET_MEDIA_FILES` on, the two flows are identical — playlist, subtitles,
+   the page's file list (`shared/page-facts.js`) on, the two flows are identical — playlist, subtitles,
    tracks, retry, cancel all work unchanged.
 2. **Metadata wait rides the files route with a 180 s per-request timeout**
    (the transport-level `timeoutMs` added for subtitle extraction). The
@@ -38,7 +38,7 @@ hints beyond what WebTorrent consumes itself.
    `?torrent=`); document-level paste of magnet TEXT (files keep priority);
    a text field in the picker whose Enter/submit starts the flow. A
    non-magnet submission shows a plain-language error.
-4. **torrent-tv learns the file count from `SET_MEDIA_FILES`** — for
+4. **torrent-tv reads the file count from the page's file list** — for
    magnets the count is unknown at flow start, and the error screen's
    "Choose File" button depends on it.
 

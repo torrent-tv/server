@@ -19,7 +19,8 @@ and subtitle searches. Video flows browser ↔ proxy and never through here.
   metadata (`METADATA.md`), subtitles and the server cache (`SUBTITLES.md`).
 - `public/` — the browser app: plain ES modules, no bundler. `components/`
   never import each other; they talk through events named in
-  `public/shared/events.js` (`public/components/README.md`). `domain/` holds
+  `public/shared/events.js` and read shared facts from
+  `public/shared/page-facts.js` (`public/components/README.md`). `domain/` holds
   the logic, pure where it can be. Which file owns what:
   [`docs/layout.md`](docs/layout.md).
 - The browser ↔ proxy playback contract: proxy
@@ -42,7 +43,8 @@ on means the CSS should be restructured instead.
 CHOOSING_FILE, OPENING, ADVANCING, STALLED, SWITCHING, PAUSED, ERROR), the
 transition relation and the OPEN/LIVE superstates. It is pure and owns the flow
 rules. `public/components/torrent-tv/torrent-tv.js` drives that relation and
-publishes state changes; it does not define a second transition table.
+writes the state to `public/shared/page-facts.js`; it does not define a second
+transition table.
 `public/shared/state-derived-view.js` lets views derive visibility from the
 current state.
 

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { APP_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 test("player resets source controls on close and replacement through its owning method", async () => {
   const saved = Object.fromEntries(["document", "window", "HTMLVideoElement", "customElements"].map(key => [key, globalThis[key]]));
@@ -47,9 +48,9 @@ test("player resets source controls on close and replacement through its owning 
     for (const resetEvent of [APP_EVENTS.RESET_TO_PICKER, MEDIA_INFO_EVENTS.SELECTED]) {
       send(PLAYER_EVENTS.SET_AUDIO_TRACKS, { tracks: [{ index: 0 }, { index: 1 }] });
       send(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, { items: [{ key: "en", text: "English" }] });
-      send(PLAYER_EVENTS.SET_MEDIA_FILES, { video: [{ index: 0 }, { index: 1 }] });
+      setFacts({ files: { video: [{ index: 0 }, { index: 1 }] } });
       send(PLAYER_EVENTS.SET_SHARE_LINK, { url: "https://example.test/?torrent=example" });
-      send(MEDIA_INFO_EVENTS.CHANGED, { work: { normalized: { title: "Sample Series" } } });
+      setFacts({ mediaInfo: { work: { normalized: { title: "Sample Series" } } } });
       send(PLAYER_EVENTS.OPEN_PLAYLIST);
       node("#player__panel").scrollTop = 75;
       node("#player__chapters-toggle").hidden = true;
@@ -79,6 +80,7 @@ test("player resets source controls on close and replacement through its owning 
       node("#player__audio-menu").hidden = false;
       node("#player__subtitle-menu").hidden = false;
       send(resetEvent, { selection: 2, names: ["Next"] });
+      setFacts({ mediaInfo: null, files: null, activeFile: null });
       assert.equal(node("#player__panel-title").textContent, "", "source reset clears the previous work title");
       for (const selector of ["audio-button", "subtitle-button", "playlist-toggle", "chapters-toggle", "share", "audio-menu", "subtitle-menu"]) assert.equal(node("#player__" + selector).hidden, true, selector);
       assert.equal(node("#player__audio-menu").children.length, 0);
@@ -89,7 +91,7 @@ test("player resets source controls on close and replacement through its owning 
       assert.equal(node("#player__chapters-toggle").hidden, true, "a complete response without navigable chapters hides the control");
     }
     player.reset();
-    send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    setFacts({ state: "OPENING" });
     assert.equal(node("#player__buffering").hidden, false);
     send(MEDIA_INFO_EVENTS.SELECTED, { selection: 3, names: ["Opening"] });
     assert.equal(node("#player__buffering").hidden, false, "source reset preserves the current waiting state");

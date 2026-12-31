@@ -41,11 +41,11 @@ export const MEDIA_INFO_EVENTS = {
   CHAPTERS: "MEDIA_INFO:CHAPTERS",
   /** `{ selection, names }` — a release was chosen; `names` is what is known of it yet. */
   SELECTED: "MEDIA_INFO:SELECTED",
-  /** `{ selection, contents, files }` — the proxy said what is in the release. */
+  /** `{ selection, contents }` — the proxy said what is in the release. The page's `files` have its list by then. */
   CONTENTS: "MEDIA_INFO:CONTENTS",
   /** `{ fileIndexes }` — these pictures are on screen, so their names are wanted. */
   WANT_FILES: "MEDIA_INFO:WANT_FILES",
-  /** A snapshot of everything known, or `null` when nothing is. See `MediaInfoState`. */
+  /** `{ fileIndex, vtt }` — the beginning of a subtitle file of the release, which may name the work. */
   SUBTITLE_EVIDENCE: "MEDIA_INFO:SUBTITLE_EVIDENCE",
   /** `{ selection, fileIndex, fingerprint: { hash, size } }` — the OpenSubtitles hash of a file, from the proxy. */
   FINGERPRINT: "MEDIA_INFO:FINGERPRINT",
@@ -56,8 +56,7 @@ export const MEDIA_INFO_EVENTS = {
   /** `{ selection, fileIndex, cover: Blob }` — the cover image a file carries inside it. */
   CONTAINER_COVER: "MEDIA_INFO:CONTAINER_COVER",
   /** `{ selection, fileIndex, durationSeconds }` — measured source duration. */
-  PROBED: "MEDIA_INFO:PROBED",
-  CHANGED: "MEDIA_INFO:CHANGED"
+  PROBED: "MEDIA_INFO:PROBED"
 };
 
 /** Error view events. */
@@ -82,8 +81,6 @@ export const PLAYER_EVENTS = {
   BUFFER_CEILING: "PLAYER:BUFFER_CEILING",
   /** `{ video, audio }`, true or false: which tracks the proxy said the output of this session carries. */
   DECLARED_TRACKS: "PLAYER:DECLARED_TRACKS",
-  SET_MEDIA_FILES: "PLAYER:SET_MEDIA_FILES",
-  SET_ACTIVE_MEDIA_FILE: "PLAYER:SET_ACTIVE_MEDIA_FILE",
   SELECT_MEDIA_FILE: "PLAYER:SELECT_MEDIA_FILE",
   READY: "PLAYER:READY",
   REQUEST_READY: "PLAYER:REQUEST_READY",
@@ -113,13 +110,6 @@ export const APP_EVENTS = {
   RESET_TO_PICKER: "APP:RESET_TO_PICKER",
   BACK_TO_PLAYLIST: "APP:BACK_TO_PLAYLIST",
   RETRY_PLAYBACK: "APP:RETRY_PLAYBACK",
-  /**
-   * The application's state machine moved. Carries `{ state }` — one of
-   * `TorrentTV.STATE`. Components that must behave differently depending on
-   * where the app is (the playlist, when nothing is playing) listen for this
-   * rather than each inferring it from the events they happen to see.
-   */
-  STATE_CHANGED: "APP:STATE_CHANGED",
   /**
    * The single way anything feeds the state machine something it did not
    * already learn from a domain event. Carries

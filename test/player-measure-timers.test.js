@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { APP_EVENTS } from "../public/shared/events.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 // A wait polls the buffer every 500 ms; a moving picture reports decoded frames
 // every 5 s. Starting one used to return before the other was stopped, so the
@@ -49,15 +49,14 @@ test("the player keeps exactly the timer its state asks for", async () => {
   try {
     const { Player } = await import("../public/components/player/player.js");
     new Player();
-    const send = (type, detail) => document.dispatchEvent(new CustomEvent(type, { detail }));
     const timers = () => [...live.values()].sort((a, b) => a - b);
-    send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    setFacts({ state: "OPENING" });
     assert.deepEqual(timers(), [500], "waiting: the buffer poll alone");
-    send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     assert.deepEqual(timers(), [5_000], "moving: the decode report alone");
-    send(APP_EVENTS.STATE_CHANGED, { state: "STALLED" });
+    setFacts({ state: "STALLED" });
     assert.deepEqual(timers(), [500], "stalled: the buffer poll alone");
-    send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     assert.deepEqual(timers(), [5_000], "moving again: the decode report alone");
   } finally { Object.assign(globalThis, saved); }
 });

@@ -317,14 +317,14 @@ export function episodeLabel(match, { withSeason = null, releaseNumbers = null }
 }
 
 /**
- * Everything the page knows about the chosen release, as `MEDIA_INFO:CHANGED`
- * carries it.
+ * Everything the page knows about the chosen release: `mediaInfo` of the page's
+ * facts (`shared/page-facts.js`). Its file list is a fact of its own.
  *
  * @typedef {object} MediaInfoState
  * @property {number} selection - Which choice of release this is about.
  * @property {object | null} work - The work the whole release is, when it is one.
- * @property {{ sources: object, normalized: object | null, databaseSearches: object[], attempts: object[] }} [identification] -
- *   Original source facts, the current normalized work, and bounded database search answers.
+ * @property {{ sources: { containers: Record<string, object>, durations: Record<string, number> }, normalized: object | null, databaseSearches: object[], attempts: object[] }} [identification] -
+ *   What the files state and their durations, the current normalized work, and bounded database search answers.
  * @property {Record<string, string>} seasons - Season number → the provider's name for it.
  * @property {Record<string, { season: number, episodes: Array<{ number: number, name: string, still: string | null }>, part: number | null }>} episodes -
  *   File index → the episode it was matched to. Only matches are here.
@@ -458,7 +458,7 @@ export function workIdentityFor(state, fileIndex) {
  * and number. `null` while the work is not known or is in no database the
  * service can look a number up in (torrent-tv/meta#172).
  *
- * @param {object | null} state - What `MEDIA_INFO:CHANGED` publishes.
+ * @param {object | null} state - `mediaInfo` of the page's facts.
  * @param {number} fileIndex
  * @returns {import("./url-state.js").AddressRecord | null}
  */

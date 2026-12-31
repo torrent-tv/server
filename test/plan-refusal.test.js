@@ -22,9 +22,9 @@ const PROGRESS = /^GET .*\/progress$/;
 // --- what the page keeps of the plan ---------------------------------------------------------------------------------
 
 async function planOf(fields) {
-  const session = new TorrentSession(() => {});
-  session.current = { type: "torrent", sourceType: "magnet", sourceValue: "magnet:?xt=urn:btih:abc",
-    files: [{ index: 1, isVideo: true }] };
+  const files = [{ index: 1, isVideo: true }];
+  const session = new TorrentSession(() => {}, { getFiles: () => files });
+  session.current = { type: "torrent", sourceType: "magnet", sourceValue: "magnet:?xt=urn:btih:abc", files };
   const transport = new ProxyTransport({ baseUrl: "http://192.0.2.1:9090", fetchFn: async (url) => Response.json(
     String(url).endsWith("/api/sources") ? { sourceKey: "torrent:abc", playbackMapVersion: 1 } : { mode: "hls", ...fields }) });
   return session.prepareProxyPlaybackPlan(1, transport);

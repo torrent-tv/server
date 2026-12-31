@@ -8,6 +8,7 @@ import { waitTrace } from "../public/domain/wait-trace.js";
 import { problemResponse } from "./fixtures/problems.js";
 import { ProxyProcess } from "./fixtures/viewing-network.js";
 import { ViewingPage } from "./fixtures/viewing-page.js";
+import { onFact, setFacts } from "./fixtures/page-facts.js";
 
 const endpointEvent = PLAYER_EVENTS.FRAME_ENDPOINT ?? "PLAYER:FRAME_ENDPOINT";
 const sampleEvent = PLAYER_EVENTS.FRAME_SAMPLE ?? "PLAYER:FRAME_SAMPLE";
@@ -190,7 +191,7 @@ test("actual autoplay rejection reports external permission for the active actio
   // Avoid an unhandled rejection if a broken player never asks to play.
   p.video.playResult.catch(() => {});
   p.send(endpointEvent, pending());
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   await p.video.playResult.catch(() => {});
   await Promise.resolve();
   const external = permissions.find(each => each.state === "external");
@@ -277,7 +278,7 @@ async function loadingOver(p, edge = {}) {
     this.#videoElement = video;
     if (edge.viewing) this.#viewing = edge.viewing;
     this.#activeSourceKey = edge.sourceKey ?? "fixture";
-    this.#activeFileIndex = 0;
+    this.#writeFacts({ activeFile: 0, chosenFile: 0, files: { all: [{ index: 0, isVideo: true }], video: [], audio: [], subtitles: [] } });
     this.#playbackLive = true;
     this.#playbackEpoch = 1;
     this.#audioRequired = true;
@@ -589,7 +590,7 @@ test("the waiting overlay retains the owner endpoint across FILE_CHOSEN and ADVA
     p.send(PROXY_EVENTS.MEASURED, { playbackReadiness: { version: 1, ready: true, reason: "trajectory-safe-now" },
       transcodeProgress: { state: "running" } });
     assert.match(line.textContent, /until playback/, "FILE_CHOSEN must not erase the action's already accepted endpoint");
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     p.send(PROXY_EVENTS.MEASURED, { playbackReadiness: { version: 1, ready: true, reason: "trajectory-safe-now" },
       transcodeProgress: { state: "running" } });
     assert.match(line.textContent, /until playback/, "ADVANCING is permission to play, not observed frame completion");
@@ -974,7 +975,7 @@ test("the overlay timer counts down and expires without receiving another foreca
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const p = await page(t);
     const line = p.node("#player__buffering-peers");
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    setFacts({ state: "OPENING" });
     p.send(endpointEvent, { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
       pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
     assert.match(line.textContent, /2\.00 seconds until playback/);
@@ -1174,11 +1175,11 @@ async function supportedVisibleTail(t) {
   p.clock.now = 300;
   p.video.currentTime = 25;
   startSeek(p);
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  setFacts({ state: "SWITCHING" });
   assert.equal(plays, 0, "the switching hold has not released playback");
   assert.equal(overlay.hidden, false, "the ordinary waiting view is still visible during the hold");
   p.clock.now = 320;
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(plays, 1, "play starts immediately upon the real gate release, not after the ETA");
   await Promise.resolve();
   p.video.paused = false;
@@ -1256,7 +1257,7 @@ test("numeric forecast text in a hidden picker screen is not counted as a render
   t.mock.method(console, "debug", message => {
     if (typeof message === "string" && message.startsWith("[wait-estimate]")) renders.push(message);
   });
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "IDLE" });
+  setFacts({ state: "IDLE" });
   assert.equal(root.hidden, true);
   p.send(endpointEvent, { ...pending(), forecastRevision: 1, forecast: { state: "forecast", earliestAt: 2100, latestAt: 2100,
     pointMs: 2000, reason: null, releaseEarliestAt: 100, releaseLatestAt: 100 } });
@@ -1274,12 +1275,12 @@ test("the overlay remains visible and the player still starts when waiting recei
   const overlay = p.node("#player__buffering");
   let plays = 0;
   p.video.play = () => { plays += 1; return Promise.resolve(); };
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  setFacts({ state: "SWITCHING" });
   assert.equal(overlay.hidden, false);
   assert.equal(overlay.hasAttribute("data-frame-countdown"), false);
   p.send(endpointEvent, supportedEndpoint());
   assert.equal(plays, 0);
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(overlay.hidden, false, "the later Player state listener cannot hide the pending tail");
   assert.equal(overlay.hasAttribute("data-frame-countdown"), true);
   assert.equal(plays, 1, "visible forecast is independent of play permission");
@@ -1293,17 +1294,17 @@ test("a visible estimate is logged once per identical presentation, and again if
   t.mock.method(console, "debug", message => {
     if (typeof message === "string" && message.startsWith("[wait-estimate]")) renders.push(message);
   });
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  setFacts({ state: "SWITCHING" });
   const endpoint = supportedEndpoint();
   p.send(endpointEvent, endpoint);
   p.send(endpointEvent, endpoint);
   assert.equal(renders.length, 1);
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(overlay.hidden, false);
   const prior = renders.length;
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "PAUSED" });
+  setFacts({ state: "PAUSED" });
   assert.equal(overlay.hidden, true);
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(overlay.hidden, false);
   assert.equal(renders.length, prior + 1, "returning to view is a new presentation, even with an unchanged point");
 });
@@ -1318,11 +1319,11 @@ for (const state of ["observed", "cancelled"]) {
     });
     t.mock.method(globalThis, "clearTimeout", token => timers.delete(token));
     const p = await page(t);
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+    setFacts({ state: "SWITCHING" });
     const refresh = [...timers].find(token => token.delay === 100);
     assert.ok(refresh, "the visible waiting screen scheduled its next refresh");
     p.send(endpointEvent, supportedEndpoint());
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     p.send(endpointEvent, { action, forecastRevision: 2, at: 100, state, forecast: null,
       ...(state === "observed" ? { observed } : {}) });
     assert.equal(timers.has(refresh), false, "terminal result releases the advancing timer");
@@ -1343,9 +1344,9 @@ test("a pending tail's spinner-free presentation survives a player reset until i
   const p = await page(t);
   const overlay = p.node("#player__buffering");
   const supported = supportedEndpoint();
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "SWITCHING" });
+  setFacts({ state: "SWITCHING" });
   p.send(endpointEvent, supported);
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(overlay.hasAttribute("data-frame-countdown"), true);
   p.send(APP_EVENTS.RESET_TO_PICKER, {});
   assert.equal(overlay.hidden, false, "a reset notification is not yet a replacement app state");
@@ -1382,10 +1383,11 @@ test("a prepared native seek in advancing expires without additional media or ap
     const p = await page(t);
     await loadingOver(p);
     const endpoints = capture(p, endpointEvent);
-    const states = capture(p, APP_EVENTS.STATE_CHANGED);
+    const states = [];
+    onFact("state", (state) => { states.push(state); });
     let plays = 0;
     p.video.play = () => { plays += 1; return Promise.resolve(); };
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     await Promise.resolve();
     await measurePreparedTail(p, endpoints);
     assert.equal(timer.active.size, 0, "the earlier observed action has no remaining presentation timer");
@@ -1400,7 +1402,7 @@ test("a prepared native seek in advancing expires without additional media or ap
     assert.equal(supported.forecast.pointMs, 40);
     assert.equal(overlay.hidden, false);
     assert.match(line.textContent, /0\.040 seconds until playback/);
-    assert.deepEqual(states.map(value => value.state), ["ADVANCING"], "the prepared seek never entered a waiting state");
+    assert.deepEqual(states, ["ADVANCING"], "the prepared seek never entered a waiting state");
     assert.equal(plays, originalPlays, "the forecast must not replay the element");
     p.clock.now = 340;
     timer.tick();
@@ -1420,7 +1422,7 @@ test("consecutive advancing actions retain one refresh, use the new deadline, an
     const p = await page(t);
     let plays = 0;
     p.video.play = () => { plays += 1; return Promise.resolve(); };
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+    setFacts({ state: "ADVANCING" });
     const overlay = p.node("#player__buffering");
     const line = p.node("#player__buffering-peers");
     const first = supportedEndpoint();
@@ -1453,14 +1455,14 @@ test("advancing refresh cadence is bounded, stops when hidden, and restarts afte
   const p = await page(t);
   const line = p.node("#player__buffering-peers");
   const overlay = p.node("#player__buffering");
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(timer.active.size, 0, "unknown endpoint has no advancing timer");
   const first = supportedEndpoint();
   p.send(endpointEvent, { ...first, forecast: { ...first.forecast, earliestAt: 5100, latestAt: 5100, pointMs: 5000 } });
   assert.equal([...timer.active][0]?.delay, 100, "long estimates refresh within 100ms");
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "PAUSED" });
+  setFacts({ state: "PAUSED" });
   assert.equal(timer.active.size, 0, "hidden estimate releases its timer");
-  p.send(APP_EVENTS.STATE_CHANGED, { state: "ADVANCING" });
+  setFacts({ state: "ADVANCING" });
   assert.equal(timer.active.size, 1, "visible estimate restarts after becoming hidden");
   p.send(endpointEvent, { ...first, forecastRevision: 2 });
   p.clock.now = 2090;
@@ -1831,7 +1833,7 @@ test(`actual evidence binds the real loading owner and overlay sequence to the v
     const endpoints = capture(p, endpointEvent);
     p.loading.fixtureBeginOpen(100);
     const owner = endpoints.at(-1).action;
-    p.send(APP_EVENTS.STATE_CHANGED, { state: "OPENING" });
+    setFacts({ state: "OPENING" });
     p.send(LOADING_EVENTS.FILE_CHOSEN, { fileIndex: 0, startedAt: 100, originalOpen: true });
     const links = p.traces.filter(row => row.version === 2 && row.event === "identity" && row.action === owner.id);
     const sourceAlias = links.find(row => row.source !== undefined)?.source;

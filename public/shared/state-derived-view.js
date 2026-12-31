@@ -1,4 +1,4 @@
-import { APP_EVENTS } from "./events.js";
+import { pageFacts } from "./page-facts.js";
 
 /**
  * @file A view whose presence on screen is decided by the application state.
@@ -11,9 +11,8 @@ import { APP_EVENTS } from "./events.js";
  * A subclass says which states it belongs to and, if it needs more than
  * appearing and disappearing, overrides {@link StateDerivedView#applyAppState}.
  *
- * Subscribing here rather than in each subclass also fixes the order in one
- * place: `torrent-tv.js` is the last module `index.html` loads, so its first
- * announcement arrives after every view has subscribed.
+ * It listens here rather than in each subclass, so the views are told in the
+ * order in which `index.html` loads them.
  */
 export class StateDerivedView {
   /** @type {(state: string) => boolean} */
@@ -32,6 +31,8 @@ export class StateDerivedView {
    */
   #onScreen = false;
 
+  #facts = pageFacts();
+
   /**
    * @param {(state: string) => boolean} belongsOnScreen - Whether this view is
    *   on screen in the given state. A pure predicate over the state, taken from
@@ -39,22 +40,30 @@ export class StateDerivedView {
    */
   constructor(belongsOnScreen) {
     this.#belongsOnScreen = belongsOnScreen;
-    document.addEventListener(APP_EVENTS.STATE_CHANGED, this.#onAppStateChanged);
+    // The subclass has none of its own fields until this constructor has ended,
+    // so a state the page is in already is applied after it, unless a newer one
+    // has been by then.
+    let isBuilt = false;
+    let isOwed = false;
+    this.#facts.listen(["state"], () => {
+      isOwed = !isBuilt;
+      if (isBuilt) this.#applyState();
+    });
+    isBuilt = true;
+    queueMicrotask(() => {
+      if (isOwed) this.#applyState();
+    });
   }
 
-  /** @param {CustomEvent} event */
-  #onAppStateChanged = (event) => {
-    const state = event instanceof CustomEvent ? event.detail?.state : null;
-    if (typeof state !== "string") {
-      return;
-    }
+  #applyState() {
+    const state = this.#facts.get("state");
     const belongsOnScreen = this.#belongsOnScreen(state);
     this.applyAppState(state, belongsOnScreen);
     // Recorded after the subclass has acted, so `onScreen` reads as "before
     // this state" throughout `applyAppState`. Done here rather than in
     // `applyAppState` so an override cannot skip it by not calling `super`.
     this.#onScreen = belongsOnScreen;
-  };
+  }
 
   /**
    * Whether this view was on screen before the state currently being applied.

@@ -7,6 +7,8 @@
  * the test's to choose.
  */
 
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -29,6 +31,8 @@ import { LOADING_EVENTS, MEDIA_INFO_EVENTS } from "../public/shared/events.js";
 import * as before from "./fixtures/page-before-linear.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
 import { seeded } from "./fixtures/seeded-input.js";
+import { onFact, senderTo } from "./fixtures/page-facts.js";
+import { pageFacts } from "../public/shared/page-facts.js";
 
 const marker = (season, episodes, extra = {}) => ({
   season,
@@ -225,8 +229,8 @@ test("an answer for a replaced choice of release changes nothing on screen", asy
   await import("../public/components/media-info/media-info.js");
 
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => published.push(event.detail));
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  onFact("mediaInfo", (state) => published.push(state));
+  const send = senderTo(target);
   const film = (name) => ({ name, shape: "single", items: [{ fileIndex: 0, episode: null }] });
 
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["First.2001.mkv"] });
@@ -242,6 +246,30 @@ test("an answer for a replaced choice of release changes nothing on screen", asy
   assert.equal(published.at(-1), null);
 });
 
+test("the component keeps nothing of the file list the proxy's answer carries", async () => {
+  const target = new EventTarget();
+  globalThis.document = target;
+  globalThis.fetch = () => new Promise(() => {});
+  const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
+  const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
+  const component = new MediaInfoController();
+  const send = senderTo(target);
+  const announce = () => {
+    const files = [{ fileIndex: 0, name: "Film.2001.mkv", length: 1e9 }];
+    send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Film.2001.mkv"] });
+    send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Film.2001.mkv", shape: "single", files, items: [{ fileIndex: 0 }] },
+      files: [{ index: 0, relativePath: "Film.2001.mkv" }] });
+    return [new WeakRef(files), new WeakRef(files[0])];
+  };
+  const list = announce();
+  await new Promise((resolve) => setImmediate(resolve));
+  setFlagsFromString("--expose-gc");
+  runInNewContext("gc")();
+  assert.deepEqual(list.map((kept) => kept.deref()), [undefined, undefined]);
+  assert.ok(component, "the component is still there");
+  assert.equal(pageFacts(target).get("mediaInfo").releaseName, "Film.2001.mkv");
+});
+
 test("late container and duration evidence rerun a completed card while preserving source facts and database searches", async () => {
   const target = new EventTarget();
   globalThis.document = target;
@@ -250,9 +278,9 @@ test("late container and duration evidence rerun a completed card while preservi
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   const movie = { kind: "movie", tmdbId: 377, title: "A Nightmare on Elm Street", year: 1984 };
   const movieSearch = { provider: "tmdb", kind: "movie", query: "a nightmare on elm street", status: "complete", totalResults: 1, truncated: false,
     results: [{ id: 377, name: movie.title, originalName: movie.title, year: 1984 }] };
@@ -302,9 +330,9 @@ test("container facts restored by the server trigger a fresh identification befo
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   const container = { title: "A Nightmare on Elm Street", itemYear: 1984, season: 0, episode: 0 };
 
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["A.Nightmare.on.Elm.Street.mkv"] });
@@ -334,9 +362,9 @@ test("a new evidence result that rejects every candidate clears the stale work f
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
 
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["A.Nightmare.on.Elm.Street.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, {
@@ -364,7 +392,7 @@ test("subtitle evidence arriving after a work is found reruns identification and
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Princessa.Mononoke.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Princessa.Mononoke.mkv", shape: "single", items: [{ fileIndex: 0, episode: null }] }, files: [{ index: 0, relativePath: "Princessa.Mononoke.mkv" }] });
   const vtt = `WEBVTT\n\nNOTE TORRENT-TV-METADATA\n${JSON.stringify({ titles: ["Princess Mononoke"], years: [1997] })}\n\n`;
@@ -390,9 +418,9 @@ test("probed duration and audio refine a choice among several works and ignore o
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS, APP_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Title.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Title.mkv", shape: "single", items: [{ fileIndex: 0 }] }, files: [{ index: 0, relativePath: "Title.mkv" }] });
   pending[1].resolve(Response.json({ status: "identified", work: { kind: "movie", tmdbId: 2, identification: "scored" } }));
@@ -419,7 +447,7 @@ test("the category a torrent states is sent with every request, and the hash ask
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Scene.Name.2025.mkv"], category: "adult" });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Scene.Name.2025.mkv", shape: "single", items: [{ fileIndex: 0 }] }, files: [{ index: 0, relativePath: "Scene.Name.2025.mkv" }] });
   assert.equal(pending.length, 2);
@@ -445,9 +473,9 @@ test("a release is identified again when its fingerprint arrives after the first
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Known.Film.1999.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Known.Film.1999.mkv", shape: "single", items: [{ fileIndex: 0 }] }, files: [{ index: 0, relativePath: "Known.Film.1999.mkv" }] });
   pending[1].resolve(Response.json({ status: "identified", work: { kind: "movie", tmdbId: 3, title: "Known Film" } }));
@@ -467,9 +495,9 @@ test("a confirmed OpenSubtitles hash match starts a separate direct lookup and r
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, event => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["A.Nightmare.on.Elm.Street.1984.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "A.Nightmare.on.Elm.Street.1984.mkv", shape: "single", items: [{ fileIndex: 0 }] }, files: [{ index: 0, relativePath: "A.Nightmare.on.Elm.Street.1984.mkv" }] });
   pending[1].resolve(Response.json({ status: "identified", work: { kind: "movie", tmdbId: 377, title: "A Nightmare on Elm Street" } }));
@@ -520,7 +548,7 @@ test("the work the address names, and when the torrent was made, go with every r
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const record = { type: "tmdb", id: "67075", kind: "tv", category: "anime", season: 1, episode: 1 };
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Drifters"], createdAt: 1482921955, record, recordFileIndex: 27 });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Drifters", shape: "series", items: [
@@ -569,8 +597,8 @@ async function identifiedSeries({ items, work, onEpisodes = () => {}, wantedEarl
   };
   new MediaInfoController();
   let identified = false;
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => { identified ||= Boolean(event.detail?.work); });
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  onFact("mediaInfo", (state) => { identified ||= Boolean(state?.work); });
+  const send = senderTo(target);
   const want = (fileIndexes) => send(MEDIA_INFO_EVENTS.WANT_FILES, { fileIndexes });
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Show"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Show", shape: "series", items }, files });

@@ -286,8 +286,12 @@ export class ProxyProcess {
   }
   /** Leaves requests like this without an answer for ever, also after `release`. */
   neverAnswers(pattern) { this.#unanswered.push(pattern); }
-  /** Gives requests like this another answer: `({ method, path, body }) => ({ status, headers, body, takesMs })`. */
-  answerWith(pattern, answer) { this.#overrides.unshift([pattern, answer]); }
+  /** Gives requests like this another answer: `({ method, path, body }) => ({ status, headers, body, takesMs })`, until what it returns is called. */
+  answerWith(pattern, answer) {
+    const override = [pattern, answer];
+    this.#overrides.unshift(override);
+    return () => { this.#overrides = this.#overrides.filter((one) => one !== override); };
+  }
 
   /** Answers each question for bytes to measure with a transfer of that many bytes in `takesMs`. */
   measuresLinkIn(takesMs) {

@@ -38,7 +38,7 @@
       outline-offset: -0.125rem;
     }
 
-    &[aria-current="true"] {
+    &[data-highlighted] {
       background-color: color-mix(in srgb, #c00 90%, #000 10%);
       color: #fff;
     }

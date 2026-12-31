@@ -5,6 +5,7 @@ import { waitTrace } from "../public/domain/wait-trace.js";
 import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, TORRENT_EVENTS } from "../public/shared/events.js";
 import { bodyFrame, eventFrom, isEvent, proxySource, readFrame } from "./fixtures/contract-events.js";
+import { onFact } from "./fixtures/page-facts.js";
 import { problemResponse } from "./fixtures/problems.js";
 import { ViewingProcess } from "./fixtures/viewing-proxy.js";
 import { candidateOf, pageSocketClass } from "./fixtures/page-socket.js";
@@ -164,6 +165,9 @@ async function scene(t, { enabled = true, search = "", http = false, autoConnect
       if (name === LOADING_EVENTS.PLAYBACK_FAILED) failures.push(event.detail);
       output(seen, { name, at: host.now(), detail: event.detail });
     });
+  }
+  for (const fact of ["files", "activeFile"]) {
+    onFact(fact, value => { output(seen, { name: fact, at: host.now(), detail: value }); }, doc);
   }
   // The actual app integrates these two input branches through DOM events.
   doc.addEventListener(TORRENT_EVENTS.FILE_DETAILS_READY, event => dispatch(LOADING_EVENTS.PROCESS_PLAYBACK, event.detail));
@@ -705,7 +709,7 @@ test("a late contents body from a cancelled retry never becomes the replacement'
     const current = await s.request(FILES_PATH, 2);
     await s.event(LOADING_EVENTS.FILE_CHOICE_READY);
     assert.equal(count, 3);
-    const filesReady = s.seen.filter(event => event.name === PLAYER_EVENTS.SET_MEDIA_FILES && event.detail?.video?.length);
+    const filesReady = s.seen.filter(event => event.name === "files" && event.detail?.video?.length);
     assert.equal(filesReady.length, 1, "only the current contents is acted on");
     assert.equal(s.failures.length, 0, "ordinary cancellation and replacement remain successful");
     const actualSent = s.peers.flatMap(peer => peer.channels).flatMap(channel => channel.sent)
@@ -1247,7 +1251,7 @@ async function branch(t, { kind, enabled, success, wire = false }) {
       return [key, epochs.get(value)];
     })), at]);
   const playback = s.seen.filter(row =>
-    [LOADING_EVENTS.FILE_CHOSEN, LOADING_EVENTS.PLAYBACK_READY, PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE].includes(row.name));
+    [LOADING_EVENTS.FILE_CHOSEN, LOADING_EVENTS.PLAYBACK_READY, "activeFile"].includes(row.name));
   const result = { product, playback, media: [...s.media], records: s.records.slice(),
     traceClockReads: s.traceClockReads.slice(), scopedRequests: s.requests.filter(row => row.scope).length,
     openingHeaders: s.requests.map(row => [row.path, row.origin, row.generationHeader]), timerArms: s.timerArms.slice(), output: s.requests.find(row => row.path === "/api/transcode-sessions"), scope: s.requests.find(row => row.path === PLAN_PATH)?.scope };
@@ -1805,7 +1809,7 @@ async function heldWebseed(t) {
   s.at(180);
   contents.resolve(json(files(false)));
   await s.mediaLoad(SEED);
-  assert.ok(s.seen.some(row => row.name === PLAYER_EVENTS.SET_MEDIA_FILES && row.detail?.video?.length === 1),
+  assert.ok(s.seen.some(row => row.name === "files" && row.detail?.video?.length === 1),
     "real returned contents, not a synthetic observer response, are adopted by the page");
   const atLoad = s.records.slice();
 

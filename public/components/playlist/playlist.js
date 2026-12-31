@@ -2,6 +2,7 @@
 import { initialOpenSeason, playlistRows } from "../../domain/playlist-groups.js";
 import { playlistNaming } from "../../domain/media-info.js";
 import { APP_EVENTS, ERROR_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 
 /**
  * Playlist overlay view.
@@ -25,53 +26,49 @@ export class Playlist {
   };
 
   #root;
-  #videoFiles = [];
-  #currentFileIndex = -1;
-  /** Where the application's state machine is; see APP_EVENTS.STATE_CHANGED. */
-  #appState = "";
-  /** What the metadata service said about the release; see MEDIA_INFO:CHANGED. */
-  #media = null;
+  #facts = pageFacts();
+  /**
+   * The file of the row the viewer chose, until the page says which file it opens
+   * (`chosenFile`) or the list changes. `null` when there is none.
+   *
+   * @type {number | null}
+   */
+  #requestedFileIndex = null;
+  /** Which rows and folders are on the page, in their order. */
+  #drawnRows = "";
   /** Each group's summary, by folder, so a name can change without a rebuild. @type {Map<string, HTMLElement>} */
   #summaries = new Map();
 
 
-  #onAppReset = () => {
-    this.#disablePlaylistMode();
-    this.#videoFiles = [];
-    this.#currentFileIndex = -1;
-    this.#media = null;
-    this.#renderList();
-  };
+  /** The file asked for last: it is being opened, plays or has failed. */
+  get #highlightedFileIndex() {
+    return this.#requestedFileIndex ?? this.#facts.get("chosenFile");
+  }
 
-  /** @param {CustomEvent} event */
-  #onSetMediaFiles = (event) => {
-    const payload = event instanceof CustomEvent ? event.detail : null;
-    this.#videoFiles = Array.isArray(payload?.video) ? payload.video : [];
-    this.#currentFileIndex = -1;
-    this.#renderList();
+  /** @returns {ReturnType<typeof playlistRows>} The rows and folders of the list, by what is known of the release now. */
+  #rows() {
+    return playlistRows(this.#facts.get("files").video, playlistNaming(this.#facts.get("mediaInfo")));
+  }
+
+  #onFiles = () => {
+    this.#requestedFileIndex = null;
+    this.#renderList(this.#rows());
   };
 
   /**
    * Names from the metadata service arrived or changed. Applied to the rows
    * already on screen rather than by rebuilding them, so a group the viewer
    * opened stays open.
-   *
-   * @param {CustomEvent} event
    */
-  #onMediaInfo = (event) => {
-    const before = playlistRows(this.#videoFiles, playlistNaming(this.#media)).map(r => r.folder ?? r.file?.index).join("|");
-    this.#media = event instanceof CustomEvent ? event.detail : null;
-    const after = playlistRows(this.#videoFiles, playlistNaming(this.#media)).map(r => r.folder ?? r.file?.index).join("|");
-    if (before !== after) this.#renderList(); else this.#applyNames();
+  #onMediaInfo = () => {
+    const rows = this.#rows();
+    if (orderOf(rows) === this.#drawnRows) this.#applyNames(rows);
+    else this.#renderList(rows);
   };
 
-  /** @param {CustomEvent} event */
-  #onSetActiveMediaFile = (event) => {
-    const payload = event instanceof CustomEvent ? event.detail : null;
-    const fileIndex = Number(payload?.fileIndex);
-    this.#currentFileIndex = Number.isInteger(fileIndex) ? fileIndex : -1;
-    this.#applyNames();
-    this.#updateActiveHighlight();
+  #onChosenFile = () => {
+    this.#requestedFileIndex = null;
+    this.#markRows();
   };
 
 
@@ -87,11 +84,11 @@ export class Playlist {
 
 
   #setupEventHandlers() {
-    document.addEventListener(APP_EVENTS.STATE_CHANGED, this.#onAppStateChanged);
-    document.addEventListener(PLAYER_EVENTS.SET_MEDIA_FILES, this.#onSetMediaFiles);
-    document.addEventListener(PLAYER_EVENTS.SET_ACTIVE_MEDIA_FILE, this.#onSetActiveMediaFile);
-    document.addEventListener(MEDIA_INFO_EVENTS.CHANGED, this.#onMediaInfo);
-    document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onAppReset);
+    this.#facts.listen(["files"], this.#onFiles);
+    this.#facts.listen(["mediaInfo"], this.#onMediaInfo);
+    this.#facts.listen(["chosenFile"], this.#onChosenFile);
+    this.#facts.listen(["activeFile"], () => this.#markRows());
+    document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onPlaylistClose);
     document.addEventListener(PLAYER_EVENTS.PANEL_CHANGED, this.#onPanelChanged);
     document.addEventListener(LOADING_EVENTS.SHOW, this.#onPlaylistClose);
     // On error only CLOSE the drawer — do not clear the file list: the error
@@ -106,7 +103,7 @@ export class Playlist {
       this.#disablePlaylistMode();
       return;
     }
-    if (this.#videoFiles.length < 2) return;
+    if (this.#facts.get("files").video.length < 2) return;
     this.#root.hidden = false;
     this.#root.inert = false;
     this.#root.dataset.open = "true";
@@ -122,17 +119,6 @@ export class Playlist {
     this.#root.dataset.open = "false";
   }
 
-  /**
-   * Where the application is, so a click can mean different things. Only
-   * `"ERROR"` is acted on; anything else behaves as before.
-   *
-   * @param {CustomEvent} event
-   */
-  #onAppStateChanged = (event) => {
-    const state = event instanceof CustomEvent ? event.detail?.state : null;
-    this.#appState = typeof state === "string" ? state : "";
-  };
-
   /** @param {MouseEvent} event */
   #onListClick = (event) => {
     const target = event.target;
@@ -147,18 +133,19 @@ export class Playlist {
     if (!Number.isInteger(fileIndex)) {
       return;
     }
-    // Picking the file that is already playing means nothing, so the list just
-    // closes — EXCEPT when that file is the one that failed. Then re-picking it
+    // Picking the highlighted file, which plays or is being opened, means
+    // nothing, so the list just closes — EXCEPT when that file is the one that failed. Then re-picking it
     // is the only way to ask for it again, and swallowing the click left the
     // viewer looking at an empty player with nothing happening: "Choose File"
     // on the error screen reveals the player and opens this list, and the file
     // it highlights is precisely the one that did not load.
-    if (fileIndex === this.#currentFileIndex && this.#appState !== "ERROR") {
+    const isPlayingOrOpening = this.#facts.get("activeFile") >= 0 || this.#facts.get("state") === "OPENING";
+    if (fileIndex === this.#highlightedFileIndex && isPlayingOrOpening) {
       document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.CLOSE_PLAYLIST));
       return;
     }
-    this.#currentFileIndex = fileIndex;
-    this.#updateActiveHighlight(); // immediate feedback; SET_ACTIVE_MEDIA_FILE confirms later
+    this.#requestedFileIndex = fileIndex;
+    this.#markRows(); // immediate feedback; the file plays later
     document.dispatchEvent(
       new CustomEvent(PLAYER_EVENTS.SELECT_MEDIA_FILE, {
         detail: { fileIndex }
@@ -167,14 +154,15 @@ export class Playlist {
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.CLOSE_PLAYLIST));
   };
 
-  #renderList() {
+  /** @param {ReturnType<typeof playlistRows>} rows */
+  #renderList(rows) {
     this.#root.textContent = "";
+    this.#drawnRows = orderOf(rows);
     this.#summaries = new Map();
     /** Rows a viewer sees without opening anything. @type {number[]} */
     const inView = [];
-    const rows = playlistRows(this.#videoFiles, playlistNaming(this.#media));
     const singleSeason = rows.filter(r => r.kind === "group" && r.folder.startsWith("season:")).length === 1;
-    const initiallyOpenSeason = initialOpenSeason(rows, this.#currentFileIndex);
+    const initiallyOpenSeason = initialOpenSeason(rows, this.#highlightedFileIndex);
     for (const row of rows) {
       if (row.kind === "file") {
         this.#root.append(this.#fileItem(row.file, row.label));
@@ -208,17 +196,18 @@ export class Playlist {
       item.append(group);
       this.#root.append(item);
     }
-    this.#applyNames();
     this.#wantNames(inView);
-    this.#updateActiveHighlight();
+    this.#markRows();
   }
 
   /**
-   * Put the current names on the rows already built.
+   * Put the names known now on the rows already built.
+   *
+   * @param {ReturnType<typeof playlistRows>} rows
    */
-  #applyNames() {
+  #applyNames(rows) {
     const labels = new Map();
-    for (const row of playlistRows(this.#videoFiles, playlistNaming(this.#media))) {
+    for (const row of rows) {
       if (row.kind === "file") {
         labels.set(Number(row.file?.index), row.label);
         continue;
@@ -269,24 +258,29 @@ export class Playlist {
   }
 
   /**
-   * Mark the button for the currently active file via `aria-current` so it is
-   * visually and semantically distinguishable in the playlist.
+   * Say which row is the file that plays (`aria-current`) and highlight the one
+   * asked for last (`data-highlighted`).
    */
-  #updateActiveHighlight() {
-    const buttons = this.#root.querySelectorAll(Playlist.SELECTOR.fileButton);
-    for (const button of buttons) {
+  #markRows() {
+    const activeFile = this.#facts.get("activeFile");
+    const highlightedFile = this.#highlightedFileIndex;
+    for (const button of this.#root.querySelectorAll(Playlist.SELECTOR.fileButton)) {
       const fileIndex = Number(button.dataset.fileIndex);
-      if (Number.isInteger(fileIndex) && fileIndex === this.#currentFileIndex) {
-        button.setAttribute("aria-current", "true");
-        // The folder holding what plays is opened, so the highlight is in view
-        // the next time the list is. Folders the viewer opened stay open.
-        const group = button.closest("details");
-        if (group !== null) group.open = true;
-      } else {
-        button.removeAttribute("aria-current");
-      }
+      if (fileIndex >= 0 && fileIndex === activeFile) button.setAttribute("aria-current", "true");
+      else button.removeAttribute("aria-current");
+      const isHighlighted = fileIndex >= 0 && fileIndex === highlightedFile;
+      button.toggleAttribute("data-highlighted", isHighlighted);
+      // The folder holding it is opened, so the highlight is in view the next
+      // time the list is. Folders the viewer opened stay open.
+      const group = isHighlighted ? button.closest("details") : null;
+      if (group !== null) group.open = true;
     }
   }
+}
+
+/** @param {ReturnType<typeof playlistRows>} rows */
+function orderOf(rows) {
+  return rows.map((row) => row.folder ?? row.file?.index).join("|");
 }
 
 function bootstrapPlaylist() {

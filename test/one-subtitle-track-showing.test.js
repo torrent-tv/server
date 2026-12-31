@@ -9,6 +9,7 @@ import { mock, test } from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { announceFilm, answer, fakeViewing, FakeVideo, fakeTransport, installSubtitlePage, vtt } from "./fixtures/subtitle-playback.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -70,7 +71,7 @@ async function openFile(t, files = [], providerFetch = {}) {
   });
   t.mock.method(console, "warn", () => {});
   playback.setPlan({ subtitleTracks: EMBEDDED, sidecarSubtitles: files });
-  playback.setTorrentSubtitleFiles(files.map(({ fileIndex }) => ({ index: fileIndex })));
+  setFacts({ files: { subtitles: files.map(({ fileIndex }) => ({ index: fileIndex })) } });
   // Ends with an abort when the test ends before every file is answered.
   playback.loadForVideo(0).catch(() => {});
   await settle();

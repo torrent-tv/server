@@ -16,6 +16,7 @@ This component renders processing progress while playback is being prepared and 
 - Follow the proxy's quality advice, and rebuild playback when a session it holds has ended. Both come from the proxy's store (`public/domain/viewing-store.js`).
 - Pass the chapters of the open file to the player and the chapter panel as `MEDIA_INFO:CHAPTERS`, from the proxy's store of them (`public/domain/material-replicas.js`).
 - Stop and release active playback/transcode sessions on reset, errors, and page close (`pagehide`/`beforeunload`).
+- Write the file list, the file that plays and the file being opened to the page's facts (`public/shared/page-facts.js`). A failure ends the file that plays.
 - Show loading dialog and update UI with:
   - `LOADING:SET_STATUS`
 - Emit:
@@ -24,7 +25,7 @@ This component renders processing progress while playback is being prepared and 
 
 `SubtitlePlayback` owns subtitle track elements, sidecar subtitle loading, the lines of the embedded tracks as the proxy's stores have them (`public/domain/material-replicas.js`, `public/domain/track-cues.js`), the subtitle choice written into the viewer's store, and the viewer's remembered subtitle choice. `Loading` supplies the active video element, session access, transport, subtitle plan, and primary audio language. Audio track selection remains in `Loading`.
 
-Closing or replacing a source calls `Loading`'s source reset method: audio preferences and inventory are cleared, pending playback and audio metadata epochs are invalidated, and empty source facts are published. `SubtitlePlayback.reset()` additionally forgets the previous source's subtitle preference; ordinary episode changes use `clear()` to retain it. `Player.reset()` owns removal of source controls, menus, sharing feedback and artwork. These operations do not create application transitions or change state-derived visibility.
+Closing or replacing a source calls `Loading`'s source reset method: audio preferences and inventory are cleared, pending playback and audio metadata epochs are invalidated, and the page's facts about the source end in one write. `SubtitlePlayback.reset()` additionally forgets the previous source's subtitle preference; ordinary episode changes use `clear()` to retain it. `Player.reset()` owns removal of source controls, menus, sharing feedback and artwork. These operations do not create application transitions or change state-derived visibility.
 
 ## State Machine
 

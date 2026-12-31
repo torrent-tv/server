@@ -303,7 +303,7 @@ If the proxy refuses the seek (`adopted: false`), the page offers Retry, which w
 
 ### Component Layer (`public/components/`)
 
-Components are **weakly coupled** — they never import each other. All cross-component communication uses `document.dispatchEvent` / `document.addEventListener` with event names from `public/shared/events.js`.
+Components are **weakly coupled** — they never import each other. All cross-component communication uses `document.dispatchEvent` / `document.addEventListener` with event names from `public/shared/events.js`. What several of them read (the file list, the file that plays, the file chosen, the media information, the application state) is held once in `public/shared/page-facts.js`.
 
 | Component | Responsibility |
 |-----------|----------------|

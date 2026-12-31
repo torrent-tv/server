@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
-import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
+import { PLAYER_EVENTS } from "../public/shared/events.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 test("an offer has no track in the video until its text is loaded, and a late download cannot undo Off or a file switch", async () => {
   const saved = Object.fromEntries(["document", "CustomEvent", "HTMLVideoElement", "fetch", "window"].map(key => [key, globalThis[key]]));
@@ -46,7 +47,7 @@ test("an offer has no track in the video until its text is loaded, and a late do
     let menu;
     document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, event => { menu = event.detail.items; });
     playback = new SubtitlePlayback({ getVideoElement: () => video, getTransport: () => null, getFiles: () => [], registerSourceOnProxy: () => {}, getAbortSignal: () => new AbortController().signal, logEvent: () => {} });
-    document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 1 } } } } }));
+    setFacts({ mediaInfo: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 1 } } } } });
     await playback.loadForVideo(0);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(downloads.length, 0);
@@ -55,7 +56,7 @@ test("an offer has no track in the video until its text is loaded, and a late do
     const leaf = () => menu.find(item => item.kind === "radio");
     playback.select(leaf().key);
     const pendingKey = leaf().key;
-    document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 2 } } } } }));
+    setFacts({ mediaInfo: { work: { normalized: { kind: "movie" }, sources: { tmdb: { tmdbId: 2 } } } } });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(leaf().key, pendingKey, "a search refresh keeps the provider track whose download is pending");
     playback.select("");

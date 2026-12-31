@@ -10,14 +10,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { initialOpenSeason, playlistRows } from "../public/domain/playlist-groups.js";
-import { MEDIA_INFO_EVENTS, PLAYER_EVENTS } from "../public/shared/events.js";
+import { MEDIA_INFO_EVENTS, } from "../public/shared/events.js";
 import * as before from "./fixtures/page-before-linear.js";
 import { assertTimeInProportion, withinBackstop } from "./fixtures/page-time-ratio.js";
 import { seeded } from "./fixtures/seeded-input.js";
+import { setFacts } from "./fixtures/page-facts.js";
 
 /**
  * @param {string[]} paths - Pictures, in the order the proxy gave them.
- * @returns {object[]} Entries as `SET_MEDIA_FILES` carries them.
+ * @returns {object[]} Entries as the page's file list holds them.
  */
 function filesOf(paths) {
   return paths.map((relativePath, index) => ({
@@ -181,10 +182,9 @@ test("the names of the files of the season that starts open are asked for", asyn
   const video = [0, 1, 2, 3].map((index) => ({ index, relativePath: `Show/e${index}.mkv` }));
   const markers = Object.fromEntries(video.map(({ index }) =>
     [index, { season: index < 2 ? 1 : 2, episodes: [index + 1], part: null, special: false }]));
-  page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
-    { detail: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } }));
+  setFacts({ mediaInfo: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } });
 
-  page.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, { detail: { video } }));
+  setFacts({ files: { video } });
 
   assert.deepEqual(wanted, [0, 1]);
 });
@@ -197,10 +197,9 @@ test("a folder of 200,000 files is drawn without throwing", async () => {
   const video = Array.from({ length: count }, (_value, index) => ({ index, relativePath: `Show/e${index}.mkv` }));
   const markers = Object.fromEntries(video.map(({ index }) =>
     [index, { season: 1, episodes: [index + 1], part: null, special: false }]));
-  page.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED,
-    { detail: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } }));
+  setFacts({ mediaInfo: { markers, episodes: {}, seasons: {}, pictures: {}, containers: {} } });
 
-  withinBackstop(() => page.dispatchEvent(new CustomEvent(PLAYER_EVENTS.SET_MEDIA_FILES, { detail: { video } })));
+  withinBackstop(() => setFacts({ files: { video } }));
 
   assert.equal(wanted.length, count, "the names of every file of the one season, which is in view, are asked for");
 });

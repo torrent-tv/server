@@ -1,4 +1,5 @@
 import { APP_EVENTS, LOADING_EVENTS, MEDIA_INFO_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import { subtitleEvidenceOf } from "../../domain/subtitle-evidence.js";
 import { requestHeaders } from "../../shared/request-headers.js";
 import {
@@ -17,11 +18,11 @@ import {
 } from "../../domain/media-info.js";
 
 /**
- * WHAT A RELEASE IS, asked of the metadata service and published for whoever
- * shows it.
+ * WHAT A RELEASE IS, asked of the metadata service and written to the page's
+ * facts (`mediaInfo`) for whoever shows it.
  *
  * Owns the requests and nothing else: the playlist, the player and the media
- * session read `MEDIA_INFO:CHANGED` and decide what to show. Three rules make
+ * session read the fact and decide what to show. Three rules make
  * it safe to run beside playback:
  *
  *  - **an answer belongs to the choice it was asked for.** Every choice of a
@@ -37,9 +38,9 @@ import {
  *    description, a cover where there is no poster — and every changed source
  *    fact triggers identification again with accumulated evidence;
  *  - **the work shown may change as evidence arrives** (torrent-tv/meta#172):
- *    each answer and its database searches are retained with the original
- *    source facts, and a later answer replaces the card when it identifies a
- *    different work. The card is shown as early as possible rather than held back;
+ *    each answer and its database searches are retained with what the files
+ *    state and their durations, and a later answer replaces the card when it
+ *    identifies a different work. The card is shown as early as possible rather than held back;
  *  - **a work the address names is looked up, not searched for**: a refresh
  *    or a shared link carries `id` and `type`, and they are sent as `record`;
  *  - **the first answer is a retained preparation.** What is known when a release
@@ -50,6 +51,9 @@ import {
  *    the proxy's statement, which does not exist before then.
  */
 export class MediaInfoController {
+  #facts = pageFacts();
+  #writeFacts = this.#facts.writer("mediaInfo");
+
   #releaseRequest = null;
   #subtitleEvidence = null;
   #selection = 0;
@@ -92,9 +96,6 @@ export class MediaInfoController {
   #contents = null;
 
   /** @type {Map<number, object>} */
-  #filesByIndex = new Map();
-
-  /** @type {Map<number, object>} */
   #itemsByIndex = new Map();
 
   /** @type {object | null} */
@@ -132,6 +133,16 @@ export class MediaInfoController {
     document.addEventListener(APP_EVENTS.RESET_TO_PICKER, this.#onReset);
   }
 
+  /** @param {number} fileIndex - Whether this release, once its contents are known, has such a file. */
+  #isListed(fileIndex) {
+    return this.#contents !== null && this.#facts.get("files").all.some((file) => file.index === fileIndex);
+  }
+
+  /** @param {object | null} mediaInfo - `MediaInfoState` of `domain/media-info.js`. */
+  #writeMediaInfo(mediaInfo) {
+    this.#writeFacts({ mediaInfo });
+  }
+
   /** @param {Event} event */
   #onSelected = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
@@ -151,7 +162,7 @@ export class MediaInfoController {
   /** @param {Event} event */
   #onSubtitleEvidence = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
-    if (!this.#releaseRequest || !this.#filesByIndex.has(detail?.fileIndex) || this.#hashIdentityAccepted) return;
+    if (!this.#releaseRequest || !this.#isListed(detail?.fileIndex) || this.#hashIdentityAccepted) return;
     const evidence = subtitleEvidenceOf(detail?.vtt, this.#releaseRequest.kindHint);
     if (!evidence) return;
     const previous = this.#subtitleEvidence ?? { titles: [], years: [] };
@@ -166,7 +177,7 @@ export class MediaInfoController {
 
   #onProbed = event => {
     const detail = event instanceof CustomEvent ? event.detail : null;
-    if (detail?.selection !== this.#selection || !this.#filesByIndex.has(detail?.fileIndex) ||
+    if (detail?.selection !== this.#selection || !this.#isListed(detail?.fileIndex) ||
         !Number.isFinite(detail?.durationSeconds) || detail.durationSeconds <= 0) return;
     const oldDuration = this.#durations.get(detail.fileIndex);
     const oldLanguages = this.#audioLanguages.get(detail.fileIndex) ?? [];
@@ -218,7 +229,7 @@ export class MediaInfoController {
   #onContainer = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
     const fileIndex = detail?.fileIndex;
-    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#filesByIndex.has(fileIndex) ||
+    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#isListed(fileIndex) ||
         !detail.container || typeof detail.container !== "object") return;
     const changed = this.#keepContainer(fileIndex, detail.container);
     if (!changed) return;
@@ -287,7 +298,7 @@ export class MediaInfoController {
   #onFingerprint = (event) => {
     const detail = event instanceof CustomEvent ? event.detail : null;
     const fileIndex = detail?.fileIndex;
-    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#filesByIndex.has(fileIndex)) return;
+    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#isListed(fileIndex)) return;
     const previous = this.#fingerprints.get(fileIndex);
     if (previous?.hash === detail.fingerprint?.hash && previous?.size === detail.fingerprint?.size) return;
     this.#fingerprints.set(fileIndex, detail.fingerprint);
@@ -308,7 +319,7 @@ export class MediaInfoController {
     const detail = event instanceof CustomEvent ? event.detail : null;
     const fileIndex = detail?.fileIndex;
     const identity = detail?.identity;
-    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#filesByIndex.has(fileIndex) ||
+    if (detail?.selection !== this.#selection || !Number.isInteger(fileIndex) || !this.#isListed(fileIndex) ||
         !this.#releaseRequest || this.#hashIdentityAccepted) return;
     const record = Number.isSafeInteger(identity?.tmdbId) && identity.tmdbId > 0 && ["movie", "series"].includes(identity.kind)
       ? { type: "tmdb", id: String(identity.tmdbId), kind: identity.kind === "movie" ? "movie" : "tv" }
@@ -369,15 +380,13 @@ export class MediaInfoController {
     if (Number(detail?.selection) !== this.#selection) {
       return;
     }
-    this.#contents = detail?.contents ?? null;
-    const files = Array.isArray(detail?.files) ? detail.files : [];
-    this.#filesByIndex = new Map(files.map((file) => [file.index, file]));
+    this.#contents = withoutFiles(detail?.contents);
     const items = Array.isArray(this.#contents?.items) ? this.#contents.items : [];
     this.#itemsByIndex = new Map(items.map((item) => [item.fileIndex, item]));
     const request = releaseIdentification({
       selectionNames: this.#selectionNames,
       contents: this.#contents ?? {},
-      filesByIndex: this.#filesByIndex
+      filesByIndex: new Map(this.#facts.get("files").all.map((file) => [file.index, file]))
     });
     this.#publish();
     if (request) {
@@ -439,7 +448,6 @@ export class MediaInfoController {
     for (const { url } of this.#covers.values()) URL.revokeObjectURL(url);
     this.#covers = new Map();
     this.#contents = null;
-    this.#filesByIndex = new Map();
     this.#itemsByIndex = new Map();
     this.#work = null;
     this.#seasons = {};
@@ -448,7 +456,7 @@ export class MediaInfoController {
     this.#askedSeasons = new Set();
     this.#askedPictures = new Set();
     this.#wanted = new Set();
-    document.dispatchEvent(new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, { detail: null }));
+    this.#writeMediaInfo(null);
   }
 
   /**
@@ -534,7 +542,8 @@ export class MediaInfoController {
       return;
     }
     this.#askedPictures.add(fileIndex);
-    const request = pictureIdentification(this.#filesByIndex.get(fileIndex), this.#itemsByIndex.get(fileIndex));
+    const file = this.#facts.get("files").all.find((one) => one.index === fileIndex);
+    const request = pictureIdentification(file, this.#itemsByIndex.get(fileIndex));
     if (request.names.length === 0) {
       return;
     }
@@ -622,42 +631,29 @@ export class MediaInfoController {
   }
 
   #publish() {
-    document.dispatchEvent(
-      new CustomEvent(MEDIA_INFO_EVENTS.CHANGED, {
-        detail: {
-          selection: this.#selection,
-          work: this.#work,
-          identification: {
-            sources: {
-              selectionNames: [...this.#selectionNames],
-              contents: this.#contents,
-              files: Object.fromEntries(this.#filesByIndex),
-              torrentCreatedAt: this.#createdAt,
-              category: this.#category,
-              containers: Object.fromEntries(this.#containers),
-              fingerprints: Object.fromEntries(this.#fingerprints),
-              durations: Object.fromEntries(this.#durations),
-              audioLanguages: Object.fromEntries(this.#audioLanguages),
-              subtitleEvidence: this.#subtitleEvidence
-            },
-            normalized: this.#work?.normalized ?? this.#work ?? null,
-            databaseSearches: [...this.#databaseSearches.values()],
-            attempts: [...this.#identificationAttempts]
-          },
-          seasons: { ...this.#seasons },
-          episodes: { ...this.#episodes },
-          pictures: { ...this.#pictures },
-          fingerprints: Object.fromEntries(this.#fingerprints),
-          containers: Object.fromEntries([...new Set([...this.#containers.keys(), ...this.#covers.keys()])].map((index) => [index, {
-            ...(this.#containers.get(index) ?? {}),
-            ...(this.#covers.has(index) ? { coverUrl: this.#covers.get(index).url, coverType: this.#covers.get(index).type } : {})
-          }])),
-          markers: Object.fromEntries([...this.#itemsByIndex].map(([index, item]) => [index, item.episode])),
-          files: Object.fromEntries(this.#filesByIndex),
-          releaseName: this.#contents?.name ?? this.#selectionNames[0] ?? ""
-        }
-      })
-    );
+    this.#writeMediaInfo({
+      selection: this.#selection,
+      work: this.#work,
+      identification: {
+        sources: {
+          containers: Object.fromEntries(this.#containers),
+          durations: Object.fromEntries(this.#durations)
+        },
+        normalized: this.#work?.normalized ?? this.#work ?? null,
+        databaseSearches: [...this.#databaseSearches.values()],
+        attempts: [...this.#identificationAttempts]
+      },
+      seasons: { ...this.#seasons },
+      episodes: { ...this.#episodes },
+      pictures: { ...this.#pictures },
+      fingerprints: Object.fromEntries(this.#fingerprints),
+      containers: Object.fromEntries([...new Set([...this.#containers.keys(), ...this.#covers.keys()])].map((index) => [index, {
+        ...(this.#containers.get(index) ?? {}),
+        ...(this.#covers.has(index) ? { coverUrl: this.#covers.get(index).url, coverType: this.#covers.get(index).type } : {})
+      }])),
+      markers: Object.fromEntries([...this.#itemsByIndex].map(([index, item]) => [index, item.episode])),
+      releaseName: this.#contents?.name ?? this.#selectionNames[0] ?? ""
+    });
   }
 
   async #identifyPreparation(selection, body) {
@@ -712,6 +708,19 @@ export class MediaInfoController {
       return null;
     }
   }
+}
+
+/**
+ * The proxy's answer about a release without its file list, which is the
+ * page's fact `files` and is held there alone.
+ *
+ * @param {object | null | undefined} contents
+ * @returns {object | null}
+ */
+function withoutFiles(contents) {
+  if (!contents) return null;
+  const { files: _files, ...rest } = contents;
+  return rest;
 }
 
 function bootstrapMediaInfo() {

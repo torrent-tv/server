@@ -16,7 +16,9 @@ not from what the code happens to do. Four principles decide everything below.
 1. **Moore machine** — outputs depend on the state alone, never on the edge
    taken. So the view, the overlay and whether the controls are live are *pure
    functions of the state*, derived by each view, never commanded alongside a
-   transition. In the machine this one replaced they were commanded
+   transition. The state is held once (`public/shared/page-facts.js`) and the
+   views are told when it changes: an edge that leads back to the same state
+   tells nobody. In the machine this one replaced they were commanded
    (one event for each view), which is why state and screen
    could disagree — and in four places they did.
 2. **Extended state machine** — promote something to a control state only when
@@ -210,9 +212,8 @@ Yes. It is `STALLED`, and `isWaiting` is true for it exactly as for `OPENING`,
 so the two produce byte-for-byte the same output. The earlier answer, that waiting is "a condition and not a
 state", was defending the existing code rather than applying anything: same
 output with different legal behaviour is exactly what a superstate with two
-substates is for. Same overlay, and yet Cancel means "abandon the load" in one
-and nothing in the other, a failure is fatal in one and retried in the other,
-and only one of them has a position worth keeping.
+substates is for. Same overlay, and yet a failure is fatal in one and retried in
+the other, and only one of them has a position worth keeping.
 
 ## Extended state — deliberately NOT states
 

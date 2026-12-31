@@ -5,6 +5,7 @@ import { APP_STATE, isWaiting } from "../public/domain/app-state.js";
 import { WaitingModel } from "../public/domain/waiting-model.js";
 import { formatWaitingText } from "../public/domain/waiting-text.js";
 import { forecastRunning, viewerNotWaiting } from "./fixtures/forecast-stub.js";
+import { factsOfCutText } from "./fixtures/page-facts.js";
 
 // The overlay reads an unsupported forecast version through the readiness gate
 // (torrent-tv/meta#289); the handler is given it like its other imports.
@@ -21,7 +22,7 @@ const { hasReasonText, UNCONFIRMED_TEXT } = await import("../public/domain/waiti
 const source = readFileSync(new URL("../public/components/waiting/waiting.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const handler = cutOut("  #onProxyMeasured = (event) => {");
 const fileChosenHandler = cutOut("  #onFileChosen = (event) => {");
-const stateChangedHandler = cutOut("  #onStateChanged = (event) => {");
+const stateChangedHandler = cutOut("  #onStateChanged = () => {");
 
 function cutOut(head) {
   const from = source.indexOf(head);
@@ -43,9 +44,11 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
   const console = fakeConsole();
   const clock = { now: 100 };
   const performance = { now: () => clock.now };
+  const facts = factsOfCutText(new EventTarget());
   const Overlay = new Function("CustomEvent", "WaitingModel", "readinessVerdict", "carriesForecast", "hasReasonText",
-    "UNCONFIRMED_TEXT", "isWaiting", "APP_STATE", "console", "performance", "setTimeout", "clearTimeout", "shown", "waitTrace", `
+    "UNCONFIRMED_TEXT", "isWaiting", "APP_STATE", "console", "performance", "setTimeout", "clearTimeout", "shown", "waitTrace", "facts", `
     return class {
+      #facts = facts; get #state() { return this.#facts.get("state"); }
       #awaitingFirstPresentedFrame = ${awaitingFirstPresentedFrame};
       #waitSequence = ${waitSequence};
       #waitStartedAt = null;
@@ -68,10 +71,10 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
       ${stateChangedHandler}
       receive(event) { this.#onProxyMeasured(event); }
       chooseFile(event) { this.#onFileChosen(event); }
-      changeState(event) { this.#onStateChanged(event); }
+      changeState() { this.#onStateChanged(); }
     };
   `)(FakeCustomEvent, WaitingModel, readinessVerdict, carriesForecast, hasReasonText, UNCONFIRMED_TEXT, isWaiting,
-    APP_STATE, console, performance, () => 1, () => {}, shown, { actual: { overlay() {} } });
+    APP_STATE, console, performance, () => 1, () => {}, shown, { actual: { overlay() {} } }, facts);
   const instance = new Overlay();
   return {
     shown,
@@ -79,7 +82,10 @@ function overlay({ awaitingFirstPresentedFrame, waitSequence }) {
     said: () => console.lines.filter(line => line.text.startsWith("[wait-text]")),
     receive: detail => instance.receive(new FakeCustomEvent("measured", { detail })),
     chooseFile: detail => instance.chooseFile(new FakeCustomEvent("file-chosen", { detail })),
-    changeState: state => instance.changeState(new FakeCustomEvent("state-changed", { detail: { state } }))
+    changeState: state => {
+      facts.writer("state")({ state });
+      instance.changeState();
+    }
   };
 }
 

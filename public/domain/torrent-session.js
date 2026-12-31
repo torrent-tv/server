@@ -52,14 +52,17 @@ export class TorrentSession {
   };
 
   #frameEvidence;
+  #getFiles;
 
   /**
    * @param {(line: string) => void} onLog
-   * @param {{ viewing?: object | null, frameEvidence?: FrameForecastEvidence }} [options] - `frameEvidence` is the page's
-   *   reader of the frame forecasts; without it no request asks for one.
+   * @param {{ getFiles?: () => object[], viewing?: object | null, frameEvidence?: FrameForecastEvidence }} [options] -
+   *   `getFiles` gives the page's list of the torrent's files; `frameEvidence` is the page's reader of the frame forecasts,
+   *   and without it no request asks for one.
    */
-  constructor(onLog, { viewing = null, frameEvidence = new FrameForecastEvidence(() => null) } = {}) {
+  constructor(onLog, { getFiles = () => [], viewing = null, frameEvidence = new FrameForecastEvidence(() => null) } = {}) {
     this.#frameEvidence = frameEvidence;
+    this.#getFiles = getFiles;
     this.onLog = onLog;
     this.#viewing = viewing;
     this.current = null;
@@ -374,11 +377,12 @@ export class TorrentSession {
     const sourceName = typeof fileName === "string" && fileName.length > 0 ? fileName : meta.name;
     this.onLog(`Using pre-parsed torrent: ${sourceName}`);
     const torrentSourceBase64 = bytesToBase64(torrentBytes);
+    const { files: _files, ...details } = meta;
     this.current = {
       type: "torrent",
       sourceType: "torrent",
       sourceValue: torrentSourceBase64,
-      ...meta
+      ...details
     };
     return this.current;
   }
@@ -390,9 +394,9 @@ export class TorrentSession {
   }
 
   /**
-   * Open a magnet link as the current source. The file list is unknown until
-   * the proxy fetches the metadata from the swarm — the caller enriches
-   * `current.name` / `current.files` / `current.isMultiFile` afterwards.
+   * Open a magnet link as the current source. Its name and its file list are
+   * unknown until the proxy fetches the metadata from the swarm — the caller
+   * sets `current.name` and `current.isMultiFile` afterwards.
    *
    * @param {{ magnetUri: string }} params
    * @returns {object} The minimal `current` record.
@@ -407,7 +411,6 @@ export class TorrentSession {
       sourceType: "magnet",
       sourceValue: magnetUri.trim(),
       name: "",
-      files: [],
       isMultiFile: false,
       webSeeds: []
     };
@@ -430,7 +433,7 @@ export class TorrentSession {
       throw new Error("Only parsed .torrent file can be streamed in this mode.");
     }
 
-    const file = fileAtIndex(this.current.files, fileIndex);
+    const file = fileAtIndex(this.#getFiles(), fileIndex);
     if (!file) {
       throw new Error("File not found in torrent metadata.");
     }
@@ -493,7 +496,7 @@ export class TorrentSession {
     if (!this.current || this.current.type !== "torrent") {
       throw new Error("Only parsed .torrent file can be streamed in this mode.");
     }
-    const file = fileAtIndex(this.current.files, fileIndex);
+    const file = fileAtIndex(this.#getFiles(), fileIndex);
     if (!file || !file.isVideo) {
       throw new Error("Selected file is not a video.");
     }
@@ -596,7 +599,7 @@ export class TorrentSession {
     if (!this.current || this.current.type !== "torrent") {
       throw new Error("Only parsed .torrent file can be streamed in this mode.");
     }
-    const file = fileAtIndex(this.current.files, fileIndex);
+    const file = fileAtIndex(this.#getFiles(), fileIndex);
     if (!file || !file.isVideo) {
       throw new Error("Selected file is not a video.");
     }
@@ -1173,7 +1176,7 @@ export class TorrentSession {
    * @returns {string}
    */
   #getFileLogName(fileIndex) {
-    const file = fileAtIndex(this.current?.files, fileIndex);
+    const file = fileAtIndex(this.#getFiles(), fileIndex);
     if (!file || typeof file !== "object") {
       return "";
     }

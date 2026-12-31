@@ -20,6 +20,7 @@ import { handleApiMetadataIdentifyPost } from "../routes/api/metadata/identify/p
 import { handleApiMetadataContainerPost } from "../routes/api/metadata/container/post.js";
 import { artFor, containerEpisode, containerEvidence, playerArt, systemArtwork, workFor } from "../public/domain/media-info.js";
 import { plainReply } from "./fixtures/problem-answers.js";
+import { onFact, senderTo } from "./fixtures/page-facts.js";
 
 // The component starts one controller of its own when it is first loaded; it is
 // loaded here, over a document no check uses, so each check's controller is the only one listening.
@@ -164,7 +165,7 @@ test("self-titled container evidence clears an initial TV hint on the page", asy
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Moana.mp4"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, {
     selection: 1,
@@ -227,9 +228,9 @@ test("what the opened file states asks again for a release the names did not est
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Mortal.Kombat.1080p.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Mortal.Kombat.1080p.mkv", infoHash: INFO_HASH, shape: "single", items: [{ fileIndex: 0 }] },
     files: [{ index: 0, relativePath: "Mortal.Kombat.1080p.mkv" }] });
@@ -253,9 +254,9 @@ test("an episode title the file states fills an episode no provider named, and n
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   const logged = [];
   const info = console.info;
   console.info = (line) => logged.push(line);
@@ -292,9 +293,9 @@ test("a cover the file carries is published as a blob address and revoked with t
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   const published = [];
-  target.addEventListener(MEDIA_INFO_EVENTS.CHANGED, (event) => published.push(event.detail));
+  onFact("mediaInfo", (state) => published.push(state));
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Film.mp4"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Film.mp4", shape: "single", items: [{ fileIndex: 0 }] }, files: [{ index: 0, relativePath: "Film.mp4" }] });
   send(MEDIA_INFO_EVENTS.CONTAINER_COVER, { selection: 1, fileIndex: 0, cover: new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: "image/jpeg" }) });
@@ -339,7 +340,7 @@ test("new container evidence re-identifies the work and keeps the source facts",
   const { MediaInfoController } = await import("../public/components/media-info/media-info.js");
   const { MEDIA_INFO_EVENTS } = await import("../public/shared/events.js");
   new MediaInfoController();
-  const send = (type, detail) => target.dispatchEvent(new CustomEvent(type, { detail }));
+  const send = senderTo(target);
   send(MEDIA_INFO_EVENTS.SELECTED, { selection: 1, names: ["Mortal.Kombat.1080p.mkv"] });
   send(MEDIA_INFO_EVENTS.CONTENTS, { selection: 1, contents: { name: "Mortal.Kombat.1080p.mkv", infoHash: INFO_HASH, shape: "single", items: [{ fileIndex: 0 }] },
     files: [{ index: 0, relativePath: "Mortal.Kombat.1080p.mkv" }] });

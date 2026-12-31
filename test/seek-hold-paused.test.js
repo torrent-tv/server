@@ -10,6 +10,7 @@ import { subtitleStartHold } from "../public/domain/subtitle-start.js";
 import { sourceFileIndexesForOperations } from "../public/domain/waiting-text.js";
 import { sameFrameScope, forecastFirstAdvancingFrame, observeFirstAdvancingFrame, coversFrame } from "../public/domain/first-advancing-frame.js";
 import { APP_EVENTS, PLAYER_EVENTS, signalApp } from "../public/shared/events.js";
+import { pageFacts } from "../public/shared/page-facts.js";
 import { StateDerivedView } from "../public/shared/state-derived-view.js";
 import { viewerNotWaiting } from "./fixtures/forecast-stub.js";
 import { observeReadiness } from "./fixtures/readiness-observation.js";
@@ -227,15 +228,17 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
 
   const Machine = new Function("nextState", "document", "CustomEvent", "APP_EVENTS", "APP_EVENT", "env", `
     return class {
-      #state = env.initialState; #viewerWantsPlayback = env.initialWants;
+      #facts = env.facts; #writeFacts = env.facts.writer("state"); get #state() { return this.#facts.get("state"); }
+      constructor() { this.#writeFacts({ state: env.initialState }); }
+      #viewerWantsPlayback = env.initialWants;
       #logEvt(line) { env.machineLog.push(line); }
-      ${undeclaredFields(machineMethods, ["#state", "#viewerWantsPlayback", "#logEvt"])}
+      ${undeclaredFields(machineMethods, ["#state", "#facts", "#writeFacts", "#viewerWantsPlayback", "#logEvt"])}
       ${machineMethods}
       get state() { return this.#state; }
       attach() { document.addEventListener(APP_EVENTS.SIGNAL, this.#onSignal); }
     };
   `)(nextState, document, CustomEvent, APP_EVENTS, APP_EVENT,
-    Object.assign(env, { initialState: viewerStopped ? APP_STATE.PAUSED : APP_STATE.ADVANCING, initialWants: !viewerStopped }));
+    Object.assign(env, { facts: pageFacts(document), initialState: viewerStopped ? APP_STATE.PAUSED : APP_STATE.ADVANCING, initialWants: !viewerStopped }));
   const machine = new Machine();
 
   const pageText = `${pageHolds}\n${pageMethods}\n${pageListeners}`;
@@ -293,13 +296,13 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
   const page = new Page();
   env.holds = page.holds;
 
-  // The player as the page builds it: a view of the state (StateDerivedView), which applies each STATE_CHANGED the
-  // machine sends to the element (`applyAppState`, `#applyMediaIntent`) and reads it at a play request.
+  // The player as the page builds it: a view of the state (StateDerivedView), which applies each state the machine
+  // comes to to the element (`applyAppState`, `#applyMediaIntent`) and reads it at a play request.
   const Player = new Function("StateDerivedView", "acceptsPlaybackIntent", "acceptsPlaybackInput", "noteViewerStopped",
     "pauseWithoutIntent", "signalApp", "APP_EVENT", "APP_STATE", "APP_VIEW", "MEDIA_INTENT", "isWaiting",
     "mediaIntentForState", "viewForState", "waitTrace", "performance", "env", `
     return class extends StateDerivedView {
-      #state = env.initialState;
+      #facts = env.facts; get #state() { return this.#facts.get("state"); }
       #video = env.video;
       #buffering = { hidden: true };
       #playButton = { toggleAttribute() {} };
@@ -310,7 +313,7 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
       #closePlaylist() {}
       #hideBuffering() {}
       #measureWhileWaiting() {}
-      ${undeclaredFields(playerMethods, ["#state", "#video", "#buffering", "#playButton", "#controller", "#waitSequence",
+      ${undeclaredFields(playerMethods, ["#state", "#facts", "#video", "#buffering", "#playButton", "#controller", "#waitSequence",
     "#waitStartedAt", "#awaitingFirstPresentedFrame", ...PLAYER_FAKED])}
       ${playerMethods}
       request(type) {
@@ -325,7 +328,10 @@ function environment(t, { viewerStopped, order = "machine-first" }) {
     intent.noteViewerStopped, intent.pauseWithoutIntent, signalApp, APP_EVENT, APP_STATE, APP_VIEW, MEDIA_INTENT,
     isWaiting, mediaIntentForState, viewForState, { run: (_name, action) => action() }, { now: () => env.clock.now },
     env);
+  const { paused, plays } = video;
   const player = new Player();
+  // The scene begins with the element as it stands, whatever the player did when it was told the state it found.
+  Object.assign(video, { paused, plays });
 
   env.readProgress = async () => {
     env.progressReads += 1;
@@ -778,6 +784,7 @@ for (const order of ["machine-first", "page-first"]) {
 test("a play in PAUSED that no page answers the machine's question for goes PAUSED -> ADVANCING (AC-25)",
   { timeout: BOUND }, async t => {
     const env = environment(t, { viewerStopped: true, order: "machine-only" });
+    await settle();
     const play = viewerPlays(env);
     await settle();
 

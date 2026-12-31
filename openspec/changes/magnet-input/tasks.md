@@ -14,8 +14,8 @@
 - [x] 1.5 loading: `#processMagnetPlayback` — register → files route with
       180 s timeout → normalise/classify → rejoin the torrent flow; cancel
       checkpoints; `dn` display name
-- [x] 1.6 torrent-tv: MAGNET_READY orchestration; video count tracked from
-      SET_MEDIA_FILES (error-screen buttons correct for magnets)
+- [x] 1.6 torrent-tv: MAGNET_READY orchestration; video count read from
+      the page's file list (error-screen buttons correct for magnets)
 
 ## 2. Verification and release
 

@@ -5,8 +5,8 @@ This component owns the application FSM and coordinates the high-level flow.
 ## Responsibilities
 
 - Listen for `TORRENT:FILE_DETAILS_READY` and start processing by emitting `LOADING:PROCESS_PLAYBACK`.
-- Drive the application state machine (`public/domain/app-state.js`) and
-  announce every state it reaches as `APP:STATE_CHANGED`.
+- Drive the application state machine (`public/domain/app-state.js`) and write
+  the state it is in to the page's facts (`public/shared/page-facts.js`).
 - React to loading outcomes:
   - `LOADING:PLAYBACK_READY` -> show player.
   - `LOADING:PLAYBACK_FAILED` -> show error.

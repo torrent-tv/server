@@ -4,7 +4,7 @@
 
 The drawer focuses its first button on open (keyboard accessibility —
 `playlist.js #onPlaylistOpen`). `playlist.css` styles `:hover` and focus with
-the same red fill used for the `aria-current` row, so on a fresh torrent the
+the same red fill used for the highlighted row, so on a fresh torrent the
 focused first row reads as "selected". The selection index itself already has
 the right lifecycle after 0.8.27: `-1` on new media files, kept on errors,
 cleared on `APP:RESET_TO_PICKER`.
@@ -21,7 +21,7 @@ management redesign; touch-specific focus suppression.
 
 1. **CSS-only fix.** `:focus-visible` gets an accent outline drawn inside the
    row (`outline-offset: -2px` so it is visible despite `overflow: clip` on
-   the list); the red fill remains only on `:hover` and `[aria-current]`.
+   the list); the red fill remains only on `:hover` and the highlighted row (`[data-highlighted]`).
    Alternative — not focusing the first button on open — rejected: it breaks
    keyboard navigation into the drawer.
 2. **No new state.** The `-1` index semantics from 0.8.27 already satisfy the

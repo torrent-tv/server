@@ -1,5 +1,6 @@
 import { waitTrace } from "../../domain/wait-trace.js";
-import { APP_EVENTS, LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS } from "../../shared/events.js";
+import { LOADING_EVENTS, PLAYER_EVENTS, PROXY_EVENTS, WAITING_EVENTS } from "../../shared/events.js";
+import { pageFacts } from "../../shared/page-facts.js";
 import { APP_STATE, isWaiting } from "../../domain/app-state.js";
 import { formatWaitingText, hasReasonText, UNCONFIRMED_TEXT } from "../../domain/waiting-text.js";
 import { WaitingModel } from "../../domain/waiting-model.js";
@@ -35,7 +36,7 @@ export class WaitingOverlay {
   #text;
   #overlay;
   #player;
-  #state = null;
+  #facts = pageFacts();
   #lastVisibleEstimate = null;
 
   /**
@@ -89,11 +90,14 @@ export class WaitingOverlay {
     document.addEventListener(PLAYER_EVENTS.BUFFER, this.#onBuffer);
     document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, this.#onFrameEndpoint);
     document.addEventListener(WAITING_EVENTS.STEP, this.#onStep);
-    document.addEventListener(APP_EVENTS.STATE_CHANGED, event => {
-      this.#state = event.detail?.state;
-      this.#onStateChanged(event);
+    this.#facts.listen(["state"], () => {
+      this.#onStateChanged();
       this.#render();
     });
+  }
+
+  get #state() {
+    return this.#facts.get("state");
   }
 
   /**
@@ -212,11 +216,9 @@ export class WaitingOverlay {
    * A wait that has ended takes its measurements with it. Otherwise the next
    * one opens showing the last one's peers and the last one's estimate for a
    * second and a half, until its own first poll answers.
-   *
-   * @param {CustomEvent} event
    */
-  #onStateChanged = (event) => {
-    const state = event instanceof CustomEvent ? event.detail?.state : "";
+  #onStateChanged = () => {
+    const state = this.#state;
     const waiting = isWaiting(state);
     if (waiting && !this.#wasWaiting && !this.#awaitingFirstPresentedFrame) {
       this.#waitSequence += 1;
@@ -235,7 +237,7 @@ export class WaitingOverlay {
       this.#waitFileIndex = null;
     }
     this.#wasWaiting = waiting;
-    if (typeof state !== "string" || isWaiting(state) || state === APP_STATE.PAUSED) {
+    if (isWaiting(state) || state === APP_STATE.PAUSED) {
       return;
     }
     this.#model.reset({ retainFrameEndpoint: state === APP_STATE.ADVANCING });
