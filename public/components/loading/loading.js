@@ -888,14 +888,17 @@ export class Loading extends StateDerivedView {
         this.#frameReportDueAt = null;
       }
       // Held from the seek itself: the frame arriving must not start the picture
-      // before the forecast for this position has been read.
+      // before the forecast for this position has been read. A film from its web
+      // seed has no forecast that could end a hold: the element decides.
       const hold = waitTrace.run("S1.4.acquire-seek-hold",
-        () => this.#playbackLive ? this.#holds.beginSeek() : null,
+        () => this.#playbackLive && !this.#playsFromWebSeed() ? this.#holds.beginSeek() : null,
         { process: "S1.4", targetSeconds: position });
       if (hold !== null) {
         this.#playAwaitsForecast = null;
         this.#frameGate = null;
         this.#refreshFrameEndpoint();
+      } else if (this.#playbackLive) {
+        this.#logEvt("no seek hold: the film plays from its web seed");
       }
       try {
         let reportedAt = Number.POSITIVE_INFINITY;
@@ -2071,7 +2074,8 @@ export class Loading extends StateDerivedView {
    * takes a seek hold and waits for a `ready: true` forecast, as any seek
    * does.
    *
-   * The hold is taken by `#moveToPosition` (`#holds.beginSeek()`); this
+   * The hold is taken by `#moveToPosition` (`#holds.beginSeek()`), and not for a
+   * film from its web seed (`#playsFromWebSeed`), which no proxy forecasts; this
    * releases it. A forecast that cannot be read is asked again rather than
    * read as none, and the seek's owner is let go however the wait ends, so a
    * hold never outlives the playback it was taken in. A proxy that refuses the
@@ -6892,6 +6896,16 @@ export class Loading extends StateDerivedView {
   };
 
   /**
+   * Whether the browser reads the playing file from its web seed by itself, so that no proxy serves or
+   * forecasts it. An address of its own on the element is the web seed's: what a proxy sends comes through hls.js.
+   *
+   * @returns {boolean}
+   */
+  #playsFromWebSeed() {
+    return this.#activeFileIndex >= 0 && /^https?:/u.test(this.#videoElement?.src ?? "");
+  }
+
+  /**
    * The proxy connection died after being established (not closed by us).
    * With a file playing, capture everything recovery needs BEFORE anything
    * clears the session, then start the automatic reconnect loop. While a
@@ -6927,8 +6941,7 @@ export class Loading extends StateDerivedView {
       }
       return;
     }
-    // An address of its own on the element is the web seed's: over a connection that can be lost, media comes through hls.js.
-    const isFromWebSeed = !opening && this.#activeFileIndex >= 0 && /^https?:/u.test(this.#videoElement?.src ?? "");
+    const isFromWebSeed = !opening && this.#playsFromWebSeed();
     if (isFromWebSeed) this.#logEvt("the film plays on from its web seed; connecting in the background");
     if (!current || isFromWebSeed || (!opening && this.#activeFileIndex < 0)) {
       this.#abandonTransportAcquisition();
