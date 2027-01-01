@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.11
+
+### Patch Changes
+
+- Record exact request-clock witnesses and the native proxy identity for browser clock evidence without relabeling ordinary opening boundaries.
+
 ## 0.79.10
 
 ### Patch Changes

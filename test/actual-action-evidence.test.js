@@ -73,21 +73,28 @@ test("actual evidence records cancelled and failed request jobs once and detache
   assert.deepEqual(retired.map(row => row.job), s.rows("job", "end").map(row => row.job));
 });
 
-function timing() {
+const nativeProxy = "11111111-2222-4333-8444-555555555555";
+const actualContext = options => JSON.parse(new Headers(options.headers).get("x-ttv-actual-context") ?? "null");
+const traceClockFor = (context, epoch = "7") => ({ ...context, owner: nativeProxy, epoch });
+
+function timing(context) {
   return { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
-    snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 };
+    snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030,
+    ...(context ? { traceClock: traceClockFor(context) } : {}) };
 }
 
 test("actual evidence records same-request clock brackets and frame request mapping from real response", async t => {
   const s = scene(t, true);
   const fakeResponse = { ok: true, status: 200 };
-  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => {
+  let context;
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+    context = actualContext(options);
     s.clock.now = 200;
     return fakeResponse;
   } });
   const scope = s.action;
   const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
-  s.trace.actual?.clock(response, timing(), { action: scope, requestRevision: 5, seekId: "seek-a" }, { action: scope, requestRevision: 5, seekId: "seek-a" });
+  s.trace.actual?.clock(response, timing(context), { action: scope, requestRevision: 5, seekId: "seek-a" }, { action: scope, requestRevision: 5, seekId: "seek-a" });
   const clock = s.rows("clock").at(-1);
   assert.ok(clock, "the real received transport response becomes a captured age record");
   assert.deepEqual([clock.sentAt, clock.receiptAt, clock.ageMinMs, clock.ageMaxMs], [100, 200, 10, 90]);
@@ -98,7 +105,148 @@ test("actual evidence records same-request clock brackets and frame request mapp
   assert.deepEqual([clock.page, clock.revision, clock.seekId], [request.page, request.revision, request.seekId],
     "the actual clock record joins the complete request scope");
   assert.equal(clock.seekId, "seek-a");
-  assert.equal(clock.owner, "proxy");
+  assert.equal(clock.owner, nativeProxy);
+  assert.equal(clock.consumer, context.consumer);
+});
+
+
+/** A response through the actual transport, sampled at separate route/clock and opening boundaries. */
+async function witnessScene(t, alter = value => value) {
+  const s = scene(t, true);
+  s.trace.actual.setViewer(() => ({ consumer: "viewer-a", seekId: "seek-a", generation: 1 }));
+  let context;
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+    context = actualContext(options);
+    s.clock.now = 105;
+    options.actualTraceOpening?.dispatch("transport");
+    s.clock.now = 190;
+    return { ok: true, status: 200 };
+  } });
+  const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5", { waitProcess: "A12" });
+  s.clock.now = 200;
+  const scope = { action: s.action, requestRevision: 5, seekId: "seek-a" };
+  const measure = alter(timing(context));
+  s.trace.actual.clock(response, measure, scope, scope);
+  s.clock.now = 205;
+  s.trace.actual.opening.response(response)?.finish("success");
+  return { ...s, context, response, measure, scope };
+}
+
+test("actual clock witnesses carry captured tuple and exact boundaries distinct from ordinary opening marks", async t => {
+  const s = await witnessScene(t);
+  const ordinary = s.rows("opening-witness").filter(row => row.request === s.context.request);
+  assert.deepEqual(ordinary.filter(row => ["send", "receipt"].includes(row.phase)).map(row => [row.phase, row.at]),
+    [["send", 105], ["receipt", 205]], "ordinary opening witnesses retain independently measured boundaries");
+  const witnesses = s.rows("clock-witness");
+  assert.deepEqual(witnesses.map(row => [row.phase, row.boundaryAt, row.at]), [["send", 100, 200], ["receipt", 200, 200]],
+    "dedicated marks must retain exact captured times without publishing before remote identity arrives");
+  const row = s.rows("clock").at(-1);
+  const tuple = value => [value.page, value.action, value.revision, value.consumer, value.seekId, value.request];
+  assert.deepEqual(witnesses.map(tuple), [tuple(s.context), tuple(s.context)]);
+  assert.deepEqual(tuple(row), tuple(s.context));
+  assert.ok(witnesses.every(mark => mark.owner === nativeProxy && mark.epoch === "7" &&
+    mark.incarnation === s.context.page && mark.sequence < row.sequence));
+  assert.deepEqual([row.owner, row.epoch, row.sentAt, row.receiptAt, row.receivedAt, row.preparedAt, row.ageMinMs, row.ageMaxMs],
+    [nativeProxy, "7", 100, 200, 1000, 1030, 10, 90]);
+});
+
+test("reusing a captured reply does not emit a second dedicated clock witness pair", async t => {
+  const s = await witnessScene(t);
+  s.clock.now = 250;
+  s.trace.actual.clock(s.response, s.measure, s.scope, s.scope);
+  assert.deepEqual(s.rows("clock-witness").map(row => row.phase), ["send", "receipt"]);
+});
+
+for (const [label, change] of [
+  ["legacy missing echo", value => { delete value.traceClock; }],
+  ["missing owner", value => { delete value.traceClock.owner; }],
+  ["unknown owner", value => { value.traceClock.owner = "unknown"; }],
+  ["bad owner", value => { value.traceClock.owner = "https://proxy.invalid"; }],
+  ["wrong page", value => { value.traceClock.page = "foreign-page"; }],
+  ["wrong action", value => { value.traceClock.action = "foreign-action"; }],
+  ["wrong revision", value => { value.traceClock.revision++; }],
+  ["wrong consumer", value => { value.traceClock.consumer = "viewer-b"; }],
+  ["wrong seek", value => { value.traceClock.seekId = "seek-b"; }],
+  ["wrong request", value => { value.traceClock.request = "request-foreign"; }],
+  ["wrong epoch", value => { value.traceClock.epoch = "8"; }],
+  ["invalid epoch", value => { value.traceClock.epoch = "-1"; }],
+  ["unexpected private field", value => { value.traceClock.url = "https://private.invalid"; }]
+]) {
+  test(`actual clock cannot infer native proxy evidence from ${label}`, async t => {
+    const s = await witnessScene(t, value => { change(value); return value; });
+    const row = s.rows("clock").at(-1);
+    assert.ok(row, "incomplete knowledge remains observable");
+    assert.equal(row.owner, "unknown");
+    assert.equal(row.reason, "missing-identity");
+    assert.equal(row.ageMinMs, undefined);
+    assert.equal(row.ageMaxMs, undefined);
+    assert.equal(s.rows("clock-witness").length, 0);
+    assert.equal(row.request, s.context.request);
+  });
+}
+
+test("actual clock does not assign proxy age to a worker snapshot with another clock epoch", async t => {
+  const s = await witnessScene(t, value => ({ ...value, snapshotClockEpoch: 8 }));
+  const row = s.rows("clock").at(-1);
+  assert.equal(row.reason, "clock-epoch");
+  assert.equal(row.ageMinMs, undefined);
+  assert.equal(row.ageMaxMs, undefined);
+  assert.equal(row.owner, nativeProxy, "the route identity is known even though the snapshot domain is incompatible");
+});
+
+/** Advance the browser clock only while publishing the completed observation. */
+async function advancingPublicationScene(t, hasIdentity) {
+  const s = scene(t, true);
+  let context;
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+    context = actualContext(options);
+    s.clock.now = 190;
+    return { ok: true, status: 200 };
+  } });
+  const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
+  const scope = { action: s.action, requestRevision: 5, seekId: "seek-a" };
+  const measure = timing(hasIdentity ? context : undefined);
+  let publication = 200;
+  Object.defineProperty(s.clock, "now", { configurable: true, get: () => publication++ });
+  try {
+    s.trace.actual.clock(response, measure, scope, scope);
+  } finally {
+    Object.defineProperty(s.clock, "now", { configurable: true, writable: true, value: publication });
+  }
+  return { ...s, context };
+}
+
+test("actual clock preserves captured witness boundaries on an advancing publication clock", async t => {
+  const s = await advancingPublicationScene(t, true);
+  const witnesses = s.rows("clock-witness");
+  const row = s.rows("clock").at(-1);
+  assert.deepEqual(witnesses.map(mark => [mark.phase, mark.boundaryAt]), [["send", 100], ["receipt", 200]],
+    "both captured witnesses must be accepted even when publication advances");
+  assert.ok(row, "the clock must also survive advancing publication time");
+  const tuple = value => [value.page, value.action, value.revision, value.consumer, value.seekId, value.request];
+  assert.deepEqual(witnesses.map(tuple), [tuple(s.context), tuple(s.context)]);
+  assert.deepEqual(tuple(row), tuple(s.context));
+  assert.ok(witnesses.every(mark => mark.owner === nativeProxy && mark.epoch === "7" &&
+    mark.incarnation === s.context.page && mark.at >= mark.boundaryAt));
+  assert.ok(witnesses[0].at > 200 && witnesses[0].at < witnesses[1].at && witnesses[1].at < row.at);
+  assert.ok(witnesses[0].sequence < witnesses[1].sequence && witnesses[1].sequence < row.sequence);
+  assert.deepEqual([row.owner, row.epoch, row.sentAt, row.receiptAt, row.receivedAt, row.preparedAt, row.ageMinMs, row.ageMaxMs],
+    [nativeProxy, "7", 100, 200, 1000, 1030, 10, 90]);
+  assert.equal(s.rows("loss").length, 0);
+});
+
+test("actual clock retains missing-identity evidence on an advancing publication clock", async t => {
+  const s = await advancingPublicationScene(t, false);
+  const row = s.rows("clock").at(-1);
+  assert.ok(row, "the unknown clock must also survive advancing publication time");
+  assert.deepEqual([row.page, row.action, row.revision, row.consumer, row.seekId, row.request],
+    [s.context.page, s.context.action, s.context.revision, s.context.consumer, s.context.seekId, s.context.request]);
+  assert.deepEqual([row.owner, row.reason, row.sentAt, row.receiptAt], ["unknown", "missing-identity", 100, 200]);
+  assert.ok(row.at > row.receiptAt);
+  assert.equal(row.ageMinMs, undefined);
+  assert.equal(row.ageMaxMs, undefined);
+  assert.equal(s.rows("clock-witness").length, 0);
+  assert.equal(s.rows("loss").length, 0);
 });
 
 test("actual evidence marks a late receipt stale instead of relabelling it to a new action", async t => {
@@ -306,13 +454,15 @@ test("actual evidence states no seek, in a written key, before the page has give
 /** Send one request under the seek `sent`, and give its answer to the clock with these two scopes. */
 async function clockedAnswer(s, sent, requestScope, forecastScope) {
   s.setSeek(sent);
-  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async () => {
+  let context;
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (_path, options) => {
+    context = actualContext(options);
     s.clock.now += 100;
     return { ok: true, status: 200 };
   } });
   const response = await transport.fetch("/api/status?frameAction=frame-1&frameRevision=0&frameRequest=5");
   const frame = { action: s.action, requestRevision: 5 };
-  s.trace.actual.clock(response, timing(), { ...frame, ...requestScope }, { ...frame, ...forecastScope });
+  s.trace.actual.clock(response, timing(context), { ...frame, ...requestScope }, { ...frame, ...forecastScope });
   return s.rows("clock").at(-1);
 }
 
@@ -356,12 +506,12 @@ async function progressRead(s, { answerSeek, waited = true, beforeAnswer = () =>
   const viewing = { present: { id: "seek-a" } };
   const session = new TorrentSession(() => {}, { viewing, frameEvidence: new FrameForecastEvidence(() => waited ? scope : null) });
   const progressUrl = "https://proxy.invalid/api/transcode-sessions/session/progress?consumer=viewer-a";
-  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+  const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (path, options) => {
     const params = new URL(path, "https://proxy.invalid").searchParams;
     beforeAnswer(viewing, scope);
     s.clock.now = 200;
     return { ok: true, status: 200, json: async () => ({
-      state: "running", seekId: answerSeek, snapshotTransport: timing(),
+      state: "running", seekId: answerSeek, snapshotTransport: timing(actualContext(options)),
       frameForecast: { endpoint: "first-advancing-audio-ready-frame",
         action: { id: answered.id, revision: answered.revision },
         requestRevision: Number(params.get("frameRequest")), sourceKey: scope.sourceKey,
@@ -507,7 +657,7 @@ test("actual evidence keeps reused frame-query names in their captured revision 
     s.clock.now = 250;
     attempts[1].resolve({ ok: true, status: 200 });
     const currentResponse = await currentPending;
-    s.trace.actual?.clock(currentResponse, timing(), current, current);
+    s.trace.actual?.clock(currentResponse, timing(attempts[1].context), current, current);
     const observations = s.rows("clock");
     assert.equal(observations.length, 2, "the actual producer emits both receipts separately despite reused frame request number");
     const context = value => [value.page, value.action, value.revision, value.seekId, value.request];
