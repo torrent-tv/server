@@ -8,10 +8,12 @@ const anchorKey = chunk => JSON.stringify([chunk.level, chunk.sn, chunk.part, ch
 
 // Called only from the corresponding hls.js owners in the pinned asset.
 // Weak maps bind native, fragment and queue lifetimes without storing bytes.
-export function createHlsDeliveryObserver(trace) {
+export function createHlsDeliveryObserver(trace, activeCapture = () => null) {
   const player = deliveryId();
   const selections = new Map(), chosen = new Map();
   const items = new WeakMap(), accepted = new WeakMap(), playlists = new WeakMap();
+  const parsedPlaylists = new WeakMap();
+  let installedPlaylist, playlistObservation;
   const chunks = new WeakMap(), transmuxes = new WeakMap(), priorChunks = new WeakMap(), appendOps = new WeakMap();
   const initializations = new WeakSet(), observedAppends = new WeakSet();
   const membership = new WeakMap();
@@ -31,6 +33,7 @@ export function createHlsDeliveryObserver(trace) {
     const previous = selections.get(stream);
     if (previous && (previous.identity === identity || identity === null)) return previous.id;
     const id = deliveryId();
+    if (previous && (stream === "main" || stream === "alt-audio")) installedPlaylist = undefined;
     selections.set(stream, { identity, id });
     return id;
   };
@@ -63,6 +66,55 @@ export function createHlsDeliveryObserver(trace) {
     const presentation = picturePresentation();
     if (presentation) return { player, selection: presentation.id };
   };
+  // The actual selected native Level owns the playlist, not its URL or
+  // the separately parsed MediaPlaylist details. A retained read can happen
+  // on a later frame revision without another loader or idle tick.
+  const currentPlaylist = () => {
+    const controller = hls?.audioStreamController;
+    const index = hls?.audioTrack;
+    const selected = hls?.audioTracks?.[index];
+    const level = controller?.levels?.[index];
+    const main = controller?.mainDetails;
+    const rendition = hls?.loadLevelObj;
+    if (!controller || controller.trackId !== index || !selected?.url || selected.id !== index || !level || !main ||
+        main.expired || level.details?.expired || !rendition || rendition.details !== main) return null;
+    return { controller, levels: controller.levels, level, details: level.details, selected, index, group: selected.groupId, main, rendition };
+  };
+  const sameInstallation = (native, install) => Boolean(native && install &&
+    ["controller", "levels", "level", "details", "selected", "index", "group", "main", "rendition"].every(key => native[key] === install[key]) &&
+    install.selection === selections.get("alt-audio")?.id);
+  const observePlaylist = (selectedAudio, native = currentPlaylist()) => {
+    // DeliveryTrace's default capture explicitly permits historical callbacks;
+    // a current retention assertion must never use that fallback.
+    const active = activeCapture();
+    const current = active && trace.capture(active);
+    if (installedPlaylist && !sameInstallation(native, installedPlaylist)) installedPlaylist = undefined;
+    if (!current || !selectedAudio || retired || typeof current.scope.consumer !== "string" ||
+        typeof current.scope.action !== "string" || !Number.isSafeInteger(current.scope.revision)) return;
+    const install = installedPlaylist;
+    const parsed = install && parsedPlaylists.get(install.details);
+    const proven = parsed && parsed.payload === install.payload && parsed.stats === install.payload.stats &&
+      playlists.get(parsed.stats) === parsed.load && install.payload.details === install.details &&
+      install.payload.track === install.selected && install.payload.id === install.index && install.payload.groupId === install.group &&
+      parsed.track === install.selected && parsed.edge.selection === selectedAudio.selection &&
+      parsed.edge.player === player && parsed.edge.item && parsed.edge.incarnation === current.scope.page;
+    const fresh = proven && sameScope(parsed.load.operation.captured, current);
+    const previousCurrent = sameScope(playlistObservation?.current, current) &&
+      playlistObservation.selection === selectedAudio.selection;
+    // A real fresh install is not retained work. If it replaces a retained
+    // association already observed in this scope, withdraw that evidence at
+    // this actual read so later cuts cannot select the old item.
+    if (fresh && !(previousCurrent && playlistObservation.positive && playlistObservation.install !== install)) return;
+    const positive = Boolean(proven && !fresh);
+    if (sameScope(playlistObservation?.current, current) &&
+        playlistObservation.selection === selectedAudio.selection &&
+        playlistObservation.positive === positive && (!positive || playlistObservation.install === install)) return;
+    const op = trace.op("B6.a.p", "playlist-retained", current,
+      { player, selection: selectedAudio.selection, stream: "alt-audio", ...(positive ? { item: parsed.edge.item } : {}) });
+    const edge = positive ? op?.edge("end", { outcome: "success", reason: "retained-page", predecessor: reference(parsed.edge) })
+      : op?.edge("observe", { reason: fresh ? "unobserved" : native?.details ? "missing-predecessor" : "missing-bound" });
+    if (edge) playlistObservation = { current, selection: selectedAudio.selection, positive, install };
+  };
   const readInventory = () => {
     const selected = hls?.audioTracks?.[hls.audioTrack];
     const levelIndex = chosen.get("main") ?? hls?.currentLevel;
@@ -77,13 +129,18 @@ export function createHlsDeliveryObserver(trace) {
       : "unknown";
     const current = trace.capture();
     const signature = [audioState, selectedAudio?.selection, level, currentBuffers.get("audiovideo")];
-    if (!current || sameScope(current, inventory?.current) && signature.every((v, i) => v === inventory.signature[i])) return;
+    if (!current) return;
+    if (sameScope(current, inventory?.current) && signature.every((v, i) => v === inventory.signature[i])) {
+      observePlaylist(selectedAudio);
+      return;
+    }
     inventory = { signature, current };
     const op = trace.op("AudioList", "inventory", current, { player, ...selectedAudio });
     op?.edge(audioState === "unknown" ? "observe" : "end", {
       audioState,
       ...(audioState === "unknown" ? { reason: "audio-unknown" } : { outcome: "success", trackCount: audioState === "absent" ? 0 : 1 })
     });
+    observePlaylist(selectedAudio);
   };
   // Hls.loadLevel selects what to fetch next, not what is already playing.
   // A direct buffer operation can have a current presentation owner even
@@ -254,6 +311,22 @@ export function createHlsDeliveryObserver(trace) {
   const finishParse = (active, fields) => active.op.edge("end", { startedAt: active.startedAt, endedAt: trace.now(),
     ...fields }, "parse-result");
   const hooks = {
+    playlistInstalled(controller, level, details, payload, main) {
+      const native = currentPlaylist();
+      if (installedPlaylist?.controller === controller && installedPlaylist.level === level &&
+          !sameInstallation(native, installedPlaylist)) installedPlaylist = undefined;
+      if (!native || native.controller !== controller || native.level !== level || native.details !== details ||
+          native.main !== main || controller.levelLastLoaded !== level || payload?.details !== details ||
+          payload.track !== native.selected || payload.id !== native.index || payload.groupId !== native.selected.groupId ||
+          !payload.stats || typeof payload.stats !== "object") return;
+      const selection = selections.get("alt-audio")?.id;
+      if (selection) installedPlaylist = { ...native, payload, selection };
+    },
+    playlistRead(controller, level, details, index) {
+      const native = currentPlaylist();
+      if (native?.controller !== controller || native.level !== level || native.details !== details || native.index !== index) return;
+      readInventory();
+    },
     selection(stream, index, value) {
       select(stream, index, value);
       readInventory();
@@ -541,7 +614,12 @@ export function createHlsDeliveryObserver(trace) {
             sameScope(operation.captured, trace.capture())) {
           mainInput = { frag: context.frag, part: context.part ?? null };
         }
-      } else playlists.set(stats, { operation, edge, coords });
+      } else {
+        const prior = playlists.get(stats);
+        if (prior && prior.edge !== edge) playlists.set(stats, { disputed: true });
+        else if (!prior) playlists.set(stats, { operation, edge, coords, context, type: context.type,
+          track: context.levelOrTrack, index: context.id, group: context.groupId });
+      }
     },
     attach(instance, events) {
       hls = instance;
@@ -562,9 +640,24 @@ export function createHlsDeliveryObserver(trace) {
         if (!load?.edge) return;
         const { start, end } = data.stats.parsing ?? {};
         const observedInterval = Number.isFinite(start) && start > 0 && Number.isFinite(end) && end >= start && end <= trace.now();
-        load.operation.edge("end", { outcome: "success", predecessor: reference(load.edge),
+        const edge = load.operation.edge("end", { outcome: "success", predecessor: reference(load.edge),
           ...(observedInterval ? { startedAt: start, endedAt: end } : { reason: "native-internals" }) }, "parse-playlist");
+        if (name !== "AUDIO_TRACK_LOADED" || !edge || !data.details || typeof data.details !== "object") return;
+        const before = parsedPlaylists.get(data.details);
+        if (before) {
+          if (before.payload !== data || before.stats !== data.stats || before.load !== load) parsedPlaylists.set(data.details, { disputed: true });
+          return;
+        }
+        if (load.type === "audioTrack" && load.context === data.context && load.track === data.track && load.index === data.id &&
+            load.group === data.groupId && load.edge.outcome === "success" && load.edge.row === "B6.a.p" &&
+            load.edge.kind === "body-validated" && load.edge.phase === "end" && edge.row === "B6.a.p" &&
+            edge.op === load.edge.op && edge.incarnation === load.edge.incarnation && edge.sequence > load.edge.sequence) parsedPlaylists.set(data.details, { payload: data, stats: data.stats, track: data.track, load, edge });
       });
+      on("LEVEL_LOADED", () => {
+        if (installedPlaylist && !sameInstallation(currentPlaylist(), installedPlaylist)) installedPlaylist = undefined;
+      });
+      on("MANIFEST_LOADING", () => { installedPlaylist = undefined; });
+      on("AUDIO_TRACKS_UPDATED", () => { installedPlaylist = undefined; });
       on("MANIFEST_PARSED", readInventory);
       on("AUDIO_TRACK_SWITCHING", data => {
         const track = hls.audioTracks?.[data?.id];
@@ -600,10 +693,12 @@ export function createHlsDeliveryObserver(trace) {
           undefined, coords)?.edge("observe", { reason: "native-internals" });
       });
       on("MEDIA_DETACHING", () => {
+        installedPlaylist = undefined;
         detachMedia();
         for (const [type, buffer] of currentBuffers) retire(type, buffer.native);
       });
       on("DESTROYING", () => {
+        installedPlaylist = undefined;
         detachMedia();
         for (const [type, buffer] of currentBuffers) retire(type, buffer.native);
         retired = true;

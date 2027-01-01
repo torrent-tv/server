@@ -534,6 +534,8 @@ export class WebRtcProxy {
 
   get openingControlChannel() { return this.#controlChannel; }
 
+  get openingMediaChannel() { return this.#channel; }
+
   observeOpeningReconnect(owner, operation) {
     this.#openingReconnect = { owner, operation };
   }

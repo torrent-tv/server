@@ -386,6 +386,8 @@ export class Loading extends StateDerivedView {
   /** Ends the separately timed wait for a viewer to choose a file. */
   #openingFilesRetry;
   #openingTransport;
+  #frameTransportObservation;
+  #frameTransportSource;
   #openingSource;
   #openingContents;
   #openingHolder;
@@ -1132,6 +1134,8 @@ export class Loading extends StateDerivedView {
     this.#frameDiagnostic = null;
     this.#frameForecastRevision = 0;
     this.#frameLoggedStatus = null;
+    if (waitTrace.enabled) this.#frameTransportSource = this.#activeSourceKey;
+    this.#observeCurrentFrameTransport();
     if (waitTrace.enabled) {
       const { videoRanges, audioRanges } = this.#frameRanges();
       const audioRequirement = this.#frameAudioRequirement();
@@ -1330,6 +1334,7 @@ export class Loading extends StateDerivedView {
   #setFrameGate(action, result, at, released = false) {
     if (!sameFrameScope(this.#frameAction, action) || this.#frameComplete || this.#frameAttemptSuspended || this.#frameEpoch !== this.#playbackEpoch) return;
     if (!released && this.#frameGate?.state === "done") return;
+    this.#observeCurrentFrameTransport();
     const scope = { id: action.id, revision: action.revision };
     this.#frameGate = released ? { state: "done", scope, at } :
       Number.isFinite(result?.earliestMs) && Number.isFinite(result?.latestMs) ?
@@ -5707,33 +5712,7 @@ export class Loading extends StateDerivedView {
       this.#observeOpeningCut(opening, demand);
     } : undefined;
     if (this.#transport && (!this.#proxy || this.#proxy.isOpen)) {
-      const held = this.#openingTransport;
-      if (held?.connection === this.#transport.connection && demand) {
-        const channelsHeld = this.#proxy?.openingChannelsHeld !== false;
-        this.#observeOpeningTransport(held.owner, demand, channelsHeld);
-        if (channelsHeld) {
-          held.pending?.end("superseded", "stale-result");
-          held.pending = undefined;
-          const control = this.#proxy?.openingControlChannel;
-          if (control !== held.control) {
-            // The product kept the media peer but its control association was
-            // replaced. Observe that currently held result, not a second start
-            // or a retain of the old acquisition's liveness result.
-            const current = opening.op("A2", { demand, phase: "milestone", reason: "already-held" });
-            current?.mark("milestone", { mark: "both-open" });
-            current?.end("success");
-            if (current) { held.operation = current; held.control = control; }
-          } else {
-            held.operation.link("retain", demand);
-          }
-          held.operation.work("operations", { provenance: "measured", total: 1, done: 1, remaining: 0 });
-        } else {
-          held.pending?.end("superseded", "stale-result");
-          held.pending = opening.blocked("A2", "dependency-pending", demand, held.owner?.resource);
-        }
-      } else if (demand) {
-        opening.state("A2", "unknown", "before-opt-in", demand);
-      }
+      this.#observeHeldTransport(opening, demand);
       early?.();
       return this.#transport;
     }
@@ -5788,7 +5767,9 @@ export class Loading extends StateDerivedView {
         const outcome = adopted ? "success" : "cancelled";
         this.#finishOpeningTransport(record, outcome);
         if (adopted) this.#openingTransport = { operation: record.openingOperation,
-          owner: record.openingOwner, connection: record.openingConnection, control: this.#proxy?.openingControlChannel };
+          owner: record.openingOwner, connection: record.openingConnection, control: this.#proxy?.openingControlChannel,
+          media: this.#proxy?.openingMediaChannel,
+          transport, loadingGeneration: this.#captureTransportGeneration, connectionGeneration: transport.captureConnectionGeneration };
         this.#finishOpeningMoves(record, outcome, transport);
       }
       // From here the page's own log goes to the PROXY, which keeps it beside
@@ -5907,6 +5888,72 @@ export class Loading extends StateDerivedView {
       waiting("A9", beforeChoice ? "file-not-chosen" : "dependency-pending");
     }
     opening.cut("early", demand);
+  }
+
+  // This is observation of the transport already adopted by the product, not
+  // a new acquisition. Revisions and seeks can change while the native peer
+  // survives. The stored transport generations distinguish A→B→A replacement.
+  #observeCurrentFrameTransport() {
+    const opening = waitTrace.opening;
+    if (!opening) return;
+    const frame = this.#currentFrameScope();
+    if (!frame || !frame.sourceKey || !Number.isSafeInteger(frame.fileIndex) || frame.fileIndex < 0) return;
+    const demand = opening.capture();
+    if (!opening.isCurrent(demand) || demand.scope.action !== frame.action.id || demand.scope.revision !== frame.action.revision) return;
+    if (this.#frameTransportSource && this.#frameTransportSource !== frame.sourceKey) return;
+    this.#frameTransportSource = frame.sourceKey;
+    this.#observeHeldTransport(opening, demand, true);
+  }
+
+  #observeHeldTransport(opening, demand, frameOnly = false) {
+    if (!demand) return;
+    const held = this.#openingTransport, transport = this.#transport, proxy = this.#proxy;
+    const exact = held?.owner && transport && held.connection === transport.connection && held.operation?.held &&
+      held.transport === transport && held.loadingGeneration === this.#captureTransportGeneration &&
+      held.connectionGeneration === transport.captureConnectionGeneration;
+    const webrtc = exact && !transport.isHttp && proxy && proxy === transport.connection;
+    const channelsHeld = Boolean(webrtc && transport.isOpen && proxy.openingChannelsHeld && proxy.openingControlChannel &&
+      proxy.openingMediaChannel && proxy.openingMediaChannel === held.media);
+    const control = proxy?.openingControlChannel, media = proxy?.openingMediaChannel;
+    // The existing ordinary branch also describes HTTP / replacement control.
+    // The additional frame witness is stricter: no HTTP or replaced owner is
+    // inferred to have retained the earlier native physical connection.
+    const positive = frameOnly ? channelsHeld && control === held.control : Boolean(exact && proxy?.openingChannelsHeld !== false);
+    const key = JSON.stringify([demand.scope, demand.legacyScope.seekId, demand.attempt.id,
+      this.#captureTransportGeneration, transport?.captureConnectionGeneration, held?.operation?.op, positive]);
+    const prior = this.#frameTransportObservation;
+    if (prior?.key === key && prior.control === control && prior.media === media) return;
+    if (frameOnly) {
+      this.#frameTransportObservation = { key, control, media };
+      if (!positive) {
+        opening.state("A2", "unknown", exact ? "dependency-pending" : "before-opt-in", demand);
+        return;
+      }
+      this.#observeOpeningTransport(held.owner, demand, true);
+      held.operation.link("retain", demand);
+      return;
+    }
+    if (!exact) {
+      opening.state("A2", "unknown", "before-opt-in", demand);
+      return;
+    }
+    this.#observeOpeningTransport(held.owner, demand, positive);
+    held.pending?.end("superseded", "stale-result");
+    held.pending = undefined;
+    if (positive) {
+      if (control !== held.control || media !== held.media) {
+        const current = opening.op("A2", { demand, phase: "milestone", reason: "already-held" });
+        current?.mark("milestone", { mark: "both-open" });
+        current?.end("success");
+        if (current) { held.operation = current; held.control = control; held.media = media; }
+      } else {
+        held.operation.link("retain", demand);
+      }
+      held.operation.work("operations", { provenance: "measured", total: 1, done: 1, remaining: 0 });
+      this.#frameTransportObservation = { key, control, media };
+    } else {
+      held.pending = opening.blocked("A2", "dependency-pending", demand, held.owner?.resource);
+    }
   }
 
   #observeOpeningTransport(owner, demand, held) {
@@ -6264,7 +6311,7 @@ export class Loading extends StateDerivedView {
       const reconnect = proxy.openingReconnect;
       if (reconnect && proxy.isOpen) {
         this.#openingTransport?.owner?.retire();
-        this.#openingTransport = { ...reconnect, connection: proxy, control: proxy.openingControlChannel };
+        this.#openingTransport = { ...reconnect, connection: proxy, control: proxy.openingControlChannel, media: proxy.openingMediaChannel };
         const demand = waitTrace.opening?.capture();
         if (demand) {
           reconnect.operation.associate(demand);
@@ -6278,6 +6325,10 @@ export class Loading extends StateDerivedView {
       this.#transport.replaceWebRtcProxy(proxy);
     } else {
       this.#transport = ProxyTransport.fromWebRtc(proxy);
+    }
+    if (this.#openingTransport?.connection === proxy && proxy.openingReconnect) {
+      Object.assign(this.#openingTransport, { transport: this.#transport, loadingGeneration: this.#captureTransportGeneration,
+        connectionGeneration: this.#transport.captureConnectionGeneration });
     }
     this.#lastProxyDescriptor = {
       proxyId: proxy.proxyId,

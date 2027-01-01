@@ -1251,7 +1251,7 @@ export function createHlsPlayer(onLog) {
           detail: { attemptId: options.attemptId, ceilingSeconds: forwardBufferCeiling }
         }));
         const trace = waitTrace.delivery;
-        const delivery = trace && createHlsDeliveryObserver(trace);
+        const delivery = trace && createHlsDeliveryObserver(trace, () => waitTrace.actual.capture());
         deliveryOwner = delivery;
         const loader = delivery && options.loader ? class extends options.loader {
           constructor() {

@@ -6,6 +6,7 @@ import { reconstructDeliveryCut } from "@torrent-tv/contract/delivery-trace-repl
 import { createHlsPlayer } from "../public/domain/hls-player.js";
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
+import { waitTrace } from "../public/domain/wait-trace.js";
 import { boundUnitReads } from "../utils/hls-js-file.js";
 import { delivery, globals, references, settled, witnessed } from "./fixtures/delivery-observation.js";
 import { answeringLoader, hlsModule } from "./fixtures/hls-module.js";
@@ -1744,4 +1745,300 @@ test("R8 each current media ACK cut observes actual separate audio after revisio
     e.player === cut.player && e.scope.action === cut.scope.action && e.scope.revision === cut.scope.revision &&
     e.scope.generation === cut.scope.generation && e.scope.seekId === cut.scope.seekId && e.sequence < cut.sequence)),
   [true, true, true], "each fresh media cut must witness the currently selected separate inventory, not reuse an old scope");
+});
+
+async function nativePlaylistFixture(t, { use = false, enabled = true, typedPrep = false, cachedPrep = false } = {}) {
+  const initial = Promise.withResolvers(), level = Promise.withResolvers(), audio = Promise.withResolvers(), replacement = Promise.withResolvers();
+  const requested = [];
+  const s = scene(t, { enabled, preferredHeight: 360, schedule: false, fetchPlaylist(path, type) {
+    requested.push({ path, type });
+    if (path.includes("index.m3u8")) return initial.promise;
+    return type === "level" ? level.promise : requested.filter(e => e.type === "audioTrack").length === 1 ? audio.promise : replacement.promise;
+  } });
+  const parsed = [], updated = [], hooks = [];
+  const original = s.hls.__ttvDelivery;
+  if (enabled) assert.equal(typeof original, "function", "the real optional observer port is installed");
+  else assert.equal(original, undefined, "trace-off does not install the optional observation port");
+  if (enabled) t.mock.method(s.hls, "__ttvDelivery", function (name, ...args) {
+    if (name === "playlistInstalled" || name === "playlistRead") hooks.push({
+      name, args, at: s.host.now(), installed: args[1]?.details, lastLoaded: args[0]?.levelLastLoaded,
+      selected: args[0]?.levels?.[args[0]?.trackId], main: args[0]?.mainDetails
+    });
+    return original.call(this, name, ...args);
+  });
+  s.hls.on(s.Events.AUDIO_TRACK_LOADED, (_, event) => parsed.push(event));
+  s.hls.on(s.Events.AUDIO_TRACK_UPDATED, (_, event) => updated.push(event));
+  s.action("fixture-open", 3, 10, "open");
+  s.source.open();
+  s.at(20);
+  initial.resolve(new Response(VARIANTS));
+  await settled();
+  s.hls.loadLevel = 0;
+  const vl = s.hls.levels[0], at = s.hls.audioTracks[0];
+  assert.ok(vl && at);
+  const same = vl.uri;
+  assert.equal(at.url, same);
+  if (!requested.some(e => e.type === "level")) s.emit("LEVEL_LOADING", { level: 0, id: 0, url: same, levelInfo: vl });
+  if (!requested.some(e => e.type === "audioTrack")) s.emit("AUDIO_TRACK_LOADING", { id: at.id, groupId: at.groupId, url: same, track: at });
+  s.at(50);
+  audio.resolve(new Response(MEDIA_LIST));
+  await settled();
+  assert.equal(parsed.length, 1);
+  const controller = s.hls.audioStreamController;
+  const accepted = parsed[0];
+  assert.equal(controller.cachedTrackLoadedData?.details, accepted.details);
+  assert.notEqual(controller.levels[at.id]?.details, accepted.details);
+  assert.equal(updated.length, 0);
+  if (use) {
+    controller.startLoad(0);
+    assert.equal(controller.state, "WAITING_TRACK", "native idle selection refuses an absent installed playlist");
+  }
+  assert.equal(hooks.length, 0, "cached parser input and failed native read do not cross either native hook");
+  if (cachedPrep) {
+    const prior = witnessed(s.edges("B6.a.p", "parse-playlist"), e => e.outcome === "success", "the old parser accepted actual bytes");
+    s.at(55);
+    s.action("fixture-open", 4, 10, "open");
+    s.emit("BUFFER_CODECS", { video: s.codec("video"), audio: s.codec("audio") });
+    const video = new Map(s.buffers()).get("video");
+    const frag = fragOf("main", { sn: 1, start: 4 });
+    append(s, "video", frag, chunkOf(frag, 1));
+    s.at(56);
+    video.finish([[4, 8]]);
+    const cut = witnessed(s.tape("delivery-cut"), e => e.kind === "buffer-observed" && e.scope.revision === 4,
+      "a genuinely current selected inventory read happens while audio details remain cached");
+    assert.ok(s.edges("AudioList", "inventory").some(e => e.scope.revision === 4 && e.audioState === "separate" &&
+      e.sequence < cut.sequence));
+    assert.equal(controller.cachedTrackLoadedData?.details, accepted.details);
+    assert.notEqual(controller.levels[at.id]?.details, accepted.details);
+    assert.equal(updated.length, 0);
+    assert.equal(hooks.length, 0);
+    return { s, prior, cut, active: waitTrace.actual.capture(), accepted, controller };
+  }
+
+  s.at(70);
+  level.resolve(new Response(MEDIA_LIST));
+  await settled();
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].details, accepted.details);
+  assert.equal(controller.levels[at.id].details, accepted.details);
+  assert.equal(controller.levelLastLoaded, controller.levels[at.id]);
+  assert.equal(controller.cachedTrackLoadedData, null);
+  if (use) {
+    assert.equal(controller.trackId, at.id);
+    assert.equal(controller.fragCurrent?.type, "audio");
+    assert.equal(controller.state, "WAITING_INIT_PTS");
+    assert.equal(s.fragmentFetches.length, 1, "the native controller reached a real audio fragment load, not a synthetic hook");
+    return { s, hooks, controller, oldLevel: controller.levels[at.id], accepted, at, requested };
+  }
+  const prior = witnessed(s.edges("B6.a.p", "parse-playlist"), e => e.outcome === "success", "the accepted old parse exists");
+  const actual = s.loaderStats.find(e => e.context.type === "audioTrack");
+  assert.equal(accepted.stats, actual.acceptedStats);
+  assert.ok(s.edges("B6.a.p").some(e => e.kind === "body-validated" && references(prior.predecessor, e)));
+  assert.equal(prior.scope.revision, 3);
+  assert.equal(s.hls.audioTrack, at.id);
+  assert.equal(s.hls.audioTracks[at.id], at);
+  const oldLevel = controller.levels[at.id];
+
+  const before = requested.length;
+  s.at(90);
+  s.action("fixture-open", 4, 10, "open");
+  s.emit("BUFFER_CODECS", { video: s.codec("video"), audio: s.codec("audio") });
+  const video = new Map(s.buffers()).get("video");
+  const frag = fragOf("main", { sn: 1, start: 4 });
+  append(s, "video", frag, chunkOf(frag, 1));
+  s.at(95);
+  video.finish([[4, 8]]);
+  const ack = witnessed(s.tape("delivery-range"), e => e.phase === "ack" && e.scope.revision === 4,
+    "actual post-revision native buffer ack");
+  const cut = witnessed(s.tape("delivery-cut"), e => e.kind === "buffer-observed" && e.op === ack.op,
+    "actual current delivery cut");
+  assert.ok(s.edges("AudioList", "inventory").some(e => e.scope.revision === 4 && e.audioState === "separate" &&
+    e.player === cut.player && e.sequence < cut.sequence));
+  assert.equal(controller.levels[at.id], oldLevel);
+  assert.equal(controller.levels[at.id].details, accepted.details);
+  assert.equal(s.hls.audioTracks[at.id], at);
+  assert.equal(updated.length, 1);
+  assert.equal(requested.length, before, "the current action has not reloaded the old accepted playlist");
+  const points = [];
+  if (typedPrep) {
+    points.push({ name: "held", active: waitTrace.actual.capture(), cut, prior, details: accepted.details });
+    assert.equal(points[0].active.revision, 4);
+    s.at(96);
+    const sameScope = fragOf("main", { sn: 2, start: 8 });
+    append(s, "video", sameScope, chunkOf(sameScope, 2));
+    s.at(97);
+    video.finish([[4, 12]]);
+    const duplicateCut = s.tape("delivery-cut").findLast(e => e.kind === "buffer-observed");
+    assert.ok(duplicateCut.sequence > cut.sequence);
+    assert.deepEqual(duplicateCut.scope, cut.scope);
+    points.push({ name: "same-scope", active: waitTrace.actual.capture(), cut: duplicateCut, prior, details: accepted.details });
+    assert.equal(requested.length, before);
+  }
+
+  s.at(100);
+  s.emit("AUDIO_TRACK_LOADING", { id: at.id, groupId: at.groupId, url: same, track: at });
+  replacement.resolve(new Response(MEDIA_LIST));
+  await settled();
+  assert.equal(parsed.length, 2);
+  assert.equal(updated.length, 2);
+  assert.notEqual(parsed[1].details, accepted.details, "same URL and equal response do not preserve native identity");
+  assert.equal(updated[1].details, parsed[1].details);
+  assert.equal(controller.levels[at.id].details, parsed[1].details);
+  assert.equal(s.hls.audioTracks[at.id], at);
+  if (typedPrep) {
+    const newParse = s.edges("B6.a.p", "parse-playlist").findLast(e => e.outcome === "success");
+    assert.ok(newParse.sequence > prior.sequence);
+    assert.equal(newParse.scope.revision, 4);
+    assert.notEqual(newParse.item, prior.item);
+    const nativeRead = (name, sn, at) => {
+      s.at(at);
+      const currentFrag = fragOf("main", { sn, start: sn * 4 });
+      append(s, "video", currentFrag, chunkOf(currentFrag, sn + 1));
+      s.at(at + 1);
+      video.finish([[4, sn * 4 + 4]]);
+      const currentCut = s.tape("delivery-cut").findLast(e => e.kind === "buffer-observed");
+      assert.equal(currentCut.at, at + 1, "the actual native ACK owns this cut");
+      points.push({ name, active: waitTrace.actual.capture(), cut: currentCut, prior: newParse,
+        details: controller.levels[controller.trackId].details });
+    };
+    nativeRead("same-scope-replacement", 3, 105);
+    s.at(110);
+    s.action("fixture-open", 5, 10, "open");
+    nativeRead("new-install", 4, 111);
+    s.at(120);
+    s.viewing.seekId = "fixture-return-seek";
+    s.viewing.generation++;
+    s.action("fixture-return", 1, 120, "seek");
+    nativeRead("new-seek", 5, 121);
+    s.at(130);
+    waitTrace.actual.finish("success");
+    assert.equal(waitTrace.actual.capture(), null);
+    const fallback = waitTrace.delivery.capture();
+    assert.equal(fallback.scope.action, "fixture-return", "existing late delivery capture is deliberately historical");
+    nativeRead("late-after-terminal", 6, 131);
+    assert.equal(points.at(-1).active, null, "late buffer ACK does not reopen the actual action");
+    assert.equal(requested.length, before + 1, "only the deliberately requested replacement added traffic");
+  }
+  return { s, hooks, controller, oldLevel, accepted, at, parsed, updated, prior, points, requested };
+}
+
+test("native playlist retention fixture distinguishes parser callback, cached input, and accepted installed details", BOUND, async t => {
+  await nativePlaylistFixture(t);
+});
+
+test("only real native audio stream installation reports the installed identity and exact loader payload", BOUND, async t => {
+  const { hooks, controller, oldLevel, parsed } = await nativePlaylistFixture(t);
+  const installs = hooks.filter(hook => hook.name === "playlistInstalled");
+  assert.equal(installs.length, 2, "each actual native install crosses the optional observation seam once");
+  for (const [index, hook] of installs.entries()) {
+    const [owner, level, details, payload, main] = hook.args;
+    assert.equal(owner, controller);
+    assert.equal(level, oldLevel);
+    assert.equal(details, parsed[index].details);
+    assert.equal(payload, parsed[index]);
+    assert.equal(hook.installed, details, "the native assignment has actually executed");
+    assert.equal(hook.lastLoaded, level);
+    assert.equal(main, hook.main);
+    assert.ok(main);
+  }
+  assert.notEqual(installs[0].args[2], installs[1].args[2]);
+});
+
+test("the native selected audio use seam runs only after current installed details pass the idle guards", BOUND, async t => {
+  const { hooks, controller, oldLevel, accepted, at } = await nativePlaylistFixture(t, { use: true });
+  const reads = hooks.filter(hook => hook.name === "playlistRead");
+  assert.ok(reads.length > 0, "normal native audio loading uses the selected installed playlist through the read seam");
+  for (const hook of reads) {
+    const [owner, level, details, trackId] = hook.args;
+    assert.equal(owner, controller);
+    assert.equal(level, oldLevel);
+    assert.equal(details, accepted.details);
+    assert.equal(trackId, at.id);
+    assert.equal(hook.selected, level);
+    assert.equal(hook.installed, details);
+    assert.ok(hook.at >= 70);
+  }
+});
+
+test("trace-off leaves the native audio install and selected fragment load unchanged", BOUND, async t => {
+  const { s, hooks, requested } = await nativePlaylistFixture(t, { use: true, enabled: false });
+  assert.deepEqual(requested.map(request => request.type).sort(), ["audioTrack", "level", "manifest"]);
+  assert.equal(s.fragmentFetches.length, 1);
+  assert.equal(hooks.length, 0);
+  assert.equal(s.records.length, 0);
+});
+
+test("current selected native playlist retention cites only the exact prior installed parser across actual revisions and seek", BOUND, async t => {
+  const { s, points, parsed } = await nativePlaylistFixture(t, { typedPrep: true });
+  assert.deepEqual(points.map(point => [point.name, point.active?.action, point.active?.revision, point.prior.scope.revision]), [
+    ["held", "fixture-open", 4, 3], ["same-scope", "fixture-open", 4, 3],
+    ["same-scope-replacement", "fixture-open", 4, 4],
+    ["new-install", "fixture-open", 5, 4], ["new-seek", "fixture-return", 1, 4],
+    ["late-after-terminal", undefined, undefined, 4]
+  ]);
+  assert.equal(points[0].details, parsed[0].details);
+  assert.equal(points[2].details, parsed[1].details);
+  assert.equal(points[3].details, points[2].details);
+  assert.equal(points[4].details, points[2].details);
+  assert.equal(points[5].cut.scope.action, "fixture-return");
+  const positive = s.edges("B6.a.p", "playlist-retained").filter(e => e.phase === "end" && e.outcome === "success");
+  const distinct = new Set();
+  for (const point of points.slice(0, -1)) {
+    const { page, action, revision, consumer, seekId, generation } = point.active;
+    assert.deepEqual(point.cut.scope, { page, action, revision, consumer, seekId, generation });
+    assert.ok(s.edges("AudioList", "inventory").some(e => e.scope.action === action && e.scope.revision === revision &&
+      e.scope.generation === generation && e.scope.seekId === seekId && e.player === point.prior.player &&
+      e.selection === point.prior.selection && e.audioState === "separate" && e.sequence < point.cut.sequence),
+    "real current inventory independently names the same selected audio lifetime as the earlier parse");
+    if (point.name === "same-scope-replacement") {
+      const current = s.edges("B6.a.p", "playlist-retained").filter(e => e.sequence > point.prior.sequence &&
+        e.sequence < point.cut.sequence && Object.keys(point.cut.scope).every(key => e.scope?.[key] === point.cut.scope[key]));
+      assert.equal(current.length, 1, "same-scope native replacement must explicitly retract the earlier retained association");
+      const [retraction] = current;
+      assert.equal(validateActualTrace(retraction), null);
+      assert.equal(retraction.phase, "observe", "the fresh same-scope parser is not retained earlier work");
+      assert.ok(["missing-bound", "missing-predecessor", "missing-identity", "unobserved"].includes(retraction.reason));
+      assert.deepEqual([retraction.player, retraction.selection, retraction.stream],
+        [point.prior.player, point.prior.selection, "alt-audio"]);
+      assert.ok(!retraction.predecessor && !retraction.outcome && retraction.sizeBytes === undefined);
+      continue;
+    }
+    const current = positive.filter(e => e.sequence < point.cut.sequence && Object.keys(point.cut.scope).every(key => e.scope?.[key] === point.cut.scope[key]));
+    assert.equal(current.length, 1, `${point.name}: one current native retained playlist observation before the actual cut`);
+    const held = current[0];
+    assert.equal(validateActualTrace(held), null);
+    assert.deepEqual([held.reason, held.stream, held.player, held.selection, held.item],
+      ["retained-page", "alt-audio", point.prior.player, point.prior.selection, point.prior.item]);
+    assert.ok(references(held.predecessor, point.prior), "the exact older native parser, not equal bytes or the current ordinal, is the predecessor");
+    assert.ok(point.prior.sequence < held.sequence);
+    assert.notEqual(held.op, point.prior.op);
+    assert.ok(["request", "wire", "attempt", "sizeBytes", "startedAt", "endedAt", "dueAt", "work", "service", "duration"].every(key => !(key in held)));
+    distinct.add(held.op);
+  }
+  assert.equal(distinct.size, 3, "deduplicated same-scope read, distinct exact current revisions and seek");
+  assert.ok(!positive.some(e => e.scope.revision === 3 && e.scope.action === "fixture-open"),
+    "a fresh native parse is not a retained-earlier-work observation");
+  const terminal = s.tape("action").findLast(e => e.phase === "end" && e.action === "fixture-return");
+  assert.ok(terminal && terminal.sequence < points[5].cut.sequence);
+  assert.ok(!s.edges("B6.a.p", "playlist-retained").some(e => e.sequence > terminal.sequence),
+    "real late ACK cannot publish new current retention via the historical delivery fallback");
+});
+
+test("current separate selected audio with parser-only cached details remains explicitly unavailable", BOUND, async t => {
+  const { s, active, prior, cut } = await nativePlaylistFixture(t, { cachedPrep: true });
+  assert.equal(prior.scope.revision, 3);
+  assert.equal(active.revision, 4);
+  assert.equal(cut.scope.action, active.action);
+  assert.equal(cut.scope.revision, active.revision);
+  const observed = s.edges("B6.a.p", "playlist-retained").filter(e => e.sequence < cut.sequence &&
+    Object.keys(cut.scope).every(key => e.scope?.[key] === cut.scope[key]));
+  assert.equal(observed.length, 1, "the native current separate audio decision needs one explicit unavailable observation");
+  const [unavailable] = observed;
+  assert.equal(validateActualTrace(unavailable), null);
+  assert.equal(unavailable.phase, "observe");
+  assert.ok(["missing-bound", "missing-predecessor", "missing-identity", "unobserved"].includes(unavailable.reason));
+  assert.deepEqual([unavailable.player, unavailable.selection, unavailable.stream],
+    [prior.player, prior.selection, "alt-audio"]);
+  assert.ok(["outcome", "predecessor", "sizeBytes", "startedAt", "endedAt", "dueAt"].every(key => !(key in unavailable)),
+    "parser-only cached data cannot provide positive lineage or faux measurement");
 });
