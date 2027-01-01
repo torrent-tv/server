@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.12
+
+### Patch Changes
+
+- Record exact native cue contributions to subtitle installation and the inherited subtitle choice at a readiness gate without changing playback or the material protocol.
+
 ## 0.79.11
 
 ### Patch Changes

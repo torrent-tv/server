@@ -215,6 +215,13 @@ scheduled, woken and cancelled gate observations retain the gate's original
 identity even when the response belongs to a newer revision. A record SHALL contain bounded
 diagnostic data and SHALL exclude media addresses, cue text and credentials.
 
+#### Scenario: A selected subtitle track applies material changes
+
+- **GIVEN** a material replica carries the native immutable version of each cue cell
+- **WHEN** a selected DOM track successfully adds or changes a cue
+- **THEN** the installation names only the winning record's native material, row and stamp, preserving bounded unlinked changes without manufacturing publication identity
+- **AND** the inherited choice at a readiness gate is observed without another selection write or a new operation.
+
 #### Scenario: An older response arrives after replacement
 
 - **GIVEN** an earlier seek request is still in flight when the target changes

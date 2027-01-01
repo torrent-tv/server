@@ -12,12 +12,14 @@
 
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import { SUBTITLE_MAX_INSTALLATION_RECORDS } from "@torrent-tv/contract/actual-trace.js";
 import { SubtitlePlayback } from "../public/components/loading/SubtitlePlayback.js";
 import { waitTrace } from "../public/domain/wait-trace.js";
 import { PLAYER_EVENTS } from "../public/shared/events.js";
 import { embeddedSubtitleIdentity, subtitleStartChoice } from "../public/domain/subtitle-start.js";
 import { assertTimeInProportion } from "./fixtures/page-time-ratio.js";
-import { line } from "./fixtures/material-stores.js";
+import { line, trackStore } from "./fixtures/material-stores.js";
+import { reading, settled } from "./fixtures/file-stores-page.js";
 import { seeded } from "./fixtures/seeded-input.js";
 import { announceFilm, answer, fail, FakeVideo, fakeTransport, fakeViewing, installSubtitlePage, offering, vtt } from "./fixtures/subtitle-playback.js";
 import { setFacts } from "./fixtures/page-facts.js";
@@ -28,7 +30,7 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 const PLAN = { subtitleTracks: [{ index: 0, textBased: true, language: "eng" }] };
 
 function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider discovery must not run in this check"),
-  registerSourceOnProxy = async () => "source-key" } = {}) {
+  registerSourceOnProxy = async () => "source-key", linesOf } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const restore = installSubtitlePage({
     // Read through at call time, so the mocked timers are the ones used.
@@ -45,6 +47,7 @@ function setUp(t, { honoursAbort = true, fetch = () => assert.fail("provider dis
   const video = new FakeVideo();
   const transport = fakeTransport({ honoursAbort });
   const viewing = fakeViewing();
+  if (linesOf) viewing.linesOf = linesOf;
   const pageSignal = new AbortController().signal;
   const logged = [];
   /** What the choice was each time a wait for the one before it was told to look again. */
@@ -1168,4 +1171,98 @@ test("reselecting an embedded track keeps its installation local when the cue st
       [[130, selected[0].selection, 0], [190, selected[1].selection, 0]]);
     assert.ok(installed.every(row => row.publication == null),
       "the track and selection identify local installation, but supply no proxy cue publication identity");
+  });
+
+
+test("native cue provenance records only actual selected DOM changes with exact immutable cell stamps",
+  { timeout: 10_000 }, async t => {
+    const store = trackStore(1);
+    const { page: replica, link } = await reading(t, { tracks: { 0: store } });
+    const { playback, viewing, open, currentTrack } = setUp(t, { linesOf: (...args) => replica.replicas.linesOf(...args) });
+    const saved = { ...waitTrace };
+    const traces = [];
+    let now = 100;
+    Object.assign(waitTrace, { enabled: true, now: () => now, emit: event => traces.push(event), current: null });
+    t.after(() => Object.assign(waitTrace, saved));
+    waitTrace.actual.frame({ id: "opening-cue-provenance", revision: 1, kind: "open", startedAt: now, targetSeconds: null }, null);
+    await open(0);
+    const install = () => traces.filter(row => row.version === 2 && row.event === "subtitle-observation" && row.phase === "installed");
+    store.write({ cues: { 0: line(1, "Already present") } });
+    await settled();
+    playback.showTrack(0);
+    assert.deepEqual(install(), [], "non-selected track is not an installation claim");
+    playback.toggle();
+    await settle();
+    assert.deepEqual(viewing.choice, { fileIndex: 0, trackIndex: 0 });
+    const initial = install().length;
+    const track = currentTrack();
+    const addCue = track.addCue.bind(track);
+    track.addCue = cue => { if (cue.text === "Refused") throw new Error("refused by DOM"); addCue(cue); };
+    store.write({ cues: { 0: line(1, "Already present", 4), 1: line(5, "New"), 2: line(9, "Refused") } });
+    await settled();
+    now = 130;
+    playback.showTrack(0);
+    assert.deepEqual(track.cues.map(({ text, endTime }) => [text, endTime]), [["Already present", 4], ["New", 7]]);
+    assert.equal(install().length, initial + 1);
+    const applied = install().at(-1);
+    assert.equal(applied.cueCount, 1);
+    assert.equal(applied.changedCues, 2);
+    assert.deepEqual(applied.records, [[store.id, 0, store.stampOf(0)], [store.id, 1, store.stampOf(1)]]);
+    assert.equal(applied.unlinkedCues, 0);
+    // Metadata changes and unchanged cues do not make a new exact installation.
+    store.write({ track: { clusters: 2, cut: false } });
+    await settled();
+    playback.showTrack(0);
+    assert.equal(install().length, initial + 1);
+    const replacement = trackStore(3, [line(5, "New")]);
+    await link.names({ tracks: { 0: replacement } });
+    playback.showTrack(0);
+    assert.deepEqual(textsOf(track), ["New"]);
+    const removed = install().at(-1);
+    assert.equal(removed.changedCues, 1);
+    assert.equal(removed.cueCount, 0);
+    assert.deepEqual(removed.records, []);
+    assert.equal(removed.unlinkedCues, 1);
+  });
+
+
+test("selected native cue provenance keeps over-cap DOM changes and declares omitted locators unlinked",
+  { timeout: 10_000 }, async t => {
+    const store = trackStore(1);
+    const { page: replica } = await reading(t, { tracks: { 0: store } });
+    const { playback, viewing, open, currentTrack } = setUp(t, { linesOf: (...args) => replica.replicas.linesOf(...args) });
+    const saved = { ...waitTrace };
+    const traces = [];
+    let now = 100;
+    Object.assign(waitTrace, { enabled: true, now: () => now, emit: event => traces.push(event), current: null });
+    t.after(() => Object.assign(waitTrace, saved));
+    waitTrace.actual.frame({ id: "opening-cue-bound", revision: 1, kind: "open", startedAt: now, targetSeconds: null }, null);
+    await open(0);
+    playback.toggle();
+    await settle();
+    assert.deepEqual(viewing.choice, { fileIndex: 0, trackIndex: 0 });
+    const track = currentTrack();
+    const installs = () => traces.filter(row => row.version === 2 && row.event === "subtitle-observation" && row.phase === "installed");
+    const before = installs().length;
+    const changeAt = traces.length;
+    const count = SUBTITLE_MAX_INSTALLATION_RECORDS + 2;
+    const cues = Array.from({ length: count }, (_, row) => line(row * 3 + 1, `Cue ${row}`));
+    store.write({ cues: Object.fromEntries(cues.map((cue, row) => [row, cue])) });
+    await settled();
+    now = 130;
+    playback.showTrack(0);
+    assert.deepEqual(textsOf(track), cues.map(cue => cue.text), "tracing cannot discard actual selected cues");
+    assert.equal(installs().length, before + 1, "the over-cap installation remains an observation, not a lost record");
+    const installed = installs().at(-1);
+    assert.equal(installed.cueCount, count);
+    assert.equal(installed.changedCues, count);
+    assert.equal(installed.records.length, SUBTITLE_MAX_INSTALLATION_RECORDS);
+    const expected = new Map(cues.map((_, row) => [row, [store.id, row, store.stampOf(row)]]));
+    for (const locator of installed.records) {
+      assert.deepEqual(locator, expected.get(locator[1]), "only exact distinct native winning cue records may be linked");
+      expected.delete(locator[1]);
+    }
+    assert.equal(installed.unlinkedCues, expected.size);
+    assert.equal(installed.truncated, true);
+    assert.ok(!traces.slice(changeAt).some(row => row.event === "loss" && row.reason === "invalid-context"));
   });

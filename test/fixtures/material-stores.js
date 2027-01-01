@@ -18,6 +18,9 @@ export class MaterialStore {
 
   get id() { return this.#writer.id; }
 
+  /** Native immutable cue cell version of the exact accepted record. */
+  stampOf(row) { return this.#writer.store.getMergeableContent()[0][0].cues[0][row][0].cue[1]; }
+
   /**
    * Writes these facts as one change. `chapters` and `cues` are records by their keys, null for one that is taken back. The
    * contract must take each.

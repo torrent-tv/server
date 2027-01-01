@@ -365,7 +365,7 @@ export function createViewingStore({ createWriter, createReader, createMaterialR
     },
 
     /** The lines shown for a track of the open file, as `material-replicas.js` reads them. */
-    linesOf: (trackIndex) => material.linesOf(trackIndex),
+    linesOf: (trackIndex, evidence) => material.linesOf(trackIndex, evidence),
 
     /** The page has let go of its sessions itself: their leaving the proxy's store is no end to tell. */
     sessionsReleased() {

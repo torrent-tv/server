@@ -20,9 +20,10 @@ export class TrackCues {
    * Make the track hold these lines and no others. A cue that stays is not taken off the track.
    *
    * @param {{ start: number, end: number, text: string }[]} lines
+   * @param {(identity: string) => void} [onApplied] - A line added or updated successfully on this track.
    * @returns {{ added: number, removed: number, changed: number }}
    */
-  show(lines) {
+  show(lines, onApplied) {
     const wanted = new Map(lines.map((line) => [identityOf(line), line]));
     let added = 0;
     let removed = 0;
@@ -39,6 +40,7 @@ export class TrackCues {
         if (held.endTime !== end) {
           held.endTime = end;
           changed += 1;
+          onApplied?.(identity);
         }
         continue;
       }
@@ -51,7 +53,9 @@ export class TrackCues {
         // silent-ok: a cue the browser refuses is one line of dialogue; it is not counted in `added`, so the line about
         // the track shows the shortfall, and the other lines are shown.
         void error;
+        continue;
       }
+      onApplied?.(identity);
     }
     return { added, removed, changed };
   }
