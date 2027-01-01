@@ -456,8 +456,9 @@ The opt-in browser wait trace SHALL publish versioned actual-evidence records us
 - **AND** the first accepted advancing frame ends only its own action at the actual presentation mark.
 
 #### Scenario: Clock observation of a captured request
-- **WHEN** a response supplies the original request and revision and known equal clock epochs with ordered capture brackets
-- **THEN** report bounded age using only differences on the same clock; if the identity or interval is missing, mismatched or stale, give an explicit reason instead.
+- **WHEN** a response supplies the exact captured `page`, `action`, `revision`, `consumer`, `seekId` and `request` in validated `traceClock` metadata, with the native proxy stream incarnation and matching clock epoch
+- **THEN** publish the dedicated browser `clock-witness` send and receipt boundaries once, before the clock record, with their original boundary times and actual publication time; ordinary opening marks retain their independent timestamps
+- **AND** report bounded age using only differences on the same clock and ordered capture brackets; if the identity or interval is missing, mismatched or stale, give an explicit reason instead.
 
 #### Scenario: Requests on both sides of a seek (AC 3.2)
 - **GIVEN** a page that sent a request before a file was opened, one under seek `a` and one after seek `b` was written

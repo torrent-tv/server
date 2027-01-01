@@ -1,4 +1,4 @@
-import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readOpeningGeneration, readTraceClock } from "@torrent-tv/contract/envelope.js";
 import { actualSnapshotAge } from "./progress-snapshot-age.js";
 import { DeliveryTrace } from "./delivery-trace.js";
 import { VIEWER_ID } from "./viewer-id.js";
@@ -676,9 +676,10 @@ export class ActualActionTrace {
 
   /** Read the transport's own captured scope; a late sample cannot be relabelled as the new action. */
   clock(response, timing, frameRequest, forecast, { current = true } = {}) {
-    if (!this.#enabled()) return;
+    if (!this.#enabled() || this.#closed) return;
     const receipt = this.#responses.get(response);
-    if (!receipt) return;
+    if (!receipt || receipt.clockObserved) return;
+    receipt.clockObserved = true;
     const { context, sentAt } = receipt;
     const receiptAt = this.#now();
     const matchedFrame = frameRequest && forecast && context.action === frameRequest.action.id &&
@@ -701,11 +702,23 @@ export class ActualActionTrace {
     });
     const epoch = Number.isFinite(timing?.clockEpoch) ? String(timing.clockEpoch) : "unknown";
     const knownEpoch = /^\d{1,16}(?:\.\d{1,6})?$/.test(epoch);
-    const reason = !current ? "stale-revision" : !matchesSeek ? "request-mismatch" : age.reason ?? (!knownEpoch ? "clock-epoch" : undefined);
+    const echo = readTraceClock(timing?.traceClock);
+    const remote = echo && knownEpoch && echo.epoch === epoch &&
+      Object.keys(context).every(key => echo[key] === context[key]) ? echo : null;
+    const validBrowserBoundaries = Number.isFinite(sentAt) && sentAt >= 0 &&
+      Number.isFinite(receiptAt) && receiptAt >= sentAt;
+    const reason = !current ? "stale-revision" : !matchesSeek ? "request-mismatch" : age.reason ??
+      (!knownEpoch ? "clock-epoch" : !remote ? "missing-identity" : undefined);
+    // The remote identity is first known here. Publish the exact earlier send
+    // boundary now, without retiming the independent opening witness.
+    if (remote && validBrowserBoundaries) {
+      this.#stream.write("clock-witness", { ...remote, phase: "send", boundaryAt: sentAt });
+      this.#stream.write("clock-witness", { ...remote, phase: "receipt", boundaryAt: receiptAt });
+    }
     this.#stream.write("clock", {
-      page: context.page, action: context.action, revision: context.revision, seekId: context.seekId, request: context.request,
+      ...context,
       epoch: knownEpoch ? epoch : "unknown",
-      owner: "proxy",
+      owner: remote?.owner ?? "unknown",
       ...(Number.isFinite(sentAt) && sentAt >= 0 ? { sentAt } : {}),
       ...(Number.isFinite(receiptAt) && receiptAt >= 0 ? { receiptAt } : {}),
       ...(reason ? { reason } : { ageMinMs: age.minimumAgeMs, ageMaxMs: age.maximumAgeMs,

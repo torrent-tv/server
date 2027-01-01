@@ -1875,7 +1875,7 @@ test(`actual evidence records the real file-list producer's response bracket ins
     const endpoints = capture(p, endpointEvent);
     p.loading.fixtureBeginOpen(100);
     const action = endpoints.at(-1).action;
-    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (path, options) => {
       const params = new URL(path, "https://proxy.invalid").searchParams;
       p.clock.now = 200;
       return { ok: true, status: 200, json: async () => ({ files: [{ index: 0, isVideo: true,
@@ -1883,7 +1883,9 @@ test(`actual evidence records the real file-list producer's response bracket ins
           requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: presentId,
           phase: "file", state: "available", reason: null, pointMs: null } }], items: [{ fileIndex: 0 }],
         sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
-          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030,
+          traceClock: { ...JSON.parse(new Headers(options.headers).get("x-ttv-actual-context") ?? "null"),
+            owner: "11111111-2222-4333-8444-555555555555", epoch: "7" } }
       }) };
     } });
     await p.loading.fixtureFileList(transport);
@@ -1903,7 +1905,7 @@ test("actual evidence records the file list's answer to a request that was left 
     const endpoints = capture(p, endpointEvent);
     p.loading.fixtureBeginOpen(100);
     const action = endpoints.at(-1).action;
-    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (path, options) => {
       const params = new URL(path, "https://proxy.invalid").searchParams;
       p.clock.now = 200;
       present = { id: "seek-b", positionSeconds: 40, state: "waiting" };
@@ -1912,7 +1914,9 @@ test("actual evidence records the file list's answer to a request that was left 
           requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: "seek-a",
           phase: "file", state: "available", reason: null, pointMs: null } }], items: [{ fileIndex: 0 }],
         sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
-          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030,
+          traceClock: { ...JSON.parse(new Headers(options.headers).get("x-ttv-actual-context") ?? "null"),
+            owner: "11111111-2222-4333-8444-555555555555", epoch: "7" } }
       }) };
     } });
     await p.loading.fixtureFileList(transport);
@@ -1935,7 +1939,7 @@ test(`actual evidence records the source statistics' answer ${left ? "to a reque
     const action = endpoints.at(-1).action;
     let parsed;
     const read = new Promise(resolve => { parsed = resolve; });
-    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async path => {
+    const transport = ProxyTransport.fromWebRtc({ isOpen: true, fetch: async (path, options) => {
       const params = new URL(path, "https://proxy.invalid").searchParams;
       p.clock.now = 200;
       if (left) present = { id: "seek-b", positionSeconds: 40, state: "waiting" };
@@ -1944,7 +1948,9 @@ test(`actual evidence records the source statistics' answer ${left ? "to a reque
           requestRevision: Number(params.get("frameRequest")), sourceKey: "fixture", fileIndex: 0, seekId: "seek-a",
           phase: "source", state: "available", reason: null, pointMs: null },
         sourceSnapshotTransport: { clockEpoch: 7, snapshotClockEpoch: 7, requestReceivedAtProxyMs: 1000,
-          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030 }
+          snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030,
+          traceClock: { ...JSON.parse(new Headers(options.headers).get("x-ttv-actual-context") ?? "null"),
+            owner: "11111111-2222-4333-8444-555555555555", epoch: "7" } }
       }; } };
     } });
     const stop = p.loading.fixtureStats(transport);

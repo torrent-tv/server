@@ -220,3 +220,9 @@ diagnostic data and SHALL exclude media addresses, cue text and credentials.
 - **GIVEN** an earlier seek request is still in flight when the target changes
 - **WHEN** the earlier response arrives
 - **THEN** the response retains its captured request identity and cannot acknowledge the replacement.
+
+#### Scenario: An accepted reply supplies exact clock boundaries
+
+- **GIVEN** ordinary opening marks and captured request-clock boundaries occur at different times
+- **WHEN** a reply provides the exact validated captured request identity and native proxy epoch
+- **THEN** the browser publishes dedicated `clock-witness` records before its `clock` observation, retaining the captured boundary marks without backdating publication or duplicating ordinary opening witnesses.
