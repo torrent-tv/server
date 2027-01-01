@@ -21,6 +21,7 @@
  */
 
 import { createActualTrace, validateActualTrace } from "@torrent-tv/contract/envelope.js";
+import { actualTraceRecordKey } from "@torrent-tv/contract/actual-trace.js";
 import { LogQueue, MAX_BATCH_BYTES } from "./log-queue.js";
 
 const ENDPOINT = "/api/client-logs";
@@ -135,6 +136,57 @@ let pendingActualLoss = 0;
 let pendingLossOwner = null;
 let replayingWaitTrace = false;
 let lossStream;
+let captureEndWaiter;
+let latestCaptureEnd;
+let acceptedCaptureEnd;
+let capturePageHidden = false;
+
+const isBrowserEnd = marker => marker?.producer === "browser" && marker.event === "stream" &&
+  marker.phase === "end" && marker.sequence === marker.highWater && !validateActualTrace(marker);
+function acceptedEndBatch(route, batch, response) {
+  if (capturePageHidden || response?.ok !== true || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300) return;
+  const marker = captureEndWaiter?.marker ?? latestCaptureEnd;
+  if (!marker) return;
+  const key = actualTraceRecordKey(marker);
+  for (const { msg } of batch.lines) {
+    if (!msg.startsWith("[wait-trace] ")) continue;
+    try {
+      if (actualTraceRecordKey(JSON.parse(msg.slice(13))) !== key) continue;
+    } catch {
+      // silent-ok: a malformed unrelated batch line supplies no expected marker,
+      // and logging from the logger itself would recurse into its own queue.
+      continue;
+    }
+    const proof = { route, batchSeq: batch.seq, owner: marker.incarnation, sequence: marker.sequence, highWater: marker.highWater };
+    acceptedCaptureEnd = { key, proof };
+    captureEndWaiter?.finish(proof);
+    return;
+  }
+}
+
+function flushCaptureEnd(marker, { signal, timeoutMs = 10_000 } = {}) {
+  if (capturePageHidden || !isBrowserEnd(marker) || signal?.aborted || captureEndWaiter || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve();
+  const key = actualTraceRecordKey(marker);
+  if (acceptedCaptureEnd?.key === key) return Promise.resolve(acceptedCaptureEnd.proof);
+  return new Promise(resolve => {
+    const finish = proof => {
+      if (captureEndWaiter?.finish !== finish) return;
+      captureEndWaiter = undefined;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      resolve(proof);
+    };
+    const cancel = () => finish();
+    const timer = setTimeout(cancel, Math.min(timeoutMs, 30_000));
+    captureEndWaiter = { marker: structuredClone(marker), finish };
+    signal?.addEventListener("abort", cancel, { once: true });
+    replayPendingWaitTrace();
+    replayingWaitTrace = true;
+    lossStream?.close();
+    replayingWaitTrace = false;
+    flush(false);
+  });
+}
 
 function recordTraceLoss(reason, count, owner = null) {
   lossStream ??= createActualTrace({ producer: "browser", emit: value => appendWaitTrace(value) });
@@ -302,6 +354,7 @@ function sendToProxy(sink, batch) {
         throw new Error(`HTTP ${/** @type {{ status?: number }} */ (response).status ?? "?"}`);
       }
       queue.delivered(batch);
+      acceptedEndBatch("proxy", batch, response);
     })
     .catch((error) => {
       queue.noteFailure("proxy", error);
@@ -333,6 +386,7 @@ function sendToServer(batch) {
         throw new Error(`HTTP ${response.status}`);
       }
       queue.delivered(batch);
+      acceptedEndBatch("server", batch, response);
     })
     .catch((error) => {
       // Not console.* here: that would queue a line about this very failure
@@ -420,11 +474,16 @@ function install() {
       replayingWaitTrace = false;
       flush(true);
     },
+    flushCaptureEnd,
     recordWaitTrace(value) {
       if (value?.version === 2 && (validateActualTrace(value) || value.producer !== "browser" ||
           value.page !== undefined && value.page !== value.incarnation)) {
         recordTraceLoss("invalid-context", 1);
         return;
+      }
+      if (isBrowserEnd(value)) {
+        latestCaptureEnd = structuredClone(value);
+        if (acceptedCaptureEnd?.key !== actualTraceRecordKey(value)) acceptedCaptureEnd = undefined;
       }
       appendWaitTrace(value);
     }
@@ -454,7 +513,11 @@ function install() {
   window.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flush(true);
   });
-  window.addEventListener("pagehide", () => flush(true));
+  window.addEventListener("pagehide", () => {
+    capturePageHidden = true;
+    captureEndWaiter?.finish();
+    flush(true);
+  });
 
   // Announce the session once so the server log shows which client this is,
   // with the context that shapes playback: app version, viewport (drives the

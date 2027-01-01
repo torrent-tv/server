@@ -2,6 +2,7 @@ import { createReader, createWriter } from "@torrent-tv/contract/replica.js";
 import { forecastFirstAdvancingFrame, observeFirstAdvancingFrame, sameFrameScope, coversFrame, observationRanges } from "../../domain/first-advancing-frame.js";
 import { MEDIA_UNSUPPORTED, waitForMediaReady } from "../../domain/media-ready.js";
 import { deliveryId, sameDeliveryScope } from "../../domain/delivery-trace.js";
+import { createCaptureCheckpointControl } from "../../domain/capture-checkpoint-control.js";
 import { waitTrace } from "../../domain/wait-trace.js";
 import { createHlsPlayer } from "../../domain/hls-player.js";
 import { SeekPosition } from "../../domain/seek-position.js";
@@ -355,7 +356,24 @@ export class Loading extends StateDerivedView {
    */
   #mediaInfoForOffer = null;
   /** @type {import("../../domain/proxy-transport.js").ProxyTransport | null} */
-  #transport = null;
+  #captureTransport = null;
+  #captureTransportGeneration = 0;
+  #captureControl;
+  get #transport() { return this.#captureTransport; }
+  set #transport(value) {
+    if (this.#captureTransport !== value) this.#captureTransportGeneration++;
+    this.#captureTransport = value;
+  }
+
+  getCaptureCheckpointControl() {
+    if (!waitTrace.enabled) return;
+    return this.#captureControl ??= createCaptureCheckpointControl({
+      actual: waitTrace.actual, transportOf: () => this.#transport,
+      transportGenerationOf: () => this.#captureTransportGeneration,
+      logger: typeof window === "object" ? window.__ttvClientLogger : undefined,
+      enabled: () => waitTrace.enabled
+    });
+  }
   /**
    * The connect currently in flight, and everyone waiting on it. Null when no
    * connect is running. See {@link #acquireTransport}.

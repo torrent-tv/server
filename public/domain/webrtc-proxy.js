@@ -58,6 +58,8 @@ import {
  * @property {Uint8Array[]}  chunks  - Accumulated response body byte chunks.
  * @property {number}    status  - HTTP status received in `http.response`.
  * @property {object}    headers - Headers received in `http.response`.
+ * @property {number} [maxResponseBytes] - Optional caller-specific body cap, enforced before buffering.
+ * @property {number} [responseBytes] - Bytes actually admitted under that cap.
  * @property {boolean}  [isPing] - Waits for a `link.echo` and for nothing of a request.
  */
 
@@ -1351,7 +1353,8 @@ export class WebRtcProxy {
         observeDelivery(() => candidate.deliveryObservation.headers(new TextEncoder().encode(raw).byteLength, event.data.status));
       }
     }
-    if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo")) return;
+    if (!entry || Boolean(entry.isPing) !== (event.type === "link.echo") ||
+        entry.maxResponseBytes !== undefined && entry.channel !== channel) return;
     if (event.type === "link.echo") {
       this.#pending.delete(id);
       entry.resolve(null);
@@ -1398,6 +1401,23 @@ export class WebRtcProxy {
       if (!entry && flags === FRAME_LAST) this.#deliveryCancelled?.delete(requestId);
     }
     if (!entry || entry.isPing) return;
+
+    if (entry.maxResponseBytes !== undefined) {
+      if (entry.channel !== channel) return;
+      if (payload.length > entry.maxResponseBytes - entry.responseBytes) {
+        this.#pending.delete(requestId);
+        // Retire the entry (and its abort listener) before asking the proxy
+        // to stop. A late frame or abort cannot send a second cancellation.
+        entry.reject(new Error("Data channel response exceeded its byte limit."));
+        try {
+          entry.channel.send(write("http.cancel", SOURCE, {}, { causationid: requestId }).text);
+        } catch {
+          // silent-ok: a closed channel already retires its proxy requests.
+        }
+        return;
+      }
+      entry.responseBytes += payload.length;
+    }
 
     if (payload.length > 0) {
       // First body byte: everything before it is the proxy producing/reading
@@ -1478,7 +1498,7 @@ export class WebRtcProxy {
    * Send a request over the data channel and return a `Response`-like object.
    *
    * @param {string} path - Absolute path on the proxy, e.g. `"/api/sources"`.
-   * @param {{ method?: string, headers?: object, body?: string | null, signal?: AbortSignal }} [options]
+   * @param {{ method?: string, headers?: object, body?: string | null, signal?: AbortSignal, maxResponseBytes?: number }} [options]
    *   Requests wait for a response, cancellation or connection loss. A healthy
    *   connection may legitimately wait while its proxy prepares media.
    * @returns {Promise<DataChannelResponse>}
@@ -1541,6 +1561,8 @@ export class WebRtcProxy {
       resolve: (result) => { cleanup(); pendingResolve(result); },
       reject: (err) => { cleanup(); pendingReject(err); },
       chunks: [],
+      ...(Number.isSafeInteger(options.maxResponseBytes) && options.maxResponseBytes >= 0 ?
+        { maxResponseBytes: options.maxResponseBytes, responseBytes: 0 } : {}),
       status: 200,
       headers: {},
       // For the [dc-load] timing line: when the request left, and what it was

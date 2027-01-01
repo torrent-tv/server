@@ -1,4 +1,6 @@
-import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readOpeningGeneration, readTraceClock } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readCaptureCheckpointRequest, readOpeningGeneration, readTraceClock } from "@torrent-tv/contract/envelope.js";
+import { actualTraceRecordKey } from "@torrent-tv/contract/actual-trace.js";
+import { exactCaptureReceipt } from "./capture-checkpoint-control.js";
 import { actualSnapshotAge } from "./progress-snapshot-age.js";
 import { DeliveryTrace } from "./delivery-trace.js";
 import { VIEWER_ID } from "./viewer-id.js";
@@ -397,12 +399,42 @@ export class ActualActionTrace {
   #sourceAlias = null;
   #responses = new WeakMap();
   #readinessAnswers = new WeakMap();
+  #checkpointScopes = new Map();
+  #captureEnd;
   #viewer = () => ({ consumer: VIEWER_ID, seekId: null });
 
   constructor({ enabled, now, emit }) {
     this.#enabled = enabled;
     this.#now = now;
-    this.#stream = createActualTrace({ producer: "browser", now, emit });
+    this.#stream = createActualTrace({ producer: "browser", now, emit: record => {
+      emit(record);
+      if (record.event === "stream" && record.phase === "end") this.#captureEnd = record;
+    } });
+  }
+
+  capturePage() {
+    return this.#enabled() && !this.#closed ? this.#stream.incarnation : undefined;
+  }
+
+  captureCheckpointScope(scope) {
+    if (!this.capturePage() || !scope) return;
+    const request = scope.request;
+    const witness = this.#checkpointScopes.get(request);
+    if (!witness || actualTraceRecordKey(scope) !== actualTraceRecordKey(witness.scope) || !witness.current()) return;
+    return () => !!this.capturePage() && this.#checkpointScopes.get(request) === witness && witness.current();
+  }
+
+  checkpointReceipt(expected, raw) {
+    const request = readCaptureCheckpointRequest(expected);
+    if (!request || request.page !== this.capturePage()) return;
+    const receipt = exactCaptureReceipt(request, raw);
+    if (receipt) return this.#stream.checkpoint(receipt);
+  }
+
+  closeCaptureTrace() {
+    if (!this.capturePage()) return;
+    this.close();
+    return this.#captureEnd;
   }
 
   get opening() {
@@ -431,6 +463,7 @@ export class ActualActionTrace {
     if (!this.#enabled()) return;
     if (!distinct && ((this.#input && this.#inputProductOrigin === originAt && this.#input.kind === kind) ||
         (this.#action && this.#actionProductOrigin === originAt && this.#action.kind === kind))) return;
+    this.#checkpointScopes.clear();
     if (kind === "playlist") this.#priorInput = this.#sourceInput;
     else this.#priorInput = null;
     this.finishInput(kind === "playlist" ? "success" : "superseded");
@@ -476,6 +509,7 @@ export class ActualActionTrace {
     const reopening = sameAction && !this.#action && this.#manualRetry === previous &&
       frame.revision > previous.revision && frame.startedAt === previousProductOrigin;
     if (sameAction && (!this.#action && !reopening || frame.revision <= previous.revision)) return;
+    this.#checkpointScopes.clear();
     const phase = sameAction ? "revise" : "begin";
     if (phase === "begin") this.finish("superseded");
     this.#manualRetry = null;
@@ -537,6 +571,7 @@ export class ActualActionTrace {
   finish(outcome, endedAt = this.#now()) {
     if (!this.#enabled() || !this.#action) return;
     const action = this.#action;
+    this.#checkpointScopes.clear();
     this.#action = null;
     this.#lastAction = { ...action, outcome };
     this.#lastActionViewer = this.#viewer();
@@ -666,6 +701,16 @@ export class ActualActionTrace {
     this.#pendingRequests.add(end);
     return {
       context, opening, openingGeneration: bridge?.scope.generation,
+      admitCheckpoint: () => {
+        if (!bridge || !opening || !this.opening?.isCurrent(bridge)) return;
+        const { page: _page, ...scope } = context;
+        for (const [key, witness] of this.#checkpointScopes) if (!witness.current()) this.#checkpointScopes.delete(key);
+        if (this.#checkpointScopes.size >= 64) this.#checkpointScopes.delete(this.#checkpointScopes.keys().next().value);
+        this.#checkpointScopes.set(context.request, {
+          scope: Object.freeze({ ...scope, generation: bridge.scope.generation }),
+          current: () => !!this.capturePage() && this.opening?.isCurrent(bridge) === true
+        });
+      },
       header: { [ACTUAL_TRACE_HEADER]: JSON.stringify(context) },
       wire: transport => {
         if (!this.#closed) this.#stream.write("identity", { ...context, transport });
@@ -730,6 +775,7 @@ export class ActualActionTrace {
   close() {
     if (!this.#enabled() || this.#closed) return;
     this.#closed = true;
+    this.#checkpointScopes.clear();
     // The browser is leaving: retire its outstanding observations, not the proxy work.
     for (const end of this.#pendingRequests) end("cancelled");
     this.finishInput("cancelled");

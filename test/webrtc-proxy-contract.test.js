@@ -939,3 +939,125 @@ test("actual evidence identifies the real HTTP request sent over the data channe
   assert.equal(await (await request).text(), "ok");
   assert.deepEqual(actual, [id], "the actual trace observes the exact CloudEvents request identity");
 });
+
+const captureToken = Buffer.alloc(32, 75).toString("base64url");
+const captureRequest = { capture: "6d55e226-f34b-4dd7-b2a7-f6287ffeebff", checkpoint: "50325dd2-fc14-4a63-84e8-66f391b42774", page: "page-checkpoint-a", phase: "start" };
+const captureReceipt = { ...captureRequest, worker: { owner: "worker-checkpoint-a", sequence: 17, epoch: "1798811243.5" }, proxy: { owner: "proxy-checkpoint-a", sequence: 31, epoch: "1798811230.25" } };
+const captureCheck = { ...BOUND };
+
+async function captureConnection(t) {
+  const { ProxyTransport } = await import("../public/domain/proxy-transport.js");
+  const { waitTrace } = await import("../public/domain/wait-trace.js");
+  const wait = fakeClock(t);
+  const world = await connect(t);
+  const logs = [];
+  for (const method of ["debug", "info", "error"]) t.mock.method(console, method, (...values) => logs.push(values.join(" ")));
+  const saved = { enabled: waitTrace.enabled, emit: waitTrace.emit };
+  const rows = [];
+  Object.assign(waitTrace, { enabled: true, emit: row => rows.push(row) });
+  t.after(() => Object.assign(waitTrace, saved));
+  const transport = ProxyTransport.fromWebRtc(world.proxy);
+  const at = performance.now();
+  const before = transport.requestDemandSnapshot(at);
+  const { control } = world;
+  async function ask(options) {
+    const pending = transport.captureCheckpoint(captureRequest, captureToken, options);
+    const outcome = outcomeOf(pending);
+    await flush();
+    const wire = control.lastRequest;
+    assert.equal(wire.data.method, "POST");
+    assert.equal(wire.data.path, "/api/trace-checkpoint");
+    assert.equal(wire.data.query, "");
+    assert.deepEqual(wire.data.headers, { "content-type": "application/json" });
+    const body = Buffer.concat(control.frames.filter(frame => frame.id === wire.id).map(frame => frame.payload));
+    assert.deepEqual(JSON.parse(body.toString()), { token: captureToken, request: captureRequest });
+    assert.equal(wire.data.bodyBytes, body.length);
+    return { pending, outcome, id: wire.id };
+  }
+  const receive = (id, flags, bytes) => control.receiveRaw(bodyFrame(flags, id, bytes));
+  const respond = id => control.respond(id, 200, { "content-type": "application/json" });
+  const cancellations = id => eventsOf(control.sent, "http.cancel").filter(event => event.causationid === id);
+  const privateOnly = () => {
+    assert.deepEqual(transport.requestDemandSnapshot(at), before, "diagnostic request must not enter ordinary ledger");
+    assert.deepEqual(rows, [], "diagnostic request must not create ordinary trace");
+    assert.equal([...logs, ...world.warnings].join("").includes(captureToken), false);
+  };
+  const pendingCount = async () => {
+    await wait(LINK_REPORT_MS);
+    return eventsOf(control.sent, "link.report").at(-1)?.data.report.pending;
+  };
+  return { ...world, ask, receive, respond, cancellations, privateOnly, transport, pendingCount };
+}
+
+for (const size of ["normal", "exact 2048"]) {
+  test(`native checkpoint uses actual WebRtcProxy response shape and accepts ${size} bytes`, captureCheck, async t => {
+    const s = await captureConnection(t);
+    const { pending, outcome, id } = await s.ask();
+    const text = JSON.stringify(captureReceipt);
+    const payload = size === "normal" ? text : text.padEnd(2048, " ");
+    const bytes = new TextEncoder().encode(payload);
+    s.respond(id);
+    s.receive(id, 0, bytes.subarray(0, 100));
+    await flush();
+    assert.equal(outcome.ended, null, "partial native body is not a receipt");
+    s.receive(id, 1, bytes.subarray(100));
+    assert.deepEqual(await pending, captureReceipt);
+    assert.deepEqual(s.cancellations(id), []);
+    s.privateOnly();
+  });
+}
+
+for (const split of [false, true]) {
+  test(`native checkpoint rejects over 2048 during ${split ? "split" : "one"} nonfinal frame before waiting for final marker`, captureCheck, async t => {
+    const s = await captureConnection(t);
+    const { outcome, id } = await s.ask();
+    const bytes = new TextEncoder().encode(JSON.stringify(captureReceipt).padEnd(2049, " "));
+    s.respond(id);
+    if (split) {
+      s.receive(id, 0, bytes.subarray(0, 2048));
+      await flush();
+      assert.equal(outcome.ended, null, "the exact byte boundary remains pending until last frame");
+      assert.deepEqual(s.cancellations(id), []);
+      s.receive(id, 0, bytes.subarray(2048));
+    } else {
+      s.receive(id, 0, bytes);
+    }
+    await flush();
+    assert.equal(outcome.ended, undefined, "bounded request refused *before* a final frame arrives");
+    assert.equal(s.cancellations(id).length, 1, "one cancellation retires the native request");
+    assert.equal(await s.pendingCount(), 0, "native pending entry removed before last frame");
+    s.receive(id, 0, new Uint8Array(4096));
+    s.receive(id, 1, "");
+    await flush();
+    assert.equal(outcome.ended, undefined);
+    assert.equal(s.cancellations(id).length, 1, "late body cannot resurrect or repeatedly cancel request");
+    s.privateOnly();
+  });
+}
+
+test("aborted native checkpoint ignores late receipt, and ordinary HTTP body larger than diagnostic cap still succeeds", BOUND, async t => {
+  const s = await captureConnection(t);
+  const abort = new AbortController();
+  const { pending, id } = await s.ask({ signal: abort.signal });
+  s.respond(id);
+  s.receive(id, 0, "partial");
+  abort.abort();
+  assert.equal(await pending, undefined);
+  assert.equal(s.cancellations(id).length, 1);
+  assert.equal(await s.pendingCount(), 0, "native abort retires pending entry");
+  s.receive(id, 1, JSON.stringify(captureReceipt));
+  await flush();
+  assert.equal(s.cancellations(id).length, 1);
+  s.privateOnly();
+  const normal = s.proxy.fetch("/api/sources");
+  await flush();
+  const normalId = s.control.lastRequest.id;
+  const bytes = new Uint8Array(4096).fill(65);
+  s.control.respond(normalId, 200);
+  s.receive(normalId, 0, bytes.subarray(0, 2048));
+  s.receive(normalId, 1, bytes.subarray(2048));
+  const response = await normal;
+  assert.equal(response.status, 200);
+  assert.equal((await response.arrayBuffer()).byteLength, 4096);
+  assert.deepEqual(s.cancellations(normalId), []);
+});
