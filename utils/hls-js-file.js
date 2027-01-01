@@ -130,6 +130,13 @@ const DELIVERY_EDITS = [
     'cache.push(new Uint8Array(n)),this.hls?.__ttvDelivery?.("hold",this,this.waitingData),this.state!==Un.STOPPED'],
   ["t&&(this.fragmentTracker.removeFragment(t.frag),this.waitingData=null)",
     't&&(this.hls?.__ttvDelivery?.("abandon",t),this.fragmentTracker.removeFragment(t.frag),this.waitingData=null)'],
+  // The actual audio-stream controller install follows assignment to its
+  // own Level and last-loaded pointer; cached parser events never pass here.
+  ["u.details=n,this.levelLastLoaded=u,this.startFragRequested",
+    'u.details=n,this.levelLastLoaded=u,this.hls?.__ttvDelivery?.("playlistInstalled",this,u,n,t,l),this.startFragRequested'],
+  // Read only after the actual selected native idle guards accept details.
+  ["if(!o||this.waitForLive(s)||this.waitForCdnTuneIn(o))return this.state=Un.WAITING_TRACK,void(this.startFragRequested=!1);var l=this.getBufferOutput()",
+    'if(!o||this.waitForLive(s)||this.waitForCdnTuneIn(o))return this.state=Un.WAITING_TRACK,void(this.startFragRequested=!1);this.hls?.__ttvDelivery?.("playlistRead",this,s,o,n);var l=this.getBufferOutput()'],
   // Capture the changed selection before any HLS listener can synchronously
   // discard old requests or start loading data from the new rendition.
   ["this.currentTrack=n,this.hls.trigger(G.AUDIO_TRACK_SWITCHING", 'this.currentTrack=n,this.hls?.__ttvDelivery?.("selection","alt-audio",e,n),this.hls.trigger(G.AUDIO_TRACK_SWITCHING'],
