@@ -717,3 +717,18 @@ for (const [name, how, spoils, end] of [
     assert.deepEqual(waitsOf(page), [begins(store, "track=3"), ends(store, "track=3", how, 400)]);
   });
 }
+
+
+test("native cue provenance identifies only each effective winner in a pair of retained stores", { timeout: 10_000 }, async t => {
+  const first = line(1, "One");
+  const old = trackStore(40, [first, line(4, "Two", 9)]);
+  const { page, link } = await reading(t, { tracks: { 0: old } });
+  const newer = trackStore(10, [line(4, "Two", 5), line(4, "Two", 6), line(8, "Three")], BEHIND);
+  await link.names({ tracks: { 0: newer } });
+  assert.deepEqual(page.linesOf(0), shownOf(first, line(4, "Two", 6), line(8, "Three")));
+  const evidence = new Map();
+  page.replicas.linesOf(0, evidence);
+  assert.deepEqual([...evidence.values()].sort((a, b) => a[1] - b[1]), [
+    [old.id, 0, old.stampOf(0)], [newer.id, 1, newer.stampOf(1)], [newer.id, 2, newer.stampOf(2)]
+  ]);
+});

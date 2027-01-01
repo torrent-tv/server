@@ -2563,3 +2563,33 @@ test("the overlay sequence survives replacement of an earlier visible estimate b
     assert.deepEqual(cleared.map(row => row.overlaySequence), [prior.overlaySequence],
       "the earlier estimate's terminal observation must not acquire the new overlay's sequence");
   });
+
+
+test("inherited subtitle choice is observed at the actual seek gate without writing a new selection",
+  { ...bounded }, async t => {
+    const tape = traceWholePage(t);
+    const proxy = new ProxyProcess();
+    proxy.film.subtitleTracks = [
+      { index: 0, textBased: true, language: "eng", isDefault: true },
+      { index: 1, textBased: true, language: "deu" }
+    ];
+    const ready = proxy.progress.playbackReadiness;
+    proxy.progress = { playbackReadiness: { ...ready, subtitles: { fileIndex: 2, trackIndex: 0, ready: true } } };
+    const whole = await ViewingPage.load(t, proxy);
+    const frames = new Frames(whole);
+    await whole.play({ currentTime: 100 });
+    assert.deepEqual(proxy.viewing.facts.subtitles, { fileIndex: 2, trackIndex: 0 });
+    const selected = observationRows(tape, "subtitle-observation").findLast(row => row.phase === "selection" && row.track === 0 && row.reason !== "inherited");
+    assert.ok(selected?.selection, "the choice already has a local identity before the seek");
+    proxy.hold(progressPath);
+    const before = proxy.progressReads.length;
+    await whole.seek(900);
+    const { action: seek } = frames.pending;
+    const seekId = proxy.viewing.seek.id;
+    await whole.until(() => proxy.progressReads.slice(before).some(request => request.seekId === seekId), "the actual seek gate requests readiness");
+    const rows = observationRows(tape, "subtitle-observation").filter(row => row.action === seek.id && row.phase === "selection");
+    assert.deepEqual(rows.map(row => [row.reason, row.selection, row.track, row.fileIndex, row.revision, row.seekId]),
+      [["inherited", selected.selection, 0, 2, seek.revision, seekId]]);
+    assert.deepEqual(proxy.viewing.facts.subtitles, { fileIndex: 2, trackIndex: 0 });
+    proxy.release();
+  });

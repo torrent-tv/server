@@ -13,6 +13,7 @@
  * timer measures it. A store that was synchronized or refused is not waited for again in its file.
  */
 
+import { cueRecordStamps } from "@torrent-tv/contract/replica.js";
 import { identityOf } from "./track-cues.js";
 
 /** The place of the chapters; every other place is a track's number. */
@@ -128,14 +129,23 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
   const clustersOf = (replica) => replica.reader.replica?.getValue("track")?.clusters ?? 0;
 
   /** The lines of one store by identity; of two records of one identity, the one that ends later. */
-  function linesIn(replica) {
+  function linesIn(replica, evidence) {
     const lines = new Map();
     const store = replica.reader.replica;
+    const stamps = evidence && store ? cueRecordStamps(store) : null;
     for (const key of store?.getRowIds("cues") ?? []) {
       const cue = store.getCell("cues", key, "cue");
       if (cue.withdrawn) continue;
       const identity = identityOf(cue);
-      if (!(lines.get(identity)?.end >= cue.end)) lines.set(identity, cue);
+      if (!(lines.get(identity)?.end >= cue.end)) {
+        lines.set(identity, cue);
+        if (evidence) {
+          const row = Number(key);
+          const stamp = stamps?.get(row);
+          if (stamp) evidence.set(identity, [replica.subject, row, stamp]);
+          else evidence.delete(identity);
+        }
+      }
     }
     return lines;
   }
@@ -269,13 +279,26 @@ export function createMaterialReplicas({ createReader, log, now, onChapters, onT
      * store.
      *
      * @param {number} trackIndex
+     * @param {Map<string, [string, number, string]>} [evidence] - Native record locators for the effective winners.
      * @returns {{ lines: { start: number, end: number, text: string }[], isCut: boolean,
      *   detectedLanguage: { code: string, name: string } | null, clusters: number }}
      */
-    linesOf(trackIndex) {
+    linesOf(trackIndex, evidence) {
       const shown = places.get(trackIndex)?.shown ?? [];
       // Of one line in two stores the newer one's record is taken.
-      const lines = new Map(shown.flatMap((replica) => [...linesIn(replica)]));
+      const lines = new Map();
+      evidence?.clear();
+      for (const replica of shown) {
+        const local = evidence ? new Map() : undefined;
+        for (const [identity, line] of linesIn(replica, local)) {
+          lines.set(identity, line);
+          if (evidence) {
+            const locator = local.get(identity);
+            if (locator) evidence.set(identity, locator);
+            else evidence.delete(identity);
+          }
+        }
+      }
       const track = shown.at(-1)?.reader.replica?.getValue("track");
       return {
         lines: [...lines.values()],

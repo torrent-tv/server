@@ -1,3 +1,4 @@
+import { SUBTITLE_MAX_INSTALLATION_RECORDS } from "@torrent-tv/contract/actual-trace.js";
 import { waitTrace } from "../../domain/wait-trace.js";
 import { parseVttCues } from "../../domain/vtt-cues.js";
 import { TrackCues } from "../../domain/track-cues.js";
@@ -423,6 +424,17 @@ export class SubtitlePlayback {
    */
   startSelection() {
     return { ...this.#start };
+  }
+
+  observeInheritedSelection(action, fileIndex) {
+    if (!waitTrace.enabled) return;
+    const current = this.#subtitleContext?.fileIndex === fileIndex &&
+      (this.#start.state !== "chosen" || this.#start.fileIndex === fileIndex);
+    waitTrace.actual.observe("subtitle-observation", "selection", {
+      fileIndex, track: current ? this.#start.trackIndex ?? null : null,
+      selection: String(this.#traceSelection), reason: "inherited",
+      outcome: current && this.#written !== null ? this.#start.state : "unknown"
+    }, action);
   }
 
   observeVeto(action, reason, request) {
@@ -1035,14 +1047,24 @@ export class SubtitlePlayback {
    */
   #showLines(trackIndex) {
     const textTrack = this.#embeddedTextTracks.get(trackIndex);
-    const read = this.#viewing?.linesOf(trackIndex);
+    const evidence = waitTrace.enabled && this.#start.trackIndex === trackIndex ? new Map() : undefined;
+    const read = this.#viewing?.linesOf(trackIndex, evidence);
     if (!textTrack || !read) return;
     const held = this.#trackCues.get(trackIndex) ?? new TrackCues(textTrack);
     this.#trackCues.set(trackIndex, held);
-    const { added, removed, changed } = held.show(read.lines);
-    if (waitTrace.enabled && this.#start.trackIndex === trackIndex && (added || removed || changed)) {
+    const records = evidence ? [] : undefined;
+    let truncated = false;
+    const { added, removed, changed } = held.show(read.lines, evidence ? identity => {
+      const locator = evidence.get(identity);
+      if (!locator) return;
+      if (records.length < SUBTITLE_MAX_INSTALLATION_RECORDS) records.push(locator);
+      else truncated = true;
+    } : undefined);
+    const changedCues = added + removed + changed;
+    if (evidence && changedCues > 0) {
       waitTrace.actual.observe("subtitle-observation", "installed", { fileIndex: this.#start.fileIndex,
-        track: trackIndex, selection: String(this.#traceSelection), cueCount: added });
+        track: trackIndex, selection: String(this.#traceSelection), cueCount: added, changedCues, records,
+        unlinkedCues: changedCues - records.length, ...(truncated ? { truncated: true } : {}) });
     }
     this.#refineSubtitleLabel(trackIndex, read.detectedLanguage);
     this.#markCut(textTrack, read.isCut);

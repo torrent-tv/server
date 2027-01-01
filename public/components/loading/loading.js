@@ -2178,6 +2178,7 @@ export class Loading extends StateDerivedView {
    */
   async #holdSeekUntilReady(seq, epoch, reportedAt, frameAction = this.#frameAction) {
     const current = () => epoch === this.#playbackEpoch && this.#holds.holdsSeek(seq);
+    this.#subtitlePlayback.observeInheritedSelection?.(frameAction, this.#activeFileIndex);
     const observation = observeReadiness({ gate: "seek", log: line => this.#logEvt(line), trace: waitTrace, action: frameAction });
     // Said again after every step that changes when the next answer is read.
     const forecastObservation = () => {
@@ -8251,6 +8252,7 @@ export class Loading extends StateDerivedView {
       endSubtitleHold = null;
     };
     const frameAction = this.#frameAction;
+    this.#subtitlePlayback.observeInheritedSelection?.(frameAction, fileIndex);
     const observation = observeReadiness({ gate: "start", log: line => this.#logEvt(line), trace: waitTrace, action: frameAction });
     const forecastObservation = () => {
       observation.subtitleReport(this.#subtitlePlayback.startSelection());
