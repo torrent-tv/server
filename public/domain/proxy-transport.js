@@ -31,7 +31,8 @@
 import { deliveryObservationForResponse, observeDelivery, observeDeliveryRequest, rememberDeliveryResponse } from "./delivery-trace.js";
 import { requestDemand } from "./request-demand.js";
 import { waitTrace } from "./wait-trace.js";
-import { ACTUAL_TRACE_HEADER, OPENING_GENERATION_HEADER, readActualContext, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, OPENING_GENERATION_HEADER, readActualContext, readCaptureCheckpointRequest, readOpeningGeneration } from "@torrent-tv/contract/envelope.js";
+import { captureTokenValid, exactCaptureReceipt, parseCaptureReceiptJson } from "./capture-checkpoint-control.js";
 /** @import { WebRtcProxy } from './webrtc-proxy.js' */
 
 /**
@@ -83,6 +84,7 @@ export class ProxyTransport {
    * @type {WebRtcProxy | null}
    */
   #webRtcProxy = null;
+  #captureConnectionGeneration = 0;
 
   /**
    * @param {ProxyTransportInit} params
@@ -105,6 +107,7 @@ export class ProxyTransport {
       throw new Error("replaceWebRtcProxy is only valid for WebRTC transports.");
     }
     this.#webRtcProxy = newProxy;
+    this.#captureConnectionGeneration++;
   }
 
   /**
@@ -128,6 +131,51 @@ export class ProxyTransport {
    */
   get connection() {
     return this.#webRtcProxy ?? this.#baseUrl;
+  }
+
+  get captureConnectionGeneration() { return this.#captureConnectionGeneration; }
+
+  async captureCheckpoint(input, token, { signal } = {}) {
+    const request = readCaptureCheckpointRequest(input);
+    if (!request || !captureTokenValid(token) || !waitTrace.enabled || !this.isOpen || signal?.aborted) return;
+    const connection = this.connection;
+    const generation = this.#captureConnectionGeneration;
+    const current = () => !signal?.aborted && waitTrace.enabled && this.isOpen &&
+      this.connection === connection && this.#captureConnectionGeneration === generation;
+    let reader, response;
+    try {
+      response = await this.#fetchFn("/api/trace-checkpoint", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, request }),
+        redirect: "error", signal, ...(this.#webRtcProxy ? { maxResponseBytes: 2048 } : {})
+      });
+      if (!current() || response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return;
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      // WebRtcProxy has no ReadableStream; its native receiver already
+      // enforces the per-request byte cap before admitting each frame.
+      if (this.#webRtcProxy && !response.body && typeof response.arrayBuffer === "function") {
+        const bytes = await response.arrayBuffer();
+        if (!current() || bytes.byteLength > 2048) return;
+        return exactCaptureReceipt(request, parseCaptureReceiptJson(decoder.decode(bytes)));
+      }
+      reader = response.body?.getReader();
+      if (!reader) return;
+      let text = "", bytes = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (!current()) return;
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 2048) return;
+        text += decoder.decode(value, { stream: true });
+      }
+      return exactCaptureReceipt(request, parseCaptureReceiptJson(text + decoder.decode()));
+    } catch {
+      // silent-ok: never log a diagnostic credential or the raw reply.
+      return undefined;
+    } finally {
+      if (reader) void reader.cancel().catch(() => undefined);
+      else if (response?.body) void response.body.cancel().catch(() => undefined);
+    }
   }
 
   /**
@@ -207,7 +255,10 @@ export class ProxyTransport {
     const opening = trace.actual?.opening;
     const actualTraceOpening = opening ? {
       dispatch: lane => {
-        if (opening.dispatch(lane)) onOpeningDispatch?.(opening);
+        if (opening.dispatch(lane)) {
+          if (!physical && Object.hasOwn(headers, OPENING_GENERATION_HEADER)) trace.actual?.admitCheckpoint();
+          onOpeningDispatch?.(opening);
+        }
       },
       bodyAccepted: opening.bodyAccepted
     } : undefined;
