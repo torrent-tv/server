@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.10
+
+### Patch Changes
+
+- Update dependencies: none directly; 2 package(s) changed in the lock file.
+
 ## 0.79.9
 
 ### Patch Changes
