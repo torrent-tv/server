@@ -3040,12 +3040,16 @@ export class Loading extends StateDerivedView {
     // Only an open one is kept: a connect that failed leaves the transport of the lost connection, and the next file would ask over it.
     if (options.keepTransport === true && this.#transport?.isOpen) this.#abandonTransportAcquisition();
     else this.#leaveProxy();
+    this.#emptyMediaElement();
+  };
+
+  #emptyMediaElement() {
     if (this.#videoElement instanceof HTMLVideoElement) {
       pauseWithoutIntent(this.#videoElement);
       this.#videoElement.removeAttribute("src");
       this.#videoElement.load();
     }
-  };
+  }
 
   constructor() {
     // OPENING only, NOT `isWaiting`. This view is a MODAL dialog: shown for a
@@ -3353,6 +3357,7 @@ export class Loading extends StateDerivedView {
     try {
       this.#hlsPlayer.clear();
       this.#subtitlePlayback.clear();
+      if (this.#videoElement.src) this.#emptyMediaElement();
       this.#session.clear();
       const opening = waitTrace.opening;
       const owner = opening?.inputOwner(meta);
@@ -3986,6 +3991,7 @@ export class Loading extends StateDerivedView {
     try {
       this.#hlsPlayer.clear();
       this.#subtitlePlayback.clear();
+      if (this.#videoElement.src) this.#emptyMediaElement();
       this.#session.clear();
       const opening = waitTrace.opening;
       const owner = opening?.owner();

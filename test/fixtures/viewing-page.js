@@ -47,31 +47,55 @@ async function untilAborted(answer, signal) {
   }
 }
 
+/* test-double: {"collaborator":"browser DOM elements","reason":"unavailable-dependency","evidence":"The Node test runner has EventTarget but no document, HTMLElement or custom element tree. The test plan uses Chrome Canary separately for native control behavior.","preserves":"Stable element identities, click listeners, attributes and track-menu child insertion and removal for the production Player."} */
 class FakeElement extends EventTarget {
   style = {};
   dataset = {};
   hidden = false;
   textContent = "";
+  children = [];
+  attributes = new Map();
   classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
-  setAttribute() {}
-  removeAttribute() {}
-  getAttribute() { return null; }
-  /* test-double: {"collaborator":"DOM Element.toggleAttribute","reason":"unavailable-dependency","evidence":"Node EventTarget has no Element or layout; WaitingOverlay sets a native countdown attribute in addition to its hidden property.","preserves":"The real overlay code path and its trace, not CSS paint."} */
-  toggleAttribute() {}
-  hasAttribute() { return false; }
-  append() {}
-  appendChild() {}
-  replaceChildren() {}
-  remove() {}
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  /* test-double: {"collaborator":"DOM Element.toggleAttribute","reason":"unavailable-dependency","evidence":"Node EventTarget has no Element or layout. WaitingOverlay and Player change native attributes in addition to visibility and input state.","preserves":"The overlay trace and Player controls run against the same attribute values that their other DOM operations read."} */
+  toggleAttribute(name, enabled = !this.hasAttribute(name)) {
+    if (enabled) this.setAttribute(name, "");
+    else this.removeAttribute(name);
+    return this.hasAttribute(name);
+  }
+  append(...children) { for (const child of children) this.appendChild(child); }
+  appendChild(child) { this.insertBefore(child, null); }
+  insertBefore(child, before) {
+    child.remove();
+    child.parent = this;
+    const position = before ? this.children.indexOf(before) : this.children.length;
+    this.children.splice(position, 0, child);
+  }
+  replaceChildren(...children) {
+    for (const child of [...this.children]) child.remove();
+    this.append(...children);
+  }
+  remove() {
+    if (!this.parent) return;
+    this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
   focus() {}
   contains() { return true; }
-  querySelector() { return new FakeElement(); }
+  querySelector(selector) {
+    if (selector === "[data-track-menu-label]") return this.children.find(child => "trackMenuLabel" in child.dataset);
+    return new FakeElement();
+  }
   querySelectorAll() { return []; }
   getBoundingClientRect() { return { x: 0, y: 0, width: 1280, height: 720 }; }
   canPlayType() { return "probably"; }
 }
 
 /** A `<video>`: it has a picture where its buffer has media, and it moves only when the test's clock does. */
+/* test-double: {"collaborator":"HTMLVideoElement and native text tracks","reason":"unavailable-dependency","evidence":"Node has no HTMLVideoElement, decoder or native text tracks. See the Chrome Canary measurements in the test plan for the real element's close and first advancing frame.","preserves":"The media store reads the clock, metadata and seekable bounds from the element. Queued notifications, native track attachment and mode changes cross the production Player and Loading boundaries."} */
 class PageVideo extends FakeVideo {
   static HAVE_CURRENT_DATA = 2; static HAVE_FUTURE_DATA = 3;
   paused = true;
@@ -103,6 +127,11 @@ class PageVideo extends FakeVideo {
   get buffered() {
     return { length: this.ranges.length, start: (at) => this.ranges[at][0], end: (at) => this.ranges[at][1] };
   }
+  get seekable() {
+    return { length: Number.isFinite(this.duration) ? 1 : 0, start: () => 0, end: () => this.duration };
+  }
+  querySelector() { return null; }
+  hasAttribute() { return false; }
   get videoWidth() { return Number.isFinite(this.duration) ? 1280 : 0; }
   get videoHeight() { return Number.isFinite(this.duration) ? 720 : 0; }
   get readyState() {
@@ -237,6 +266,7 @@ class LevelController {
 }
 
 /** An hls.js that loads a playlist and then segments of 4 s through the page's loader, from where `startLoad` says. */
+/* test-double: {"collaborator":"hls.js playback","reason":"unavailable-dependency","evidence":"Node has no browser MediaSource or SourceBuffer for hls.js to attach. Chrome Canary validates native media separately in the test plan.","preserves":"The production media loader receives playlist and segment requests and reports readiness and buffering to Loading."} */
 function hlsClass(page) {
   return class FakeHls extends EventTarget {
     static Events = Hls.Events;
@@ -424,7 +454,7 @@ function hlsClass(page) {
   };
 }
 
-const GLOBALS = ["document", "window", "location", "history", "localStorage", "HTMLVideoElement", "HTMLMediaElement", "Hls",
+const GLOBALS = ["document", "window", "location", "history", "localStorage", "customElements", "HTMLVideoElement", "HTMLMediaElement", "Hls",
   "RTCPeerConnection", "WebSocket", "fetch", "ResizeObserver", "VTTCue"];
 
 /** The page and its viewer. */
@@ -472,6 +502,8 @@ export class ViewingPage {
   #range = { mediaChaptersCues: [] };
   #panel = new PanelElement("ul");
   #controller = new FakeElement();
+  #nodes = new Map();
+  #hasPlayer = false;
   #frameEndpoint = null;
   #t;
 
@@ -480,26 +512,29 @@ export class ViewingPage {
    *
    * @param {import("node:test").TestContext} t
    * @param {import("./viewing-network.js").ProxyProcess} process
-   * @param {{ search?: string, pool?: object[] | null, isServerFull?: boolean, readers?: () => Promise<void> }} [options] - `pool`: the
-   *   processes the server chooses from; `isServerFull`: it has no place for the page; `readers`: begins more components of the page.
+   * @param {{ search?: string, pool?: object[] | null, isServerFull?: boolean, readers?: () => Promise<void>, player?: boolean }} [options]
+   *   `pool`: the processes the server chooses from; `isServerFull`: it has no place for the page; `readers`: begins more components.
+   *   `player`: use the production Player for controls and playback intent.
    */
-  static async load(t, process, { search = "", pool = null, isServerFull = false, readers } = {}) {
+  static async load(t, process, { search = "", pool = null, isServerFull = false, readers, player = false } = {}) {
     const page = new ViewingPage();
     page.pool = pool;
     page.network.isServerFull = isServerFull;
     page.#t = t;
+    page.#hasPlayer = player;
     page.network.process = process;
     page.#install(t, search);
     pages += 1;
     // In the order of the scripts of `index.html`, where the machine is the last: of two that hear an event, the first may lead to
-    // a state the other one reads. `#listen` stands for the player.
+    // a state the other one reads. `#listen` stands for the player unless the test installs the production Player.
     const { Loading } = await import(`../../public/components/loading/loading.js?page=${pages}`);
     page.messages = Loading.MESSAGES;
-    page.#listen();
+    page.#listen(player);
+    if (player) await import(`../../public/components/player/player.js?page=${pages}`);
     await readers?.();
     await import(`../../public/components/chapters/chapters.js?page=${pages}`);
     await import(`../../public/components/torrent-tv/torrent-tv.js?page=${pages}`);
-    page.#dispatch(PLAYER_EVENTS.READY, { videoElement: page.video });
+    if (!player) page.#dispatch(PLAYER_EVENTS.READY, { videoElement: page.video });
     await page.pass(STEP_MS);
     return page;
   }
@@ -516,17 +551,23 @@ export class ViewingPage {
     };
     const pushState = writes((addresses) => { addresses.push(location.href); this.#left = []; });
     const replaceState = writes((addresses) => { addresses.splice(-1, 1, location.href); });
+    /* test-double: {"collaborator":"document and browser node creation","reason":"unavailable-dependency","evidence":"Node does not supply a DOM. Running the real DOM requires the browser validated separately in the test plan.","preserves":"Production components share an event target and persistent named nodes when the real Player is installed. Chapter and text-track fixtures still own their respective elements."} */
     const document = Object.assign(new EventTarget(), {
       readyState: "complete", visibilityState: "visible", hidden: false, title: "", pictureInPictureElement: null, fullscreenElement: null,
       documentElement: new FakeElement(), body: new FakeElement(), head: new FakeElement(), cookie: "",
       querySelector: (selector) => {
         if (selector === "#player__video") return this.video;
-        return selector === "#chapters" ? this.#panel : new FakeElement();
+        if (selector === "#chapters") return this.#panel;
+        if (!this.#hasPlayer) return new FakeElement();
+        if (selector === "#player__controller") return this.#controller;
+        if (!this.#nodes.has(selector)) this.#nodes.set(selector, new FakeElement());
+        return this.#nodes.get(selector);
       },
       querySelectorAll: () => [],
       getElementById: () => this.#controller,
       createElement: (name) => {
         if (name === "track") return new FakeTrackElement();
+        if (this.#hasPlayer && ["div", "media-chrome-menu-item", "span"].includes(name)) return new FakeElement();
         return ["audio", "video"].includes(name) ? new FakeElement() : new PanelElement(name);
       },
       createElementNS: (_namespace, name) => new PanelElement(name),
@@ -542,8 +583,11 @@ export class ViewingPage {
     };
     const values = {
       document, window, location, localStorage,
+      /* test-double: {"collaborator":"CustomElementRegistry.whenDefined","reason":"unavailable-dependency","evidence":"Node has no CustomElementRegistry and the test's media-controller receiver is ready as soon as the fixture installs it.","preserves":"The Player waits for a microtask before assigning its fullscreen element."} */
+      ...(this.#hasPlayer ? { customElements: { whenDefined: () => Promise.resolve() } } : {}),
       history: { state: null, pushState, replaceState },
       HTMLVideoElement: PageVideo, HTMLMediaElement: PageVideo, Hls: hlsClass(this),
+      /* test-double: {"collaborator":"browser WebRTC, WebSocket signalling and proxy selection fetch","reason":"unsafe-external","evidence":"A real proxy can register a torrent on receipt of POST /api/sources. The project forbids this operation on the Mac. The in-memory Network and ProxyProcess have no actual peer or server connection.","preserves":"Production signalling, proxy transport and source registration process their normal events, messages and abort signals, including real response byte decoding."} */
       RTCPeerConnection: network.RTCPeerConnection, WebSocket: network.WebSocket,
       fetch: (url, options) => untilAborted(this.#serverAnswer(String(url), options), options?.signal),
       ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
@@ -609,7 +653,7 @@ export class ViewingPage {
     return Response.json({ chosen: { id: process.id, baseUrl: "http://192.0.2.1:8080", sameNetwork: process.sameNetwork } });
   }
 
-  #listen() {
+  #listen(player) {
     const { video } = this;
     document.addEventListener(PLAYER_EVENTS.FRAME_ENDPOINT, ({ detail }) => { this.#frameEndpoint = detail; });
     // The notice over the picture stands from the frame that is missing to the one that is there; the step says what is waited for.
@@ -624,6 +668,14 @@ export class ViewingPage {
     document.addEventListener(LOADING_EVENTS.PLAYBACK_FAILED, ({ detail }) => { this.shown.push({ kind: "failure", ...detail }); });
     document.addEventListener(PLAYER_EVENTS.SET_SUBTITLE_TRACKS, ({ detail }) => { this.menu = detail.items; });
     document.addEventListener(ERROR_EVENTS.SHOW, ({ detail }) => { this.shown.push({ kind: "error screen", ...detail }); });
+    onFact("state", (state) => {
+      this.states.push(state);
+      if (this.notice !== null && state !== "STALLED" && state !== "SWITCHING") this.shown.push({ kind: "notice", active: false, text: "" });
+      if (player) return;
+      if (state === "ADVANCING") void video.play();
+      else if (state !== "STALLED") pauseWithoutIntent(video);
+    });
+    if (player) return;
     // The part of the player component that draws the chapters.
     const timeline = new ChapterTimeline(video, this.#range, new FakeElement());
     video.addEventListener("loadedmetadata", () => { timeline.setDuration(video.duration); });
@@ -634,13 +686,6 @@ export class ViewingPage {
     });
     // The part of the player component that takes a chapter's seek to the control.
     document.addEventListener(PLAYER_EVENTS.REQUEST_SEEK, ({ detail }) => { void this.seek(detail.positionSeconds); });
-    // The part of the player component that a wait depends on: it plays while the state asks for a moving picture.
-    onFact("state", (state) => {
-      this.states.push(state);
-      if (this.notice !== null && state !== "STALLED" && state !== "SWITCHING") this.shown.push({ kind: "notice", active: false, text: "" });
-      if (state === "ADVANCING") void video.play();
-      else if (state !== "STALLED") pauseWithoutIntent(video);
-    });
   }
 
   #dispatch(name, detail) { document.dispatchEvent(new CustomEvent(name, { detail })); }
@@ -703,6 +748,15 @@ export class ViewingPage {
     await settled();
   }
 
+  /** Opens already-parsed torrent details. The fake network answers every request. */
+  async openParsed({ infoHash, currentTime = 0, files }) {
+    this.#dispatch(TORRENT_EVENTS.FILE_DETAILS_READY, {
+      file: new File(["torrent"], "film.torrent"), torrentBytes: new TextEncoder().encode(infoHash), fileIndex: files[0].index,
+      currentTime, meta: { name: "Film", infoHash, files, webSeeds: [], isMultiFile: files.length > 1 }
+    });
+    await settled();
+  }
+
   /** The viewer opens the first of these files, whose torrent names an address to play them from, without the proxy. */
   async openFromAddress({ currentTime = 0, fileIndexes = [2], address = "https://seed.invalid/film.mp4" } = {}) {
     this.#dispatch(TORRENT_EVENTS.FILE_DETAILS_READY, {
@@ -721,6 +775,7 @@ export class ViewingPage {
 
   /** The player component sees the picture move, which ends the page's wait for the first frame. */
   async seesPictureMove() {
+    /* test-double: {"collaborator":"hls.js MediaSource buffers and decoded frame samples","reason":"unavailable-dependency","evidence":"Node has no browser MediaSource or decoded video and audio counters. The test plan checks real advancing frames separately in Chrome Canary.","preserves":"The production observation receives buffered ranges and increasing frame and audio samples from the same advancing video clock and seek identity."} */
     this.players.at(-1).bufferController = { sourceBuffers: [["audiovideo", this.video]] };
     for (let frame = 1; this.#frameEndpoint.state !== "observed"; frame += 1) {
       assert.ok(frame <= 4, "the page takes no frame for the first one");
@@ -778,6 +833,7 @@ export class ViewingPage {
     this.#dispatch(APP_EVENTS.RESET_TO_PICKER);
     await settled();
   }
+  clickClose() { document.querySelector("#player__close").dispatchEvent(new Event("click")); }
   /** The browser's Back; over more than one entry at once, as by its menu, the page is told of the last one only. */
   async back(entries = 1) {
     for (let entry = 0; entry < entries; entry += 1) this.#left.push(this.addresses.pop());
