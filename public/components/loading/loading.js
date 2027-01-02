@@ -84,6 +84,8 @@ import { categoryOfTorrent } from "../../domain/torrent-category.js";
  *   caller's progress callback.
  * @property {string | null} announced - The id of the proxy that serves them, once one has
  *   been chosen. Replayed to a caller that joins after the announcement.
+ * @property {boolean} background - Whether to connect without asking the viewer for permission.
+ * @property {boolean} [stoppedForPermission] - The background path ended just before it would ask.
  * @property {AbortController} controller - Cancels the pending pool wait when
  *   this acquisition is abandoned.
  * @property {{ id: string, error: string }[]} tried - The proxies the server is
@@ -743,6 +745,10 @@ export class Loading extends StateDerivedView {
    */
   #pendingCurrentTime = null;
   #openingFileIndex = null;
+  /** The selected address and its attachment belong to one playback attempt. */
+  #directOpening = null;
+  /** A recovered opening that has committed to the proxy after its direct source failed. */
+  #recoveredProxyOpening = null;
   #seekPosition = new SeekPosition();
   /** Set while the `seeking` of an assignment the page makes itself is still to come. */
   #seekEventPosition = null;
@@ -2784,7 +2790,9 @@ export class Loading extends StateDerivedView {
       console.error("[torrent-tv] playback failed:", message, error);
       if (epoch === this.#playbackEpoch) {
         if (error instanceof SeekRefusedError) this.#armRetryOfOpenFile();
-        else if (error?.code === "SERVER_FULL" || (error?.code === "NO_PROXY_AVAILABLE" && error.canRetry)) this.#armRetryOfConnection();
+        else if (!this.#resumeState?.proxyOnly && (error?.code === "SERVER_FULL" || (error?.code === "NO_PROXY_AVAILABLE" && error.canRetry))) {
+          this.#armRetryOfConnection();
+        }
       }
       this.#failWith(epoch, error);
     });
@@ -3119,8 +3127,8 @@ export class Loading extends StateDerivedView {
    *
    * @returns {void}
    */
-  #connectEarly() {
-    void this.#acquireTransport().catch(() => undefined);
+  #connectEarly({ background = false } = {}) {
+    void this.#acquireTransport({ background }).catch(() => undefined);
   }
 
   #setupEventHandlers() {
@@ -4664,9 +4672,10 @@ export class Loading extends StateDerivedView {
 
   /**
    * @param {number} fileIndex
+   * @param {{ recoveringDirect?: boolean, proxyOnly?: boolean }} [options]
    * @returns {Promise<void>}
    */
-  async #switchToVideoFile(fileIndex) {
+  async #switchToVideoFile(fileIndex, options) {
     if (!(this.#videoElement instanceof HTMLVideoElement)) {
       throw new Error(Loading.MESSAGES.playerNotReady);
     }
@@ -4692,7 +4701,7 @@ export class Loading extends StateDerivedView {
       // dropping both below realtime → stalls.
       this.#session.releaseActiveTranscodeSessions({ reason: "switch-file" });
       this.setStatus(Loading.MESSAGES.switchingToSelectedFile);
-      await this.#playVideoFile(fileIndex);
+      await this.#playVideoFile(fileIndex, undefined, options);
       document.dispatchEvent(new CustomEvent(LOADING_EVENTS.PLAYBACK_READY, {
           detail: { viewerWantsPlayback: this.#viewerWantsPlayback() }
         }));
@@ -4705,9 +4714,10 @@ export class Loading extends StateDerivedView {
   /**
    * @param {number} fileIndex
    * @param {(() => void)} [onOpeningRestart] - Observation at the accepted retry entry.
+   * @param {{ recoveringDirect?: boolean, proxyOnly?: boolean }} [options]
    * @returns {Promise<void>}
    */
-  async #playVideoFile(fileIndex, onOpeningRestart) {
+  async #playVideoFile(fileIndex, onOpeningRestart, { recoveringDirect = false, proxyOnly = false } = {}) {
     if (!Number.isInteger(fileIndex) || fileIndex < 0) {
       throw viewerError(Loading.MESSAGES.noVideoFile);
     }
@@ -4754,14 +4764,16 @@ export class Loading extends StateDerivedView {
     this.#stallCount = 0;
     // Which file is being LOADED, before anything is ready — so what the page
     // shows while waiting (the episode's picture) is this file's, not the last.
-    const hasWebseed = Array.isArray(current?.webSeeds) && current.webSeeds.length > 0;
+    const hasWebSeed = Array.isArray(current.webSeeds) && current.webSeeds.length > 0;
+    const webSeedUrl = !proxyOnly && hasWebSeed ? this.#session.webSeedUrl(fileIndex) : "";
+    const useWebSeedRoute = Boolean(webSeedUrl) || proxyOnly;
     const proxySourceKey = this.#activeSourceKey;
-    if (hasWebseed) this.#activeSourceKey = "";
+    if (webSeedUrl) this.#activeSourceKey = "";
     this.#writeChosenFile(fileIndex);
     document.dispatchEvent(new CustomEvent(LOADING_EVENTS.FILE_CHOSEN, {
       detail: { fileIndex, startedAt: waitStartedAt }
     }));
-    if (!hasWebseed) {
+    if (!useWebSeedRoute) {
       const evidence = waitTrace.opening;
       const demand = evidence?.capture();
       const planWait = evidence?.blocked("A12", "dependency-pending", demand, undefined, true);
@@ -4771,74 +4783,97 @@ export class Loading extends StateDerivedView {
       this.#throwIfCancelled();
     }
 
-    if (hasWebseed) {
-      const evidence = waitTrace.opening;
-      const demand = evidence?.capture();
-      const native = evidence?.op("Webseed", { demand, lane: "direct" });
-      const epoch = native ? this.#playbackEpoch : undefined;
-      const priorPreparation = native ? { source: current, sourceKey: proxySourceKey, transport: this.#transport,
-        connection: this.#transport?.connection, control: this.#proxy?.openingControlChannel,
-        input: this.#openingSource, inputDemand: this.#openingSource?.demand,
-        holder: this.#openingHolder, contents: this.#openingContents,
-        selected: this.#openingTransport } : undefined;
-      this.setStatus(Loading.MESSAGES.startingDirectPlayback);
-      let output;
-      try {
-        output = await this.#session.streamFileToVideo(fileIndex, this.#videoElement,
-          native ? { openingResource: native.resource } : undefined);
-      } catch (error) {
-        native?.end(this.#isAbortError(error) ? "cancelled" : "failed", "invalid-result");
-        throw error;
-      }
-      try {
-        await this.#ensureVideoReady();
-        // Played without a proxy, so nobody is told of the viewer.
-        this.#closeViewing();
-        this.#setActiveMediaFile(fileIndex);
-        if (native && output?.mode === "webseed" && epoch === this.#playbackEpoch && evidence.isCurrent(demand)) {
-          native.end("success");
-          evidence.write("opening-witness", { row: "Webseed", link: native.op, op: native.op,
-            resource: native.resource, request: native.op, ...evidence.scoped(demand), phase: "adopt" });
-          this.#associateOpeningPreparation(evidence, demand, priorPreparation);
-          evidence.branch("A9", "route-not-used", demand, native.resource);
-          evidence.branch("A15", "route-not-used", demand, native.resource);
-          evidence.branch("A17", "route-not-used", demand, native.resource);
-          evidence.cut("no-plan", demand, { link: native.op });
-        } else {
-          native?.end("cancelled", "stale-result");
-        }
-      } catch (error) {
-        native?.end(this.#isAbortError(error) ? "cancelled" : "failed", this.#isUnsupportedError(error) ? "unsupported" : undefined);
-        if (!this.#isUnsupportedError(error)) {
-          throw error;
-        }
-        evidence?.state("Webseed", "off-path", "unsupported", demand);
-        this.setStatus(Loading.MESSAGES.fallingBackToTranscode);
-        const transport = await this.#acquireTransport();
-        this.#throwIfCancelled();
-        if (transport) {
-          // The webseed cannot be played, so the proxy is told of the viewer only now.
-          const sourceKey = await this.#session.registerSourceOnProxy(transport);
-          this.#throwIfCancelled();
-          this.#openViewing(transport, sourceKey, fileIndex);
-        }
+    if (useWebSeedRoute) {
+      const epoch = this.#playbackEpoch;
+      const positionSeconds = this.#resumePositionFor(fileIndex).position ?? 0;
+      const resume = { fileIndex, positionSeconds, sessionCurrent: current, opening: true };
+      let directFailedAfterLoss = proxyOnly;
+      if (webSeedUrl) {
+        const evidence = waitTrace.opening;
+        const demand = evidence?.capture();
+        const native = evidence?.op("Webseed", { demand, lane: "direct" });
+        const priorPreparation = native ? { source: current, sourceKey: proxySourceKey, transport: this.#transport,
+          connection: this.#transport?.connection, control: this.#proxy?.openingControlChannel,
+          input: this.#openingSource, inputDemand: this.#openingSource?.demand,
+          holder: this.#openingHolder, contents: this.#openingContents,
+          selected: this.#openingTransport } : undefined;
+        const opening = { epoch, resume, url: URL.parse(webSeedUrl)?.href ?? "", element: this.#videoElement,
+          attached: false, recovered: recoveringDirect };
+        this.#directOpening = opening;
+        this.setStatus(Loading.MESSAGES.startingDirectPlayback);
         try {
-          this.#activeSourceKey = proxySourceKey;
-          waitTrace.actual.source(proxySourceKey);
-          await this.#playWithProxyTranscode(fileIndex, { transcodeAudio: false });
+          const output = await this.#session.streamFileToVideo(fileIndex, opening.element, {
+            openingResource: native?.resource,
+            onWebSeedAttached: () => { opening.attached = true; }
+          });
+          this.#throwIfCancelled(epoch);
+          await this.#ensureVideoReady();
+          this.#throwIfCancelled(epoch);
+          // Played without a proxy, so nobody is told of the viewer.
+          this.#closeViewing();
           this.#setActiveMediaFile(fileIndex);
-        } catch (transcodeError) {
-          if (!this.#isUnsupportedError(transcodeError)) {
-            throw transcodeError;
+          if (native && output?.mode === "webseed" && evidence.isCurrent(demand)) {
+            native.end("success");
+            evidence.write("opening-witness", { row: "Webseed", link: native.op, op: native.op,
+              resource: native.resource, request: native.op, ...evidence.scoped(demand), phase: "adopt" });
+            this.#associateOpeningPreparation(evidence, demand, priorPreparation);
+            evidence.branch("A9", "route-not-used", demand, native.resource);
+            evidence.branch("A15", "route-not-used", demand, native.resource);
+            evidence.branch("A17", "route-not-used", demand, native.resource);
+            evidence.cut("no-plan", demand, { link: native.op });
+          } else {
+            native?.end("cancelled", "stale-result");
           }
-          this.setStatus(Loading.MESSAGES.fallingBackToVideoTranscode);
-          this.#activeSourceKey = proxySourceKey;
-          waitTrace.actual.source(proxySourceKey);
-          await this.#playWithProxyTranscode(fileIndex, { transcodeVideo: true, transcodeAudio: false });
-          this.#setActiveMediaFile(fileIndex);
+          this.#startSubtitlesForVideo(fileIndex);
+          return;
+        } catch (error) {
+          const unsupported = this.#isUnsupportedError(error);
+          const cancelled = this.#isAbortError(error) || this.#cancelRequested || epoch !== this.#playbackEpoch;
+          native?.end(cancelled ? "cancelled" : "failed", unsupported ? "unsupported" : "invalid-result");
+          this.#throwIfCancelled(epoch);
+          if (cancelled || (!opening.recovered && !unsupported)) throw error;
+          if (unsupported) evidence?.state("Webseed", "off-path", "unsupported", demand);
+          directFailedAfterLoss = opening.recovered;
+          if (directFailedAfterLoss) this.#logEvt(`web seed failed during recovered opening; trying a proxy (file ${fileIndex})`);
+        } finally {
+          if (this.#directOpening === opening) this.#directOpening = null;
         }
       }
-      this.#startSubtitlesForVideo(fileIndex);
+      const proxyOpening = directFailedAfterLoss ? { epoch, resume: { ...resume, proxyOnly: true } } : null;
+      this.#recoveredProxyOpening = proxyOpening;
+      try {
+        this.setStatus(Loading.MESSAGES.fallingBackToTranscode);
+        let transport;
+        try {
+          transport = await this.#acquireTransport();
+        } catch (error) {
+          this.#throwIfCancelled(epoch);
+          if (!proxyOpening || this.#isAbortError(error)) throw error;
+          this.#resumeState = proxyOpening.resume;
+          this.#logEvt(`web seed failed and no connection to a proxy could be made: ${error?.message ?? error}`);
+          throw viewerError(VIEWER_FAILURE_MESSAGES.noSource, { canRetry: true });
+        }
+        this.#throwIfCancelled(epoch);
+        // The web seed cannot be played, so the proxy is told of the viewer only now.
+        const sourceKey = await this.#session.registerSourceOnProxy(transport);
+        this.#throwIfCancelled(epoch);
+        this.#openViewing(transport, sourceKey, fileIndex);
+        this.#activeSourceKey = sourceKey;
+        waitTrace.actual.source(sourceKey);
+        try {
+          await this.#playWithProxyTranscode(fileIndex, { transport, sourceKey, transcodeAudio: false });
+        } catch (transcodeError) {
+          this.#throwIfCancelled(epoch);
+          if (!this.#isUnsupportedError(transcodeError)) throw transcodeError;
+          this.setStatus(Loading.MESSAGES.fallingBackToVideoTranscode);
+          await this.#playWithProxyTranscode(fileIndex, { transport, sourceKey, transcodeVideo: true, transcodeAudio: false });
+        }
+        this.#throwIfCancelled(epoch);
+        this.#setActiveMediaFile(fileIndex);
+        this.#startSubtitlesForVideo(fileIndex);
+      } finally {
+        if (this.#recoveredProxyOpening === proxyOpening) this.#recoveredProxyOpening = null;
+      }
       return;
     }
 
@@ -5696,15 +5731,15 @@ export class Loading extends StateDerivedView {
    * connections with two data channels each; one carried 5 MB, the other 1204
    * bytes and stayed open, unclosed, for the whole session.
    *
-   * @param {{ onConnecting?: (proxyId: string) => void, tried?: { id: string, error: string }[], onUnreachable?: (proxy: { id: string, error: string }) => void }} [options]
+   * @param {{ onConnecting?: (proxyId: string) => void, tried?: { id: string, error: string }[], onUnreachable?: (proxy: { id: string, error: string }) => void, background?: boolean }} [options]
    *   `onConnecting` fires once a proxy is chosen. `tried` are the proxies the
    *   server is told not to choose; `onUnreachable` is told each proxy that could
    *   not be connected to and was asked another in place of (none on the viewer's
    *   own network). Neither has an effect on a connection in hand or an attempt in
-   *   flight.
+   *   flight. A background acquisition may be joined by a caller that can ask for permission.
    * @returns {Promise<import("../../domain/proxy-transport.js").ProxyTransport>}
    */
-  async #acquireTransport({ onConnecting, tried = [], onUnreachable } = {}) {
+  async #acquireTransport({ onConnecting, tried = [], onUnreachable, background = false } = {}) {
     const opening = waitTrace.opening;
     const demand = opening?.capture();
     const early = demand ? () => {
@@ -5718,6 +5753,8 @@ export class Loading extends StateDerivedView {
     }
     const running = this.#transportAcquisition;
     if (running) {
+      // A caller that needs the proxy can take the same attempt through permission.
+      if (!background) running.background = false;
       // Each caller still gets its own progress. The proxy is announced ONCE,
       // the moment it is chosen and before the seconds of connecting — so a
       // joiner arriving after that moment is told what was announced, rather
@@ -5737,6 +5774,9 @@ export class Loading extends StateDerivedView {
       }
       this.#attachOpeningTransport(running, demand);
       early?.();
+      if (!background && running.stoppedForPermission) {
+        return running.promise.catch(() => this.#acquireTransport({ onConnecting, tried, onUnreachable }));
+      }
       return running.promise;
     }
     /** @type {TransportAcquisition} */
@@ -5745,6 +5785,7 @@ export class Loading extends StateDerivedView {
       listeners: new Set(typeof onConnecting === "function" ? [onConnecting] : []),
       announced: null,
       controller: new AbortController(),
+      background,
       tried,
       onUnreachable
     };
@@ -6156,7 +6197,14 @@ export class Loading extends StateDerivedView {
       const local = opening?.op("A2.4", { ...(openingResource ? { resource: openingResource } : {}), demand, reason });
       try {
         this.#logEvt(`public-only connect failed (${publicOnlyError?.message ?? publicOnlyError}); trying local path`);
-        await this.#ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, record.openingOwner);
+        const permitted = await this.#ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, record);
+        if (permitted === false) {
+          if (record.background) {
+            record.stoppedForPermission = true;
+            throw publicOnlyError;
+          }
+          await this.#ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, record);
+        }
         this.#throwIfCancelled();
         this.#throwIfAbandoned(record);
         // Attempt 2: all addresses, permission (when the browser has such a
@@ -6347,9 +6395,10 @@ export class Loading extends StateDerivedView {
    * shows guidance and a "Check again" button.
    *
    * @param {string | null} lanProbeUrl - `http://<proxy-lan-ip>:<port>/healthz`, when known.
-   * @returns {Promise<void>}
+   * @returns {Promise<boolean>} False when a background attempt would need to ask the viewer.
    */
-  async #ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, owner) {
+  async #ensureLocalNetworkPermission(lanProbeUrl, traceContext, local, demand, record) {
+    const owner = record.openingOwner;
     const opening = waitTrace.opening;
     const observe = opening && local ? row => opening.op(row, { resource: local.resource, demand }) : null;
     const skipped = opening && owner ? reason => {
@@ -6370,13 +6419,17 @@ export class Loading extends StateDerivedView {
       waitTrace.event("A2.4.permission-state", { process: "A2.4.1", state }, traceContext);
       if (state === "unsupported" || state === "granted") {
         skipped?.("route-not-used");
-        return;
+        return true;
       }
       if (!lanProbeUrl) {
         // No local address was met, so the permission is not what is missing.
         // Proceed; the attempt itself will succeed or fail on its own.
         skipped?.("no-local-address");
-        return;
+        return true;
+      }
+      if (record.background) {
+        this.#logEvt("background proxy connection stopped before asking for local-network permission");
+        return false;
       }
       if (state === "prompt") {
         const prompt = observe?.("A2.4.2");
@@ -7081,6 +7134,8 @@ export class Loading extends StateDerivedView {
    * the flow runs again over a new one (`#restartSourceFlow`). Any other running
    * flow, a playback reconnect, handles its own failure. A film that plays from
    * its web seed needs no connection: it plays on, and one is made in the background.
+   * A direct opening can also proceed while that connection is made. Keep an
+   * attached address, or restart the attempt if its probe has yet to attach it.
    *
    * @param {import("../../domain/webrtc-proxy.js").WebRtcProxy | null} [lostProxy]
    * @returns {void}
@@ -7100,6 +7155,19 @@ export class Loading extends StateDerivedView {
     if (this.#isProcessing && !opening) {
       if (this.#sourceFlowHasNoFile()) {
         this.#restartSourceFlow();
+      }
+      return;
+    }
+    const direct = this.#directOpening;
+    if (opening && direct?.epoch === this.#playbackEpoch && direct.resume.fileIndex === this.#openingFileIndex &&
+        direct.resume.sessionCurrent === current && direct.element === this.#videoElement && /^https?:/u.test(direct.url)) {
+      const attached = direct.attached && direct.element.src === direct.url;
+      direct.recovered = true;
+      this.#logEvt(`transport lost during web-seed opening; ${attached ? "keeping" : "restarting"} file ${direct.resume.fileIndex} and connecting in the background`);
+      this.#leaveProxy();
+      if (!this.#cancelRequested) {
+        if (!attached) void this.#runPlaybackTask(() => this.#resumePlayback({ ...direct.resume, recoveringDirect: true }));
+        this.#connectEarly({ background: true });
       }
       return;
     }
@@ -7132,12 +7200,10 @@ export class Loading extends StateDerivedView {
         `transport lost during loading — reconnecting (file ${fileIndex}, from ${Math.round(position)}s)`
       );
     }
-    const resume = {
-      fileIndex,
-      positionSeconds: position,
-      sessionCurrent: current,
-      opening
-    };
+    const proxyOpening = this.#recoveredProxyOpening;
+    const resume = opening && proxyOpening?.epoch === this.#playbackEpoch &&
+        proxyOpening.resume.fileIndex === fileIndex && proxyOpening.resume.sessionCurrent === current
+      ? proxyOpening.resume : { fileIndex, positionSeconds: position, sessionCurrent: current, opening };
     this.#resumeState = resume;
     const lostIn = this.#playbackEpoch;
     void this.#runPlaybackTask(async () => {
@@ -7736,7 +7802,7 @@ export class Loading extends StateDerivedView {
    * paths cannot drift. Rejects on failure so the caller decides how to surface
    * it.
    *
-   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean }} resume
+   * @param {{ fileIndex: number, positionSeconds: number, sessionCurrent: object, opening?: boolean, recoveringDirect?: boolean, proxyOnly?: boolean }} resume
    * @returns {Promise<void>}
    */
   async #resumePlayback(resume) {
@@ -7744,7 +7810,9 @@ export class Loading extends StateDerivedView {
     this.#session.current = resume.sessionCurrent;
     const pendingSeek = this.#frameAction?.kind === "seek" && !this.#frameComplete &&
       this.#frameFile === resume.fileIndex && this.#frameReportRequired && this.#frameReportState !== "settled";
-    const playhead = pendingSeek ? { seconds: this.#frameAction.targetSeconds, live: false } : this.#livePlayhead(resume);
+    const recoversDirect = resume.recoveringDirect || resume.proxyOnly;
+    const playhead = recoversDirect ? { seconds: resume.positionSeconds, live: false }
+      : pendingSeek ? { seconds: this.#frameAction.targetSeconds, live: false } : this.#livePlayhead(resume);
     this.#logEvt(
       resume.opening
         ? `rebuild resumes the opening at ${playhead.seconds.toFixed(1)}s`
@@ -7756,12 +7824,12 @@ export class Loading extends StateDerivedView {
     // encode from there. Setting `currentTime` after the reveal instead meant
     // loading the film from the beginning, showing it, and only then seeking —
     // a second wait for something the viewer had already waited through.
-    this.#pendingCurrentTime = playhead.seconds > 1 ? playhead.seconds : null;
+    this.#pendingCurrentTime = recoversDirect || playhead.seconds > 1 ? playhead.seconds : null;
     // The player is rebuilt from here: the element describes the media being
     // torn down, so the address keeps its value until the new start.
     this.#reconnectKeepsPlayerIn = null;
     this.#releasePlayerNotKept();
-    await this.#switchToVideoFile(resume.fileIndex);
+    await this.#switchToVideoFile(resume.fileIndex, resume);
   }
 
   /**

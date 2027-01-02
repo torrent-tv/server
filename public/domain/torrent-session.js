@@ -417,6 +417,14 @@ export class TorrentSession {
     return this.current;
   }
 
+  /** The direct address for the requested file, if the release provides one. */
+  webSeedUrl(fileIndex) {
+    const file = fileAtIndex(this.#getFiles(), fileIndex);
+    return file?.isVideo && this.current?.webSeeds?.length
+      ? pickWebSeedUrl(file, this.current.webSeeds, this.current.isMultiFile)
+      : "";
+  }
+
   /**
    * Start playback of a torrent file.
    *
@@ -425,7 +433,7 @@ export class TorrentSession {
    *
    * @param {number} fileIndex
    * @param {HTMLVideoElement} videoElement
-   * @param {{ transport?: ProxyTransport }} [options]
+   * @param {{ transport?: ProxyTransport, openingResource?: object, onWebSeedAttached?: () => void }} [options]
    * @returns {Promise<{ mode: "webseed" } | { mode: "proxy-direct", sourceKey: string }>}
    */
   async streamFileToVideo(fileIndex, videoElement, options = {}) {
@@ -441,21 +449,35 @@ export class TorrentSession {
       throw new Error("Selected file is not a video.");
     }
 
-    const fileUrl = pickWebSeedUrl(file, this.current.webSeeds, this.current.isMultiFile);
+    const fileUrl = this.webSeedUrl(fileIndex);
     const transport = options.transport ?? null;
 
     if (fileUrl) {
-      const probe = await probeWebSeed(fileUrl, { signal: this.abortController.signal, openingResource: options.openingResource });
-      if (!probe.supportsRange) {
-        this.onLog("Webseed does not report Accept-Ranges: bytes.");
-      }
+      const signal = this.abortController.signal;
+      const cancelled = Promise.withResolvers();
+      const onAbort = () => cancelled.reject(signal.reason);
+      const attach = async () => {
+        const probe = await probeWebSeed(fileUrl, { signal, openingResource: options.openingResource });
+        signal.throwIfAborted();
+        if (!probe.supportsRange) {
+          this.onLog("Webseed does not report Accept-Ranges: bytes.");
+        }
 
-      this.onLog(`Streaming from webseed: ${new URL(fileUrl).origin}`);
-      videoElement.pause();
-      videoElement.src = fileUrl;
-      videoElement.load();
-      await videoElement.play().catch(() => undefined);
-      return { mode: "webseed" };
+        this.onLog(`Streaming from webseed: ${new URL(fileUrl).origin}`);
+        videoElement.pause();
+        videoElement.src = fileUrl;
+        options.onWebSeedAttached?.();
+        videoElement.load();
+        await videoElement.play().catch(() => undefined);
+      };
+      signal.throwIfAborted();
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        await Promise.race([attach(), cancelled.promise]);
+        return { mode: "webseed" };
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
     }
 
     if (!transport) {
