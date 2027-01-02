@@ -17,7 +17,7 @@ function method(name) {
 }
 
 const METHODS = ["#runPlaybackTask", "#beginPlaybackAttempt", "#resetSourceState", "#failWith", "#failPlayback", "#isAbortError",
-  "#assertTranscodeProgress", "#startTranscodeProgressPoll", "#showWaitProgress",
+  "#assertTranscodeProgress", "#outputFailedError", "#startTranscodeProgressPoll", "#showWaitProgress",
   "#suspendFrameAttempt", "#cancelFrameAction", "#publishFrameEndpoint", "#retireOpeningWaits", "#finishOpeningFilesRetry",
   "#retireOpeningPrerequisites", "#clearOpeningPrerequisite"].map(method).join("\n");
 

@@ -1730,7 +1730,7 @@ export function createHlsPlayer(onLog) {
           if (!retry) {
             if (!unrecoverableAnnounced) {
               unrecoverableAnnounced = true;
-              options.onUnrecoverable?.(data?.details);
+              options.onUnrecoverable?.(data?.details, { outputTerminal: data?.outputTerminal === true });
             }
             return;
           }
@@ -1748,7 +1748,7 @@ export function createHlsPlayer(onLog) {
               console.warn("[torrent-tv][hls] recoverable request could not restart", error);
               if (!unrecoverableAnnounced) {
                 unrecoverableAnnounced = true;
-                options.onUnrecoverable?.(data?.details);
+                options.onUnrecoverable?.(data?.details, { outputTerminal: data?.outputTerminal === true });
               }
             }
           });
