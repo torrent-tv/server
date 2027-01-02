@@ -19,6 +19,57 @@ The ordinary client logger already accounts for failed sends and its main queue'
 
 Tracing is observational. The first advancing audio-ready frame, the continuity gate, its holds and the actual transport determine playback in both modes. The field acceptance compares browser/proxy/worker evidence on the same installed release of the contract and records observations, missing paths, capture and logging overhead.
 
+## Browser forecast predictions
+
+The optional version 2 trace records a prediction only when Loading publishes
+a changed first-advancing-frame endpoint. The eight component facts are
+projected from the existing estimator before synchronous `FRAME_ENDPOINT`
+dispatch, not from its later actuals. The ordinary endpoint diagnostic still
+decides whether to publish: an unchanged tick or retained answer creates no
+new cut, and a cancelled or observed endpoint is a disposition, not a
+prediction. Tracing makes no product decision and adds neither a timer nor a
+request.
+
+| Record | Meaning |
+| --- | --- |
+| `prediction-cut`, `phase: begin` | `kind: browser-frame`, opaque `cut`, exact action scope, browser native monotonic epoch, original action time (`actionOriginAt`), calculation time (`originAt` and `captureAt`), `forecastRevision`, eight expected atoms, report state and endpoint bounds. A point exists only when the model published it, using the original publication mark plus its finite point duration. Empirical support retains summarized sample count, origin, immediate probability, minimum and maximum durations, never its raw samples. |
+| `prediction-atom` | Eight ordered facts: video, audio, metadata, gate, report, holds, permission and presentation. The presentation envelope names the seven existing prerequisites. Observed completion, forecast bounds, unknown, not required and external pause are distinct; a completed prerequisite is not new work, and local facts do not claim a native physical-operation binding or replayable service. |
+| `prediction-cut`, `phase: seal` | Counts records accepted by the emitter's synchronous submission boundary; a complete seal has eight distinct atoms. A rejected submission attempts a scoped `loss` and incomplete seal with the count actually submitted. This acknowledgement is not proof of persistence; replay still checks stream continuity and whole-record validation. |
+
+Each record uses the shared contract's 1,900-byte version 2 limit. Reasons
+come from a closed dictionary: only recognized startup code prefixes may
+lose a private suffix, and an unlisted model reason becomes
+`model-unavailable`. Raw ranges, native buffer handles, source keys,
+addresses and arbitrary response objects do not enter these records.
+
+Scope always preserves the page, action and action revision. The optional
+consumer and seek fields require an exact current-viewer typed request claim
+for that same action and revision. An initial new or revised seek omits the
+old store seek until the owner's exact `report-dispatched` observation and
+matching typed custody. The opening generation and attempt additionally
+require an applicable same-revision qualified native transport send; a local
+opening state, attachment, Webseed adoption, earlier revision or direct Fetch
+handoff marked `not-observed` is not that evidence. The actual opening and
+frame observations retain their own genuine coordinates; no request is
+invented for a local path. Without typed custody the prediction claims only
+page, action and revision, which may replay an unambiguous local disposition.
+A `request` identifies the original six-field transport context of a
+matched current response admitted by the forecast reader. It is not the
+forecast reader's separate request revision. A stale, mismatched or
+foreign-viewer response contributes no request; unavailable numeric age
+does not erase an independently valid admitted request or create timing
+evidence. Later responses do not rewrite earlier cuts.
+
+The released shared contract's `replayForecastPredictions` reads these rows
+with the existing action, frame and display observations. It uses the
+canonical `frameAt` of the exact later confirmed frame, keeping
+`confirmedAt` separate; an unobserved, aborted or unknown result is not a
+duration. Display evidence has the exact action revision, forecast revision
+and overlay sequence, including the original expiry/clear reason; DOM
+insertion is not proof of paint. Forecast revision numbers can repeat in
+different action revisions. These browser records are not a substitute for
+typed native proxy/worker bindings or cross-owner clock brackets.
+
 ## Opening-work records
 
 The picker marks the original intent, including the URL entry for a shared magnet. A real playlist choice has its own origin linked to the source input. The first file chosen automatically is not another gesture. The browser binds each observation to a captured demand (page, action, revision, viewer, generation and browser attempt); a transport request supplies the existing opaque request identity. Retries and reassignments can change the attempt without changing the viewer's origin.

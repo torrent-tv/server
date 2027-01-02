@@ -123,7 +123,10 @@ test("the page's own modules find every import and load exactly the expected con
   assert.ok(asked.includes("/domain/webrtc-proxy.js"), "the search did not reach the page's transport");
   assert.deepEqual(asked.filter((path) => path.startsWith("/vendor/contract/")).sort(),
     ["/vendor/contract/actual-trace.js", "/vendor/contract/bounds.js", "/vendor/contract/delivery-trace-replay.js",
-      "/vendor/contract/delivery-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/opening-trace-replay.js",
+      "/vendor/contract/delivery-trace.js", "/vendor/contract/envelope.js", "/vendor/contract/forecast-prediction-attribution.js",
+      "/vendor/contract/forecast-prediction-binding.js", "/vendor/contract/forecast-prediction-frame.js",
+      "/vendor/contract/forecast-prediction-index.js", "/vendor/contract/forecast-prediction-record.js",
+      "/vendor/contract/forecast-prediction-replay.js", "/vendor/contract/opening-trace-replay.js",
       "/vendor/contract/problem.js", "/vendor/contract/replica.js", "/vendor/contract/validators.js"]);
 });
 

@@ -5,9 +5,11 @@ import { observeReadiness } from "../public/domain/readiness-observation.js";
 import * as age from "../public/domain/progress-snapshot-age.js";
 const actualAge = age.actualSnapshotAge;
 import { ProxyTransport } from "../public/domain/proxy-transport.js";
+import { WebRtcProxy } from "../public/domain/webrtc-proxy.js";
 import { TorrentSession } from "../public/domain/torrent-session.js";
 import { FrameForecastEvidence } from "../public/domain/frame-forecast-evidence.js";
 import { createWebRtcHlsLoader } from "../public/domain/webrtc-hls-loader.js";
+import { Network, ProxyProcess } from "./fixtures/viewing-network.js";
 
 /** Trace the same public wait, frame-owner and transport boundaries used by the page. */
 function scene(t, global = false) {
@@ -82,6 +84,73 @@ function timing(context) {
     snapshotStartedAtProxyMs: 1010, snapshotCompletedAtProxyMs: 1020, responsePreparedAtProxyMs: 1030,
     ...(context ? { traceClock: traceClockFor(context) } : {}) };
 }
+
+test("prediction receipt accepts its exact current viewer but not a foreign consumer", { timeout: 5000 }, async t => {
+  const s = scene(t, true);
+  const process = new ProxyProcess();
+  process.probes = false;
+  process.answerWith(/^GET \/api\/transcode-sessions\/[^/]+\/progress$/, ({ query: search }) => {
+    const query = new URLSearchParams(search);
+    return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ frameForecast: {
+      endpoint: "first-advancing-audio-ready-frame", phase: "active",
+      action: { id: query.get("frameAction"), revision: Number(query.get("frameRevision")) },
+      requestRevision: Number(query.get("frameRequest")), state: "unknown", reason: "source-measurement-unavailable",
+      pointMs: null, sourceKey: "fixture", fileIndex: 0, seekId: "seek-a" } }) };
+  });
+  const network = new Network();
+  network.arrive(process);
+  /* test-double: {"collaborator":"Browser RTC and signalling sockets","reason":"unavailable-dependency","evidence":"Node has no native RTCPeerConnection; the existing Network connects the exact real WebRtcProxy to ProxyProcess without sockets or torrents.","preserves":"Actual WebRTC signalling, data-channel protocol, request headers and response identity."} */
+  const globals = { RTCPeerConnection: network.RTCPeerConnection, WebSocket: network.WebSocket,
+    location: new URL("https://player.invalid"), window: globalThis };
+  const saved = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, writable: true, configurable: true });
+  /* test-double: {"collaborator":"WebRTC timer scheduler","reason":"uncontrolled-nondeterminism","evidence":"The actual connection schedules heartbeat and timeout tasks independently of the in-memory message turns.","preserves":"Real connection tasks with no wall-clock race or sleep."} */
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.UTC(2026, 11, 25) });
+  const proxy = new WebRtcProxy(process.id);
+  t.after(() => {
+    proxy.close();
+    process.viewing.close();
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  await proxy.connect();
+  assert.ok(proxy.isOpen, "the production WebRtcProxy opened its in-memory channel");
+  const transport = ProxyTransport.fromWebRtc(proxy);
+  const scope = { action: s.action, sourceKey: "fixture", fileIndex: 0, playbackEpoch: 1,
+    transport, connection: transport.connection };
+  const evidence = new FrameForecastEvidence(() => scope);
+  const read = async consumerId => {
+    const query = new URLSearchParams({ consumerId });
+    const request = evidence.begin(query, { phase: "active", seekId: "seek-a", sourceKey: "fixture", fileIndex: 0 });
+    assert.ok(request && evidence.current(request));
+    const response = await transport.fetch(`/api/transcode-sessions/fixture/progress?${query}`);
+    const { frameForecast } = await response.json();
+    const admitted = evidence.receive(request, frameForecast, null);
+    assert.equal(admitted?.reason, "source-measurement-unavailable", "the real product owner admits this exact frame response");
+    return { response, request };
+  };
+  const matched = await read("viewer-a");
+  const foreign = await read("viewer-b");
+  const contexts = process.progressReads.map(request => actualContext(request));
+  assert.equal(contexts.length, 2);
+  const [ours, theirs] = contexts;
+  assert.deepEqual(ours, { page: s.trace.actual.capture().page, action: s.action.id, revision: s.action.revision,
+    consumer: "viewer-a", seekId: "seek-a", request: ours.request });
+  assert.deepEqual(theirs, { ...ours, consumer: "viewer-b", request: theirs.request });
+  assert.notEqual(ours.request, theirs.request);
+  assert.notEqual(matched.request.requestRevision, foreign.request.requestRevision);
+  assert.equal(s.trace.actual.capture().consumer, "viewer-a");
+  for (const context of contexts) assert.ok(s.rows("identity").some(row => row.request === context.request &&
+    row.frameScope && row.consumer === context.consumer), "the real transport records its native frame request identity");
+
+  assert.equal(typeof s.trace.actual.predictionContext, "function", "the prediction receipt lookup must be exposed by the trace owner");
+  assert.deepEqual(s.trace.actual.predictionContext(matched.response, matched.request), ours);
+  assert.equal(s.trace.actual.predictionContext(matched.response, foreign.request), null, "a different request revision cannot donate the receipt");
+  assert.equal(s.trace.actual.predictionContext(foreign.response, foreign.request), null,
+    "even an admitted response for the matching action, revision and seek cannot donate a foreign viewer's receipt");
+});
 
 test("actual evidence records same-request clock brackets and frame request mapping from real response", async t => {
   const s = scene(t, true);

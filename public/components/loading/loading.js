@@ -787,7 +787,7 @@ export class Loading extends StateDerivedView {
       : explicit && previous.targetSeconds === targetSeconds);
     this.#lastSeekGesture = this.#seekGesture;
     if (newGesture) waitTrace.actual.input("seek", startedAt, { distinct: true });
-    this.#beginFrameAction("seek", startedAt, targetSeconds, this.#activeFileIndex, false, null, newGesture);
+    this.#beginFrameAction("seek", startedAt, targetSeconds, this.#activeFileIndex, false, null, newGesture, "seek", true);
     if (!waitTrace.enabled) return;
     if (!newGesture && waitTrace.current?.wait === this.#seekTraceWaitId) {
       waitTrace.event("seek-input-update", { process: "S0", phase: "event", input, targetSeconds });
@@ -1087,7 +1087,8 @@ export class Loading extends StateDerivedView {
   #frameForecastEvidence = null;
 
   #frameEvidenceForRead() {
-    this.#frameForecastEvidence ??= new FrameForecastEvidence(() => this.#currentFrameScope(), () => this.#refreshFrameEndpoint());
+    this.#frameForecastEvidence ??= new FrameForecastEvidence(() => this.#currentFrameScope(), () => this.#refreshFrameEndpoint(),
+      (response, frame) => waitTrace.enabled ? waitTrace.actual.predictionContext(response, frame) : null);
     return this.#frameForecastEvidence;
   }
 
@@ -1101,7 +1102,7 @@ export class Loading extends StateDerivedView {
     if (waitTrace.enabled && action) waitTrace.actual.observe("frame-observation", phase, fields, action, at);
   }
 
-  #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null, newGesture = false, actualKind = kind) {
+  #beginFrameAction(kind, startedAt, targetSeconds, fileIndex = this.#activeFileIndex, forceRevision = false, report = null, newGesture = false, actualKind = kind, awaitingSeek = false) {
     const previous = this.#frameAction;
     const revise = !newGesture && previous && !this.#frameComplete && previous.kind === kind && this.#frameFile === fileIndex;
     if (!forceRevision && revise && kind === "seek" && previous.targetSeconds === targetSeconds) return;
@@ -1111,7 +1112,7 @@ export class Loading extends StateDerivedView {
       revision: revise ? previous.revision + 1 : 0, kind,
       startedAt: revise ? previous.startedAt : startedAt, targetSeconds };
     this.#frameAction = action;
-    waitTrace.actual.frame(action, kind === "seek" && newGesture ? null : waitTrace.current, actualKind);
+    waitTrace.actual.frame(action, kind === "seek" && newGesture ? null : waitTrace.current, actualKind, awaitingSeek);
     waitTrace.actual.source(this.#activeSourceKey);
     if (Number.isSafeInteger(fileIndex) && fileIndex >= 0) waitTrace.actual.bind({ file: fileIndex });
     this.#frameEpoch = this.#playbackEpoch;
@@ -1224,10 +1225,12 @@ export class Loading extends StateDerivedView {
       audioRanges: this.#frameAudioSwitchPending ? null : ranges?.audio ?? null };
   }
 
-  #publishFrameEndpoint(state, forecast = null, observed = null, report = null, at = performance.now()) {
+  #publishFrameEndpoint(state, forecast = null, observed = null, report = null, at = performance.now(), prediction = null) {
     const action = this.#frameAction;
+    const forecastRevision = ++this.#frameForecastRevision;
+    if (prediction) waitTrace.actual.framePrediction({ action, forecastRevision, at, forecast, report, ...prediction });
     document.dispatchEvent(new CustomEvent(PLAYER_EVENTS.FRAME_ENDPOINT, {
-      detail: { action, at, state, forecast, observed, forecastRevision: ++this.#frameForecastRevision,
+      detail: { action, at, state, forecast, observed, forecastRevision,
         ...(report ? { report } : {}) }
     }));
   }
@@ -1320,7 +1323,8 @@ export class Loading extends StateDerivedView {
         ` forecastRevision=${this.#frameForecastRevision + 1} deadline=${forecast.pointAt ?? "unknown"} support=${forecast.support?.samples ?? 0}` +
         ` phase=${proxyInput?.evidence.phase ?? "-"} ageMs=${age ? `${age.minimumAgeMs}-${age.maximumAgeMs}` : "unknown"}`);
     }
-    this.#publishFrameEndpoint(state, forecast, null, reportStatus, now);
+    this.#publishFrameEndpoint(state, forecast, null, reportStatus, now, waitTrace.enabled
+      ? { required, permission, presentation, receipt: proxyInput?.receipt } : null);
   }
 
   #setFrameGate(action, result, at, released = false) {
@@ -3841,7 +3845,7 @@ export class Loading extends StateDerivedView {
               requestClockEpoch: timing.clockEpoch, snapshotClockEpoch: timing.snapshotClockEpoch }) : null;
           this.#frameForecastEvidence.receive(request, selected?.frameForecast, age,
             age ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
-              completedAt: timing.snapshotCompletedAtProxyMs } : null);
+              completedAt: timing.snapshotCompletedAtProxyMs } : null, response);
         }
         if (!body?.pending) {
           // A STATEMENT, or nothing — the difference is `statesWhatIsInTheTorrent`
@@ -8902,7 +8906,7 @@ export class Loading extends StateDerivedView {
             if (current && (!request || this.#frameForecastEvidence.current(request))) {
               const frame = request ? this.#frameForecastEvidence.receive(request, stats.frameForecast, ageRange,
                 ageRange ? { clockEpoch: timing.clockEpoch, startedAt: timing.snapshotStartedAtProxyMs,
-                  completedAt: timing.snapshotCompletedAtProxyMs } : null) : null;
+                  completedAt: timing.snapshotCompletedAtProxyMs } : null, resp) : null;
               if (frame) stats.frameForecast = frame;
               else delete stats.frameForecast;
               if (!ageRange) delete stats.sourceSnapshotAgeRangeMs;

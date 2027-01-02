@@ -365,6 +365,7 @@ export class ProxyProcess {
     // Not listed when a failed assertion prints the request: a channel knows the whole network.
     Object.defineProperty(request, "channel", { value: channel });
     Object.defineProperty(request, "seekId", { value: this.viewing.facts.seek?.id ?? null });
+    Object.defineProperty(request, "headers", { value: data.headers });
     this.requests.push(request);
     const name = `${request.method} ${path}`;
     this.journal.push(name);

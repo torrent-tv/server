@@ -1,11 +1,15 @@
-import { ACTUAL_TRACE_HEADER, createActualTrace, OPENING_MAX_OPERATIONS, readActualContext, readCaptureCheckpointRequest, readOpeningGeneration, readTraceClock } from "@torrent-tv/contract/envelope.js";
+import { ACTUAL_TRACE_HEADER, createActualTrace, isOpeningId, OPENING_MAX_OPERATIONS, readActualContext, readCaptureCheckpointRequest, readOpeningGeneration, readTraceClock } from "@torrent-tv/contract/envelope.js";
 import { actualTraceRecordKey } from "@torrent-tv/contract/actual-trace.js";
 import { exactCaptureReceipt } from "./capture-checkpoint-control.js";
 import { actualSnapshotAge } from "./progress-snapshot-age.js";
 import { DeliveryTrace } from "./delivery-trace.js";
+import { writeFramePrediction } from "./frame-prediction-trace.js";
 import { VIEWER_ID } from "./viewer-id.js";
 
 const OPENING_REQUEST_ROWS = new Set(["A4", "A6", "A11", "A12"]);
+const predictionScopeFields = ["page", "action", "revision", "consumer", "seekId"];
+
+const samePredictionScope = (left, right) => predictionScopeFields.every(key => left[key] === right[key]);
 
 function openingScope({ page, action, revision, consumer, generation }) {
   return { page, action, revision, consumer, generation };
@@ -17,6 +21,7 @@ class OpeningTrace {
   #stream;
   #scope;
   #attempt;
+  #predictionDemand = null;
   #live = new Set();
   #owners = new Map();
   #inputs = new WeakMap();
@@ -169,6 +174,16 @@ class OpeningTrace {
 
   recapture(demand) {
     return demand && this.#attempt ? Object.freeze({ ...demand, attempt: this.#attempt }) : null;
+  }
+
+  // Only an exact, qualified native opening request send is prediction
+  // custody. Local adoption, attach/state/cut and earlier revisions are not.
+  predictionDemand(scope) {
+    const demand = this.#predictionDemand?.demand;
+    const current = this.capture(scope);
+    return demand && current && demand.attempt === current.attempt &&
+      demand.scope.generation === current.scope.generation &&
+      samePredictionScope(demand.legacyScope, current.legacyScope) ? demand : null;
   }
 
   // Revisions may advance within one actual opening. They do not authorize a
@@ -346,6 +361,7 @@ class OpeningTrace {
         op.mark("dispatch", { lane });
         // For HTTP the observed boundary is a handoff to Fetch, not a wire send.
         this.write("opening-witness", { ...fields, phase: "send", ...(lane === "direct" ? { reason: "not-observed" } : {}) });
+        if (lane === "transport" && this.isCurrent(demand)) this.#predictionDemand = { demand, request: context.request };
         this.cut("first-dispatch", demand, { request: context.request, link: context.request });
         return this.isCurrent(demand);
       },
@@ -359,6 +375,7 @@ class OpeningTrace {
         if (outcome !== "success" || dispatched) {
           this.write("opening-witness", { ...fields, phase: outcome === "success" ? "adopt" : "reject", ...(reason ? { reason } : {}) });
         }
+        if (outcome !== "success" && this.#predictionDemand?.request === context.request) this.#predictionDemand = null;
         op.end(outcome, reason);
         waiting?.end(outcome, reason);
         if (waitEdge) waiting.link(outcome === "success" ? "satisfy" : "detach", demand, waitEdge,
@@ -383,6 +400,8 @@ export class ActualActionTrace {
   #input = null;
   #inputProductOrigin;
   #actionProductOrigin;
+  #predictionSeek = null;
+  #predictionRequest = null;
   #lastActionProductOrigin;
   #priorInput = null;
   #sourceInput = null;
@@ -501,7 +520,7 @@ export class ActualActionTrace {
     this.#manualRetry = this.#lastAction;
   }
 
-  frame(frame, wait = null, kind = frame.kind) {
+  frame(frame, wait = null, kind = frame.kind, awaitingSeek = false) {
     if (!this.#enabled()) return;
     const previous = this.#action ?? this.#lastAction;
     const previousProductOrigin = this.#action ? this.#actionProductOrigin : this.#lastActionProductOrigin;
@@ -510,6 +529,7 @@ export class ActualActionTrace {
       frame.revision > previous.revision && frame.startedAt === previousProductOrigin;
     if (sameAction && (!this.#action && !reopening || frame.revision <= previous.revision)) return;
     this.#checkpointScopes.clear();
+    this.#predictionRequest = null;
     const phase = sameAction ? "revise" : "begin";
     if (phase === "begin") this.finish("superseded");
     this.#manualRetry = null;
@@ -520,6 +540,8 @@ export class ActualActionTrace {
     this.#actionProductOrigin = frame.startedAt;
     this.#action = { page: this.#stream.incarnation, action: frame.id, revision: frame.revision,
       originAt: traceOrigin, kind: actionKind };
+    if (awaitingSeek) this.#predictionSeek = { id: undefined };
+    else if (!sameAction) this.#predictionSeek = null;
     this.#bound.clear();
     this.#stream.write("action", { ...this.#action, phase });
     const input = this.#input;
@@ -598,6 +620,40 @@ export class ActualActionTrace {
       page: this.#stream.incarnation, action: frame.id, revision: frame.revision } : captured;
   }
 
+  #currentPredictionScope(frame) {
+    const scope = this.capture();
+    if (!frame || !scope || scope.page !== this.#stream.incarnation || scope.action !== frame.id ||
+        scope.revision !== frame.revision || this.#actionProductOrigin !== frame.startedAt) return null;
+    if (this.#predictionSeek && scope.seekId !== this.#predictionSeek.id) return { ...scope, seekId: undefined };
+    return scope;
+  }
+
+  /** Called only when the forecast reader has admitted the response under this exact request. */
+  predictionContext(response, frame) {
+    if (!this.#enabled() || this.#closed || !frame) return null;
+    const prediction = this.#responses.get(response)?.prediction;
+    if (!prediction || prediction.frameRequest !== String(frame.requestRevision)) return null;
+    const scope = this.#currentPredictionScope(frame.action);
+    const { context } = prediction;
+    return scope && context.seekId === frame.seekId && samePredictionScope(context, scope) ? context : null;
+  }
+
+  framePrediction({ action, receipt, ...prediction }) {
+    if (!this.#enabled() || this.#closed) return;
+    const captured = this.#currentPredictionScope(action);
+    if (!captured) return;
+    const { page, action: id, revision, consumer, seekId } = captured;
+    const received = receipt && samePredictionScope(receipt, captured) ? receipt : null;
+    const claimed = received || (this.#predictionRequest && samePredictionScope(this.#predictionRequest, captured));
+    const opening = claimed ? this.#opening?.predictionDemand(captured) : null;
+    const scope = { page, action: id, revision,
+      ...(claimed ? { consumer, seekId } : {}),
+      ...(opening ? { generation: opening.scope.generation, attempt: opening.attempt.id } : {}),
+      ...(received ? { request: received.request } : {})
+    };
+    writeFramePrediction(this.#stream, { ...prediction, action, scope, epoch: String(performance.timeOrigin) });
+  }
+
   observe(event, phase, fields = {}, frame = null, at = this.#now()) {
     this.observeCaptured(event, phase, fields, this.observationScope(frame), at);
   }
@@ -605,6 +661,14 @@ export class ActualActionTrace {
   observeCaptured(event, phase, fields, scope, at = this.#now()) {
     if (!this.#enabled() || this.#closed || !scope) return;
     const { page, action, revision, consumer, seekId } = scope;
+    // The control publishes before the viewer's new seek is written. Only
+    // the exact report owner's dispatch can associate that new seek to this
+    // prediction action; a prior value in the store is not evidence.
+    if (this.#predictionSeek && event === "frame-observation" && phase === "report-dispatched" &&
+        this.#action?.page === page && this.#action.action === action && this.#action.revision === revision &&
+        isOpeningId(fields.seekId) && seekId === fields.seekId && this.#viewer().seekId === seekId) {
+      this.#predictionSeek = { id: seekId };
+    }
     const details = Object.fromEntries(Object.entries(fields).filter(([field, value]) => field === "seekId" || value != null));
     this.#stream.write(event, { page, action, revision, ...(consumer ? { consumer } : {}),
       seekId: seekId ?? null, phase, ...details }, at);
@@ -661,15 +725,24 @@ export class ActualActionTrace {
       seekId: scope.seekId,
       request: `request-${++this.#requestSequence}`
     };
-    if (!readActualContext(context)) {
+    const typed = readActualContext(context);
+    if (!typed) {
       this.#stream.write("loss", { reason: "invalid-context", count: 1 });
       return null;
     }
     this.#stream.write("identity", context);
+    const current = this.capture();
+    if (this.#action && current && samePredictionScope(typed, current) &&
+        typed.action === this.#action.action && typed.revision === this.#action.revision &&
+        (!this.#predictionSeek || this.#predictionSeek.id === typed.seekId)) {
+      this.#predictionRequest = Object.freeze(typed);
+    }
     const frameRequest = params.get("frameRequest");
     const frameRevision = params.get("frameRevision");
-    if (params.get("frameAction") === context.action && frameRevision !== null && Number(frameRevision) === context.revision &&
-        frameRequest !== null && /^\d+$/.test(frameRequest)) {
+    const scopedFrameRequest = params.get("frameAction") === context.action && frameRevision !== null &&
+      Number(frameRevision) === context.revision && frameRequest !== null && /^\d+$/.test(frameRequest);
+    const prediction = scopedFrameRequest ? { frameRequest, context: Object.freeze(typed) } : null;
+    if (scopedFrameRequest) {
       this.#stream.write("identity", { ...context, frameScope: context.request });
     }
     const job = { job: context.request, process, resource: "proxy-transport" };
@@ -691,7 +764,7 @@ export class ActualActionTrace {
       if (!this.#pendingRequests.delete(end)) return;
       this.#stream.write("job", { ...job, phase: "end", outcome });
       this.#stream.write("dependency", { ...dependency, phase: outcome === "success" ? "satisfy" : "detach" });
-      if (response && typeof response === "object") this.#responses.set(response, { context, sentAt, opening });
+      if (response && typeof response === "object") this.#responses.set(response, { context, sentAt, opening, prediction });
       else {
         if (isReadiness) this.#stream.write("readiness-observation", { ...context,
           phase: "ended", requestedAt: sentAt, outcome });
