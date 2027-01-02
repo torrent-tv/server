@@ -443,6 +443,8 @@ export class ViewingPage {
   lines = [];
   /** What the viewer was told, in order: `{ kind: "notice" | "overlay" | "failure" | "error screen", … }`. */
   shown = [];
+  /* test-double: {"collaborator":"The loading overlay's action button","reason":"unavailable-dependency","evidence":"The Node viewing fixture has no browser document or HTML button.","preserves":"The loading overlay reads and updates the same element on every lookup, with visibility, text and click dispatch available to the test."} */
+  loadingAction = Object.assign(new FakeElement(), { hidden: true });
   /** Each hls.js that was made and each `startLoad`. */
   players = [];
   starts = [];
@@ -521,6 +523,7 @@ export class ViewingPage {
       documentElement: new FakeElement(), body: new FakeElement(), head: new FakeElement(), cookie: "",
       querySelector: (selector) => {
         if (selector === "#player__video") return this.video;
+        if (selector === "#loading__action") return this.loadingAction;
         return selector === "#chapters" ? this.#panel : new FakeElement();
       },
       querySelectorAll: () => [],

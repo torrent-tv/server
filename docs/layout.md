@@ -12,9 +12,13 @@ Domain logic is in `public/domain/`. The rules every change must keep are in
 - `components/loading/loading.js` — the playback flow: transport orchestration,
   per-stream codec decisions, and the local-network permission steps. After a
   loss, a reconnect and a second connection load again once the present seek is
-  answered and the session is there; they wait for no segment. A film that plays from
-  its web seed is left alone by a loss, and a connection is made in the background. A
-  seek in it takes no hold, for no proxy forecasts it. Log lines:
+  answered and the session is there; they wait for no segment. A film playing or
+  opening from its web seed can continue while a connection is made in the
+  background. If the direct address has yet to attach, restart the opening. A
+  background connection for the opening does not ask for local-network
+  permission. If the direct opening fails, use the proxy for the rest of that
+  opening, including reconnect and Retry. A seek in a film playing from
+  its web seed takes no hold, for no proxy forecasts it. Log lines:
   `loading: waits for=… path=…`, `loading: wait for=… ended=…`.
 - `domain/actual-action-trace.js` — the opt-in bridge from existing input, frame, overlay and request owners to the shared versioned [actual evidence](actual-action-evidence.md). It does not decide readiness or playback.
 - `domain/viewing-store.js` — what the viewer wants of the open file (`file`, `seek`,
