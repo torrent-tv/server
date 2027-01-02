@@ -56,6 +56,8 @@ class FakeElement extends EventTarget {
   setAttribute() {}
   removeAttribute() {}
   getAttribute() { return null; }
+  /* test-double: {"collaborator":"DOM Element.toggleAttribute","reason":"unavailable-dependency","evidence":"Node EventTarget has no Element or layout; WaitingOverlay sets a native countdown attribute in addition to its hidden property.","preserves":"The real overlay code path and its trace, not CSS paint."} */
+  toggleAttribute() {}
   hasAttribute() { return false; }
   append() {}
   appendChild() {}

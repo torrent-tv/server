@@ -1,5 +1,11 @@
 # @torrent-tv/server
 
+## 0.79.14
+
+### Patch Changes
+
+- Record the reasons and original inputs behind each changed first-frame forecast when playback tracing is enabled, so later playback evidence can be compared without changing the waiting display or playback.
+
 ## 0.79.13
 
 ### Patch Changes

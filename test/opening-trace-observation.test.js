@@ -1574,6 +1574,45 @@ test("actual Webseed no-plan replay proves the exact bypass and rejects a differ
     }
   });
 
+test("an adopted local Webseed operation cannot fabricate a typed prediction owner", { ...BOUND }, async t => {
+  const s = await scene(t, { autoConnect: true, wire: true });
+  await sourceReady(s, 100, WEBSEED);
+  await s.exchanged();
+  await s.mediaLoad(SEED);
+  s.at(190);
+  s.video.finish(true);
+  await s.event(LOADING_EVENTS.PLAYBACK_READY);
+  await s.exchanged();
+  const local = CUT(s, "no-plan").at(-1);
+  assert.ok(local, "the real local Webseed route reached its no-plan cut");
+  const adopt = s.opening("opening-witness", "Webseed").find(row => row.phase === "adopt" && row.link === local.link && sameScope(row, local));
+  assert.ok(adopt && adopt.sequence < local.sequence);
+  const exact = row => row?.action === local.scope.action && row?.revision === local.scope.revision;
+  assert.ok(!s.records.some(row => row.event === "identity" && row.request && exact(row)),
+    "the exact Webseed revision did not send a typed proxy request");
+  assert.ok(!s.opening("opening-witness").some(row => row.phase === "send" && exact(row.scope)));
+  s.at(200);
+  // Synthetic application-event input to real Loading, not a native Player callback.
+  s.dispatch(PLAYER_EVENTS.PLAY_PERMISSION, { scope: { id: local.scope.action, revision: local.scope.revision },
+    state: "external", reason: "viewer-paused", at: 200 });
+  const publication = s.seen.findLast(row => row.name === PLAYER_EVENTS.FRAME_ENDPOINT &&
+    row.detail.action.id === local.scope.action && row.detail.action.revision === local.scope.revision)?.detail;
+  assert.equal(publication?.state, "external");
+  s.at(210);
+  s.video.dispatchEvent(new Event("ended"));
+  assert.ok(s.records.some(row => row.event === "action" && row.phase === "end" && exact(row) && row.outcome === "no-frame"));
+  const cut = s.records.find(row => row.event === "prediction-cut" && row.phase === "begin" && exact(row.scope) &&
+    row.forecastRevision === publication.forecastRevision);
+  assert.ok(cut, "the changed local endpoint must publish a prediction-cut begin for its exact revision");
+  assert.deepEqual(cut.scope, { page: cut.incarnation, action: local.scope.action, revision: local.scope.revision });
+  const { replayForecastPredictions } = await import("@torrent-tv/contract/envelope.js");
+  const replay = replayForecastPredictions(s.records.filter(row => row.version === 2), { owner: cut.incarnation, cut: cut.cut });
+  assert.equal(replay.cuts.length, 1);
+  assert.equal(replay.cuts[0].completeness, "complete");
+  assert.deepEqual([replay.cuts[0].disposition, replay.cuts[0].frame], ["no-frame", null]);
+  assert.ok(!replay.actuals.some(({ key }) => key[0] === "frame"), "the selected cut has no canonical frame execution");
+});
+
 function assertFailedBodyRetired(s, request, rows, at) {
   assert.ok(request.scope?.request, "the failed body has its original real request locator");
   for (const row of rows) {

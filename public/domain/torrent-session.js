@@ -1455,7 +1455,7 @@ async function fetchTranscodeProgress(progressUrl, signal, fetchFn = fetch, pres
     }
     const frame = frameRequest ? frameEvidence.receive(frameRequest, payload.frameForecast, ageRange,
       ageRange ? { clockEpoch: timing.clockEpoch, completedAt: timing.snapshotAtProxyMs,
-        delayStatedAt: timing.delayStatedAtProxyMs } : null) : null;
+        delayStatedAt: timing.delayStatedAtProxyMs } : null, response) : null;
     if (frame) payload.frameForecast = frame;
     else delete payload.frameForecast;
     // What `readiness-observation.js` needs of this request. The stated delay has an age of its own: it counts from

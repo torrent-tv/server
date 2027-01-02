@@ -27,11 +27,13 @@ export class FrameForecastEvidence {
   #sequence = 0;
   #getScope;
   #onChange;
+  #predictionContext;
   #latest = null;
 
-  constructor(getScope, onChange = () => {}) {
+  constructor(getScope, onChange = () => {}, predictionContext = null) {
     this.#getScope = getScope;
     this.#onChange = onChange;
+    this.#predictionContext = predictionContext;
   }
 
   begin(query, { phase, seekId, sourceKey, fileIndex, current = () => true }) {
@@ -52,7 +54,7 @@ export class FrameForecastEvidence {
   }
 
   /** Accept only an answer belonging to the request that made it, never one relabelled on receipt. */
-  receive(request, answer, age, capture = null) {
+  receive(request, answer, age, capture = null, response = null) {
     if (!this.current(request)) return null;
     const previous = this.#latest?.request;
     if (sameScope(request, previous) && (request.requestRevision <= previous.requestRevision ||
@@ -80,7 +82,13 @@ export class FrameForecastEvidence {
       reason: available ? null : matches && answer.state === "unknown" && typeof answer.reason === "string"
         ? answer.reason : matches ? "proxy-capture-age-unavailable" : "proxy-frame-evidence-unavailable",
       pointMs: null };
-    this.#latest = { request, evidence, age, capture };
+    // Keep only the trace's typed receipt, captured here before onChange can
+    // publish synchronously. An unmatched replacement carries no provenance.
+    // Timing determines whether the prediction input is available. It does
+    // not erase the identity of an otherwise matched admitted response.
+    const receipt = matches && response
+      ? this.#predictionContext?.(response, request) : null;
+    this.#latest = { request, evidence, age, capture, ...(receipt ? { receipt } : {}) };
     this.#onChange();
     return evidence;
   }
