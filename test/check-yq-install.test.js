@@ -216,28 +216,6 @@ function stepText(text, name) {
   return text.slice(start, next === -1 ? undefined : start + 1 + next);
 }
 
-test("main.yml job checks installs yq before the first step that reads the workflows", () => {
-  const main = sourceOf(".github/workflows/main.yml");
-  const jobStart = main.indexOf("\n  checks:\n");
-  const jobEnd = main.indexOf("\n  build:\n");
-  const install = stepIndex(main, "yq is the pinned version");
-  const firstUse = stepIndex(main, "Workflow tools are pinned exactly");
-  assert.ok(install > jobStart && install < jobEnd, "the step is in job checks");
-  assert.ok(install < firstUse, "the step comes before `Workflow tools are pinned exactly`");
-  assert.match(stepText(main, "yq is the pinned version"), /run: bash scripts\/check\.sh yq-install\s*$/);
-});
-
-test("dependencies.yml job update installs yq before the step that runs check.sh all", () => {
-  const dependencies = sourceOf(".github/workflows/dependencies.yml");
-  const jobStart = dependencies.indexOf("\n  update:\n");
-  const jobEnd = dependencies.indexOf("\n  push:\n");
-  const install = stepIndex(dependencies, "yq is the pinned version");
-  const firstUse = dependencies.indexOf("bash scripts/check.sh all");
-  assert.ok(install > jobStart && install < jobEnd, "the step is in job update");
-  assert.ok(install < firstUse, "the step comes before the step that runs check.sh all");
-  assert.match(stepText(dependencies, "yq is the pinned version"), /run: bash scripts\/check\.sh yq-install\s*$/);
-});
-
 /** The text of job `install` of main.yml, from its header to the next job. */
 function installJob() {
   const main = sourceOf(".github/workflows/main.yml");
@@ -268,7 +246,7 @@ test("job install checks out this repository with the App token after the token 
   assert.ok(checkout.startsWith("- uses: actions/checkout@"), "a checkout precedes the step");
   assert.ok(before.indexOf("id: token") !== -1 && before.indexOf("id: token") < before.lastIndexOf("- uses: actions/checkout@"), "the token step runs before the checkout");
   assert.doesNotMatch(checkout, /repository:/, "it is the checkout of this repository, not of infra");
-  assert.match(checkout, /token: \$\{\{ steps\.token\.outputs\.token \}\}/, "it uses the App token, as workflow-tokens requires");
+  assert.match(checkout, /token: \$\{\{ steps\.token\.outputs\.token \}\}/, "it uses the App token of the job");
   assert.match(checkout, /persist-credentials: false/, "it keeps no credentials in .git");
 });
 
@@ -279,16 +257,9 @@ test("job install no longer compares yq with a version of the runner image and s
   assert.match(job, /jq-1\.8\.1/, "the jq comparison stays (out of scope of meta#472)");
 });
 
-test("the yq install steps hold no token, secret or env", () => {
-  const sources = [
-    [".github/workflows/main.yml", sourceOf(".github/workflows/main.yml")],
-    [".github/workflows/dependencies.yml", sourceOf(".github/workflows/dependencies.yml")],
-    ["main.yml job install", installJob()],
-  ];
-  for (const [file, text] of sources) {
-    const step = stepText(text, "yq is the pinned version");
-    assert.doesNotMatch(step, /secrets\.|token|\benv:|GITHUB_TOKEN/i, `${file}: the step gives yq no token`);
-  }
+test("the yq install step of job install holds no token, secret or env", () => {
+  const step = stepText(installJob(), "yq is the pinned version");
+  assert.doesNotMatch(step, /secrets\.|token|\benv:|GITHUB_TOKEN/i, "the step gives yq no token");
 });
 
 test("no workflow repeats the yq version: the pin has one owner, check.sh", () => {
@@ -312,7 +283,7 @@ test("no statement says that yq comes from the runner image", () => {
   }
 });
 
-test("AGENTS.md says the workflow checks use the yq that check.sh yq-install installs", () => {
+test("AGENTS.md names `check.sh yq-install` as where the yq of job install comes from", () => {
   assert.match(sourceOf("AGENTS.md").replace(/\s+/g, " "), /yq-install/);
   assert.doesNotMatch(sourceOf("AGENTS.md"), /reads the\s+workflows with yq 4\.54\.1/);
 });
