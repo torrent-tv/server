@@ -157,6 +157,7 @@ export class Player extends StateDerivedView {
       pauseWithoutIntent(this.#video);
       this.#video.removeAttribute("src");
       this.#video.load();
+      this.#resetTimeControls();
     }
     super.applyAppState(state, belongsOnScreen);
     if (belongsOnScreen) {
@@ -752,6 +753,7 @@ export class Player extends StateDerivedView {
     this.#clearTrackMenu(this.#audioMenu, this.#audioButton);
     this.#clearTrackMenu(this.#subtitleMenu, this.#subtitleButton);
     this.#chapterTimeline.clear();
+    this.#resetTimeControls();
     this.#chaptersToggle.hidden = true;
     this.#closePlaylist();
     this.#root.classList.remove(Player.CLASSES.isAnimated);
@@ -764,6 +766,16 @@ export class Player extends StateDerivedView {
       (state === APP_STATE.ADVANCING && this.#buffering.hasAttribute?.("data-frame-countdown"))));
     this.#bufferingPeers.textContent = "";
   };
+
+  #resetTimeControls() {
+    const mediaStore = this.#controller.mediaStore;
+    if (!mediaStore) return;
+    // media-chrome does not read elapsed time on `emptied`. An empty options
+    // update reads the video synchronously. The store also owns seek preview.
+    mediaStore.dispatch({ type: "optionschangerequest" });
+    mediaStore.dispatch({ type: "mediapreviewrequest" });
+    this.#logEvt(`player time controls reset currentTime=${this.#video.currentTime} duration=${this.#video.duration}`);
+  }
 
   #clearTrackMenu(menu, button, hide = true) {
     for (const item of [...(menu.children ?? [])]) item.remove();

@@ -299,6 +299,8 @@ export class SubtitlePlayback {
     this.#stopSubtitleCoverageWatch();
     if (this.#getVideoElement() instanceof HTMLVideoElement) {
       for (const track of Array.from(this.#getVideoElement().querySelectorAll("track"))) {
+        // A detached native track can keep its last mode.
+        track.track.mode = "disabled";
         track.remove();
       }
     }

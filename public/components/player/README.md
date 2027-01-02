@@ -8,7 +8,9 @@ names the film or series; it does not name the selected panel.
 
 - Emit `PLAYER:READY` with `videoElement`.
 - Re-emit `PLAYER:READY` on `PLAYER:REQUEST_READY`.
-- Reset the media element on `APP:RESET_TO_PICKER`.
+- Refresh time, duration and seek bounds from the video and clear the seek
+  preview when leaving the player view, on `APP:RESET_TO_PICKER`, and on
+  `MEDIA_INFO:SELECTED`.
 - Stop and clear the media element on `ERROR:SHOW`.
 - Handle panel state:
   - `PLAYER:OPEN_PLAYLIST` / `PLAYER:CLOSE_PLAYLIST` preserve playback-flow entry points.

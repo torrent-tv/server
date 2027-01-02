@@ -55,6 +55,8 @@ export class FakeTrackElement extends EventTarget {
   src = "";
   loaded = false;
   video = null;
+  /** The mode when the element last left its video. */
+  modeAtRemoval;
   #loadEnded = false;
   #neverLoads = false;
   track = new FakeTextTrack(this);
@@ -72,6 +74,7 @@ export class FakeTrackElement extends EventTarget {
   turnedOff() { if (this.#loadEnded) this.#neverLoads = true; }
   remove() {
     if (!this.video) return;
+    this.modeAtRemoval = this.track.mode;
     if (this.src && !this.loaded) this.#loadEnded = true;
     // Taken out, it counts as a track whose mode has never changed.
     this.track.modeChanged = false;
